@@ -12,6 +12,8 @@ pub trait Row: Copy + Send + Sync + 'static {
     type Key: Copy + Send + Sync;
     /// A piece is divided when it holds more bytes than this.
     const BYTES: usize;
+    /// Small neighbours may be joined.
+    const JOIN: bool = true;
     fn next(b: &[u8], at: usize) -> usize;
     fn key(b: &[u8]) -> Self::Key;
 }
@@ -192,7 +194,7 @@ impl<R: Row> Seq<R> {
         }
         if n > 1 && (slot.c.len() > R::BYTES || n > ENTRIES) {
             self.divide(at);
-        } else if n < old && slot.c.len() < R::BYTES / 4 && n < ENTRIES / 4 {
+        } else if R::JOIN && n < old && slot.c.len() < R::BYTES / 4 && n < ENTRIES / 4 {
             self.join(at);
         }
         r
