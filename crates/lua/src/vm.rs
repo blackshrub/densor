@@ -278,8 +278,24 @@ impl Vm {
         // Over the limit or not, there is nobody to tell here.
         let _ = self.gc_now(0);
     }
+    /// The same, and gives back the room that the garbage took. For a quiet moment between two calls.
+    pub fn rest(&mut self) {
+        if self.st.stack.len() > 4096 {
+            self.st.stack = vec![];
+        }
+        self.collect_garbage();
+        self.heap.fit();
+        for v in [&mut self.temps, &mut self.ret] {
+            v.shrink_to(64);
+        }
+        self.scratch.shrink_to(1024);
+    }
     pub fn memory_used(&self) -> usize {
         self.heap.bytes
+    }
+    /// Bytes that were taken since the last collection.
+    pub fn garbage(&self) -> usize {
+        self.heap.bytes.saturating_sub(self.heap.kept)
     }
     pub fn set_limits(&mut self, limits: Limits) {
         self.limits = limits;

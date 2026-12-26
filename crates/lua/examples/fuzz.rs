@@ -186,7 +186,13 @@ fn fuzz(seconds: usize, seed: u64) {
                         // The only trace that a stack overflow leaves.
                         let _ = std::fs::write(&last, &src);
                         log.lock().unwrap().push(src.clone());
-                        let r = catch_unwind(AssertUnwindSafe(|| run(&mut vm, &src, 20)));
+                        let quiet = pick(&mut rng, 4) == 0;
+                        let r = catch_unwind(AssertUnwindSafe(|| {
+                            let _ = run(&mut vm, &src, 20);
+                            if quiet {
+                                vm.rest();
+                            }
+                        }));
                         runs.fetch_add(1, Ordering::Relaxed);
                         if r.is_err() {
                             let what = PANIC.take();

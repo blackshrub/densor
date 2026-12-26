@@ -94,6 +94,16 @@ fn garbage_is_collected() {
     run_in(&mut vm, src).unwrap();
     vm.collect_garbage();
     assert!(vm.memory_used() < before + 20_000, "{} -> {}", before, vm.memory_used());
+    // The same in a quiet moment, which also gives back the room that the garbage took.
+    for _ in 0..3 {
+        run_in(&mut vm, src).unwrap();
+        assert!(vm.garbage() > 0);
+        vm.rest();
+        assert!(vm.memory_used() < before + 20_000 && vm.garbage() == 0, "{} -> {}", before, vm.memory_used());
+        let later =
+            "local t={} for i=1,3000 do t['k'..i]={i} end local n=0 for _,v in pairs(t) do n=n+v[1] end return n";
+        assert_eq!(run_in(&mut vm, later).unwrap(), "4501500");
+    }
     ok(
         "local w=setmetatable({},{__mode='v'}) w[1]={} w[2]='s' w.x={} collectgarbage() return tostring(w[1]),w[2],tostring(w.x)",
         "nil s nil",

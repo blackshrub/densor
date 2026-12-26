@@ -123,21 +123,34 @@ impl<T: Default> Arena<T> {
     }
     fn sweep(&mut self, size: impl Fn(&T) -> usize) -> usize {
         let mut live = 0;
-        for i in 0..self.items.len() {
-            match self.state[i] {
-                1 => {
-                    self.items[i] = T::default();
-                    self.state[i] = 0;
-                    self.free.push(i as u32);
-                }
-                2 => {
-                    self.state[i] = 1;
-                    live += size(&self.items[i]);
-                }
-                _ => {}
+        self.free.clear();
+        // From the end, so that the first slots are used first again and the last ones can go.
+        for i in (0..self.items.len()).rev() {
+            if self.state[i] == 2 {
+                self.state[i] = 1;
+                live += size(&self.items[i]);
+                continue;
             }
+            if self.state[i] == 1 {
+                self.items[i] = T::default();
+                self.state[i] = 0;
+            }
+            self.free.push(i as u32);
         }
         live
+    }
+    /// Gives back the free slots at the end, when they are many.
+    fn fit(&mut self) {
+        let n = self.state.iter().rposition(|s| *s != 0).map_or(0, |i| i + 1);
+        if self.items.capacity() < 2 * n + 64 {
+            return;
+        }
+        self.items.truncate(n);
+        self.state.truncate(n);
+        self.free.retain(|i| (*i as usize) < n);
+        self.items.shrink_to_fit();
+        self.state.shrink_to_fit();
+        self.free.shrink_to_fit();
     }
 }
 
@@ -484,6 +497,8 @@ pub(crate) struct Heap {
     pub cos: Arena<crate::vm::Coroutine>,
     pub protos: Arena<crate::compile::Proto>,
     pub bytes: usize,
+    /// What the last collection left.
+    pub kept: usize,
     pub gc_at: usize,
     pub limit: usize,
     gray: Vec<Value>,
@@ -521,6 +536,7 @@ impl Heap {
             cos: Arena::new(),
             protos: Arena::new(),
             bytes: 0,
+            kept: 0,
             gc_at: 0,
             limit,
             gray: Vec::new(),
@@ -815,6 +831,23 @@ impl Heap {
         let size = self.buckets.len();
         self.relink(size);
         self.bytes = live;
+        self.kept = live;
         self.schedule_gc();
+    }
+    /// Gives back room that only garbage needed. Right after a collection.
+    pub fn fit(&mut self) {
+        self.strs.fit();
+        self.tabs.fit();
+        self.funcs.fit();
+        self.nats.fit();
+        self.upvals.fit();
+        self.cos.fit();
+        self.protos.fit();
+        let size = (self.interned * 2).next_power_of_two().max(1024);
+        if size < self.buckets.len() {
+            self.buckets = vec![];
+            self.relink(size);
+        }
+        self.gray = vec![];
     }
 }
