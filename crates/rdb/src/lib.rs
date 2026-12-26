@@ -12,7 +12,7 @@ mod read;
 mod write;
 
 pub use crc64::crc64;
-pub use read::{Access, Sink, read, restore};
+pub use read::{Access, Sink, known, read, restore};
 pub use write::{Fields, Items, Options, Scored, StreamEntries, StreamRef, Target, ValueRef, Writer, dump, encode};
 
 use std::fmt;
@@ -97,9 +97,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Io(e) => write!(f, "RDB input: {e}"),
-            Error::Truncated => f.write_str("RDB data ends too early"),
-            Error::Corrupt(s) => write!(f, "corrupt RDB data: {s}"),
-            Error::Checksum => f.write_str("wrong RDB checksum"),
+            Error::Truncated => f.write_str("Unexpected EOF reading RDB data"),
+            Error::Corrupt(s) => f.write_str(s),
+            Error::Checksum => f.write_str("RDB CRC error"),
             Error::Unsupported(s) => write!(f, "not supported in RDB data: {s}"),
             Error::Invalid(s) => write!(f, "value cannot be written as RDB: {s}"),
             Error::Sink(s) => f.write_str(s),

@@ -18,7 +18,7 @@ impl Item<'_> {
     pub fn int(self) -> Result<i64, Error> {
         match self {
             Item::Int(v) => Ok(v),
-            Item::Str(s) => parse_int(s).ok_or(Error::Corrupt("number in listpack")),
+            Item::Str(s) => parse_int(s).ok_or(Error::Corrupt("Listpack integrity check failed: not a number")),
         }
     }
 
@@ -32,7 +32,7 @@ impl Item<'_> {
 
 pub fn parse_score(s: &[u8]) -> Result<f64, Error> {
     let v = std::str::from_utf8(s).ok().and_then(|s| s.trim_start().parse::<f64>().ok());
-    v.filter(|v| !v.is_nan()).ok_or(Error::Corrupt("sorted set score"))
+    v.filter(|v| !v.is_nan()).ok_or(Error::Corrupt("Zset with NAN score detected"))
 }
 
 /// Little-endian integer of 1 to 8 bytes with sign.
@@ -43,7 +43,7 @@ pub fn le_int(b: &[u8]) -> i64 {
     i64::from_le_bytes(w) << shift >> shift
 }
 
-const BAD: Error = Error::Corrupt("listpack structure");
+const BAD: Error = Error::Corrupt("Listpack integrity check failed");
 
 /// Walks a listpack and checks every entry on the way. The count is checked at the end.
 pub struct Iter<'a> {
@@ -102,7 +102,7 @@ impl<'a> Iter<'a> {
     }
 
     pub fn need(&mut self) -> Result<Item<'a>, Error> {
-        self.next()?.ok_or(Error::Corrupt("listpack ends too early"))
+        self.next()?.ok_or(Error::Corrupt("Listpack integrity check failed: it ends too early"))
     }
 }
 

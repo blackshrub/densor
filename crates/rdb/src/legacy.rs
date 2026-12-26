@@ -4,7 +4,7 @@ use crate::{Error, int_text};
 
 /// Calls `f` for each element of a ziplist, after checking its links and at the end its tail and count.
 pub fn ziplist<'a>(b: &'a [u8], mut f: impl FnMut(Item<'a>) -> Result<(), Error>) -> Result<(), Error> {
-    const BAD: Error = Error::Corrupt("ziplist structure");
+    const BAD: Error = Error::Corrupt("Ziplist integrity check failed");
     let word = |at: usize| Some(u32::from_le_bytes(*b.get(at..)?.first_chunk()?) as usize);
     if b.len() < 11 || word(0) != Some(b.len()) || b[b.len() - 1] != 255 {
         return Err(BAD);
@@ -45,7 +45,7 @@ pub fn ziplist<'a>(b: &'a [u8], mut f: impl FnMut(Item<'a>) -> Result<(), Error>
 }
 
 pub fn zipmap<'a>(b: &'a [u8], mut f: impl FnMut(&'a [u8], &'a [u8]) -> Result<(), Error>) -> Result<(), Error> {
-    const BAD: Error = Error::Corrupt("zipmap structure");
+    const BAD: Error = Error::Corrupt("Zipmap integrity check failed");
     let (Some(&count), Some(&255)) = (b.first(), b.last()) else { return Err(BAD) };
     let (end, mut p, mut n) = (b.len().max(2) - 1, 1, 0);
     // A length of 254 says that four bytes with the real one follow.
@@ -57,7 +57,8 @@ pub fn zipmap<'a>(b: &'a [u8], mut f: impl FnMut(&'a [u8], &'a [u8]) -> Result<(
             254 => {
                 let w = b.get(*p..).and_then(|r| r.first_chunk()).ok_or(BAD)?;
                 *p += 4;
-                Ok(u32::from_le_bytes(*w) as usize)
+                // Only for lengths that need it.
+                Some(u32::from_le_bytes(*w) as usize).filter(|n| *n >= 254).ok_or(BAD)
             }
             255 => Err(BAD),
         }
@@ -81,7 +82,7 @@ pub fn zipmap<'a>(b: &'a [u8], mut f: impl FnMut(&'a [u8], &'a [u8]) -> Result<(
 }
 
 pub fn intset(b: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
-    const BAD: Error = Error::Corrupt("intset structure");
+    const BAD: Error = Error::Corrupt("Intset integrity check failed");
     let head = b.first_chunk::<8>().ok_or(BAD)?;
     let (width, n) = (u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize, le_int(&head[4..]) as u32);
     if !matches!(width, 2 | 4 | 8) || (n as usize).checked_mul(width) != Some(b.len() - 8) {

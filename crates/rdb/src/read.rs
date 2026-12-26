@@ -18,6 +18,10 @@ pub enum Access {
 
 /// Receives the content of a file in the order in which it is stored. An error stops [`read`].
 pub trait Sink {
+    /// The version of the file. An error stops the reader.
+    fn version(&mut self, _version: u32) -> Result<(), Error> {
+        Ok(())
+    }
     fn key(&mut self, key: Vec<u8>, value: Value, expire_ms: Option<u64>, access: Access) -> Result<(), Error>;
     fn select(&mut self, db: u32) -> Result<(), Error>;
     /// Source of a function library.
@@ -34,8 +38,8 @@ pub trait Sink {
     }
 }
 
-const DUP: Error = Error::Corrupt("duplicate element");
-const EMPTY: Error = Error::Corrupt("empty collection");
+const DUP: Error = Error::Corrupt("Duplicate elements detected");
+const EMPTY: Error = Error::Corrupt("Empty collection");
 /// Largest string that compression may announce: what the length field of LZF holds, and for RESTORE the
 /// largest value a client can store.
 const FILE_STRING: usize = u32::MAX as usize;
@@ -126,14 +130,14 @@ fn raw_len(s: &mut impl Source) -> Result<Len, Error> {
         (_, 0x80) => Len::N(u64::from(u32::from_be_bytes(array(s)?))),
         (_, 0x81) => Len::N(u64::from_be_bytes(array(s)?)),
         (3, _) => Len::Enc(b & 63),
-        _ => return Err(Error::Corrupt("length")),
+        _ => return Err(Error::Corrupt("Unknown RDB length encoding")),
     })
 }
 
 fn len(s: &mut impl Source) -> Result<u64, Error> {
     match raw_len(s)? {
         Len::N(n) => Ok(n),
-        Len::Enc(_) => Err(Error::Corrupt("length")),
+        Len::Enc(_) => Err(Error::Corrupt("Unknown RDB length encoding")),
     }
 }
 
@@ -207,6 +211,10 @@ struct Parser {
     templates: HashMap<u64, Vec<Vec<u8>>>,
 }
 
+/// Whether this version was there when the reader was made: up to Redis 8.12 and Valkey 9.2.
+pub fn known(version: u32) -> bool {
+    matches!(version, 1..=17 | 80 | 81)
+}
 /// Reads one file and stops after its checksum, so that a stream may follow. Returns the bytes used.
 pub fn read(input: &mut dyn BufRead, sink: &mut dyn Sink, check_crc: bool) -> Result<u64, Error> {
     let mut head = [0; 9];
@@ -217,12 +225,13 @@ pub fn read(input: &mut dyn BufRead, sink: &mut dyn Sink, check_crc: bool) -> Re
     }
     let digits = &head[if valkey { 6 } else { 5 }..];
     if !(valkey || head.starts_with(b"REDIS")) || !digits.iter().all(u8::is_ascii_digit) {
-        return Err(Error::Corrupt("not an RDB file"));
+        return Err(Error::Corrupt("Wrong signature trying to load DB from file"));
     }
     let version = digits.iter().fold(0, |n, d| n * 10 + u32::from(d - b'0'));
     if version == 0 || valkey != (version >= 80) {
         return Err(Error::Unsupported(format!("RDB version {version}")));
     }
+    sink.version(version)?;
     let mut p = Parser { valkey, version, max_string: FILE_STRING, templates: HashMap::new() };
     let mut crc = check_crc.then(|| crc64(0, &head));
     let (mut used, mut expire, mut access) = (9, None, Access::Unknown);
@@ -292,7 +301,7 @@ pub fn restore(payload: &[u8]) -> Result<Value, Error> {
     let mut m = Mem { b: body, pos: 0 };
     let t = byte(&mut m)?;
     let v = p.value(t, &mut m)?;
-    if m.pos == body.len() { Ok(v) } else { Err(Error::Corrupt("bytes after the value")) }
+    if m.pos == body.len() { Ok(v) } else { Err(Error::Corrupt("Bytes after the value")) }
 }
 
 impl Parser {
@@ -306,7 +315,7 @@ impl Parser {
         let at = |ms: i64| Event::Expire(if ms == -1 { None } else { Some(ms.max(0) as u64) });
         Ok(match t {
             255 => Event::End,
-            254 => Event::Select(u32::try_from(len(s)?).map_err(|_| Error::Corrupt("database number"))?),
+            254 => Event::Select(u32::try_from(len(s)?).map_err(|_| Error::Corrupt("Impossible database number"))?),
             253 => at(i64::from(i32::from_le_bytes(array(s)?)) * 1000),
             252 => at(millis(s)?),
             251 => Event::Resize(len(s)?, len(s)?),
@@ -342,7 +351,7 @@ impl Parser {
                 3 => drop(s.bytes(4)?),
                 4 => drop(s.bytes(8)?),
                 5 => drop(self.blob(s)?),
-                _ => return Err(Error::Corrupt("module data")),
+                _ => return Err(Error::Corrupt("Unknown opcode in module data")),
             }
         }
     }
@@ -371,10 +380,10 @@ impl Parser {
             3 => {
                 let (packed, full) = (len(s)?, len(s)?);
                 let full = usize::try_from(full).ok().filter(|n| *n <= self.max_string && *n > 0);
-                let full = full.ok_or(Error::Corrupt("length of compressed string"))?;
+                let full = full.ok_or(Error::Corrupt("Compressed string announces an impossible length"))?;
                 return lzf::decompress(s.bytes(usize::try_from(packed).map_err(|_| Error::Truncated)?)?, full);
             }
-            _ => return Err(Error::Corrupt("string encoding")),
+            _ => return Err(Error::Corrupt("Unknown RDB string encoding type")),
         };
         Ok(Item::Int(v).to_vec())
     }
@@ -411,7 +420,7 @@ impl Parser {
                     let (field, value) = (self.string(s)?, self.string(s)?);
                     let at = if t == 4 { -1 } else { millis(s)? };
                     if at < -1 {
-                        return Err(Error::Corrupt("field expiry"));
+                        return Err(Error::Corrupt("Impossible expire time of a hash field"));
                     }
                     v.push((field, value, (at >= 0).then_some(at as u64)));
                 }
@@ -434,10 +443,11 @@ impl Parser {
             }
             (10 | 12 | 13, _) => {
                 let mut v = vec![];
-                ziplist(&self.blob(s)?, |i| {
+                let r = ziplist(&self.blob(s)?, |i| {
                     v.push(i.to_vec());
                     Ok(())
-                })?;
+                });
+                r.map_err(|e| if t == 12 { Error::Corrupt("Zset ziplist integrity check failed") } else { e })?;
                 match t {
                     10 => Value::List(v),
                     12 => Value::ZSet(pairs(v, |m, s| Ok((m, parse_score(&s)?)))?),
@@ -456,9 +466,10 @@ impl Parser {
                         continue;
                     }
                     match len(s)? {
-                        1 => v.push(self.string(s)?),
+                        // Only a large element has a node of its own.
+                        1 => v.push(Some(self.string(s)?).filter(|e| !e.is_empty()).ok_or(EMPTY)?),
                         2 => all(&self.blob(s)?, &mut v)?,
-                        _ => return Err(Error::Corrupt("quicklist node type")),
+                        _ => return Err(Error::Corrupt("Quicklist integrity check failed")),
                     }
                 }
                 Value::List(v)
@@ -523,7 +534,7 @@ impl Parser {
             }
             Value::ZSet(v) => {
                 if v.iter().any(|m| m.1.is_nan()) {
-                    return Err(Error::Corrupt("sorted set score"));
+                    return Err(Error::Corrupt("Zset with NAN score detected"));
                 }
                 unique(v.len(), v.iter().map(|m| &m.0[..]))?;
                 v.len()
@@ -539,7 +550,7 @@ impl Parser {
 
     /// A hash whose names are stored once for many hashes (Redis 8, off by default there).
     fn template_hash(&self, t: u8, s: &mut impl Source) -> Result<Value, Error> {
-        const BAD: Error = Error::Corrupt("hash template");
+        const BAD: Error = Error::Corrupt("Hash template integrity check failed");
         let mut own = vec![];
         if t % 2 == 1 {
             if len(s)? != 0 {
@@ -572,11 +583,12 @@ impl Parser {
     }
 
     fn stream(&self, t: u8, s: &mut impl Source) -> Result<Value, Error> {
-        const BAD: Error = Error::Corrupt("stream");
+        const BAD: Error = Error::Corrupt("Stream integrity check failed");
         let mut st = Stream::default();
         for _ in 0..len(s)? {
             let master = split_id(self.string(s)?.as_slice().try_into().map_err(|_| BAD)?);
-            node(&self.blob(s)?, master, &mut st.entries)?;
+            let bad = |_| Error::Corrupt("Stream listpack integrity check failed");
+            node(&self.blob(s)?, master, &mut st.entries).map_err(bad)?;
         }
         let ids = st.entries.iter().map(|e| e.0);
         if len(s)? != st.entries.len() as u64 || !ids.clone().is_sorted_by(|a, b| a < b) {
@@ -618,8 +630,11 @@ impl Parser {
                 for _ in 0..len(s)? {
                     let id = raw_id(s)?;
                     let at = g.pending.binary_search_by_key(&id, |p| p.id).map_err(|_| BAD)?;
-                    if g.pending[at].consumer.replace(c as u32).is_some() {
-                        return Err(BAD);
+                    if let Some(old) = g.pending[at].consumer.replace(c as u32) {
+                        return Err(Error::Corrupt(match old == c as u32 {
+                            true => "Duplicated consumer PEL entry detected",
+                            false => "Stream entry is pending for two consumers",
+                        }));
                     }
                     left -= 1;
                 }
@@ -637,7 +652,8 @@ impl Parser {
             if left != 0 {
                 return Err(BAD);
             }
-            unique(g.consumers.len(), g.consumers.iter().map(|c| &c.name[..]))?;
+            unique(g.consumers.len(), g.consumers.iter().map(|c| &c.name[..]))
+                .map_err(|_| Error::Corrupt("Duplicate stream consumer detected"))?;
             st.groups.push(g);
         }
         unique(st.groups.len(), st.groups.iter().map(|g| &g.name[..]))?;
@@ -659,12 +675,12 @@ impl Parser {
 
 /// Field times have 48 bits in Redis.
 fn field_time(at: u64) -> Result<u64, Error> {
-    if at >> 48 == 0 { Ok(at) } else { Err(Error::Corrupt("field expiry")) }
+    if at >> 48 == 0 { Ok(at) } else { Err(Error::Corrupt("Impossible expire time of a hash field")) }
 }
 
 fn text_score(s: &mut impl Source) -> Result<f64, Error> {
     match byte(s)? {
-        253 => Err(Error::Corrupt("sorted set score")),
+        253 => Err(Error::Corrupt("Zset with NAN score detected")),
         254 => Ok(f64::INFINITY),
         255 => Ok(f64::NEG_INFINITY),
         n => parse_score(s.bytes(n as usize)?),
@@ -683,13 +699,13 @@ fn all(lp: &[u8], out: &mut Vec<Vec<u8>>) -> Result<(), Error> {
 fn pairs<T>(v: Vec<Vec<u8>>, f: impl Fn(Vec<u8>, Vec<u8>) -> Result<T, Error>) -> Result<Vec<T>, Error> {
     let (mut it, mut out) = (v.into_iter(), vec![]);
     while let Some(a) = it.next() {
-        out.push(f(a, it.next().ok_or(Error::Corrupt("odd number of elements"))?)?);
+        out.push(f(a, it.next().ok_or(Error::Corrupt("Ziplist integrity check failed: odd number of elements"))?)?);
     }
     Ok(out)
 }
 
 fn node(lp: &[u8], master: StreamId, out: &mut Vec<StreamEntry>) -> Result<(), Error> {
-    const BAD: Error = Error::Corrupt("stream node");
+    const BAD: Error = Error::Corrupt("Stream listpack integrity check failed");
     let mut it = Iter::new(lp)?;
     let (mut live, mut dead, fields) = (it.need()?.int()?, it.need()?.int()?, it.need()?.int()?);
     let mut names: Vec<Arc<[u8]>> = vec![];

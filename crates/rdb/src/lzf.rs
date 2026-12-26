@@ -11,7 +11,7 @@ pub fn max_output(n: usize) -> usize {
 }
 
 pub fn decompress(src: &[u8], len: usize) -> Result<Vec<u8>, Error> {
-    const BAD: Error = Error::Corrupt("LZF data");
+    const BAD: Error = Error::Corrupt("Invalid LZF compressed string");
     if len > max_output(src.len()) {
         return Err(BAD);
     }
