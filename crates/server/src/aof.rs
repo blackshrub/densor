@@ -1,0 +1,935 @@
+//! The log on disk. Changes are in a file before the replies to them go out, so a crash of the server loses nothing
+//! that was answered.
+//!
+//! The files are those of Redis 7 and Valkey: a base with all data of one moment, files with the changes after it, and
+//! a list of both. Who has replies that wait writes for everybody. One thread makes sure that the disk keeps it.
+use crate::exec::{Ctx, Res, Thread};
+use crate::feed::{self, Alone, Bell, Reader};
+use crate::manifest::{Manifest, Place};
+use crate::replay::{self, End, Runner};
+use crate::save::STOPPED;
+use crate::server::{Server, gate, helper, srv};
+use crate::{clock, config, latency, log, memory, rewrite, save, script, text};
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
+use std::io::Error;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering::*, fence};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const OFF: u8 = 0;
+/// The log was switched on while the server runs, and its first base is not there yet.
+const WAIT: u8 = 1;
+const ON: u8 = 2;
+/// Changes that may wait in memory before threads stop to help.
+const FAR: u64 = 64 << 20;
+/// Microseconds to wait before each write, for tests.
+pub static FLUSH_SLEEP: AtomicU64 = AtomicU64::new(0);
+
+/// A file that gets changes.
+struct Out {
+    file: Arc<File>,
+    size: u64,
+}
+#[derive(Default)]
+struct Files {
+    place: Place,
+    list: Manifest,
+    out: Option<Out>,
+    /// Files that take over at some place of the stream.
+    next: VecDeque<(u64, Out)>,
+    /// Files that are full and may not be on disk yet.
+    old: Vec<Arc<File>>,
+    reader: Option<Arc<Reader>>,
+    /// The time of the last note about it.
+    second: u64,
+}
+pub struct Log {
+    state: AtomicU8,
+    /// Replies wait until the disk has the changes.
+    always: AtomicBool,
+    files: Mutex<Files>,
+    /// Replies to changes before this place may go out. All of them, when there is no log.
+    safe: Alone<AtomicU64>,
+    /// Workers with replies that wait.
+    waits: Alone<[AtomicU64; 4]>,
+    /// The file has the changes before this place, and the disk those before the other one.
+    written: Alone<AtomicU64>,
+    synced: AtomicU64,
+    /// Somebody waits until the disk has the changes before this place.
+    asked: AtomicU64,
+    bell: Bell,
+    thread: AtomicBool,
+    /// The rewrite that runs shall end.
+    stop: AtomicBool,
+    pub scheduled: AtomicBool,
+    error: Mutex<Option<String>>,
+    failing: AtomicBool,
+    /// The system lost something that was written. Only new files help.
+    broken: AtomicBool,
+    size: AtomicU64,
+    base_size: AtomicU64,
+    /// What INFO tells about rewrites.
+    took: AtomicI64,
+    since: AtomicU64,
+    count: AtomicU64,
+    failed: AtomicBool,
+    failures: AtomicU64,
+    delayed: AtomicU64,
+    /// Minutes of the last pause after failures, and its end.
+    pause: Mutex<(u64, u64)>,
+}
+impl Default for Log {
+    fn default() -> Log {
+        Log {
+            state: AtomicU8::new(OFF),
+            always: Default::default(),
+            files: Default::default(),
+            safe: Alone(AtomicU64::new(u64::MAX)),
+            waits: Default::default(),
+            written: Default::default(),
+            synced: Default::default(),
+            asked: Default::default(),
+            bell: Default::default(),
+            thread: Default::default(),
+            stop: Default::default(),
+            scheduled: Default::default(),
+            error: Default::default(),
+            failing: Default::default(),
+            broken: Default::default(),
+            size: Default::default(),
+            base_size: Default::default(),
+            took: AtomicI64::new(-1),
+            since: Default::default(),
+            count: Default::default(),
+            failed: Default::default(),
+            failures: Default::default(),
+            delayed: Default::default(),
+            pause: Default::default(),
+        }
+    }
+}
+impl Files {
+    /// Files take over whose place has come.
+    fn turn(&mut self, written: u64) {
+        while self.next.front().is_some_and(|n| n.0 <= written) {
+            let new = self.next.pop_front().unwrap().1;
+            self.old.extend(self.out.replace(new).map(|o| o.file));
+            self.second = 0;
+        }
+    }
+    fn close(&mut self) {
+        (self.out, self.old) = (None, vec![]);
+        self.next.clear();
+        if let Some(r) = self.reader.take() {
+            srv().feed.end_reader(&r);
+        }
+    }
+}
+fn create(p: &Place, name: &str) -> Result<Out, String> {
+    let file = File::create(p.file(name)).map_err(|e| format!("Can't open the append-only file {name}: {}", text::os(&e)))?;
+    Ok(Out { file: Arc::new(file), size: 0 })
+}
+
+impl Log {
+    #[inline(always)]
+    fn state(&self) -> u8 {
+        self.state.load(SeqCst)
+    }
+    pub fn on(&self) -> bool {
+        self.state() != OFF
+    }
+    /// Replies to changes before this place may go out.
+    #[inline(always)]
+    pub fn safe(&self) -> u64 {
+        self.safe.0.load(SeqCst)
+    }
+    /// Replies wait for the disk, not only for the file.
+    #[inline(always)]
+    pub fn strict(&self) -> bool {
+        self.always.load(Relaxed)
+    }
+    /// The disk has all changes before this place.
+    pub fn synced(&self) -> u64 {
+        self.synced.load(SeqCst)
+    }
+    /// Changes in memory that are not in the file yet.
+    pub fn bytes(&self) -> u64 {
+        if self.safe() == u64::MAX { 0 } else { srv().feed.position().saturating_sub(self.written.0.load(Relaxed)) }
+    }
+    pub fn disk_error(&self) -> Option<String> {
+        if self.failing.load(Relaxed) { self.error.lock().unwrap().clone() } else { None }
+    }
+    /// Reads the settings again.
+    pub fn adjust(&self) {
+        let always = config::APPEND_SYNC.get() == config::ALWAYS;
+        if self.always.swap(always, SeqCst) != always {
+            // Whoever writes right now still follows the old rule.
+            drop(self.files.lock().unwrap());
+            self.bell.ring();
+            self.call();
+        }
+    }
+
+    // ---- writing
+
+    /// A worker has replies that wait for changes before `at`. Writes them now, unless another thread is at it: that one
+    /// calls who waits when it is done.
+    pub fn hurry(&self, worker: usize, at: u64) {
+        self.waits.0[worker / 64].fetch_or(1 << (worker % 64), SeqCst);
+        fence(SeqCst);
+        if self.strict() {
+            self.asked.fetch_max(at, SeqCst);
+            self.bell.ring();
+            // A disk that cannot follow holds up everybody, before memory runs out.
+            while srv().feed.position().saturating_sub(self.synced()) > 4 * FAR && self.strict() && self.on() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            return;
+        }
+        if self.safe() >= at {
+            return;
+        }
+        let f = if self.bytes() > FAR { self.files.lock().ok() } else { self.files.try_lock().ok() };
+        if let Some(mut f) = f {
+            self.write(&mut f, at);
+            drop(f);
+            self.waits.0[worker / 64].fetch_and(!(1 << (worker % 64)), SeqCst);
+            self.call();
+        }
+    }
+    /// Rewrites so far, for INFO.
+    pub fn rewrites(&self) -> u64 {
+        self.count.load(Relaxed)
+    }
+    /// Lets workers look again whose replies wait.
+    fn call(&self) {
+        fence(SeqCst);
+        for (i, w) in self.waits.0.iter().enumerate().filter(|w| w.1.load(Relaxed) != 0) {
+            let mut w = w.swap(0, SeqCst);
+            while w != 0 {
+                srv().mail[i * 64 + w.trailing_zeros() as usize].call();
+                w &= w - 1;
+            }
+        }
+    }
+    /// Writes the changes before `at`, and those after it that are there.
+    fn write(&self, f: &mut Files, at: u64) {
+        if f.out.is_none() {
+            return;
+        }
+        let to = srv().feed.wait_for(at);
+        if to > self.written.0.load(Relaxed) {
+            let start = clock::ticks();
+            match self.put(f, to) {
+                Ok(()) if self.failing.load(Relaxed) && !self.broken.load(Relaxed) => {
+                    log::warn("AOF write error looks solved. The server can write again.");
+                    self.solved();
+                }
+                Ok(()) => {}
+                Err(e) => self.fail("Error writing to the AOF file", &e),
+            }
+            latency::since("aof-write", start);
+        }
+        f.turn(self.written.0.load(Relaxed));
+        // After an error clients still get their replies, and an error for each further change.
+        if !self.always.load(SeqCst) {
+            self.safe.0.store(to, SeqCst);
+        }
+    }
+    fn put(&self, f: &mut Files, to: u64) -> Result<(), Error> {
+        let sv = srv();
+        let sleep = FLUSH_SLEEP.load(Relaxed);
+        if sleep != 0 {
+            std::thread::sleep(Duration::from_micros(sleep));
+        }
+        let first = self.written.0.load(Relaxed);
+        let mut from = first;
+        while from < to {
+            f.turn(from);
+            let end = f.next.front().map_or(to, |n| n.0.min(to));
+            let Some(out) = &mut f.out else { break };
+            let (mut size, now) = (out.size, clock::now_ms() / 1000);
+            if f.second != now && sv.config.on("aof-timestamp-enabled") {
+                let note = format!("#TS:{now}\r\n");
+                out.file.write_all_at(note.as_bytes(), size)?;
+                size += note.len() as u64;
+            }
+            for p in sv.feed.pieces(from, end) {
+                out.file.write_all_at(p, size)?;
+                size += p.len() as u64;
+            }
+            // Only now, because a part that failed is written again as a whole.
+            f.second = now;
+            self.size.fetch_add(size - out.size, Relaxed);
+            out.size = size;
+            self.written.0.store(end, SeqCst);
+            if let Some(r) = &f.reader {
+                r.go_to(end);
+            }
+            from = end;
+        }
+        if first >> 20 != to >> 20 {
+            sv.feed.trim();
+        }
+        Ok(())
+    }
+    #[cold]
+    fn fail(&self, what: &str, e: &Error) {
+        static TOLD: AtomicU64 = AtomicU64::new(0);
+        let (now, e) = (clock::mono_ms(), text::os(e));
+        if !self.failing.swap(true, SeqCst) || now > TOLD.load(Relaxed) + 30_000 {
+            TOLD.store(now, Relaxed);
+            log::warn(&format!("{what}: {e}"));
+        }
+        *self.error.lock().unwrap() = Some(e);
+        if self.always.load(SeqCst) {
+            log::warn("Can't recover from AOF write error when the AOF fsync policy is 'always'. Exiting...");
+            std::process::exit(1);
+        }
+        srv().look_at_disk();
+    }
+    fn solved(&self) {
+        *self.error.lock().unwrap() = None;
+        self.failing.store(false, SeqCst);
+        srv().look_at_disk();
+    }
+    /// Writes what is there, and waits until the disk has it.
+    fn flush(&self) {
+        let (files, to) = {
+            let mut f = self.files.lock().unwrap();
+            self.write(&mut f, srv().feed.position());
+            let mut l = std::mem::take(&mut f.old);
+            l.extend(f.out.as_ref().map(|o| o.file.clone()));
+            (l, self.written.0.load(SeqCst))
+        };
+        let strict = self.always.load(SeqCst);
+        // What the disk has is not known while one of these holds.
+        let skip = (!strict && config::APPEND_SYNC.get() == config::NEVER)
+            || self.broken.load(Relaxed)
+            || (config::FSYNC_REWRITE.on() && srv().save.busy());
+        if to > self.synced() && !skip {
+            let start = clock::ticks();
+            match files.iter().try_for_each(|f| f.sync_data()) {
+                Ok(()) => drop(self.synced.fetch_max(to, SeqCst)),
+                Err(e) => {
+                    self.broken.store(true, SeqCst);
+                    self.fail("Can't persist AOF for fsync error", &e);
+                    self.scheduled.store(true, SeqCst);
+                }
+            }
+            let took = clock::to_us(clock::ticks().wrapping_sub(start));
+            self.delayed.fetch_add((took > 2_000_000) as u64, Relaxed);
+            latency::since(if strict { "aof-fsync-always" } else { "aof-fsync" }, start);
+        }
+        if strict {
+            let f = self.files.lock().unwrap();
+            if f.out.is_some() {
+                self.safe.0.fetch_max(to, SeqCst);
+            }
+        }
+        self.call();
+    }
+    /// The thread that cares for the disk.
+    fn run(&self) {
+        let mut next = 0;
+        let waits = || self.strict() && self.asked.load(SeqCst) > self.synced();
+        loop {
+            if !self.on() {
+                self.bell.sleep(Duration::from_secs(1), || self.on());
+                continue;
+            }
+            let now = clock::mono_ms();
+            if waits() || now >= next {
+                if now >= next {
+                    next = now + 1000;
+                }
+                self.flush();
+            } else {
+                self.bell.sleep(Duration::from_millis(next - now), waits);
+            }
+        }
+    }
+    fn begin_thread(&'static self) {
+        if !self.thread.swap(true, SeqCst) {
+            memory::thread("log", || self.run());
+        }
+    }
+    /// Brings everything to the disk, for the end of the server.
+    pub fn close(&self) {
+        if !self.on() {
+            return;
+        }
+        log::note("Calling fsync() on the AOF file.");
+        let mut f = self.files.lock().unwrap();
+        self.write(&mut f, srv().feed.position());
+        for x in f.old.iter().chain(f.out.as_ref().map(|o| &o.file)) {
+            if let Err(e) = x.sync_all() {
+                log::warn(&format!("Fail to fsync the AOF file: {}.", text::os(&e)));
+            }
+        }
+    }
+
+    // ---- making it short again
+
+    pub fn rewriting(&self) -> bool {
+        srv().save.job() == save::REWRITE
+    }
+    /// The end of the server would lose the data that a first base does not hold yet.
+    pub fn unborn(&self) -> bool {
+        self.state() == WAIT && self.rewriting()
+    }
+    /// Ends the rewrite that runs, and waits for that.
+    pub fn stop_rewrite(&self) {
+        while self.rewriting() {
+            self.scheduled.store(false, SeqCst);
+            self.stop.store(true, SeqCst);
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+    /// Starts a rewrite. False when one runs, or a save.
+    fn rewrite_now(&'static self) -> bool {
+        let sv = srv();
+        if !sv.save.begin(save::REWRITE) {
+            return false;
+        }
+        self.scheduled.store(false, SeqCst);
+        self.stop.store(false, SeqCst);
+        log::note("Background append only file rewriting started");
+        let mut rdb = sv.config.on("aof-use-rdb-preamble");
+        memory::thread("rewrite", move || {
+            loop {
+                let start = clock::mono_ms();
+                self.since.store(clock::now_ms(), Relaxed);
+                let r = self.rewrite(sv.workers + helper::SAVE, rdb);
+                self.took.store(((clock::mono_ms() - start) / 1000) as i64, Relaxed);
+                self.count.fetch_add(1, Relaxed);
+                match &r {
+                    Ok(()) => {
+                        log::note("Background AOF rewrite finished successfully");
+                        self.failures.store(0, SeqCst);
+                    }
+                    Err(e) if e == STOPPED => log::warn("Background AOF rewrite terminated by signal 10"),
+                    Err(e) => {
+                        log::warn(&format!("Background AOF rewrite terminated with error: {e}"));
+                        self.failures.fetch_add(1, SeqCst);
+                    }
+                }
+                if r.as_ref().map_or_else(|e| e != STOPPED, |_| true) {
+                    self.failed.store(r.is_err(), SeqCst);
+                }
+                if r.is_err() && self.state() == WAIT {
+                    self.scheduled.store(true, SeqCst);
+                }
+                // Somebody switched the log on again meanwhile: the next one starts before anybody sees a pause.
+                if !(self.stop.swap(false, SeqCst) && self.scheduled.swap(false, SeqCst)) {
+                    break;
+                }
+                rdb = sv.config.on("aof-use-rdb-preamble");
+            }
+            sv.save.end();
+        });
+        true
+    }
+    fn rewrite(&self, me: usize, rdb: bool) -> Result<(), String> {
+        let sv = srv();
+        let state = self.state();
+        let mut new = self.next_file(state)?;
+        let mut moment = || {
+            let at = sv.feed.position();
+            let mut f = self.files.lock().unwrap();
+            if self.state() == state
+                && !self.stop.load(SeqCst)
+                && let Some(new) = new.take()
+            {
+                if state == WAIT {
+                    // The changes from here on are in the log. All others are in the base.
+                    sv.feed.want(feed::LOG, true);
+                    f.reader = sv.feed.reader(Some(at));
+                    f.out = Some(new);
+                    f.second = 0;
+                    [&self.written.0, &self.synced, &self.safe.0].iter().for_each(|x| x.store(at, SeqCst));
+                    self.asked.store(0, SeqCst);
+                } else {
+                    sv.feed.name_db();
+                    f.next.push_back((at, new));
+                }
+            }
+            (at, script::libraries())
+        };
+        let start = clock::ticks();
+        let (snap, (at, libs)) = sv.store.snapshot(me, &mut moment).ok_or("another snapshot is running")?;
+        latency::since("fork", start);
+        let pid = std::process::id();
+        let part = PathBuf::from(format!("temp-rewriteaof-{pid}.aof"));
+        let tmp = PathBuf::from(format!("temp-rewriteaof-bg-{pid}.aof"));
+        let r = save::replace(&tmp, &part, |put| match rdb {
+            true => save::write_snapshot(&snap, &vec![("aof-base", "1".into())], &libs, &self.stop, put),
+            false => rewrite::write(&snap, &libs, &self.stop, put),
+        });
+        sv.store.end_snapshot(me, snap);
+        let r = r.and_then(|()| {
+            log::note("Background AOF rewrite terminated with success");
+            self.put_in_place(state, at, &tmp, rdb)
+        });
+        if r.is_err() {
+            let _ = fs::remove_file(&tmp);
+            if state == WAIT {
+                self.abandon(me);
+            }
+        }
+        r
+    }
+    /// The file for the changes that a new base does not hold. It is in the list before it gets the first one.
+    fn next_file(&self, state: u8) -> Result<Option<Out>, String> {
+        let mut f = self.files.lock().unwrap();
+        f.place.make()?;
+        Ok(match state {
+            OFF => None,
+            WAIT => {
+                let name = f.place.temp_incr();
+                log::note(&format!("Creating AOF incr file {name} on background rewrite"));
+                Some(create(&f.place, &name)?)
+            }
+            _ => {
+                let mut l = f.list.clone();
+                let name = l.new_incr(&f.place);
+                let out = create(&f.place, &name)?;
+                l.save(&f.place)?;
+                f.list = l;
+                log::note(&format!("Creating AOF incr file {name} on background rewrite"));
+                Some(out)
+            }
+        })
+    }
+    /// The base in `tmp` holds all changes before `at`.
+    fn put_in_place(&self, state: u8, at: u64, tmp: &PathBuf, rdb: bool) -> Result<(), String> {
+        let mut f = self.files.lock().unwrap();
+        if self.stop.load(SeqCst) {
+            return Err(STOPPED.into());
+        }
+        let on = f.out.is_some();
+        if on {
+            self.write(&mut f, at);
+            if self.written.0.load(SeqCst) < at {
+                // These could not be written, and need not be any more.
+                self.written.0.store(at, SeqCst);
+                f.turn(at);
+            }
+        }
+        let (p, mut l) = (f.place.clone(), f.list.clone());
+        let mut made: Vec<PathBuf> = vec![];
+        let mut name = |from: PathBuf, to: &str, what: &str| {
+            let old = from.file_name().unwrap().display().to_string();
+            let start = clock::ticks();
+            fs::rename(&from, p.file(to)).map_err(|e| {
+                format!("Error trying to rename the temporary AOF {what} file {old} into {to}: {}", text::os(&e))
+            })?;
+            latency::since("aof-rename", start);
+            made.push(p.file(to));
+            log::note(&format!("Successfully renamed the temporary AOF {what} file {old} into {to}"));
+            Ok::<_, String>(())
+        };
+        let mut all = || {
+            let base = l.new_base(&p, rdb);
+            name(tmp.clone(), &base, "base")?;
+            if state == WAIT {
+                let incr = l.new_incr(&p);
+                name(p.file(&p.temp_incr()), &incr, "incr")?;
+            }
+            l.retire(on);
+            l.save(&p)
+        };
+        if let Err(e) = all() {
+            made.iter().for_each(|m| drop(fs::remove_file(m)));
+            return Err(e);
+        }
+        f.list = l;
+        // Whatever these held is in the base.
+        f.old.clear();
+        let now = f.out.as_ref().map_or(0, |o| o.size);
+        let base = f.list.base.as_ref().and_then(|b| fs::metadata(p.file(&b.name)).ok()).map_or(0, |m| m.len());
+        self.size.store(base + now, SeqCst);
+        self.base_size.store(base + now, SeqCst);
+        if state == WAIT {
+            self.state.store(ON, SeqCst);
+        }
+        drop(f);
+        if self.broken.swap(false, SeqCst) {
+            log::warn("The AOF is in new files now, and the server can write again.");
+            self.solved();
+        }
+        self.clean();
+        Ok(())
+    }
+    /// A log without a base is of no use. The next try starts from the beginning.
+    fn abandon(&self, me: usize) {
+        let sv = srv();
+        {
+            let _alone = sv.store.epochs.stop_world(me);
+            let mut f = self.files.lock().unwrap();
+            if self.state() == WAIT && f.out.is_some() {
+                self.end(&mut f);
+            }
+        }
+        let f = self.files.lock().unwrap();
+        let name = f.place.temp_incr();
+        if fs::remove_file(f.place.file(&name)).is_ok() {
+            log::note(&format!("Removing the temp incr aof file {name} in the background"));
+        }
+        drop(f);
+        self.call();
+    }
+    /// Nothing goes to the log any more. All other threads are stopped.
+    fn end(&self, f: &mut Files) {
+        srv().feed.want(feed::LOG, false);
+        f.close();
+        self.safe.0.store(u64::MAX, SeqCst);
+        self.size.store(0, SeqCst);
+        srv().feed.trim();
+    }
+    /// Removes files that a newer base replaced.
+    pub fn clean(&self) {
+        if srv().config.on("aof-disable-auto-gc") {
+            return;
+        }
+        let (p, old) = {
+            let f = self.files.lock().unwrap();
+            (f.place.clone(), f.list.history.clone())
+        };
+        if old.is_empty() {
+            return;
+        }
+        for h in &old {
+            log::note(&format!("Removing the history file {} in the background", h.name));
+            let _ = fs::remove_file(p.file(&h.name));
+        }
+        let mut f = self.files.lock().unwrap();
+        f.list.history.retain(|h| !old.contains(h));
+        let _ = f.list.save(&p);
+    }
+    /// After several failures the next tries come later and later.
+    fn limited(&self) -> bool {
+        let mut p = self.pause.lock().unwrap();
+        if self.failures.load(SeqCst) < 3 {
+            *p = (0, 0);
+            return false;
+        }
+        let now = clock::now_ms() / 1000;
+        if p.1 != 0 {
+            let over = now >= p.1;
+            if over {
+                p.1 = 0;
+            }
+            return !over;
+        }
+        p.0 = (p.0 * 2).clamp(1, 60);
+        p.1 = now + p.0 * 60;
+        log::warn(&format!(
+            "Background AOF rewrite has repeatedly failed and triggered the limit, will retry in {} minutes",
+            p.0
+        ));
+        true
+    }
+    /// Starts rewrites when they are due. Called ten times in a second.
+    pub fn cron(&'static self) {
+        let sv = srv();
+        if sv.save.busy() || sv.has(gate::LOADING) {
+            return;
+        }
+        if self.scheduled.load(SeqCst) {
+            if !self.limited() {
+                self.rewrite_now();
+            }
+            return;
+        }
+        let (now, base) = (self.size.load(Relaxed), self.base_size.load(Relaxed).max(1));
+        let most = sv.config.num("auto-aof-rewrite-percentage");
+        if self.state() != ON || most == 0 || now <= sv.config.num("auto-aof-rewrite-min-size") as u64 {
+            return;
+        }
+        let growth = (now as u128 * 100 / base as u128) as i64 - 100;
+        if growth >= most && !self.limited() {
+            log::note(&format!("Starting automatic rewriting of AOF on {growth}% growth"));
+            self.rewrite_now();
+        }
+    }
+
+    // ---- on and off
+
+    /// CONFIG SET appendonly.
+    pub fn switch(&'static self, c: &mut Ctx) -> Result<(), String> {
+        match (config::APPEND_ONLY.on(), self.on()) {
+            (true, false) => self.turn_on(c),
+            (false, true) => {
+                self.turn_off(c);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    fn turn_on(&'static self, c: &mut Ctx) -> Result<(), String> {
+        self.files.lock().unwrap().place.make().map_err(|e| {
+            log::warn(&e);
+            "Unable to turn on AOF. Check server logs.".to_string()
+        })?;
+        self.failures.store(0, SeqCst);
+        self.state.store(WAIT, SeqCst);
+        self.begin_thread();
+        self.bell.ring();
+        if self.rewriting() {
+            log::warn(
+                "AOF was enabled but there is already an AOF rewriting in background. Stopping background AOF and \
+                 starting a rewrite now.",
+            );
+            self.scheduled.store(true, SeqCst);
+            self.stop.store(true, SeqCst);
+        } else if c.t.depth > 0 {
+            self.scheduled.store(true, SeqCst);
+            log::note("AOF was enabled during a transaction. An AOF background was scheduled to start when possible.");
+        } else if !self.rewrite_now() {
+            self.scheduled.store(true, SeqCst);
+            log::note(
+                "AOF was enabled but there is already another background operation. An AOF background was scheduled to \
+                 start when possible.",
+            );
+        }
+        Ok(())
+    }
+    fn turn_off(&self, c: &mut Ctx) {
+        // The saving thread may wait for this one, so nothing here waits for it.
+        self.scheduled.store(false, SeqCst);
+        if self.rewriting() {
+            log::note("Killing running AOF rewrite child");
+            self.stop.store(true, SeqCst);
+        }
+        let files = {
+            let _alone = (!c.t.alone()).then(|| srv().store.epochs.stop_world(c.t.id));
+            let mut f = self.files.lock().unwrap();
+            self.write(&mut f, srv().feed.position());
+            let mut l = std::mem::take(&mut f.old);
+            l.extend(f.out.as_ref().map(|o| o.file.clone()));
+            self.state.store(OFF, SeqCst);
+            self.end(&mut f);
+            l
+        };
+        c.t.feeding = srv().feed.on();
+        for x in files {
+            if let Err(e) = x.sync_data() {
+                log::warn(&format!("Fail to fsync the AOF file: {}", text::os(&e)));
+            }
+        }
+        if self.failing.load(Relaxed) {
+            self.broken.store(false, SeqCst);
+            self.solved();
+        }
+        self.call();
+    }
+    /// BGREWRITEAOF.
+    pub fn background(&'static self, c: &mut Ctx) -> Res {
+        if self.rewriting() {
+            return Err("ERR Background append only file rewriting already in progress".into());
+        }
+        if c.t.depth == 0 && self.rewrite_now() {
+            c.out.status("Background append only file rewriting started");
+        } else {
+            self.scheduled.store(true, SeqCst);
+            self.failures.store(0, SeqCst);
+            c.out.status("Background append only file rewriting scheduled");
+        }
+        Ok(())
+    }
+
+    // ---- the start
+
+    /// Reads the log and goes on with it. False when the data has to come from the last save.
+    pub fn start(&'static self) -> Result<bool, String> {
+        let sv = srv();
+        let place = Place { dir: sv.config.text("appenddirname").into(), name: sv.config.text("appendfilename") };
+        let mut list = Manifest::load(&place)?;
+        let before = list.clone();
+        let mut f = self.files.lock().unwrap();
+        f.place = place.clone();
+        if !config::APPEND_ONLY.on() {
+            f.list = list;
+            return Ok(false);
+        }
+        list.take_old(&place)?;
+        place.make()?;
+        let mut t = Thread::new(sv.workers + helper::SAVE);
+        let size = if list.is_empty() {
+            self.first_base(&mut t, &place, &mut list)?;
+            0
+        } else {
+            let from = clock::mono_ms();
+            let size = load(&mut t, true, &place, &list)?;
+            let secs = (clock::mono_ms() - from) as f64 / 1000.0;
+            log::note(&format!("DB loaded from append only file: {secs:.3} seconds"));
+            replay::quiet(&t);
+            size
+        };
+        let (word, name) = match list.incr.last() {
+            Some(p) => ("Opening", p.name.clone()),
+            None => ("Creating", list.new_incr(&place)),
+        };
+        let open = || {
+            let file = OpenOptions::new().write(true).create(true).truncate(false).open(place.file(&name))?;
+            // What a server without a proper end left behind the last change.
+            file.set_len(size)?;
+            Ok(file)
+        };
+        let file = open()
+            .map_err(|e: Error| format!("Can't open the append-only file {name}: {}", text::os(&e)))?;
+        log::note(&format!("{word} AOF incr file {name} on server start"));
+        if list != before {
+            list.save(&place)?;
+        }
+        let len = |p: &crate::manifest::Part| fs::metadata(place.file(&p.name)).map_or(0, |m| m.len());
+        self.size.store(list.parts().map(len).sum(), SeqCst);
+        self.base_size.store(list.base.as_ref().map_or(0, len), SeqCst);
+        {
+            let _alone = sv.store.epochs.stop_world(t.id);
+            sv.feed.want(feed::LOG, true);
+            let at = sv.feed.position();
+            f.reader = sv.feed.reader(Some(at));
+            f.out = Some(Out { file: Arc::new(file), size });
+            [&self.written.0, &self.synced, &self.safe.0].iter().for_each(|x| x.store(at, SeqCst));
+            self.state.store(ON, SeqCst);
+        }
+        f.list = list;
+        drop(f);
+        self.begin_thread();
+        self.clean();
+        Ok(true)
+    }
+    /// There is no log yet. It begins with the last save, or with nothing.
+    fn first_base(&self, t: &mut Thread, p: &Place, list: &mut Manifest) -> Result<(), String> {
+        let (dump, why) = (save::paths().0, |e: Error| text::os(&e));
+        if save::load_last(t)? {
+            let name = list.new_base(p, true);
+            log::note(&format!("There is no log yet. {} becomes its base file {name}", dump.display()));
+            // Later saves get a new file, so this one can have two names.
+            let to = p.file(&name);
+            let _ = fs::remove_file(&to);
+            return fs::hard_link(&dump, &to)
+                .or_else(|_| {
+                    fs::copy(&dump, &to)?;
+                    File::open(&to)?.sync_all()
+                })
+                .map_err(|e| format!("Can't make the AOF base file {name}: {}", why(e)));
+        }
+        let rdb = srv().config.on("aof-use-rdb-preamble");
+        let name = list.new_base(p, rdb);
+        log::note(&format!("Creating AOF base file {name} on server start"));
+        save::replace(&p.file(&name), &p.file(&format!("temp-{name}")), |put| match rdb {
+            true => save::write_empty(put),
+            false => Ok(()),
+        })
+    }
+    /// DEBUG LOADAOF: everything again from the files. All other threads are stopped.
+    pub fn reload(&'static self, c: &mut Ctx) -> Res {
+        let sv = srv();
+        let mut f = self.files.lock().unwrap();
+        self.write(&mut f, sv.feed.position());
+        crate::cmd::keys::empty(c, None);
+        let place = f.place.clone();
+        sv.gate(gate::LOADING, true);
+        let r = Manifest::load(&place).and_then(|l| {
+            f.list = l.clone();
+            drop(f);
+            self.clean();
+            // One more level, so that the end of a command does not let the others go.
+            c.t.depth += 1;
+            c.t.feeding = false;
+            let r = load(c.t, false, &place, &l);
+            c.t.feeding = sv.feed.on();
+            c.t.depth -= 1;
+            r
+        });
+        sv.gate(gate::LOADING, false);
+        c.db = c.s.db(c.me.db);
+        if let Err(e) = r {
+            log::warn(&e);
+            return Err("ERR Error trying to load the AOF files, check server logs.".into());
+        }
+        sv.unsaved_from.store(sv.sum(|s| &s.dirty), Relaxed);
+        log::note("Append Only File loaded by DEBUG LOADAOF");
+        Ok(())
+    }
+    /// The fields of INFO.
+    pub fn info(&self, f: &mut dyn FnMut(&str, String)) {
+        let (sv, on) = (srv(), self.on());
+        let word = |bad: bool| if bad { "err" } else { "ok" }.to_string();
+        let running = self.rewriting();
+        let since = clock::now_ms().saturating_sub(self.since.load(Relaxed)) as i64 / 1000;
+        f("aof_enabled", (on as u8).to_string());
+        f("aof_rewrite_in_progress", (running as u8).to_string());
+        f("aof_rewrite_scheduled", (self.scheduled.load(Relaxed) as u8).to_string());
+        f("aof_last_rewrite_time_sec", self.took.load(Relaxed).to_string());
+        f("aof_current_rewrite_time_sec", if running { since } else { -1 }.to_string());
+        f("aof_last_bgrewrite_status", word(self.failed.load(Relaxed)));
+        f("aof_rewrites", self.count.load(Relaxed).to_string());
+        f("aof_rewrites_consecutive_failures", self.failures.load(Relaxed).to_string());
+        f("aof_last_write_status", word(self.failing.load(Relaxed)));
+        f("aof_last_cow_size", "0".into());
+        if on {
+            f("aof_current_size", self.size.load(Relaxed).to_string());
+            f("aof_base_size", self.base_size.load(Relaxed).to_string());
+            f("aof_pending_rewrite", "0".into());
+            f("aof_buffer_length", self.bytes().to_string());
+            let left = self.written.0.load(Relaxed) > self.synced() && sv.config.text("appendfsync") != "no";
+            f("aof_pending_bio_fsync", (left as u8).to_string());
+            f("aof_delayed_fsync", self.delayed.load(Relaxed).to_string());
+        }
+    }
+    /// Sets the counters back.
+    pub fn forget(&self) {
+        self.count.store(0, Relaxed);
+        self.delayed.store(0, Relaxed);
+    }
+}
+/// Runs all files. Returns up to where the last one makes sense.
+fn load(t: &mut Thread, turns: bool, p: &Place, list: &Manifest) -> Result<u64, String> {
+    let sv: &Server = srv();
+    let parts: Vec<_> = list.parts().collect();
+    let mut sizes = vec![];
+    for x in &parts {
+        let m = fs::metadata(p.file(&x.name))
+            .map_err(|e| format!("The append log file {} doesn't exist: {}", x.name, text::os(&e)))?;
+        sizes.push(m.len());
+    }
+    sv.save.load.begin(sizes.iter().sum());
+    let mut r = Runner::new(t, turns, "AOF-loading-client");
+    let mut good = 0;
+    for (i, x) in parts.iter().enumerate() {
+        let (name, path, from) = (&x.name, p.file(&x.name), clock::mono_ms());
+        good = 0;
+        if sizes[i] == 0 {
+            continue;
+        }
+        let end;
+        (good, end) = r.file(name, &path)?;
+        if end != End::Whole {
+            if !sv.config.on("aof-load-truncated") {
+                return Err(format!(
+                    "Unexpected end of file reading the append only file {name}. You can: 1) Make a backup of your AOF \
+                     file, then use ./valkey-check-aof --fix <filename.manifest>. 2) Alternatively you can set the \
+                     'aof-load-truncated' configuration option to yes and restart the server."
+                ));
+            }
+            log::warn(&format!("!!! Warning: short read while loading the AOF file {name}!!!"));
+            if sizes[i + 1..].iter().any(|s| *s != 0) {
+                return Err("Fatal error: the truncated file is not the last file".into());
+            }
+            log::warn(&format!("!!! Truncating the AOF {name} at offset {good} !!!"));
+            let cut = || OpenOptions::new().write(true).open(&path)?.set_len(good);
+            cut().map_err(|e: Error| format!("Error truncating the AOF file {name}: {}", text::os(&e)))?;
+            log::warn(&format!("AOF {name} loaded anyway because aof-load-truncated is enabled"));
+        }
+        let what = if i == 0 && list.base.is_some() { "base" } else { "incr" };
+        log::note(&format!("DB loaded from {what} file {name}: {:.3} seconds", (clock::mono_ms() - from) as f64 / 1000.0));
+    }
+    Ok(if list.incr.is_empty() { 0 } else { good })
+}

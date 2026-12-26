@@ -4,7 +4,7 @@ use crate::command::{Command, Table, flag};
 use crate::config::Config;
 use crate::exec::{Args, Thread};
 use crate::interest::Interest;
-use crate::{acl, clock, config, feed, latency, net, repl, save, script, tracking};
+use crate::{acl, aof, clock, config, feed, latency, net, repl, save, script, tracking};
 use densor_store::db::Store;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*};
@@ -112,6 +112,29 @@ pub struct Stats {
     pub longest: Count,
     pub fullest: Count,
     pub per: Box<[PerCommand]>,
+}
+impl Stats {
+    /// The number of changes stays, because saves count from there.
+    pub fn clear(&self) {
+        for c in [
+            &self.hits,
+            &self.misses,
+            &self.expired,
+            &self.expired_fields,
+            &self.evicted,
+            &self.net_in,
+            &self.net_out,
+            &self.reads,
+            &self.writes,
+            &self.turns,
+            &self.busy,
+            &self.longest,
+            &self.fullest,
+        ] {
+            c.clear();
+        }
+        self.per.iter().for_each(|p| p.clear());
+    }
 }
 
 pub struct Slow {
@@ -257,6 +280,7 @@ pub struct Server {
     pub tracking: tracking::Tracking,
     pub channels: crate::cmd::pubsub::Channels,
     pub feed: feed::Feed,
+    pub log: aof::Log,
     pub acl: acl::Acl,
     pub scripts: script::Scripts,
     /// Slow commands, large requests, large replies.
@@ -345,7 +369,8 @@ impl Server {
             interest: Default::default(),
             tracking: Default::default(),
             channels: Default::default(),
-            feed: Default::default(),
+            feed: feed::Feed::new(threads),
+            log: Default::default(),
             acl: Default::default(),
             scripts: Default::default(),
             slow: Default::default(),
@@ -376,6 +401,7 @@ impl Server {
         assert!(SERVER.set(s).is_ok(), "one server for a process");
         let s = srv();
         s.adjust();
+        s.look_at_expiry();
         Ok(s)
     }
     /// Brings what follows from settings up to date.
@@ -388,6 +414,7 @@ impl Server {
         crate::log::LEVEL.store(config::LOG_LEVEL.get(), Relaxed);
         self.gate(gate::MEMORY, config::MAX_MEMORY.on());
         self.gate(gate::CLUSTER, config::CLUSTER.on());
+        self.log.adjust();
     }
     /// Commands look at the reason only when there may be one.
     pub fn look_at_disk(&self) {
@@ -399,13 +426,14 @@ impl Server {
         } else {
             self.gates.fetch_and(!bit, SeqCst);
         }
-        if bit & (gate::REPLICA | gate::PAUSED) != 0 {
+        if bit & (gate::REPLICA | gate::PAUSED | gate::LOADING) != 0 {
             self.look_at_expiry();
         }
     }
-    /// The store removes keys whose time is over by itself, but not on a replica, and not while clients are paused.
+    /// The store removes keys whose time is over by itself, but not on a replica, not while clients are paused, and not
+    /// before everything is loaded: what follows may give a key more time.
     pub fn look_at_expiry(&self) {
-        let off = self.passive_expire.load(SeqCst) || self.has(gate::REPLICA | gate::PAUSED);
+        let off = self.passive_expire.load(SeqCst) || self.has(gate::REPLICA | gate::PAUSED | gate::LOADING);
         self.store.tidy.passive.store(off, SeqCst);
     }
     #[inline(always)]
@@ -414,26 +442,8 @@ impl Server {
     }
     /// Sets the counters back, for CONFIG RESETSTAT. All other threads are stopped.
     pub fn forget(&self) {
-        for s in &self.stats {
-            for c in [
-                &s.hits,
-                &s.misses,
-                &s.expired,
-                &s.expired_fields,
-                &s.evicted,
-                &s.net_in,
-                &s.net_out,
-                &s.reads,
-                &s.writes,
-                &s.turns,
-                &s.busy,
-                &s.longest,
-                &s.fullest,
-            ] {
-                c.clear();
-            }
-            s.per.iter().for_each(|p| p.clear());
-        }
+        self.stats.iter().for_each(|s| s.clear());
+        self.log.forget();
         for c in [&self.connections, &self.refused, &self.error_count, &self.save.count, &net::EVICTED] {
             c.store(0, Relaxed);
         }

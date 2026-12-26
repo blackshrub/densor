@@ -71,7 +71,7 @@ pub const LIST: List = &[
                     return Err("ERR Cancel cannot be combined with other options".into());
                 }
                 let what = match () {
-                    _ if st.running.load(SeqCst) => "Background saving cancelled",
+                    _ if st.saves() => "Background saving cancelled",
                     _ if st.scheduled.load(SeqCst) => "Scheduled background saving cancelled",
                     _ => return Err("ERR Background saving is currently not in progress or scheduled".into()),
                 };
@@ -81,16 +81,21 @@ pub const LIST: List = &[
             }
             _ => return Err(SYNTAX),
         };
-        if later && c.sv.feed.rewriting() {
+        if save::background() {
+            c.out.status("Background saving started");
+        } else if st.saves() {
+            return Err("ERR Background save already in progress".into());
+        } else if later {
             st.scheduled.store(true, SeqCst);
             c.out.status("Background saving scheduled");
-        } else if save::background() {
-            c.out.status("Background saving started");
         } else {
-            return Err("ERR Background save already in progress".into());
+            return Err("ERR Another child process is active (AOF?): can't BGSAVE right now. Use BGSAVE SCHEDULE in \
+                        order to schedule a BGSAVE whenever possible."
+                .into());
         }
         Ok(())
     }),
+    ("bgrewriteaof", |c, _| c.sv.log.background(c)),
     ("shutdown", |c, a| {
         let mut e = Ending::default();
         let mut abort = false;
@@ -250,7 +255,11 @@ fn apply(c: &mut Ctx, name: &str) -> Result<(), String> {
             sv.acl.set_password(&sv.config.text("requirepass"));
             Ok(())
         }
-        "appendonly" => crate::feed::switch(c),
+        "appendonly" => sv.log.switch(c),
+        "aof-disable-auto-gc" => {
+            sv.log.clean();
+            Ok(())
+        }
         _ => Ok(()),
     }
 }

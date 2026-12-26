@@ -149,6 +149,8 @@ pub struct Client {
     /// The version of the rules that `user` is from.
     pub rules: u64,
     pub authed: bool,
+    /// It was logged in at some time, so its output may grow.
+    pub known: bool,
     pub multi: Option<Box<Multi>>,
     pub watch: Vec<Watch>,
     /// Set by whoever changes a watched key.
@@ -181,9 +183,48 @@ pub struct Net {
     pub closing: bool,
     /// Since when the output is above the soft limit.
     pub soft_since: u64,
-    /// The reply goes out when the log is on disk up to here.
-    pub hold: u64,
+    pub hold: Hold,
     pub tls: Option<Box<crate::tls::Session>>,
+}
+/// Output that waits until the log has the changes it tells about.
+#[derive(Default)]
+pub struct Hold {
+    /// What is before this place in the output may go.
+    free: usize,
+    /// What is before this one waits for the change at `first`, and the rest for the one at `last`.
+    mid: usize,
+    seen: usize,
+    first: u64,
+    last: u64,
+    /// The worker has it in its list of clients that wait.
+    pub listed: bool,
+}
+impl Hold {
+    /// The output ends at `end` now, and what is new in it waits for the change at `place`. The log has all changes
+    /// before `safe`. Returns up to where the output may go.
+    pub fn look(&mut self, end: usize, place: u64, safe: u64) -> usize {
+        if end > self.seen {
+            if self.free == self.seen {
+                (self.first, self.mid) = (place, end);
+            }
+            (self.last, self.seen) = (place, end);
+        }
+        for _ in 0..2 {
+            if self.first <= safe {
+                self.free = self.mid;
+                (self.first, self.mid) = (self.last, self.seen);
+            }
+        }
+        self.free
+    }
+    /// The change that the first of the waiting bytes need.
+    pub fn waits_for(&self) -> u64 {
+        self.first
+    }
+    /// The first `n` bytes of the output are gone.
+    pub fn drop_front(&mut self, n: usize) {
+        [&mut self.free, &mut self.mid, &mut self.seen].into_iter().for_each(|x| *x = x.saturating_sub(n));
+    }
 }
 impl Client {
     pub fn new(info: Info) -> Client {
@@ -203,6 +244,7 @@ impl Client {
             user,
             rules,
             authed,
+            known: authed,
             multi: None,
             watch: vec![],
             spoiled: Arc::default(),
@@ -253,6 +295,7 @@ impl Client {
     pub fn set_user(&mut self, user: Arc<User>, authed: bool) {
         self.user = user;
         self.authed = authed;
+        self.known |= authed;
         self.belong();
         self.regate();
     }

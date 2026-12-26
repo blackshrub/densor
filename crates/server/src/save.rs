@@ -13,16 +13,20 @@ use densor_store::snap::Snapshot;
 use densor_store::stream::{Consumer, Group, Id, Pending, Stream};
 use densor_store::value::{Text, Value, View};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, mpsc};
+
+/// Work that needs a snapshot. Only one of these runs at a time.
+pub const SAVE: u8 = 1;
+/// The log gets a new base.
+pub const REWRITE: u8 = 2;
 
 /// What INFO tells about saves and loads.
 pub struct State {
-    /// A save runs, by a thread of its own or by a command.
-    pub running: AtomicBool,
-    /// The one that runs shall end.
+    job: AtomicU8,
+    /// The save that runs shall end.
     stop: AtomicBool,
     pub scheduled: AtomicBool,
     pub failed: AtomicBool,
@@ -44,10 +48,37 @@ pub struct Load {
     pub keys: AtomicU64,
     pub expired: AtomicU64,
 }
+impl Load {
+    /// A load of so many bytes begins.
+    pub fn begin(&self, size: u64) {
+        self.since.store(clock::now_ms() / 1000, Relaxed);
+        self.size.store(size, Relaxed);
+        [&self.read, &self.keys, &self.expired].iter().for_each(|c| c.store(0, Relaxed));
+    }
+}
+impl State {
+    pub fn job(&self) -> u8 {
+        self.job.load(SeqCst)
+    }
+    pub fn busy(&self) -> bool {
+        self.job() != 0
+    }
+    /// A save runs, by a thread of its own or by a command.
+    pub fn saves(&self) -> bool {
+        self.job() == SAVE
+    }
+    /// Starts a job, unless another one runs.
+    pub fn begin(&self, job: u8) -> bool {
+        self.job.compare_exchange(0, job, SeqCst, SeqCst).is_ok()
+    }
+    pub fn end(&self) {
+        self.job.store(0, SeqCst);
+    }
+}
 impl Default for State {
     fn default() -> Self {
         State {
-            running: Default::default(),
+            job: Default::default(),
             stop: Default::default(),
             scheduled: Default::default(),
             failed: Default::default(),
@@ -76,7 +107,7 @@ pub fn disk_error() -> Option<String> {
                 .into(),
         );
     }
-    sv.feed.disk_error().map(|e| format!("MISCONF Errors writing to the AOF file: {e}"))
+    sv.log.disk_error().map(|e| format!("MISCONF Errors writing to the AOF file: {e}"))
 }
 /// Seconds and changes after which a save starts.
 pub fn points() -> Vec<(u64, u64)> {
@@ -251,7 +282,13 @@ pub fn options() -> Options {
     let target = if FIELD_EXPIRY.load(Relaxed) { Target::Valkey } else { Target::Common };
     Options { target, compress: srv().config.text("rdbcompression") != "no" }
 }
-/// Turns records into the form of the file.
+/// What turns records into the bytes of a file. Every thread that helps has its own.
+pub trait Form {
+    fn add(&mut self, db: usize, r: &Rec, v: View) -> Result<(), String>;
+    fn size(&self) -> usize;
+    /// The bytes so far. What follows does not count on them.
+    fn take(&mut self) -> Vec<u8>;
+}
 struct Packer {
     w: Writer,
     db: Option<usize>,
@@ -261,6 +298,8 @@ impl Packer {
     fn new(w: Writer) -> Packer {
         Packer { w, db: None, key: vec![] }
     }
+}
+impl Form for Packer {
     fn add(&mut self, db: usize, r: &Rec, v: View) -> Result<(), String> {
         if self.db != Some(db) {
             self.w.select(db as u32);
@@ -271,6 +310,9 @@ impl Packer {
         let exp = (r.exp != 0).then_some(r.exp);
         lend(&v, |x| self.w.key(&self.key, x, exp, Access::Unknown)).map_err(|e| e.to_string())
     }
+    fn size(&self) -> usize {
+        self.w.bytes().len()
+    }
     fn take(&mut self) -> Vec<u8> {
         self.db = None;
         self.w.take()
@@ -278,43 +320,80 @@ impl Packer {
 }
 /// Extra words at the start of a file.
 pub type Head = Vec<(&'static str, String)>;
-fn head(w: &mut Writer, extra: &Head) {
+fn head(w: &mut Writer, extra: &Head, libs: &[Vec<u8>]) {
     w.aux(b"redis-ver", b"7.2.4");
     w.aux(b"redis-bits", b"64");
     w.aux(b"ctime", (clock::now_ms() / 1000).to_string().as_bytes());
     w.aux(b"used-mem", memory::used().to_string().as_bytes());
     extra.iter().for_each(|(k, v)| w.aux(k.as_bytes(), v.as_bytes()));
-    script::libraries().iter().for_each(|c| w.function(c));
+    libs.iter().for_each(|c| w.function(c));
 }
 pub type Put<'a> = &'a mut dyn FnMut(&[u8]) -> std::io::Result<()>;
-const STOPPED: &str = "it was stopped";
+pub const STOPPED: &str = "it was stopped";
+/// The work that runs shall fail, as if somebody killed the process of its own that it has in other servers. For tests.
+pub static KILLED: AtomicBool = AtomicBool::new(false);
 /// Writes a snapshot in file form. `put` gets the bytes.
-pub fn write_snapshot(snap: &Snapshot, extra: &Head, put: Put) -> Result<(), String> {
-    let (sv, opt) = (srv(), options());
-    let state = &sv.save;
+pub fn write_snapshot(
+    snap: &Snapshot,
+    extra: &Head,
+    libs: &[Vec<u8>],
+    stop: &AtomicBool,
+    put: Put,
+) -> Result<(), String> {
+    let opt = options();
     let mut w = Writer::new(opt);
-    head(&mut w, extra);
-    let sizes = snap.sizes();
-    state.done.store(0, Relaxed);
-    state.total.store(sizes.iter().map(|s| s.1 as u64).sum(), Relaxed);
-    for (n, keys, timed) in sizes.into_iter().filter(|s| s.1 > 0) {
+    head(&mut w, extra, libs);
+    for (n, keys, timed) in snap.sizes().into_iter().filter(|s| s.1 > 0) {
         w.select(n as u32);
         w.resize(keys as u64, timed as u64);
     }
-    let delay = sv.config.num("rdb-key-save-delay");
+
+    let mut flush = |w: &mut Writer| {
+        let r = put(w.bytes()).map_err(|e| text::os(&e));
+        w.clear();
+        r
+    };
+    each_part(snap, stop, || Packer::new(Writer::fragment(opt)), |b| {
+        w.append(&b);
+        let full = w.bytes().len() > 1 << 20 || config::SAVE_DELAY.get() != 0;
+        if full { flush(&mut w) } else { Ok(()) }
+    })?;
+    w.end();
+    flush(&mut w)
+}
+/// A file without any data.
+pub fn write_empty(put: Put) -> Result<(), String> {
+    let mut w = Writer::new(options());
+    head(&mut w, &vec![("aof-base", "1".into())], &[]);
+    w.end();
+    put(w.bytes()).map_err(|e| text::os(&e))
+}
+/// Several threads turn a snapshot into bytes, and `take` gets them in pieces.
+pub fn each_part<F: Form>(
+    snap: &Snapshot,
+    stop: &AtomicBool,
+    new: impl Fn() -> F + Sync,
+    mut take: impl FnMut(Vec<u8>) -> Result<(), String>,
+) -> Result<(), String> {
+    let sv = srv();
+    let state = &sv.save;
+    state.done.store(0, Relaxed);
+    state.total.store(snap.sizes().iter().map(|s| s.1 as u64).sum(), Relaxed);
+    // What runs already keeps its pace when the setting changes.
+    let delay = config::SAVE_DELAY.get();
     let threads = if delay != 0 { 1 } else { (sv.workers / 4).clamp(1, 8) };
     let failed: Mutex<Option<String>> = Mutex::new(None);
     let fail = |e: String| {
         failed.lock().unwrap().get_or_insert(e);
     };
-    let ends = || state.stop.load(Relaxed) || failed.lock().unwrap().is_some();
+    let ends = || stop.load(Relaxed) || KILLED.load(Relaxed) || failed.lock().unwrap().is_some();
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(threads * 2);
     std::thread::scope(|x| {
         for _ in 0..threads {
-            let (tx, fail, ends) = (tx.clone(), &fail, &ends);
+            let (tx, fail, ends, new) = (tx.clone(), &fail, &ends, &new);
             x.spawn(move || {
                 let _count = memory::Counted::new();
-                let mut p = Packer::new(Writer::fragment(opt));
+                let mut p = new();
                 let mut go = true;
                 while go && !ends() {
                     let mut n = 0;
@@ -328,35 +407,29 @@ pub fn write_snapshot(snap: &Snapshot, extra: &Head, put: Put) -> Result<(), Str
                         }
                     });
                     state.done.fetch_add(n, Relaxed);
-                    if p.w.bytes().len() > 512 << 10 || (!go && !p.w.bytes().is_empty()) || delay != 0 {
+                    if p.size() > 512 << 10 || (p.size() > 0 && (!go || delay != 0)) {
                         let _ = tx.send(p.take());
                     }
                 }
             });
         }
         drop(tx);
-        let mut flush = |w: &mut Writer| {
-            if let Err(e) = put(w.bytes()) {
-                fail(e.to_string());
-            }
-            w.clear();
-        };
         for b in rx {
-            w.append(&b);
-            if w.bytes().len() > 1 << 20 || delay != 0 {
-                flush(&mut w);
+            if let Err(e) = take(b) {
+                fail(e);
             }
         }
-        w.end();
-        flush(&mut w);
     });
-    if state.stop.load(Relaxed) {
+    if stop.load(Relaxed) {
         return Err(STOPPED.into());
+    }
+    if KILLED.swap(false, SeqCst) {
+        return Err("terminated by signal 9".into());
     }
     failed.into_inner().unwrap().map_or(Ok(()), Err)
 }
 /// Waits some microseconds, or a microsecond now and then when the number is negative. For tests.
-fn pause(us: i64, ends: &dyn Fn() -> bool) {
+pub fn pause(us: i64, ends: &dyn Fn() -> bool) {
     if us < 0 {
         if clock::ticks().is_multiple_of(us.unsigned_abs()) {
             std::thread::sleep(std::time::Duration::from_micros(1));
@@ -400,7 +473,7 @@ pub fn replace<R>(
     let why = |e: std::io::Error| text::os(&e);
     let mut file = std::fs::File::create(tmp).map_err(|e| {
         let dir = std::env::current_dir().map_or(String::new(), |d| d.display().to_string());
-        format!("Failed opening the temp RDB file {} (in server root dir {dir}) for saving: {}", tmp.display(), text::os(&e))
+        format!("Failed opening the temp file {} (in server root dir {dir}) for saving: {}", tmp.display(), text::os(&e))
     })?;
     let fd = file.as_raw_fd();
     let (mut at, mut sent) = (0i64, 0i64);
@@ -431,14 +504,14 @@ fn rename(from: &PathBuf, to: &PathBuf) -> Result<(), String> {
         .and_then(|()| std::fs::File::open(dir)?.sync_all())
         .map_err(|e| text::os(&e))
 }
-/// Saves with a snapshot. The caller set `running` and is thread `me`, which holds no locks.
+/// Saves with a snapshot. The caller began the job and is thread `me`, which holds no locks.
 fn save(me: usize) -> Result<(), String> {
     let sv = srv();
     sv.save.stop.store(false, SeqCst);
     let (to, tmp) = paths();
     let start = clock::ticks();
-    let moment = || (sv.sum(|s| &s.dirty), sv.feed.position());
-    let Some((snap, (dirty, at))) = sv.store.snapshot(me, moment) else {
+    let moment = || (sv.sum(|s| &s.dirty), sv.feed.position(), script::libraries());
+    let Some((snap, (dirty, at, libs))) = sv.store.snapshot(me, moment) else {
         return Err("another snapshot is running".into());
     };
     latency::since("fork", start);
@@ -446,7 +519,7 @@ fn save(me: usize) -> Result<(), String> {
     let mut part = tmp.clone();
     part.set_extension("part");
     // Only a save that nobody stopped may take the place of the last one.
-    let r = replace(&tmp, &part, |put| write_snapshot(&snap, &extra, put)).and_then(|()| {
+    let r = replace(&tmp, &part, |put| write_snapshot(&snap, &extra, &libs, &sv.save.stop, put)).and_then(|()| {
         let _one = LAST_STEP.lock().unwrap();
         let r = if sv.save.stop.load(SeqCst) { Err(STOPPED.into()) } else { rename(&tmp, &to) };
         if r.is_err() {
@@ -469,7 +542,7 @@ pub fn save_alone() -> Result<(), String> {
     let _one = LAST_STEP.lock().unwrap();
     replace(&to, &tmp, |put| {
         let mut w = Writer::new(options());
-        head(&mut w, &vec![]);
+        head(&mut w, &vec![], &script::libraries());
         let mut p = Packer::new(w);
         let mut r = Ok(());
         for n in 0..sv.store.dbs() {
@@ -493,12 +566,12 @@ pub fn save_alone() -> Result<(), String> {
 /// SAVE, and the save before the end. False when another one runs.
 pub fn now(me: usize) -> Option<Result<(), String>> {
     let st = &srv().save;
-    if st.running.swap(true, SeqCst) {
+    if !st.begin(SAVE) {
         return None;
     }
     let r = save(me);
     st.count.fetch_add(1, Relaxed);
-    st.running.store(false, SeqCst);
+    st.end();
     ended(&r);
     Some(r)
 }
@@ -516,11 +589,11 @@ fn ended(r: &Result<(), String>) {
     }
     sv.look_at_disk();
 }
-/// BGSAVE. False when one runs already.
+/// BGSAVE. False when one runs already, or the log gets a new base.
 pub fn background() -> bool {
     let sv = srv();
     let st = &sv.save;
-    if st.running.swap(true, SeqCst) {
+    if !st.begin(SAVE) {
         return false;
     }
     st.scheduled.store(false, Relaxed);
@@ -538,7 +611,7 @@ pub fn background() -> bool {
             Err(e) if e == STOPPED => log::warn("Background saving terminated by signal 10"),
             Err(_) => log::warn("Background saving error"),
         }
-        st.running.store(false, SeqCst);
+        st.end();
         crate::repl::saved(r.is_ok());
     });
     true
@@ -551,7 +624,7 @@ pub fn cancel() {
 }
 /// Ends the save that runs, and waits for that.
 pub fn stop() {
-    while srv().save.running.load(SeqCst) {
+    while srv().save.saves() {
         cancel();
         std::thread::sleep(std::time::Duration::from_micros(200));
     }
@@ -567,7 +640,7 @@ pub fn emptied() {
 pub fn cron() {
     let sv = srv();
     let st = &sv.save;
-    if st.running.load(Relaxed) || sv.has(gate::LOADING) {
+    if st.busy() || sv.has(gate::LOADING) {
         return;
     }
     if st.scheduled.load(Relaxed) {
@@ -587,7 +660,7 @@ pub fn cron() {
 
 // ---- loading
 
-struct Counting<R>(R);
+pub struct Counting<R>(pub R);
 impl<R: Read> Read for Counting<R> {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
         let n = self.0.read(b)?;
@@ -616,7 +689,7 @@ pub struct Loader<'a> {
 impl<'a> Loader<'a> {
     pub fn new(t: &'a mut Thread, turns: bool) -> Loader<'a> {
         let now = clock::now_ms();
-        let delay = srv().config.num("key-load-delay");
+        let delay = config::LOAD_DELAY.get();
         let libs = script::Policy::Flush;
         Loader { t, db: 0, now, merge: false, libs, turns, libraries: vec![], aux: vec![], keys: 0, expired: 0, delay }
     }
@@ -675,18 +748,35 @@ impl rdb::Sink for Loader<'_> {
 /// Reads a file into the store. The numbers of the load are ready for INFO meanwhile.
 pub fn load_file(l: &mut Loader, path: &std::path::Path) -> Result<(), Error> {
     let f = std::fs::File::open(path)?;
-    let n = &srv().save.load;
-    n.since.store(clock::now_ms() / 1000, Relaxed);
-    n.size.store(f.metadata()?.len(), Relaxed);
-    [&n.read, &n.keys, &n.expired].iter().for_each(|c| c.store(0, Relaxed));
-    let mut r = std::io::BufReader::with_capacity(1 << 20, Counting(f));
+    srv().save.load.begin(f.metadata()?.len());
+    load_from(l, &mut std::io::BufReader::with_capacity(1 << 20, Counting(f))).map(drop)
+}
+/// Reads data in the form of a file. More may follow behind it. Returns the bytes it used.
+pub fn load_from(l: &mut Loader, input: &mut dyn BufRead) -> Result<u64, Error> {
     if l.turns {
         srv().store.epochs.enter(l.t.id);
     }
-    let end = rdb::read(&mut r, l, config::RDB_CHECKSUM.on());
+    let end = rdb::read(input, l, config::RDB_CHECKSUM.on());
     if l.turns {
         srv().store.epochs.leave(l.t.id);
     }
-    end?;
-    script::load_libraries(&std::mem::take(&mut l.libraries), l.libs).map_err(Error::Sink)
+    let end = end?;
+    script::load_libraries(&std::mem::take(&mut l.libraries), l.libs).map_err(Error::Sink)?;
+    Ok(end)
+}
+/// Loads the last save. False when there is none.
+pub fn load_last(t: &mut Thread) -> Result<bool, String> {
+    let (from, path) = (clock::mono_ms(), paths().0);
+    let mut l = Loader::new(t, true);
+    match load_file(&mut l, &path) {
+        Ok(()) => {
+            log::note(&format!("Done loading RDB, keys loaded: {}, keys expired: {}.", l.keys, l.expired));
+            log::note(&format!("DB loaded from disk: {:.3} seconds", (clock::mono_ms() - from) as f64 / 1000.0));
+            Ok(true)
+        }
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => {
+            Err(format!("Fatal error loading the DB, check server logs. {}: {e}. Exiting.", path.display()))
+        }
+    }
 }

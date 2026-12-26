@@ -1179,6 +1179,7 @@ pub fn renew(me: &mut Client) -> bool {
     me.user = u;
     if !me.authed {
         me.authed = acl.default_user().logs_in_alone();
+        me.known |= me.authed;
     }
     me.regate();
     true

@@ -89,8 +89,14 @@ fast! {
     CLIENT_MEMORY "maxmemory-clients"
     LOWER_EXPIRE "active-expire-effort"
     FSYNC_REWRITE "no-appendfsync-on-rewrite"
+    LOAD_DELAY "key-load-delay"
+    SAVE_DELAY "rdb-key-save-delay"
     DEFAULT_RESP "client-default-resp"
 }
+
+/// Values of `appendfsync`, by their place in the table.
+pub const ALWAYS: i64 = 1;
+pub const NEVER: i64 = 2;
 
 pub struct Item {
     pub name: &'static str,

@@ -1,5 +1,6 @@
 //! The server.
 mod acl;
+mod aof;
 mod client;
 mod clock;
 mod cluster;
@@ -14,11 +15,14 @@ mod interest;
 mod json;
 mod latency;
 mod log;
+mod manifest;
 mod memory;
 mod net;
 mod notify;
 mod repl;
+mod replay;
 mod resp;
+mod rewrite;
 mod save;
 mod script;
 mod server;
@@ -28,10 +32,11 @@ mod tracking;
 
 #[global_allocator]
 static MEMORY: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-/// Large pages for the allocator halve the time of a read with many keys.
+/// No large pages here: where memory is in many pieces, the system stops the thread that asks for one until it has moved
+/// others out of the way. That took a second at each start.
 #[allow(non_upper_case_globals)]
 #[unsafe(export_name = "_rjem_malloc_conf")]
-pub static malloc_conf: &[u8] = b"thp:always,metadata_thp:always\0";
+pub static malloc_conf: &[u8] = b"thp:default,metadata_thp:disabled\0";
 
 fn main() {
     memory::enter();
@@ -275,17 +280,21 @@ fn run(c: config::Config) {
     memory::thread("load", move || {
         load(sv);
         sv.gate(server::gate::LOADING, false);
+        let mut told = vec![];
         for l in net::LISTENERS.lock().unwrap().iter() {
-            match (l.unix, l.tls) {
-                (true, _) => log::note(&format!("The server is now ready to accept connections at {}", l.name)),
-                (_, true) => log::note("Ready to accept connections tls"),
-                _ => log::note("Ready to accept connections tcp"),
+            let line = match (l.unix, l.tls) {
+                (true, _) => format!("The server is now ready to accept connections at {}", l.name),
+                (_, tls) => format!("Ready to accept connections {}", if tls { "tls" } else { "tcp" }),
+            };
+            if !told.contains(&line) {
+                log::note(&line);
+                told.push(line);
             }
         }
         tell_supervisor(&sv.config);
     });
     // Little data is there at once: nobody has to see a server that is not ready.
-    for _ in 0..200 {
+    for _ in 0..1000 {
         if !sv.has(server::gate::LOADING) {
             break;
         }
@@ -295,28 +304,12 @@ fn run(c: config::Config) {
 }
 /// Reads what the disk holds.
 fn load(sv: &'static server::Server) {
-    let from = clock::mono_ms();
-    match feed::load() {
-        Ok(true) => return,
-        Ok(false) => {}
-        Err(e) => {
-            log::warn(&e);
-            std::process::exit(1);
-        }
-    }
-    let path = save::paths().0;
-    let mut t = exec::Thread::new(sv.workers + server::helper::SAVE);
-    let mut l = save::Loader::new(&mut t, true);
-    match save::load_file(&mut l, &path) {
-        Ok(()) => {
-            let (keys, expired) = (l.keys, l.expired);
-            log::note(&format!("Done loading RDB, keys loaded: {keys}, keys expired: {expired}."));
-            log::note(&format!("DB loaded from disk: {:.3} seconds", (clock::mono_ms() - from) as f64 / 1000.0));
-        }
-        Err(densor_rdb::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            log::warn(&format!("Fatal error loading the DB, check server logs. {}: {e}. Exiting.", path.display()));
-            std::process::exit(1);
-        }
+    let last = |done| match done {
+        true => Ok(true),
+        false => save::load_last(&mut exec::Thread::new(sv.workers + server::helper::SAVE)),
+    };
+    if let Err(e) = sv.log.start().and_then(last) {
+        log::warn(&e);
+        std::process::exit(1);
     }
 }

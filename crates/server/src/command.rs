@@ -394,6 +394,7 @@ fn special(name: &str) -> u64 {
         | "save"
         | "bgsave"
         | "bgrewriteaof"
+        | "config|set"
         | "shutdown"
         | "replicaof"
         | "slaveof"

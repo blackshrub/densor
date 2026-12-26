@@ -135,7 +135,8 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     if gates & gate::REPLICA != 0 && !stale_ok && !config::REPLICA_STALE.on() && !crate::repl::linked() {
         return no(me, STALE);
     }
-    if gates & gate::LOADING != 0 && !loading_ok {
+    // The commands that are loaded run as a client of the server itself.
+    if gates & gate::LOADING != 0 && !loading_ok && me.id != 0 {
         return no(me, LOADING);
     }
     if busy_now && !cmd.has(flag::ALLOW_BUSY) {

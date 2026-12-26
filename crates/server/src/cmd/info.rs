@@ -477,14 +477,14 @@ fn about_memory(p: &mut Page) {
 fn about_disk(p: &mut Page) {
     let sv = srv();
     let s = &sv.save;
-    let saving = s.running.load(Relaxed);
+    let saving = s.saves();
     let now = clock::now_ms();
     p.put("loading", sv.has(gate::LOADING) as u8);
     p.put("async_loading", 0);
     for k in ["current_cow_peak", "current_cow_size", "current_cow_size_age"] {
         p.put(k, 0);
     }
-    let (done, total) = if saving { (s.done.load(Relaxed), s.total.load(Relaxed)) } else { (0, 0) };
+    let (done, total) = if s.busy() { (s.done.load(Relaxed), s.total.load(Relaxed)) } else { (0, 0) };
     p.put("current_fork_perc", format_args!("{:.2}", ratio(done, total) * 100.0));
     p.put("current_save_keys_processed", done);
     p.put("current_save_keys_total", total);
@@ -499,7 +499,7 @@ fn about_disk(p: &mut Page) {
     p.put("rdb_last_cow_size", 0);
     p.put("rdb_last_load_keys_expired", s.load.expired.load(Relaxed));
     p.put("rdb_last_load_keys_loaded", s.load.keys.load(Relaxed));
-    sv.feed.info(&mut |k, v| p.put(k, v));
+    sv.log.info(&mut |k, v| p.put(k, v));
     p.put("module_fork_in_progress", 0);
     p.put("module_fork_last_cow_size", 0);
     if sv.has(gate::LOADING) {
@@ -553,7 +553,7 @@ fn about_work(p: &mut Page) {
     p.put("pubsub_patterns", sv.channels.patterns.read().unwrap().len());
     p.put("pubsubshard_channels", sv.channels.list(true, None).len());
     p.put("latest_fork_usec", 0);
-    p.put("total_forks", sv.save.count.load(Relaxed) + sv.save.running.load(Relaxed) as u64);
+    p.put("total_forks", sv.save.count.load(Relaxed) + sv.log.rewrites() + sv.save.busy() as u64);
     p.put("migrate_cached_sockets", 0);
     p.put("slave_expires_tracked_keys", 0);
     for k in ["hits", "misses", "key_hits", "key_misses"] {

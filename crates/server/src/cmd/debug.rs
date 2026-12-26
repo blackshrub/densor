@@ -5,8 +5,8 @@ use super::{List, dump, is};
 use crate::exec::{Args, Ctx, NO_KEY, NOT_INT, Res};
 use crate::script::Policy;
 use crate::{config, log, save, text};
-use densor_store::bytes::hash;
 use densor_store::record::Rec;
+use densor_store::stream::Id;
 use densor_store::value::View;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 
@@ -28,6 +28,8 @@ const HELP: &[&str] = &[
     "    Reply with this error.",
     "JMAP",
     "    Not supported.",
+    "KILL-CHILD",
+    "    Let the save or rewrite that runs fail.",
     "LOG <text>",
     "    Write a line to the log.",
     "OBJECT <key>",
@@ -68,7 +70,9 @@ fn debug(c: &mut Ctx, a: Args) -> Res {
         }
         ("panic" | "assert", _) => panic!("DEBUG {} was called", w.to_uppercase()),
         ("reload", _) => return reload(c, a),
-        ("loadaof", 2) => crate::feed::reload(c)?,
+        ("loadaof", 2) => c.sv.log.reload(c)?,
+        ("kill-child", 2) => save::KILLED.store(c.sv.save.busy(), SeqCst),
+        ("aof-flush-sleep", 3) => crate::aof::FLUSH_SLEEP.store(number(2)?.max(0) as u64, SeqCst),
         ("object", 3) => return object(c, a[2]),
         ("sdslen", 3) => {
             let (key, r) = (a[2], c.look(a[2], |_, v| v.map(|v| matches!(v, View::Str(_)).then(|| size(&v)))));
@@ -90,18 +94,25 @@ fn debug(c: &mut Ctx, a: Args) -> Res {
         }
         ("populate", 3..=5) => populate(c, a)?,
         ("digest", 2) => {
-            let mut h = [0u64; 3];
-            for i in 0..c.s.dbs() {
-                save::walk(c.s, i, |r, v| add(&mut h, i, r, v));
+            let mut all = Sum::default();
+            for i in (0..c.s.dbs()).filter(|i| c.s.db_if(*i).is_some_and(|d| d.len() > 0)) {
+                mix(&mut all, &(i as u32).to_be_bytes());
+                save::walk(c.s, i, |r, v| {
+                    let (mut h, mut key) = (Sum::default(), vec![]);
+                    r.put_key(&mut key);
+                    mix(&mut h, &key);
+                    of_value(&mut h, &v, r.exp != 0);
+                    join(&mut all, &h);
+                });
             }
-            c.out.status(&show(h));
+            c.out.status(&text::hex(&all));
             return Ok(());
         }
         ("digest-value", _) => {
             c.out.array(n - 2);
             for key in &a[2..] {
                 let k = c.key(key);
-                let mut h = [0u64; 3];
+                let mut h = Sum::default();
                 if let Some(hit) = c.db.find(c.s, &k) {
                     let (r, mut tmp) = (hit.rec, vec![]);
                     // SAFETY: all other threads are stopped.
@@ -110,12 +121,9 @@ fn debug(c: &mut Ctx, a: Args) -> Res {
                     } else {
                         r.small(&mut tmp)
                     };
-                    let mut inner = [1u64, 2, 3];
-                    of_value(&mut inner, &v);
-                    let parts = inner.map(|x| x.to_le_bytes()).concat();
-                    mix(&mut h, 11, &[&parts, &[(r.exp != 0) as u8]]);
+                    of_value(&mut h, &v, r.exp != 0);
                 }
-                c.out.status(&show(h));
+                c.out.status(&text::hex(&h));
             }
             return Ok(());
         }
@@ -203,7 +211,6 @@ fn debug(c: &mut Ctx, a: Args) -> Res {
         (
             "leak"
             | "oom"
-            | "aof-flush-sleep"
             | "drop-cluster-packet-filter"
             | "close-cluster-link-on-packet-drop"
             | "pause-before-psync"
@@ -335,70 +342,70 @@ fn populate(c: &mut Ctx, a: Args) -> Res {
     Ok(())
 }
 
-// ---- a hash over data that does not depend on the order in which it is stored
+// ---- a hash over data that does not depend on the order in which it is stored. Valkey makes the same one, so that the
+// data of both can be compared after a move.
 
-fn mix(h: &mut [u64; 3], seed: u64, parts: &[&[u8]]) {
-    let mut b = vec![];
-    for p in parts {
-        b.extend_from_slice(&(p.len() as u64).to_le_bytes());
-        b.extend_from_slice(p);
-    }
-    for (i, x) in h.iter_mut().enumerate() {
-        *x = x.wrapping_add(hash(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (i as u64 + 1), &b));
-    }
+type Sum = [u8; 20];
+fn sha(b: &[u8]) -> Sum {
+    ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, b).as_ref().try_into().unwrap()
 }
-fn add(all: &mut [u64; 3], db: usize, r: &Rec, v: View) {
-    let mut h = [1u64, 2, 3];
-    of_value(&mut h, &v);
-    let mut key = vec![];
-    r.put_key(&mut key);
-    let h = h.map(|x| x.to_le_bytes()).concat();
-    let timed = [(r.exp != 0) as u8];
-    mix(all, 10, &[&(db as u32).to_le_bytes(), &key, &[v.kind() as u8], &h, &timed]);
+/// Adds something whose place among others does not count.
+fn join(h: &mut Sum, b: &[u8]) {
+    h.iter_mut().zip(sha(b)).for_each(|(x, y)| *x ^= y);
 }
-fn of_value(h: &mut [u64; 3], v: &View) {
-    let mut at = 0u64;
-    let score = |s: f64| text::show_text(s);
+/// Adds what comes next.
+fn mix(h: &mut Sum, b: &[u8]) {
+    join(h, b);
+    *h = sha(h);
+}
+fn pair(h: &mut Sum, a: &[u8], b: &[u8]) {
+    let mut x = Sum::default();
+    mix(&mut x, a);
+    mix(&mut x, b);
+    join(h, &x);
+}
+fn of_value(h: &mut Sum, v: &View, timed: bool) {
+    let kind: u32 = match v {
+        View::Str(_) => 0,
+        View::List(_) => 1,
+        View::Set(_) => 2,
+        View::ZSet(_) => 3,
+        View::Hash(_) => 4,
+        View::Stream(_) => 6,
+    };
+    mix(h, &kind.to_be_bytes());
     match v {
-        View::Str(b) => mix(h, 1, &[b]),
+        View::Str(b) => mix(h, b),
         View::List(l) => l.range(0, l.len(), |i| {
-            at += 1;
-            i.with(|b| mix(h, 2, &[&at.to_le_bytes(), b]));
+            i.with(|b| mix(h, b));
             true
         }),
         View::Set(s) => s.each(|e| {
-            e.key.with(|b| mix(h, 3, &[b]));
+            e.key.with(|b| join(h, b));
             true
         }),
         View::ZSet(z) => z.range(0, z.len(), |i, s| {
-            i.with(|b| mix(h, 4, &[b, &score(s)]));
+            i.with(|b| pair(h, b, &text::show_text(s)));
             true
         }),
         View::Hash(x) => x.each(|e| {
-            e.key.with(|k| e.val.with(|v| mix(h, 5, &[k, v, &e.exp.to_le_bytes()])));
+            e.key.with(|k| e.val.with(|v| pair(h, k, v)));
             true
         }),
-        View::Stream(s) => {
-            use densor_store::stream::Id;
-            s.range(Id::ZERO, Id::MAX, |id, f| {
-                let mut p: Vec<Vec<u8>> = vec![id.ms.to_le_bytes().to_vec(), id.seq.to_le_bytes().to_vec()];
-                f.iter().for_each(|(k, v)| p.extend([k.to_vec(), v.to_vec()]));
-                mix(h, 6, &p.iter().map(|x| &x[..]).collect::<Vec<_>>());
-                true
+        View::Stream(s) => s.range(Id::ZERO, Id::MAX, |id, f| {
+            mix(h, format!("{}.{}", id.ms, id.seq).as_bytes());
+            f.iter().for_each(|(k, v)| {
+                k.with(|b| mix(h, b));
+                v.with(|b| mix(h, b));
             });
-            mix(h, 7, &[&s.last.ms.to_le_bytes(), &s.last.seq.to_le_bytes()]);
-            for (n, g) in &s.groups {
-                mix(h, 8, &[n, &g.last.ms.to_le_bytes(), &g.last.seq.to_le_bytes()]);
-                for (id, p) in &g.pending {
-                    mix(h, 9, &[n, &p.consumer, &id.ms.to_le_bytes(), &id.seq.to_le_bytes()]);
-                }
-            }
-        }
+            true
+        }),
+    }
+    if timed {
+        join(h, b"!!expire!!");
     }
 }
-fn show(h: [u64; 3]) -> String {
-    format!("{:016x}{:016x}{:08x}", h[0], h[1], h[2] as u32)
-}
+
 fn protocol(c: &mut Ctx, name: &[u8]) -> Res {
     let o = &mut c.out;
     match text::lossy(name).to_ascii_lowercase().as_str() {

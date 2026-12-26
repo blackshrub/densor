@@ -145,6 +145,7 @@ fn work() {
     memory::used();
     sv.pause.end(now, None);
     save::cron();
+    sv.log.cron();
     repl::cron();
 }
 /// Takes new connections. Waits for them, or for a call to look around, at most this long.
@@ -251,16 +252,23 @@ fn try_to_end(e: Ending) {
 }
 fn finish(e: Ending, me: usize) -> bool {
     let sv = srv();
-    if sv.save.running.load(SeqCst) {
+    if sv.save.saves() {
         log::warn("There is a child saving an .rdb. Killing it!");
         save::stop();
     }
-    if let Err(x) = sv.feed.close() {
-        log::warn(&format!("Error writing the last changes to the log: {x}"));
-        if !e.force {
+    if sv.log.rewriting() {
+        // Without its first base the log is of no use, and the data would be lost.
+        if sv.log.unborn() && !e.force {
+            log::warn("Writing initial AOF, can't exit.");
             return false;
         }
+        if sv.log.unborn() {
+            log::warn("Writing initial AOF. Exit anyway.");
+        }
+        log::warn("There is a child rewriting the AOF. Killing it!");
+        sv.log.stop_rewrite();
     }
+    sv.log.close();
     let wants = e.save.unwrap_or(!save::points().is_empty()) && !sv.has(gate::LOADING);
     if wants {
         log::note("Saving the final RDB snapshot before exiting.");

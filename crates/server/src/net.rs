@@ -55,6 +55,10 @@ impl Mailbox {
     }
     pub fn put(&self, m: Mail) {
         self.mails.lock().unwrap().push(m);
+        self.call();
+    }
+    /// Lets the worker look around, also when no mail came.
+    pub fn call(&self) {
         self.full.store(true, SeqCst);
         if self.sleeps.load(SeqCst) {
             // SAFETY: writes 8 bytes to a descriptor of ours.
@@ -77,6 +81,8 @@ pub fn everywhere(f: impl Fn(&mut Worker) + Send + Sync + 'static) {
 
 const EVENTS: usize = 256;
 const BATCH: usize = 64;
+/// So many clients with replies that wait for the log are enough to write it.
+const HELD: usize = 32;
 /// Bytes read at once.
 const READ: usize = 128 << 10;
 
@@ -95,11 +101,20 @@ struct Conns {
     /// When the wait of blocked clients ends.
     ends: BTreeSet<(u64, u64)>,
     paused: Vec<u64>,
+    /// Clients with replies that wait for the log: the change they need, slot and age.
+    held: Vec<(u64, u32, u32)>,
+    /// The last change that one of them needs.
+    needs: u64,
 }
 impl Conns {
     /// A client is not in its place while its requests run.
     fn take(&mut self, s: u32) -> Option<Box<Client>> {
         self.slots[s as usize].c.take()
+    }
+    /// The client that something was noted for is still there.
+    fn fits(&self, s: u32, age: u32) -> bool {
+        let x = &self.slots[s as usize];
+        x.age == age && x.c.is_some()
     }
 }
 pub struct Worker {
@@ -120,7 +135,7 @@ thread_local! {
 }
 /// Serves the other clients of this thread while a script runs for longer than it should.
 pub fn serve_others() {
-    if !srv().has(gate::BUSY) {
+    if !srv().has(gate::BUSY | gate::LOADING) {
         return;
     }
     SECOND.with(|w| {
@@ -191,14 +206,71 @@ impl Worker {
                 continue;
             }
             let (slot, age) = (data as u32, (data >> 32) as u32);
-            let fits = |s: &Slot| s.age == age && s.c.is_some();
-            if fits(&self.conns().slots[slot as usize]) {
+            if self.conns().fits(slot, age) {
                 self.turn(|w| w.ready(slot, what));
+            }
+            if self.conns().held.len() >= HELD {
+                self.release();
             }
         }
         if !self.conns().ends.is_empty() || self.t.now >= self.checked + 1000 {
             self.turn(|w| w.clock());
         }
+        if !self.conns().held.is_empty() {
+            self.release();
+        }
+    }
+    /// Has the changes written that replies wait for, and sends those that are ready. The log calls this worker when
+    /// others are.
+    fn release(&mut self) {
+        let needs = self.conns().needs;
+        srv().log.hurry(self.t.id, needs);
+        let safe = srv().log.safe();
+        let ready: Vec<_> = {
+            let mut l = self.conns();
+            let r = l.held.extract_if(.., |h| h.0 <= safe).collect();
+            if l.held.is_empty() {
+                l.needs = 0;
+            }
+            r
+        };
+        if ready.is_empty() {
+            return;
+        }
+        self.turn(|w| {
+            for (_, s, age) in ready {
+                let c = {
+                    let mut l = w.conns();
+                    if l.fits(s, age) { l.take(s) } else { None }
+                };
+                if let Some(mut c) = c {
+                    c.net.hold.listed = false;
+                    w.write(s, &mut c);
+                    w.keep(s, c);
+                }
+            }
+        });
+    }
+    /// Up to where the output of a client may go. The rest waits for the log.
+    fn may_go(&mut self, s: u32, c: &mut Client) -> usize {
+        let (sv, end) = (srv(), c.out.b.len());
+        let safe = sv.log.safe();
+        if safe == u64::MAX || !c.authed {
+            return end;
+        }
+        // Where the disk counts, a client does not see changes of others either before they are safe.
+        let place = if sv.log.strict() { sv.feed.position() } else { c.sent };
+        let go = c.net.hold.look(end, place, safe);
+        if go < end {
+            let mut l = self.conns();
+            l.needs = l.needs.max(place);
+            if !c.net.hold.listed {
+                c.net.hold.listed = true;
+                let age = l.slots[s as usize].age;
+                l.held.push((c.net.hold.waits_for(), s, age));
+            }
+        }
+        go
     }
     fn sleep(&mut self, events: &mut [libc::epoll_event], most: u64) -> usize {
         let mb = &srv().mail[self.t.id];
@@ -686,20 +758,17 @@ impl Worker {
     // ---- writing
 
     fn write(&mut self, s: u32, c: &mut Client) {
-        let sv = srv();
         if c.net.tls.as_ref().is_some_and(|t| t.waits_to_write()) {
             // Handshakes and alerts go out even without a reply.
         } else if c.out.b.len() == c.net.written {
             return;
         }
-        if c.net.hold > sv.feed.safe() {
-            return;
-        }
-        if !c.authed && crate::cmd::debug::FULL_BUFFERS.load(Relaxed) {
+        if !c.known && crate::cmd::debug::FULL_BUFFERS.load(Relaxed) {
             return self.limit(c);
         }
-        while c.net.written < c.out.b.len() || c.net.tls.as_ref().is_some_and(|t| t.waits_to_write()) {
-            let b = &c.out.b[c.net.written..];
+        let go = self.may_go(s, c).max(c.net.written);
+        while c.net.written < go || c.net.tls.as_ref().is_some_and(|t| t.waits_to_write()) {
+            let b = &c.out.b[c.net.written..go];
             let n = match &mut c.net.tls {
                 // SAFETY: the bytes are ours.
                 None => unsafe { libc::send(c.net.fd, b.as_ptr() as *const _, b.len(), libc::MSG_NOSIGNAL) },
@@ -721,12 +790,14 @@ impl Worker {
             c.info.net_out.add(n as u64);
             c.net.written += n as usize;
         }
-        let left = c.net.written < c.out.b.len() || c.net.tls.as_ref().is_some_and(|t| t.waits_to_write());
-        if !left {
+        let left = c.net.written < go || c.net.tls.as_ref().is_some_and(|t| t.waits_to_write());
+        if c.net.written == c.out.b.len() && !left {
+            c.net.hold.drop_front(usize::MAX);
             c.net.written = 0;
             c.net.soft_since = 0;
             if c.out.b.capacity() > 64 << 10 { c.out.b = vec![] } else { c.out.b.clear() }
         } else if c.net.written > 1 << 20 {
+            c.net.hold.drop_front(c.net.written);
             c.out.b.drain(..c.net.written);
             c.net.written = 0;
         }
@@ -740,8 +811,8 @@ impl Worker {
     /// Ends clients that do not read what they asked for.
     fn limit(&mut self, c: &mut Client) {
         let waiting = c.out.b.len() - c.net.written;
-        // Who did not log in has no business with much memory.
-        if !c.authed && (waiting > 1024 || waiting > 0 && crate::cmd::debug::FULL_BUFFERS.load(Relaxed)) {
+        // Who never logged in has no business with much memory.
+        if !c.known && (waiting > 1024 || waiting > 0 && crate::cmd::debug::FULL_BUFFERS.load(Relaxed)) {
             crate::log::warn(&format!("Client {} did not log in and does not read its replies: closed.", c.info.addr));
             c.flags |= state::CLOSING;
             c.net.closing = false;

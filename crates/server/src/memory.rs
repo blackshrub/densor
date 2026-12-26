@@ -130,7 +130,8 @@ pub fn report() -> Report {
         let copy = i.flags.load(Relaxed) & (crate::client::state::REPLICA | crate::client::state::MONITOR);
         *(if copy == crate::client::state::REPLICA { &mut replicas } else { &mut clients }) += i.memory();
     }
-    let (backlog, log) = (sv.feed.backlog_bytes(), sv.feed.log_bytes());
+    let log = sv.log.bytes();
+    let backlog = sv.feed.bytes().saturating_sub(log);
     let scripts = script::memory().iter().sum::<u64>();
     let index: usize = (0..sv.store.dbs()).filter_map(|n| sv.store.db_if(n)).map(index).sum();
     let overhead = start + clients + replicas + backlog + log + scripts + index as u64;
@@ -169,5 +170,5 @@ pub fn allocator_text() -> Vec<u8> {
 /// Brings memory below the limit. False when that is not possible.
 pub fn make_room(_: &mut Thread) -> bool {
     let limit = config::MAX_MEMORY.size() as u64;
-    limit == 0 || used() - srv().feed.backlog_bytes().min(limit) <= limit
+    limit == 0 || used().saturating_sub(srv().feed.bytes()) <= limit
 }

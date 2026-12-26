@@ -533,7 +533,7 @@ pub fn commit(t: &mut Thread) -> u64 {
     if t.depth > 0 || t.fx.is_empty() {
         return 0;
     }
-    let at = srv().feed.push(&t.fx);
+    let at = srv().feed.push(t.id, &t.fx);
     t.fx.clear();
     at
 }
@@ -674,11 +674,12 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     }
     // Inside a script or EXEC the locks are there already, or are not needed any more.
     let inside = nested && !t.alone();
+    let several = cmd.has(flag::EXEC | flag::SCRIPT);
     let need = match if inside { Need::Nothing } else { plan(t, me, cmd, a) } {
-        Need::World if t.alone() => Need::Nothing,
+        // The commands in a transaction or script take their own locks then.
+        n if t.alone() && (several || n == Need::World) => Need::Nothing,
         n => n,
     };
-    let several = cmd.has(flag::EXEC | flag::SCRIPT);
     let hide = several || t.locks.len() > 1;
     let token = cmd.has(flag::SCRIPT) && matches!(need, Need::Shared | Need::Writer);
     if token && !sv.take_token(t.id, me.flags & state::PRIMARY != 0) {
