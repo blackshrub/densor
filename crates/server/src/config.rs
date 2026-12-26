@@ -1,0 +1,302 @@
+//! Settings: a table with the names every operator of Redis or Valkey knows.
+use crate::text;
+use std::collections::HashMap;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicI64, Ordering::*};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Bool,
+    Int,
+    Memory,
+    Text,
+    Choice,
+}
+/// A value that commands read often. It follows the setting of the same name.
+pub struct Fast(&'static str, AtomicI64);
+impl Fast {
+    #[inline(always)]
+    pub fn get(&self) -> i64 {
+        self.1.load(Relaxed)
+    }
+    #[inline(always)]
+    pub fn on(&self) -> bool {
+        self.get() != 0
+    }
+    pub fn size(&self) -> usize {
+        self.get().max(0) as usize
+    }
+}
+macro_rules! fast {
+    ($($n:ident $s:literal)*) => {
+        $(pub static $n: Fast = Fast($s, AtomicI64::new(0));)*
+        const FAST: &[&Fast] = &[$(&$n),*];
+    };
+}
+fast! {
+    NOTIFY "notify-keyspace-events"
+    HASH_ENTRIES "hash-max-listpack-entries"
+    HASH_VALUE "hash-max-listpack-value"
+    SET_INTS "set-max-intset-entries"
+    SET_ENTRIES "set-max-listpack-entries"
+    SET_VALUE "set-max-listpack-value"
+    ZSET_ENTRIES "zset-max-listpack-entries"
+    ZSET_VALUE "zset-max-listpack-value"
+    LIST_SIZE "list-max-listpack-size"
+    STREAM_BYTES "stream-node-max-bytes"
+    STREAM_ENTRIES "stream-node-max-entries"
+    HLL_SPARSE "hll-sparse-max-bytes"
+    MAX_BULK "proto-max-bulk-len"
+    QUERY_LIMIT "client-query-buffer-limit"
+    MAX_CLIENTS "maxclients"
+    MAX_MEMORY "maxmemory"
+    MAX_POLICY "maxmemory-policy"
+    MAX_SAMPLES "maxmemory-samples"
+    LFU_DECAY "lfu-decay-time"
+    LFU_FACTOR "lfu-log-factor"
+    TIMEOUT "timeout"
+    KEEPALIVE "tcp-keepalive"
+    SLOW_TIME "slowlog-log-slower-than"
+    SLOW_LEN "slowlog-max-len"
+    LATENCY "latency-monitor-threshold"
+    LATENCY_TRACKING "latency-tracking"
+    BUSY_TIME "busy-reply-threshold"
+    APPEND_ONLY "appendonly"
+    APPEND_SYNC "appendfsync"
+    RDB_COMPRESS "rdbcompression"
+    RDB_CHECKSUM "rdbchecksum"
+    STOP_ON_ERROR "stop-writes-on-bgsave-error"
+    REPLICA_READ_ONLY "replica-read-only"
+    REPLICA_STALE "replica-serve-stale-data"
+    REPLICA_FLUSH "replica-lazy-flush"
+    MIN_REPLICAS "min-replicas-to-write"
+    MIN_LAG "min-replicas-max-lag"
+    BACKLOG "repl-backlog-size"
+    REPL_PING "repl-ping-replica-period"
+    REPL_TIMEOUT "repl-timeout"
+    TRACKING_KEYS "tracking-table-max-keys"
+    PUBSUB_DEFAULT "acl-pubsub-default"
+    ACL_LOG_LEN "acllog-max-len"
+    DEBUG_COMMAND "enable-debug-command"
+    PROTECTED "protected-mode"
+    LOG_LEVEL "loglevel"
+    CLUSTER "cluster-enabled"
+    PACK_VALUES "value-compression"
+    CLIENT_MEMORY "maxmemory-clients"
+    LOWER_EXPIRE "active-expire-effort"
+    FSYNC_REWRITE "no-appendfsync-on-rewrite"
+    DEFAULT_RESP "client-default-resp"
+}
+
+pub struct Item {
+    pub name: &'static str,
+    pub alias: &'static str,
+    pub kind: Kind,
+    pub default: &'static str,
+    range: (i64, i64),
+    pub choices: Vec<&'static str>,
+    flags: &'static str,
+    fast: Option<&'static Fast>,
+    text: RwLock<String>,
+}
+impl Item {
+    pub fn has(&self, flag: char) -> bool {
+        self.flags.contains(flag)
+    }
+    pub fn text(&self) -> String {
+        self.text.read().unwrap().clone()
+    }
+    fn number(&self, s: &str) -> i64 {
+        match self.kind {
+            Kind::Bool => (s == "yes") as i64,
+            Kind::Int if self.has('O') => i64::from_str_radix(s, 8).unwrap_or(0),
+            Kind::Int | Kind::Memory => s.trim_end_matches('%').parse().map_or(0, |n: i64| {
+                if s.ends_with('%') { -n } else { n }
+            }),
+            Kind::Choice => self.choices.iter().position(|c| *c == s).unwrap_or(0) as i64,
+            Kind::Text if self.name == "notify-keyspace-events" => crate::notify::classes(s).unwrap_or(0),
+            Kind::Text => 0,
+        }
+    }
+    /// The value in its usual form, or why it cannot be used.
+    pub fn check(&self, v: &str) -> Result<String, String> {
+        let (low, high) = self.range;
+        let within = |n: i64| {
+            if n < low || n > high {
+                return Err(format!("argument must be between {low} and {high} inclusive"));
+            }
+            Ok(())
+        };
+        match self.kind {
+            Kind::Bool => match v.to_ascii_lowercase().as_str() {
+                x @ ("yes" | "no") => Ok(x.into()),
+                _ => Err("argument must be 'yes' or 'no'".into()),
+            },
+            Kind::Choice => {
+                let l = v.to_ascii_lowercase();
+                if self.has('A') {
+                    let bad = v.split_whitespace().find(|w| !self.choices.iter().any(|c| c.eq_ignore_ascii_case(w)));
+                    return if bad.is_some() || v.trim().is_empty() { Err(self.one_of()) } else { Ok(l) };
+                }
+                self.choices.iter().find(|c| c.eq_ignore_ascii_case(v)).map(|c| c.to_string()).ok_or(self.one_of())
+            }
+            Kind::Int if self.has('O') => {
+                let n = i64::from_str_radix(v, 8).map_err(|_| "argument couldn't be parsed into an integer")?;
+                within(n)?;
+                Ok(format!("{n:o}"))
+            }
+            Kind::Int => {
+                let n: i64 = v.parse().map_err(|_| "argument couldn't be parsed into an integer")?;
+                within(n)?;
+                Ok(n.to_string())
+            }
+            Kind::Memory => {
+                if self.has('%')
+                    && let Some(n) = v.strip_suffix('%')
+                {
+                    return match n.parse::<i64>() {
+                        Ok(n) if (0..=-low).contains(&n) => Ok(format!("{n}%")),
+                        Ok(_) => Err(format!("percentage argument must be less or equal to {}", -low)),
+                        _ => Err("argument must be a memory or percent value".into()),
+                    };
+                }
+                let kind = if self.has('%') { "memory or percent" } else { "memory" };
+                let n = text::memory(v.as_bytes()).ok_or(format!("argument must be a {kind} value"))?;
+                if n < 0 {
+                    return Err(format!("argument must be a {kind} value"));
+                }
+                within(n)?;
+                Ok(n.to_string())
+            }
+            Kind::Text if self.name == "notify-keyspace-events" => crate::notify::classes(v)
+                .map(crate::notify::letters)
+                .ok_or("Invalid event class character. Use 'Ag$lshzxeKEtmdn'.".into()),
+            Kind::Text => Ok(v.into()),
+        }
+    }
+    fn one_of(&self) -> String {
+        let what = if self.has('A') { "argument(s)" } else { "argument" };
+        format!("{what} must be one of the following: {}", self.choices.join(", "))
+    }
+    /// Stores a value that went through `check`.
+    pub fn put(&self, v: &str) {
+        if let Some(f) = self.fast {
+            f.1.store(self.number(v), Relaxed);
+        }
+        *self.text.write().unwrap() = v.into();
+    }
+}
+pub struct Config {
+    pub items: Vec<Item>,
+    names: HashMap<&'static str, usize>,
+    /// The file the server was started with.
+    pub file: RwLock<Option<String>>,
+    /// Lines of the file that are not settings of this table: users and renamed commands.
+    pub extra: RwLock<Vec<Vec<String>>>,
+}
+impl Default for Config {
+    fn default() -> Self {
+        let mut items = vec![];
+        for l in include_str!("config.tsv").lines() {
+            let mut f = l.split('\t');
+            let mut next = || f.next().unwrap_or("");
+            let (names, kind, default, range, flags) = (next(), next(), next(), next(), next());
+            let (name, alias) = names.split_once('/').unwrap_or((names, ""));
+            let kind = match kind {
+                "b" => Kind::Bool,
+                "i" => Kind::Int,
+                "m" => Kind::Memory,
+                "e" => Kind::Choice,
+                _ => Kind::Text,
+            };
+            let limits = range.split_once("..").map(|(a, b)| (a.parse().unwrap_or(0), b.parse().unwrap_or(i64::MAX)));
+            let x = Item {
+                name,
+                alias,
+                kind,
+                default,
+                range: limits.unwrap_or((0, i64::MAX)),
+                choices: if kind == Kind::Choice { range.split(',').collect() } else { vec![] },
+                flags,
+                fast: FAST.iter().find(|f| f.0 == name).copied(),
+                text: RwLock::default(),
+            };
+            let default = if kind == Kind::Int && x.has('O') {
+                format!("{:o}", default.parse::<i64>().unwrap_or(0))
+            } else {
+                default.into()
+            };
+            x.put(&default);
+            items.push(x);
+        }
+        let mut names = HashMap::new();
+        for (i, x) in items.iter().enumerate() {
+            names.insert(x.name, i);
+            if !x.alias.is_empty() {
+                names.insert(x.alias, i);
+            }
+        }
+        assert!(FAST.iter().all(|f| names.contains_key(f.0)), "a setting is missing in the table");
+        Config { items, names, file: Default::default(), extra: Default::default() }
+    }
+}
+impl Config {
+    pub fn find(&self, name: &str) -> Option<&Item> {
+        self.names.get(name.to_ascii_lowercase().as_str()).map(|i| &self.items[*i])
+    }
+    pub fn text(&self, name: &str) -> String {
+        self.find(name).expect("a known setting").text()
+    }
+    pub fn num(&self, name: &str) -> i64 {
+        let i = self.find(name).expect("a known setting");
+        i.number(&i.text.read().unwrap())
+    }
+    pub fn on(&self, name: &str) -> bool {
+        self.num(name) != 0
+    }
+    /// Reads one line of a file or of the command line.
+    pub fn line(&self, words: &[String]) -> Result<(), String> {
+        let name = words[0].to_ascii_lowercase();
+        if matches!(name.as_str(), "user" | "rename-command" | "loadmodule" | "include") {
+            self.extra.write().unwrap().push(words.to_vec());
+            return Ok(());
+        }
+        let x = self.find(&name).ok_or("Bad directive or wrong number of arguments")?;
+        let value = words[1..].join(" ");
+        if words.len() == 1 || (words.len() > 2 && !(x.kind == Kind::Text || x.has('A'))) {
+            return Err("wrong number of arguments".into());
+        }
+        let value = match x.name {
+            // Several lines add up. An empty one clears.
+            "save" if value.is_empty() || x.text() == x.default => value,
+            "save" => format!("{} {value}", x.text()),
+            "client-output-buffer-limit" => limits(&x.text(), &value)?,
+            _ => x.check(&value)?,
+        };
+        x.put(&value);
+        Ok(())
+    }
+}
+/// Puts new limits of some client classes into the list of all.
+pub fn limits(old: &str, new: &str) -> Result<String, String> {
+    let w: Vec<_> = new.split_whitespace().collect();
+    if w.len() % 4 != 0 {
+        return Err("Wrong number of arguments in buffer limit configuration.".into());
+    }
+    let mut all: Vec<Vec<String>> =
+        old.split_whitespace().collect::<Vec<_>>().chunks(4).map(|c| c.iter().map(|s| s.to_string()).collect()).collect();
+    for c in w.chunks(4) {
+        let class = match c[0].to_ascii_lowercase().as_str() {
+            "normal" => 0,
+            "slave" | "replica" => 1,
+            "pubsub" => 2,
+            _ => return Err("Invalid client class specified in buffer limit configuration.".into()),
+        };
+        let size = |s: &str| text::memory(s.as_bytes()).filter(|n| *n >= 0);
+        let (Some(hard), Some(soft), Some(secs)) = (size(c[1]), size(c[2]), size(c[3])) else {
+            return Err("Error in hard, soft or soft_seconds setting in buffer limit configuration.".into());
+        };
+        all[class][1..].clone_from_slice(&[hard.to_string(), soft.to_string(), secs.to_string()]);
+    }
+    Ok(all.concat().join(" "))
+}

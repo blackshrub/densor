@@ -1,0 +1,243 @@
+acl-pubsub-default	e	resetchannels	allchannels,resetchannels
+aclfile	s			I
+acllog-max-len	i	128	0..9223372036854775807
+active-defrag-cycle-max	i	25	1..99
+active-defrag-cycle-min	i	1	1..99
+active-defrag-cycle-us	i	500	0..100000
+active-defrag-ignore-bytes	m	104857600	1..9223372036854775807
+active-defrag-max-scan-fields	i	1000	1..9223372036854775807
+active-defrag-threshold-lower	i	10	0..1000
+active-defrag-threshold-upper	i	100	0..1000
+active-expire-effort	i	1	1..10
+activedefrag	b	yes		D
+activerehashing	b	yes
+always-show-logo	b	no		I
+aof-disable-auto-gc	b	no		H
+aof-load-truncated	b	yes
+aof-rewrite-cpulist/aof_rewrite_cpulist	s			I
+aof-rewrite-incremental-fsync	b	yes
+aof-timestamp-enabled	b	no
+aof-use-rdb-preamble	b	yes
+appenddirname	s	appendonlydir		I
+appendfilename	s	appendonly.aof		I
+appendfsync	e	everysec	everysec,always,no
+appendonly	b	no		L
+auto-aof-rewrite-min-size	m	67108864	0..9223372036854775807
+auto-aof-rewrite-percentage	i	100	0..2147483647
+availability-zone	s
+bgsave-cpulist/bgsave_cpulist	s			I
+bind	s	* -::*		A
+bind-source-addr	s
+bio-cpulist/bio_cpulist	s			I
+busy-reply-threshold/lua-time-limit	i	5000	0..9223372036854775807
+client-default-resp	i	2	2..3	IH
+client-output-buffer-limit	s	normal 0 0 0 slave 268435456 67108864 60 pubsub 33554432 8388608 60		A
+client-query-buffer-limit	m	1073741824	1048576..9223372036854775807	D
+cluster-allow-pubsubshard-when-down	b	yes
+cluster-allow-reads-when-down	b	no
+cluster-allow-replica-migration	b	yes
+cluster-announce-bus-port	i	0	0..65535
+cluster-announce-client-ipv4	s
+cluster-announce-client-ipv6	s
+cluster-announce-client-port	i	0	0..65535
+cluster-announce-client-tls-port	i	0	0..65535
+cluster-announce-hostname	s
+cluster-announce-human-nodename	s
+cluster-announce-ip	s
+cluster-announce-port	i	0	0..65535
+cluster-announce-tls-port	i	0	0..65535
+cluster-blacklist-ttl	i	60	0..18446744073709551615
+cluster-config-file	s	nodes.conf		I
+cluster-config-save-behavior	e	sync	sync,best-effort
+cluster-databases	i	1	1..2147483647	I
+cluster-enabled	b	no		I
+cluster-link-sendbuf-limit	m	0	0..9223372036854775807
+cluster-manual-failover-timeout	i	5000	1..2147483647
+cluster-message-gossip-perc	i	10	1..100	H
+cluster-migration-barrier	i	1	0..2147483647
+cluster-node-timeout	i	15000	0..9223372036854775807
+cluster-ping-interval	i	0	0..9223372036854775807	H
+cluster-port	i	0	0..65535	I
+cluster-preferred-endpoint-type	e	ip	ip,hostname,unknown-endpoint
+cluster-replica-no-failover/cluster-slave-no-failover	e	no	no,yes,if-empty
+cluster-replica-priority	i	0	0..2147483647
+cluster-replica-validity-factor/cluster-slave-validity-factor	i	10	0..2147483647
+cluster-require-full-coverage	b	yes
+cluster-slot-migration-log-max-len	i	1000	0..9223372036854775807
+cluster-slot-stats-enabled	b	no
+commandlog-execution-slower-than/slowlog-log-slower-than	i	10000	-1..9223372036854775807
+commandlog-large-reply-max-len	i	128	0..9223372036854775807
+commandlog-large-request-max-len	i	128	0..9223372036854775807
+commandlog-reply-larger-than	m	1048576	-1..9223372036854775807
+commandlog-request-larger-than	m	1048576	-1..9223372036854775807
+commandlog-slow-execution-max-len/slowlog-max-len	i	128	0..9223372036854775807
+crash-log-enabled	b	yes
+crash-memcheck-enabled	b	yes
+daemonize	b	no		I
+databases	i	16	1..2147483647	I
+dbfilename	s	dump.rdb		P
+debug-context	s			HD
+dir	s	.		PL
+disable-thp	b	yes		I
+dual-channel-replication-enabled	b	no		D
+dynamic-hz	b	yes
+enable-debug-assert	b	no		IH
+enable-debug-command	e	no	no,yes,local	I
+enable-module-command	e	no	no,yes,local	I
+enable-protected-configs	e	no	no,yes,local	I
+extended-redis-compatibility	b	no
+forkless-infrastructure-enabled	b	no		I
+forkless-policy	e	prefer-forkless	require-fork,prefer-forkless
+hash-max-listpack-entries/hash-max-ziplist-entries	i	512	0..9223372036854775807
+hash-max-listpack-value/hash-max-ziplist-value	m	64	0..9223372036854775807
+hash-seed	s			I
+hide-user-data-from-log	b	yes
+hll-sparse-max-bytes	m	3000	0..9223372036854775807
+hotkeys-sampling-percentage	i	1	1..100
+hotkeys-top-k	i	0	0..1000
+hotkeys-window-seconds	i	1	1..300
+hz	i	10	0..2147483647
+ignore-warnings	s
+import-mode	b	no		D
+io-threads	i	1	1..256	D
+io-threads-always-active	b	no		H
+io-threads-do-reads	b	no
+jemalloc-bg-thread	b	yes
+key-load-delay	i	0	-2147483648..2147483647	H
+latency-monitor-threshold	i	0	0..9223372036854775807
+latency-tracking	b	yes
+latency-tracking-info-percentiles	s	50 99 99.9		A
+lazyfree-lazy-eviction	b	yes		D
+lazyfree-lazy-expire	b	yes		D
+lazyfree-lazy-server-del	b	yes		D
+lazyfree-lazy-user-del	b	yes		D
+lazyfree-lazy-user-flush	b	yes		D
+lfu-decay-time	i	1	0..2147483647
+lfu-log-factor	i	10	0..2147483647
+list-compress-depth	i	0	0..2147483647	D
+list-max-listpack-size/list-max-ziplist-size	i	-2	-2147483648..2147483647
+loading-process-events-interval-bytes	i	2097152	1024..2147483647	H
+locale-collate	s
+log-format	e	legacy	legacy,logfmt,json
+log-timestamp-format	e	legacy	legacy,iso8601,milliseconds
+logfile	s			I
+loglevel	e	notice	debug,verbose,notice,warning,nothing
+lua-enable-insecure-api/lua-enable-deprecated-api	b	no		PH
+max-new-connections-per-cycle	i	10	1..1000
+max-new-tls-connections-per-cycle	i	1	1..1000
+maxclients	i	10000	1..4294967295
+maxclients-reserved	i	0	0..4294967295
+maxmemory	m	0	0..9223372036854775807
+maxmemory-clients	m	0	-100..9223372036854775807	%
+maxmemory-eviction-tenacity	i	10	0..100
+maxmemory-policy	e	noeviction	volatile-lru,volatile-lfu,volatile-random,volatile-ttl,allkeys-lru,allkeys-lfu,allkeys-random,noeviction
+maxmemory-samples	i	5	1..64
+maxmemory-scripts	m	0	-100..9223372036854775807	%
+min-io-threads-avoid-copy-reply	i	7	0..2147483647	H
+min-replicas-max-lag/min-slaves-max-lag	i	10	0..2147483647
+min-replicas-to-write/min-slaves-to-write	i	0	0..2147483647
+min-string-size-avoid-copy-reply	i	16384	0..2147483647	H
+min-string-size-avoid-copy-reply-threaded	i	65536	0..2147483647	H
+mptcp	b	no		I
+no-appendfsync-on-rewrite	b	no
+notify-keyspace-events	s
+oom-score-adj	e	no	no,yes,relative,absolute
+oom-score-adj-values	s	0 200 800		A
+pidfile	s			I
+port	i	6379	0..65535
+prefetch-batch-max-size	i	16	0..128
+primaryauth/masterauth	s			S
+primaryuser/masteruser	s			S
+priority-preemptive-poll-interval-us	i	2000	0..2147483647
+priority-subnets	s
+proc-title-template	s	{title} {listen-addr} {server-mode}
+propagation-error-behavior	e	ignore	ignore,panic,panic-on-replicas
+protected-mode	b	yes
+proto-max-bulk-len	m	536870912	1048576..9223372036854775807	D
+rdb-del-sync-files	b	no
+rdb-key-save-delay	i	0	-2147483648..2147483647	H
+rdb-save-incremental-fsync	b	yes
+rdb-version-check	e	strict	strict,relaxed
+rdbchecksum	b	yes		I
+rdbcompression	e	yes	no,yes,lzf,lz4,zstd
+repl-backlog-size	m	10485760	1..9223372036854775807
+repl-backlog-ttl	i	3600	0..9223372036854775807
+repl-compression	e	no	no,yes,lz4,zstd
+repl-disable-tcp-nodelay	b	no
+repl-diskless-load	e	disabled	disabled,on-empty-db,swapdb,flush-before-load	LD
+repl-diskless-sync	b	yes		D
+repl-diskless-sync-delay	i	5	0..2147483647
+repl-diskless-sync-max-replicas	i	0	0..2147483647
+repl-mptcp	b	no		I
+repl-ping-replica-period/repl-ping-slave-period	i	10	1..2147483647
+repl-throttling-enabled	b	no
+repl-timeout	i	60	1..2147483647
+replica-announce-ip/slave-announce-ip	s
+replica-announce-port/slave-announce-port	i	0	0..65535
+replica-announced	b	yes
+replica-ignore-disk-write-errors	b	no
+replica-ignore-maxmemory/slave-ignore-maxmemory	b	yes
+replica-lazy-flush/slave-lazy-flush	b	yes
+replica-priority/slave-priority	i	100	0..2147483647
+replica-read-only/slave-read-only	b	yes		D
+replica-serve-stale-data/slave-serve-stale-data	b	yes
+replicaof/slaveof	s			IA
+req-res-logfile	s			IH
+requirepass	s			S
+save	s	3600 1 300 100 60 10000		A
+server-cpulist/server_cpulist	s			I
+set-max-intset-entries	i	512	0..9223372036854775807
+set-max-listpack-entries	i	128	0..9223372036854775807
+set-max-listpack-value	i	64	0..9223372036854775807
+set-proc-title	b	yes		I
+shutdown-on-sigint	e	default	default,save,nosave,now,force,safe,failover	A
+shutdown-on-sigterm	e	default	default,save,nosave,now,force,safe,failover	A
+shutdown-timeout	i	10	0..2147483647
+slot-migration-max-failover-repl-bytes	m	0	-1..9223372036854775807
+socket-mark-id	i	0	0..4294967295	I
+stop-writes-on-bgsave-error	b	yes
+stream-node-max-bytes	m	4096	0..9223372036854775807
+stream-node-max-entries	i	100	0..9223372036854775807
+supervised	e	no	upstart,systemd,auto,no	I
+syslog-enabled	b	no		I
+syslog-facility	e	local0	user,local0,local1,local2,local3,local4,local5,local6,local7	I
+syslog-ident	s	densor		I
+tcp-backlog	i	511	0..2147483647	I
+tcp-keepalive	i	300	0..2147483647
+threads	i	0	0..1024	I
+timeout	i	0	0..2147483647
+tls-alt-cert-file	s
+tls-alt-key-file	s
+tls-alt-key-file-pass	s			S
+tls-auth-clients	e	yes	no,yes,optional
+tls-auth-clients-user	e	off	CN,URI,off
+tls-auto-reload-interval	i	0	0..2147483647
+tls-ca-cert-dir	s
+tls-ca-cert-file	s
+tls-cert-file	s
+tls-ciphers	s
+tls-ciphersuites	s
+tls-client-cert-file	s
+tls-client-key-file	s
+tls-client-key-file-pass	s			S
+tls-cluster	b	no
+tls-dh-params-file	s
+tls-groups	s
+tls-key-file	s
+tls-key-file-pass	s			S
+tls-port	i	0	0..65535
+tls-prefer-server-ciphers	b	no
+tls-protocols	s
+tls-replication	b	no
+tls-session-cache-size	i	20480	0..2147483647
+tls-session-cache-timeout	i	300	0..2147483647
+tls-session-caching	b	yes
+tracking-table-max-keys	i	1000000	0..9223372036854775807
+unixsocket	s			I
+unixsocketgroup	s			I
+unixsocketperm	i	0	0..0777	IO
+use-exit-on-panic	b	no		H
+value-compression	b	yes
+watchdog-period	i	0	0..2147483647	H
+zset-max-listpack-entries/zset-max-ziplist-entries	i	128	0..9223372036854775807
+zset-max-listpack-value/zset-max-ziplist-value	m	64	0..9223372036854775807

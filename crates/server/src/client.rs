@@ -1,0 +1,251 @@
+//! A connected client, or something that acts like one: a script, a primary, a log that is read.
+use crate::acl::User;
+use crate::command::Command;
+use crate::interest::Waiter;
+use crate::resp::Out;
+use crate::server::srv;
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::{Arc, Mutex};
+
+/// What a client is and does.
+pub mod state {
+    /// The other side is our primary: its commands count, whatever the rules for clients are.
+    pub const PRIMARY: u32 = 1;
+    pub const REPLICA: u32 = 1 << 1;
+    pub const MONITOR: u32 = 1 << 2;
+    pub const BLOCKED: u32 = 1 << 3;
+    /// Commands never wait: scripts, EXEC, logs.
+    pub const NO_BLOCK: u32 = 1 << 4;
+    /// Runs the command of a waiting client on another thread.
+    pub const STAND_IN: u32 = 1 << 5;
+    pub const CLOSING: u32 = 1 << 6;
+    pub const UNIX: u32 = 1 << 7;
+    pub const NO_EVICT: u32 = 1 << 8;
+    pub const NO_TOUCH: u32 = 1 << 9;
+    pub const READONLY: u32 = 1 << 10;
+    pub const ASKING: u32 = 1 << 11;
+    pub const TRACKING: u32 = 1 << 12;
+    pub const BCAST: u32 = 1 << 13;
+    pub const OPT_IN: u32 = 1 << 14;
+    pub const OPT_OUT: u32 = 1 << 15;
+    pub const NO_LOOP: u32 = 1 << 16;
+    pub const CACHING: u32 = 1 << 17;
+    pub const BROKEN_REDIR: u32 = 1 << 18;
+    pub const REPLY_OFF: u32 = 1 << 19;
+    pub const REPLY_SKIP: u32 = 1 << 20;
+    pub const SCRIPT: u32 = 1 << 21;
+    pub const REDIRECT: u32 = 1 << 22;
+    pub const TLS: u32 = 1 << 23;
+    pub const IMPORT: u32 = 1 << 24;
+    /// The request that came last waits until a pause is over.
+    pub const PAUSED: u32 = 1 << 25;
+    pub const REPLY_SKIP_NEXT: u32 = 1 << 26;
+    pub const REPLIED: u32 = 1 << 27;
+    /// Requests of the client do not run for now.
+    pub const STOPPED: u32 = BLOCKED | PAUSED | CLOSING;
+}
+/// Reasons to look closer before a command of this client runs. 0 for the usual client.
+#[derive(Default, Clone, Copy)]
+pub struct Gate(pub u32);
+impl Gate {
+    pub const LOGIN: u32 = 1;
+    pub const RULES: u32 = 2;
+    pub const MULTI: u32 = 4;
+    pub const PUBSUB: u32 = 8;
+    pub const OTHER: u32 = 16;
+}
+
+pub struct Queued {
+    pub cmd: &'static Command,
+    pub args: Vec<Vec<u8>>,
+}
+#[derive(Default)]
+pub struct Multi {
+    pub queue: Vec<Queued>,
+    /// A command was refused while the transaction was filled.
+    pub broken: bool,
+}
+pub struct Watch {
+    pub db: u32,
+    pub key: Vec<u8>,
+    /// It was expired already when the client started to watch it.
+    pub stale: bool,
+}
+
+#[derive(Default, Clone)]
+pub struct Names {
+    pub name: Vec<u8>,
+    pub lib_name: Vec<u8>,
+    pub lib_ver: Vec<u8>,
+    pub user: String,
+}
+/// What other threads may know about a client, for CLIENT LIST and CLIENT KILL.
+#[derive(Default)]
+pub struct Info {
+    pub id: u64,
+    pub fd: i32,
+    pub thread: usize,
+    pub addr: String,
+    pub laddr: String,
+    pub tls: bool,
+    pub since: u64,
+    pub names: Mutex<Names>,
+    pub last: AtomicU64,
+    pub db: AtomicU32,
+    pub flags: AtomicU32,
+    pub cmd: AtomicU32,
+    pub resp: AtomicU32,
+    pub redir: AtomicI64,
+    pub channels: AtomicU32,
+    pub patterns: AtomicU32,
+    pub shards: AtomicU32,
+    pub queued: AtomicI64,
+    pub watched: AtomicU32,
+    pub unread: AtomicU64,
+    pub unread_room: AtomicU64,
+    pub waiting: AtomicU64,
+    pub multi_bytes: AtomicU64,
+    pub commands: AtomicU64,
+    /// The connection is closed.
+    pub dead: AtomicBool,
+    pub net_in: AtomicU64,
+    pub net_out: AtomicU64,
+    /// What the client waits for, so that others can end it.
+    pub waiter: Mutex<Option<Arc<Waiter>>>,
+}
+
+pub struct Client {
+    pub id: u64,
+    pub thread: usize,
+    pub db: usize,
+    pub out: Out,
+    pub flags: u32,
+    pub gate: Gate,
+    pub user: Arc<User>,
+    pub authed: bool,
+    pub multi: Option<Box<Multi>>,
+    pub watch: Vec<Watch>,
+    /// Set by whoever changes a watched key.
+    pub spoiled: Arc<AtomicBool>,
+    pub channels: BTreeSet<Vec<u8>>,
+    pub patterns: BTreeSet<Vec<u8>>,
+    pub shards: BTreeSet<Vec<u8>>,
+    pub prefixes: Vec<Vec<u8>>,
+    pub info: Arc<Info>,
+    pub waiter: Option<Arc<Waiter>>,
+    /// Place in the feed behind the last change of this client.
+    pub sent: u64,
+    pub net: Net,
+}
+/// The connection.
+#[derive(Default)]
+pub struct Net {
+    pub fd: i32,
+    /// Bytes that are not a whole request yet, or that wait because the client is blocked.
+    pub rest: Vec<u8>,
+    /// Bytes `rest` needs before it is worth another look.
+    pub need: usize,
+    /// Bytes of `out` that are on their way already.
+    pub written: usize,
+    pub polls_write: bool,
+    pub queued: bool,
+    /// Close as soon as the reply is out.
+    pub closing: bool,
+    /// Since when the output is above the soft limit.
+    pub soft_since: u64,
+    /// The reply goes out when the log is on disk up to here.
+    pub hold: u64,
+    pub tls: Option<Box<crate::tls::Session>>,
+}
+impl Client {
+    pub fn new(info: Info) -> Client {
+        let sv = srv();
+        let user = sv.acl.default_user();
+        let authed = user.logs_in_alone();
+        let mut c = Client {
+            id: info.id,
+            thread: info.thread,
+            db: 0,
+            out: Out::new(crate::config::DEFAULT_RESP.get() == 3),
+            flags: 0,
+            gate: Gate::default(),
+            net: Net { fd: info.fd, ..Default::default() },
+            user,
+            authed,
+            multi: None,
+            watch: vec![],
+            spoiled: Arc::default(),
+            channels: BTreeSet::new(),
+            patterns: BTreeSet::new(),
+            shards: BTreeSet::new(),
+            prefixes: vec![],
+            info: Arc::new(info),
+            waiter: None,
+            sent: 0,
+        };
+        c.info.names.lock().unwrap().user = c.user.name.clone();
+        c.regate();
+        c
+    }
+    /// A client without a connection, for the server itself.
+    pub fn inner(flags: u32) -> Client {
+        let mut c = Client::new(Info { fd: -1, ..Default::default() });
+        c.flags = flags | state::NO_BLOCK;
+        c.authed = true;
+        c.out.v3 = false;
+        c.regate();
+        c
+    }
+    /// Sets the marks that make the next command look closer.
+    pub fn regate(&mut self) {
+        let subscribed = !self.out.v3 && self.subscriptions() > 0;
+        let rules = !self.user.may_all();
+        let g = &mut self.gate;
+        g.set(Gate::LOGIN, !self.authed);
+        g.set(Gate::RULES, rules);
+        g.set(Gate::MULTI, self.multi.is_some());
+        g.set(Gate::PUBSUB, subscribed);
+        g.set(Gate::OTHER, self.flags & (state::REPLICA | state::REDIRECT | state::ASKING) != 0);
+    }
+    pub fn subscriptions(&self) -> usize {
+        self.channels.len() + self.patterns.len() + self.shards.len()
+    }
+    pub fn login(&mut self, user: Arc<User>) {
+        self.info.names.lock().unwrap().user = user.name.clone();
+        self.user = user;
+        self.authed = true;
+        self.regate();
+    }
+    /// Ends a transaction and stops watching.
+    pub fn end_multi(&mut self) {
+        self.multi = None;
+        self.unwatch();
+        self.regate();
+    }
+    pub fn unwatch(&mut self) {
+        if !self.watch.is_empty() {
+            srv().interest.unwatch(self);
+            self.watch.clear();
+        }
+        self.spoiled.store(false, Relaxed);
+    }
+    /// Writes what others may see about this client.
+    pub fn show(&self, now: u64) {
+        let i = &self.info;
+        i.last.store(now, Relaxed);
+        i.db.store(self.db as u32, Relaxed);
+        i.flags.store(self.flags, Relaxed);
+        i.resp.store(2 + self.out.v3 as u32, Relaxed);
+        i.channels.store(self.channels.len() as u32, Relaxed);
+        i.patterns.store(self.patterns.len() as u32, Relaxed);
+        i.shards.store(self.shards.len() as u32, Relaxed);
+        i.queued.store(self.multi.as_ref().map_or(-1, |m| m.queue.len() as i64), Relaxed);
+        i.watched.store(self.watch.len() as u32, Relaxed);
+        i.unread.store(self.net.rest.len() as u64, Relaxed);
+        i.unread_room.store((self.net.rest.capacity() - self.net.rest.len()) as u64, Relaxed);
+        i.waiting.store((self.out.b.len() - self.net.written) as u64, Relaxed);
+        let queued = |m: &Multi| m.queue.iter().map(|q| q.args.iter().map(|a| a.len() + 24).sum::<usize>()).sum::<usize>();
+        i.multi_bytes.store(self.multi.as_ref().map_or(0, |m| queued(m)) as u64, Relaxed);
+    }
+}

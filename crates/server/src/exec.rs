@@ -1,0 +1,787 @@
+//! Runs one command: checks, locks, the handler, then what others must learn from it.
+//!
+//! A command that reads one key takes no lock. Every other one locks the segments of all its keys first, in order.
+//! EXEC and scripts hold the locks of all keys they name. A script that touches another key gets its lock on the way
+//! if nobody has it, and otherwise stops all other threads. Only one such script runs at a time, so two of them never
+//! wait for each other. What works on whole databases runs while all other threads are stopped.
+use crate::client::{Client, Gate, Queued, state};
+use crate::command::{Command, Place, flag};
+use crate::interest::Waiter;
+use crate::resp::Out;
+use crate::server::{Server, Stats, gate, srv};
+use crate::{clock, config, notify};
+use densor_store::db::{Db, Edit, Key, Local, Store};
+use densor_store::epoch::Stopped;
+use densor_store::list::ListRef;
+use densor_store::map::{HashRef, SetRef};
+use densor_store::record::{HEAP, Kind};
+use densor_store::stream::Stream;
+use densor_store::value::{Typed, View};
+use densor_store::zset::ZSetRef;
+use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::*;
+
+pub type Args<'a> = &'a [&'a [u8]];
+pub type Handler = fn(&mut Ctx, Args) -> Res;
+pub type Res<T = ()> = Result<T, Fail>;
+
+/// An error reply. The text starts with its code, such as `ERR`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fail(pub Cow<'static, str>);
+impl From<&'static str> for Fail {
+    fn from(s: &'static str) -> Fail {
+        Fail(Cow::Borrowed(s))
+    }
+}
+impl From<String> for Fail {
+    fn from(s: String) -> Fail {
+        Fail(Cow::Owned(s))
+    }
+}
+pub const WRONG_TYPE: Fail =
+    Fail(Cow::Borrowed("WRONGTYPE Operation against a key holding the wrong kind of value"));
+pub const SYNTAX: Fail = Fail(Cow::Borrowed("ERR syntax error"));
+pub const NOT_INT: Fail = Fail(Cow::Borrowed("ERR value is not an integer or out of range"));
+pub const NOT_FLOAT: Fail = Fail(Cow::Borrowed("ERR value is not a valid float"));
+pub const NO_KEY: Fail = Fail(Cow::Borrowed("ERR no such key"));
+
+/// Commands for the log and for replicas, with the database each belongs to.
+#[derive(Default)]
+pub struct Effects {
+    pub buf: Vec<u8>,
+    pub parts: Vec<(u32, usize)>,
+}
+impl Effects {
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+    pub fn add(&mut self, db: usize, args: &[&[u8]]) {
+        crate::resp::encode(&mut self.buf, args);
+        self.parts.push((db as u32, self.buf.len()));
+    }
+    pub fn clear(&mut self) {
+        self.buf.clear();
+        self.parts.clear();
+    }
+}
+
+/// What one thread needs to run commands.
+pub struct Thread {
+    pub id: usize,
+    pub l: Local,
+    /// Wall clock in milliseconds, refreshed for each command.
+    pub now: u64,
+    mark: (u64, u64),
+    pub st: &'static Stats,
+    pub fx: Effects,
+    /// Changes go to the log or to replicas.
+    pub feeding: bool,
+    /// Commands inside EXEC or a script.
+    pub depth: u32,
+    /// All other threads are stopped, by this one.
+    world: Option<Stopped<'static>>,
+    /// Database number and segment of every lock, sorted.
+    locks: Vec<(u32, u32)>,
+    writes: bool,
+    pub places: Vec<Place>,
+    /// Keys that changed and that a client waits for.
+    pub ready: VecDeque<(u32, Vec<u8>)>,
+    serving: bool,
+    pub lua: Option<Box<crate::script::Lua>>,
+    /// Invalidations for the client whose command runs. They follow its reply.
+    pub own_news: Vec<Vec<u8>>,
+    /// Mail of this thread for its own clients.
+    pub own: Vec<crate::net::Mail>,
+    /// The limit for memory was reached when the command started.
+    pub full: bool,
+}
+impl Thread {
+    pub fn new(id: usize) -> Thread {
+        let sv = srv();
+        Thread {
+            id,
+            l: sv.store.local(id),
+            now: clock::now_ms(),
+            mark: (clock::now_ms(), clock::ticks()),
+            st: &sv.stats[id],
+            fx: Effects::default(),
+            feeding: false,
+            depth: 0,
+            world: None,
+            locks: vec![],
+            writes: false,
+            places: vec![],
+            ready: VecDeque::new(),
+            serving: false,
+            lua: None,
+            own_news: vec![],
+            own: vec![],
+            full: false,
+        }
+    }
+    /// Start of a turn: reads the clock.
+    pub fn sync_clock(&mut self) {
+        self.now = clock::now_ms();
+        self.mark = (clock::now_us(), clock::ticks());
+        self.feeding = srv().feed.on();
+    }
+    #[inline(always)]
+    fn tick(&mut self, ticks: u64) {
+        self.now = (self.mark.0 + (ticks.wrapping_sub(self.mark.1) as f64 * srv().us_per_tick) as u64) / 1000;
+    }
+    /// All other threads are stopped.
+    #[inline(always)]
+    pub fn alone(&self) -> bool {
+        self.world.is_some()
+    }
+    pub fn now_us(&self) -> u64 {
+        self.mark.0 + (clock::ticks().wrapping_sub(self.mark.1) as f64 * srv().us_per_tick) as u64
+    }
+}
+
+/// A command that has to wait.
+pub struct Block {
+    pub keys: Vec<Vec<u8>>,
+    /// Milliseconds since 1970, 0 for no end.
+    pub until: u64,
+    /// The reply when the time is over.
+    pub nil: Nil,
+    pub why: Why,
+    /// The command to run later, when it differs from the one that was sent.
+    pub args: Option<Vec<Vec<u8>>>,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Nil {
+    Array,
+    Bulk,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Why {
+    /// Takes elements away, so nobody else can be served once the key is gone.
+    Pop(Kind),
+    Read,
+    /// WAIT: replicas, log on this server, offset.
+    Copies(i64, i64, u64),
+}
+
+/// A value that may be looked at next to others, while the locks of the command are held.
+pub struct Opened {
+    v: View<'static>,
+    _tmp: Box<Vec<u8>>,
+}
+impl Opened {
+    pub fn view(&self) -> &View<'_> {
+        &self.v
+    }
+}
+
+pub struct Ctx<'a> {
+    pub t: &'a mut Thread,
+    pub me: &'a mut Client,
+    pub cmd: &'static Command,
+    pub out: Out,
+    pub sv: &'static Server,
+    pub s: &'static Store,
+    pub db: &'static Db,
+    pub now: u64,
+    /// The moment that decides whether a key is expired. 0 for commands of a primary: it decides itself.
+    pub at: u64,
+    /// The locks of all keys are held.
+    pub held: bool,
+    pub dirty: u64,
+    /// The handler said what goes to the log.
+    custom: bool,
+    pub block: Option<Block>,
+}
+
+macro_rules! looks {
+    ($($name:ident $kind:ident $t:ty;)*) => { $(
+        /// Reads a value of one type. Another type is an error.
+        #[inline]
+        pub fn $name<R>(&mut self, key: &[u8], f: impl FnOnce(&mut Out, Option<$t>) -> R) -> Res<R> {
+            self.look(key, |out, v| match v {
+                None => Ok(f(out, None)),
+                Some(View::$kind(x)) => Ok(f(out, Some(x))),
+                _ => Err(WRONG_TYPE),
+            })
+        }
+    )* };
+}
+impl Ctx<'_> {
+    #[inline(always)]
+    pub fn key<'k>(&self, b: &'k [u8]) -> Key<'k> {
+        self.s.key(b)
+    }
+    /// Reads any value.
+    #[inline]
+    pub fn look<R>(&mut self, key: &[u8], f: impl FnOnce(&mut Out, Option<View>) -> R) -> R {
+        let (out, mut hit) = (&mut self.out, false);
+        let k = self.s.key(key);
+        let r = self.db.read(self.s, &k, self.at, self.held, |v| {
+            hit = v.is_some();
+            f(out, v.map(|v| v.0))
+        });
+        self.seen(&k, hit);
+        r
+    }
+    looks! {
+        text Str &[u8];
+        list List ListRef;
+        hash Hash HashRef;
+        members Set SetRef;
+        zset ZSet ZSetRef;
+        stream Stream &Stream;
+    }
+    /// Opens a value for commands with several keys. It must not be used after the key was changed.
+    pub fn open(&mut self, key: &[u8]) -> Option<Opened> {
+        debug_assert!(self.held || self.t.alone());
+        let k = self.s.key(key);
+        let r = self.db.head(self.s, &k, self.at, self.held);
+        self.seen(&k, r.is_some());
+        let r = r?;
+        r.seen();
+        let mut tmp = Box::new(vec![]);
+        // SAFETY: the locks keep the value alive and unchanged, and the turn keeps the record. `tmp` does not move.
+        let v = unsafe {
+            let into: &'static mut Vec<u8> = &mut *(&mut *tmp as *mut Vec<u8>);
+            if r.has(HEAP) {
+                View::large(r.kind(), r.heap(), into)
+            } else {
+                std::mem::transmute::<View<'_>, View<'static>>(r.small(into))
+            }
+        };
+        Some(Opened { v, _tmp: tmp })
+    }
+    /// Counts a lookup, and removes a key that was found expired.
+    pub fn seen(&mut self, k: &Key, hit: bool) {
+        if hit {
+            return self.t.st.hits.add(1);
+        }
+        self.t.st.misses.add(1);
+        if self.db.timed_ever()
+            && !self.held
+            && self.at != 0
+            && self.sv.may_expire()
+            && self.db.head(self.s, k, 0, false).is_some()
+        {
+            let at = self.at;
+            locked(self.t, self.me.db, k, |t, db| {
+                purge(t, db, k, at);
+                commit(t);
+            });
+        }
+        if config::NOTIFY.on() {
+            notify::event(self.t, self.me.db, notify::MISS, "keymiss", k.b);
+        }
+    }
+    pub fn exists(&mut self, key: &[u8]) -> bool {
+        self.kind(key).is_some()
+    }
+    pub fn kind(&mut self, key: &[u8]) -> Option<Kind> {
+        self.db.head(self.s, &self.s.key(key), self.at, self.held).map(|r| r.kind())
+    }
+    /// Expiry of a key in milliseconds since 1970, 0 for none.
+    pub fn expiry(&mut self, key: &[u8]) -> Option<u64> {
+        self.db.head(self.s, &self.s.key(key), self.at, self.held).map(|r| r.exp)
+    }
+    /// Err when the key exists and holds another type.
+    pub fn check_kind(&mut self, key: &[u8], kind: Kind) -> Res<bool> {
+        match self.kind(key) {
+            None => Ok(false),
+            Some(k) if k == kind => Ok(true),
+            _ => Err(WRONG_TYPE),
+        }
+    }
+    /// Changes a value of one type, see `Db::update`.
+    #[inline]
+    pub fn edit<T: Typed, R>(&mut self, key: &[u8], f: impl FnOnce(&mut Out, &mut T, &mut Edit) -> R) -> Res<R> {
+        debug_assert!(self.held || self.t.alone(), "a change needs a lock");
+        let out = &mut self.out;
+        self.db.update::<T, R>(self.s, &mut self.t.l, &self.s.key(key), self.at, |v, e| f(out, v, e)).or(Err(WRONG_TYPE))
+    }
+    pub fn set(&mut self, key: &[u8], val: &[u8], exp: u64) {
+        self.db.set(self.s, &mut self.t.l, &self.s.key(key), val, exp)
+    }
+    pub fn put(&mut self, key: &[u8], v: densor_store::value::Value, exp: u64) {
+        self.db.put(self.s, &mut self.t.l, &self.s.key(key), v, exp)
+    }
+    pub fn remove(&mut self, key: &[u8]) -> bool {
+        self.db.remove(self.s, &mut self.t.l, &self.s.key(key))
+    }
+
+    // ---- what others learn
+
+    /// A key changed: counts the change, tells those who watch, wait for or cache the key, and sends the event.
+    pub fn changed(&mut self, class: i64, event: &str, key: &[u8]) {
+        self.dirty += 1;
+        self.touched(self.me.db, key);
+        self.event(class, event, key);
+    }
+    #[inline(always)]
+    pub fn touched(&mut self, db: usize, key: &[u8]) {
+        touched(self.t, db, key, self.me.id, self.me.flags & state::NO_LOOP != 0)
+    }
+    #[inline(always)]
+    pub fn event(&mut self, class: i64, event: &str, key: &[u8]) {
+        if config::NOTIFY.get() & class != 0 {
+            notify::event(self.t, self.me.db, class, event, key);
+        }
+    }
+    /// Sends this to the log and to replicas instead of the command itself. May be called several times.
+    pub fn send(&mut self, args: &[&[u8]]) {
+        self.send_to(self.me.db, args)
+    }
+    pub fn send_to(&mut self, db: usize, args: &[&[u8]]) {
+        self.custom = true;
+        if self.t.feeding {
+            self.t.fx.add(db, args);
+        }
+    }
+    /// Nothing goes to the log for this command.
+    pub fn send_nothing(&mut self) {
+        self.custom = true;
+    }
+    /// Whether the client may be made to wait.
+    pub fn may_block(&self) -> bool {
+        self.t.depth == 0 && self.me.flags & state::NO_BLOCK == 0
+    }
+    /// Now or later, for a timeout in seconds as a client writes it. Err when it makes no sense.
+    pub fn deadline(&self, b: &[u8], ms: bool) -> Res<u64> {
+        let v = if ms { crate::text::int(b).map(|n| n as f64) } else { crate::text::float(b).map(|s| s * 1000.0) };
+        let what = if ms { "ERR timeout is not an integer or out of range" } else { "ERR timeout is not a float or out of range" };
+        let v = v.ok_or(what)?;
+        if v < 0.0 {
+            return Err("ERR timeout is negative".into());
+        }
+        if v > (i64::MAX as u64 - self.now) as f64 {
+            return Err("ERR timeout is out of range".into());
+        }
+        Ok(if v == 0.0 { 0 } else { self.now + v.ceil() as u64 })
+    }
+    pub fn wait_for(&mut self, keys: &[&[u8]], until: u64, nil: Nil, why: Why) {
+        self.block = Some(Block { keys: keys.iter().map(|k| k.to_vec()).collect(), until, nil, why, args: None });
+    }
+    /// For commands that run alone: takes the lock of a key before they change it, as the store expects.
+    pub fn own<R>(&mut self, key: &[u8], f: impl FnOnce(&mut Self) -> R) -> R {
+        if self.held {
+            return f(self);
+        }
+        let k = self.s.key(key);
+        let seg = [(self.me.db as u32, self.db.seg_of(k.h) as u32)];
+        self.s.lock_all(self.t.id, &seg, true, false);
+        self.held = true;
+        if self.db.timed_ever() && self.at != 0 && self.sv.may_expire() {
+            purge(self.t, self.db, &k, self.at);
+        }
+        let r = f(self);
+        self.held = false;
+        self.s.unlock_all(&seg, true, false);
+        r
+    }
+    pub fn small_error(&mut self, e: Fail) {
+        self.out.error(&e.0);
+    }
+    /// An event and a mark for a key of another database.
+    pub fn changed_in(&mut self, db: usize, class: i64, event: &str, key: &[u8]) {
+        self.dirty += 1;
+        self.touched(db, key);
+        if config::NOTIFY.get() & class != 0 {
+            notify::event(self.t, db, class, event, key);
+        }
+    }
+}
+/// Tells those who watch, wait for or cache a key that it changed.
+#[inline(always)]
+pub fn touched(t: &mut Thread, db: usize, key: &[u8], by: u64, no_loop: bool) {
+    let sv = srv();
+    if sv.interest.active() {
+        sv.interest.touch(db as u32, key, &mut t.ready);
+    }
+    if sv.tracking.active() {
+        sv.tracking.changed(t, key, by, no_loop);
+    }
+}
+/// Removes a key whose time is over. The lock is held.
+pub fn purge(t: &mut Thread, db: &Db, k: &Key, now: u64) -> bool {
+    let s = &srv().store;
+    if !db.find(s, k).is_some_and(|h| h.rec.expired(now)) {
+        return false;
+    }
+    db.remove(s, &mut t.l, k);
+    let n = db.number.load(Relaxed) as usize;
+    if t.feeding {
+        t.fx.add(n, &[if srv().lazy_expire() { b"UNLINK" } else { b"DEL" }, k.b]);
+    }
+    t.st.expired.add(1);
+    touched(t, n, k.b, 0, false);
+    if config::NOTIFY.on() {
+        notify::event(t, n, notify::EXPIRED, "expired", k.b);
+    }
+    true
+}
+/// Tells others that fields of a hash are over, and whether the hash went with them.
+pub fn fields_gone(t: &mut Thread, n: usize, key: &[u8], names: &[Vec<u8>], whole: bool) {
+    if t.feeding {
+        let mut v: Vec<&[u8]> = vec![b"HDEL", key];
+        v.extend(names.iter().map(|x| &x[..]));
+        t.fx.add(n, &v);
+    }
+    t.st.expired_fields.add(names.len() as u64);
+    touched(t, n, key, 0, false);
+    notify::event(t, n, notify::HASH, "hexpired", key);
+    if whole {
+        notify::event(t, n, notify::GENERIC, "del", key);
+    }
+}
+/// Runs `f` with the lock of a key, for a thread that holds no other.
+pub fn locked<R>(t: &mut Thread, n: usize, k: &Key, f: impl FnOnce(&mut Thread, &Db) -> R) -> R {
+    let s = &srv().store;
+    let seg = [(n as u32, s.db(n).seg_of(k.h) as u32)];
+    s.lock_all(t.id, &seg, true, false);
+    let r = f(t, s.db(n));
+    s.unlock_all(&seg, true, false);
+    r
+}
+/// Hands the collected changes to the log and to replicas. The locks of the keys are still held.
+pub fn commit(t: &mut Thread) -> u64 {
+    if t.depth > 0 || t.fx.is_empty() {
+        return 0;
+    }
+    let at = srv().feed.push(&t.fx);
+    t.fx.clear();
+    at
+}
+
+/// Which locks a command needs.
+#[derive(PartialEq, Clone, Copy)]
+enum Need {
+    Nothing,
+    Shared,
+    Writer,
+    World,
+}
+
+/// Notes the segments of the keys of a command in `t.locks`.
+fn note(t: &mut Thread, db: usize, cmd: &'static Command, a: Args) {
+    let s = &srv().store;
+    let mut places = std::mem::take(&mut t.places);
+    if cmd.keys(a, &mut places).is_ok() {
+        let d = s.db(db);
+        t.locks.extend(places.iter().map(|p| (db as u32, d.seg_of(s.key(a[p.at]).h) as u32)));
+    }
+    t.places = places;
+    if cmd.has(flag::OTHER_DB)
+        && let Some((n, key)) = crate::cmd::keys::other_db(cmd, a).filter(|x| x.0 < s.dbs())
+    {
+        t.locks.push((n as u32, s.db(n).seg_of(s.key(key).h) as u32));
+    }
+}
+/// Whether a command looks at keys that its arguments do not name.
+fn roams(cmd: &Command, a: Args) -> bool {
+    cmd.has(flag::ALONE | flag::WALKS) || (cmd.has(flag::SORT) && crate::cmd::sort::looks_elsewhere(a))
+}
+fn plan(t: &mut Thread, me: &Client, cmd: &'static Command, a: Args) -> Need {
+    t.locks.clear();
+    let s = &srv().store;
+    if cmd.has(flag::ALONE) {
+        return Need::World;
+    }
+    let write = cmd.has(flag::WRITE);
+    if cmd.span == (1, 1, 1) && a.len() > 1 {
+        if !write && !cmd.has(flag::BLOCKING) {
+            return Need::Nothing;
+        }
+        t.locks.push((me.db as u32, s.db(me.db).seg_of(s.key(a[1]).h) as u32));
+        return if write { Need::Writer } else { Need::Shared };
+    }
+    if cmd.has(flag::EXEC) {
+        return plan_exec(t, me);
+    }
+    if cmd.specs.is_empty() {
+        return Need::Nothing;
+    }
+    if cmd.has(flag::SORT) && crate::cmd::sort::looks_elsewhere(a) {
+        return Need::World;
+    }
+    note(t, me.db, cmd, a);
+    t.locks.sort_unstable();
+    t.locks.dedup();
+    if write || (cmd.has(flag::SCRIPT) && !cmd.has(flag::READONLY)) { Need::Writer } else { Need::Shared }
+}
+/// EXEC locks what its commands need, and what the client watches.
+fn plan_exec(t: &mut Thread, me: &Client) -> Need {
+    let s = &srv().store;
+    let (mut db, mut writes) = (me.db, false);
+    for q in me.multi.as_ref().map_or(&[][..], |m| &m.queue) {
+        let a: Vec<&[u8]> = q.args.iter().map(|x| &x[..]).collect();
+        if roams(q.cmd, &a) || q.cmd.has(flag::SCRIPT) {
+            return Need::World;
+        }
+        if q.cmd.name == "select" {
+            db = crate::text::int(a[1]).filter(|n| (0..s.dbs() as i64).contains(n)).map_or(db, |n| n as usize);
+        }
+        writes |= q.cmd.has(flag::WRITE);
+        note(t, db, q.cmd, &a);
+    }
+    for w in &me.watch {
+        t.locks.push((w.db, s.db(w.db as usize).seg_of(s.key(&w.key).h) as u32));
+    }
+    t.locks.sort_unstable();
+    t.locks.dedup();
+    if writes { Need::Writer } else { Need::Shared }
+}
+/// Inside a script: gets the locks of the keys of this command as well, or stops all other threads.
+fn claim(t: &mut Thread, me: &Client, cmd: &'static Command, a: Args) {
+    if cmd.specs.is_empty() && !roams(cmd, a) {
+        return;
+    }
+    let s = &srv().store;
+    let have = std::mem::take(&mut t.locks);
+    let mut ok = !roams(cmd, a);
+    if ok {
+        note(t, me.db, cmd, a);
+    }
+    let want = std::mem::replace(&mut t.locks, have);
+    for x in want {
+        if let Err(i) = t.locks.binary_search(&x) {
+            let db = s.db(x.0 as usize);
+            ok = if t.writes {
+                db.try_lock(s, x.1 as usize, true, false)
+            } else {
+                db.segments()[x.1 as usize].try_lock_shared()
+            };
+            if !ok {
+                break;
+            }
+            t.locks.insert(i, x);
+        }
+    }
+    if !ok {
+        // Nobody else runs from here on. Commands take their own locks again, so all of ours can go.
+        t.world = Some(s.epochs.stop_world_holding(t.id));
+        s.unlock_all(&t.locks, t.writes, true);
+        t.locks.clear();
+    }
+}
+
+/// Runs a command that passed all checks. False when it failed.
+pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> bool {
+    let sv = srv();
+    let start = clock::ticks();
+    t.tick(start);
+    let nested = t.depth > 0;
+    if sv.gates.load(Relaxed) & gate::MONITOR != 0 {
+        crate::cmd::admin::monitor(t, me, cmd, a);
+    }
+    if nested && !t.alone() {
+        claim(t, me, cmd, a);
+    }
+    // Inside a script or EXEC the locks are there already, or are not needed any more.
+    let inside = nested && !t.alone();
+    let need = match if inside { Need::Nothing } else { plan(t, me, cmd, a) } {
+        Need::World if t.alone() => Need::Nothing,
+        n => n,
+    };
+    let several = cmd.has(flag::EXEC | flag::SCRIPT);
+    let hide = several || t.locks.len() > 1;
+    let token = cmd.has(flag::SCRIPT) && matches!(need, Need::Shared | Need::Writer);
+    if token {
+        sv.take_token(t.id);
+    }
+    match need {
+        Need::Nothing => {}
+        Need::World => t.world = Some(sv.store.epochs.stop_world(t.id)),
+        _ => {
+            t.writes = need == Need::Writer;
+            sv.store.lock_all(t.id, &t.locks, t.writes, hide);
+        }
+    }
+    let db = sv.store.db(me.db);
+    let at = if me.flags & state::PRIMARY != 0 { 0 } else { t.now };
+    let held = inside || matches!(need, Need::Shared | Need::Writer);
+    if held && at != 0 && cmd.has(flag::WRITE) && db.timed_ever() && sv.may_expire() {
+        purge_all(t, cmd, a, db, at);
+    }
+    let out = std::mem::take(&mut me.out);
+    let mark = out.at();
+    let now = t.now;
+    let mut c = Ctx { t, me, cmd, out, sv, s: &sv.store, db, now, at, held, dirty: 0, custom: false, block: None };
+    let r = (cmd.run)(&mut c, a);
+    let Ctx { dirty, custom, block, mut out, .. } = c;
+    if let Err(e) = &r {
+        out.b.truncate(mark);
+        out.error(&e.0);
+        sv.failed(&e.0);
+    }
+    me.out = out;
+    if dirty > 0 {
+        t.st.dirty.add(dirty);
+        if t.feeding && !custom {
+            t.fx.add(me.db, a);
+        }
+    }
+    if t.feeding {
+        let at = commit(t);
+        if at != 0 {
+            me.sent = at;
+        }
+    }
+    let waits = block.map(|b| crate::interest::wait(t, me, cmd, a, b));
+    if !nested && t.world.take().is_some() {
+        t.locks.clear();
+    } else if matches!(need, Need::Shared | Need::Writer) && !t.locks.is_empty() {
+        sv.store.unlock_all(&t.locks, need == Need::Writer, hide);
+    }
+    if token {
+        sv.give_token();
+    }
+    let took = clock::ticks().wrapping_sub(start);
+    let st = &t.st.per[cmd.id];
+    st.calls.add(1);
+    st.ticks.add(took);
+    if r.is_err() {
+        st.failed.add(1);
+    }
+    if took >= sv.slow_ticks.load(Relaxed) && !cmd.has(flag::SKIP_SLOWLOG) {
+        sv.slow.note(t, me, a, took);
+    }
+    if config::LATENCY_TRACKING.on() {
+        st.note(took);
+    }
+    if let Some(w) = waits {
+        crate::interest::settle(me, w);
+    }
+    if !nested && !t.ready.is_empty() && !t.serving {
+        serve(t);
+    }
+    r.is_ok()
+}
+/// Removes the expired keys among those a command is about to change.
+fn purge_all(t: &mut Thread, cmd: &'static Command, a: Args, db: &'static Db, now: u64) {
+    let s = &srv().store;
+    if cmd.span == (1, 1, 1) {
+        if a.len() > 1 {
+            purge(t, db, &s.key(a[1]), now);
+        }
+        return;
+    }
+    let mut places = std::mem::take(&mut t.places);
+    if cmd.keys(a, &mut places).is_ok() {
+        for p in &places {
+            purge(t, db, &s.key(a[p.at]), now);
+        }
+    }
+    t.places = places;
+}
+
+/// Runs the commands of clients that wait for keys that changed.
+fn serve(t: &mut Thread) {
+    t.serving = true;
+    while let Some((db, key)) = t.ready.pop_front() {
+        for w in srv().interest.waiters(db, &key) {
+            if !w.take() {
+                continue;
+            }
+            loop {
+                if serve_one(t, &w) {
+                    w.finish();
+                    break;
+                }
+                if w.release() {
+                    break;
+                }
+            }
+            if let Why::Pop(_) = w.why {
+                let s = &srv().store;
+                if s.db(db as usize).head(s, &s.key(&key), t.now, false).is_none() {
+                    break;
+                }
+            }
+        }
+    }
+    t.serving = false;
+}
+fn serve_one(t: &mut Thread, w: &Arc<Waiter>) -> bool {
+    let mut me = w.stand_in();
+    let a: Vec<&[u8]> = w.args.iter().map(|x| &x[..]).collect();
+    call(t, &mut me, w.cmd, &a);
+    if me.flags & state::BLOCKED != 0 {
+        return false;
+    }
+    w.reply(t, std::mem::take(&mut me.out.b), me.sent);
+    true
+}
+
+/// Entry for requests of clients. `cmd` is known when the caller looked it up already.
+pub fn request(t: &mut Thread, me: &mut Client, cmd: Option<&'static Command>, a: Args) {
+    let sv = srv();
+    let mut cmd = match cmd.or_else(|| sv.table.find(a[0])) {
+        Some(c) => c,
+        None => return unknown(t, me, a),
+    };
+    if !cmd.subs.is_empty() && a.len() > 1 {
+        match sv.table.sub(cmd, a[1]) {
+            Some(c) => cmd = c,
+            None => {
+                let s = String::from_utf8_lossy(&a[1][..a[1].len().min(128)]).into_owned();
+                let e = format!("ERR unknown subcommand '{s}'. Try {} HELP.", cmd.name.to_uppercase());
+                return if gated(me, sv) && !me.authed { reject(t, me, Some(cmd), NO_AUTH) } else { reject(t, me, Some(cmd), &e) };
+            }
+        }
+    }
+    if gated(me, sv) {
+        if !crate::gate::pass(t, me, cmd, a) {
+            return;
+        }
+    } else if !cmd.arity_ok(a.len()) {
+        return reject(t, me, Some(cmd), &wrong_arity(cmd));
+    }
+    call(t, me, cmd, a);
+}
+#[inline(always)]
+fn gated(me: &Client, sv: &Server) -> bool {
+    me.gate.0 != 0 || sv.gates.load(Relaxed) & !gate::MONITOR != 0
+}
+pub const NO_AUTH: &str = "NOAUTH Authentication required.";
+pub fn wrong_arity(cmd: &Command) -> String {
+    format!("ERR wrong number of arguments for '{}' command", cmd.name)
+}
+/// An error before the command ran. It spoils an open transaction.
+pub fn reject(t: &mut Thread, me: &mut Client, cmd: Option<&Command>, e: &str) {
+    if let Some(m) = &mut me.multi {
+        m.broken = true;
+    }
+    if let Some(c) = cmd {
+        t.st.per[c.id].rejected.add(1);
+    }
+    srv().failed(e);
+    me.out.error(e);
+}
+#[cold]
+fn unknown(t: &mut Thread, me: &mut Client, a: Args) {
+    if !me.authed {
+        return reject(t, me, None, NO_AUTH);
+    }
+    let cut = |b: &[u8], n: usize| String::from_utf8_lossy(&b[..b.len().min(n)]).into_owned();
+    let mut args = String::new();
+    for x in &a[1..] {
+        if args.len() >= 128 {
+            break;
+        }
+        args.push_str(&format!("'{}' ", cut(x, 128 - args.len())));
+    }
+    reject(t, me, None, &format!("ERR unknown command '{}', with args beginning with: {args}", cut(a[0], 128)));
+}
+/// Puts a command into the open transaction.
+pub fn queue(me: &mut Client, cmd: &'static Command, a: Args) {
+    let q = Queued { cmd, args: a.iter().map(|x| x.to_vec()).collect() };
+    me.multi.as_mut().unwrap().queue.push(q);
+    me.out.raw(b"+QUEUED\r\n");
+}
+impl Gate {
+    pub fn set(&mut self, bit: u32, on: bool) {
+        self.0 = if on { self.0 | bit } else { self.0 & !bit };
+    }
+}

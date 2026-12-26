@@ -1,0 +1,243 @@
+//! Who wants to know when a key changes: clients that watch it for a transaction, and clients that wait for it.
+//!
+//! A filter of counters tells in one load whether anybody cares about a key. Only then the lists are looked at.
+use crate::client::{Client, Info, Watch, state};
+use crate::command::Command;
+use crate::exec::{Args, Block, Nil, Thread, Why};
+use crate::net::Mail;
+use crate::server::srv;
+use densor_store::bytes::{hash, seed};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::{Arc, Mutex};
+
+const SHARDS: usize = 256;
+const FILTER: usize = 1 << 16;
+
+#[derive(Default)]
+struct Entry {
+    watch: Vec<Arc<AtomicBool>>,
+    wait: Vec<Arc<Waiter>>,
+}
+type Shard = Mutex<HashMap<Box<[u8]>, Entry>>;
+pub struct Interest {
+    entries: AtomicU32,
+    filter: Box<[AtomicU32]>,
+    shards: Box<[Shard]>,
+    pub blocked: AtomicU32,
+    pub blocked_keys: AtomicU32,
+}
+impl Default for Interest {
+    fn default() -> Self {
+        Interest {
+            entries: AtomicU32::new(0),
+            filter: (0..FILTER).map(|_| AtomicU32::new(0)).collect(),
+            shards: (0..SHARDS).map(|_| Shard::default()).collect(),
+            blocked: AtomicU32::new(0),
+            blocked_keys: AtomicU32::new(0),
+        }
+    }
+}
+fn name(db: u32, key: &[u8]) -> (Vec<u8>, u64) {
+    let mut n = Vec::with_capacity(key.len() + 4);
+    n.extend_from_slice(&db.to_le_bytes());
+    n.extend_from_slice(key);
+    let h = hash(seed(), &n);
+    (n, h)
+}
+impl Interest {
+    #[inline(always)]
+    pub fn active(&self) -> bool {
+        self.entries.load(Relaxed) != 0
+    }
+    fn change<R>(&self, db: u32, key: &[u8], by: i32, f: impl FnOnce(&mut Entry) -> R) -> R {
+        let (n, h) = name(db, key);
+        let mut m = self.shards[h as usize % SHARDS].lock().unwrap();
+        // The counts go up before the lock of the key is given back, so no writer can miss them.
+        self.entries.fetch_add(by as u32, SeqCst);
+        self.filter[(h >> 32) as usize % FILTER].fetch_add(by as u32, SeqCst);
+        let e = m.entry(n.clone().into_boxed_slice()).or_default();
+        let r = f(e);
+        if e.watch.is_empty() && e.wait.is_empty() {
+            m.remove(&n[..]);
+        }
+        r
+    }
+    fn look<R>(&self, db: u32, key: &[u8], f: impl FnOnce(&Entry) -> R) -> Option<R> {
+        let (n, h) = name(db, key);
+        if self.filter[(h >> 32) as usize % FILTER].load(Relaxed) == 0 {
+            return None;
+        }
+        self.shards[h as usize % SHARDS].lock().unwrap().get(&n[..]).map(f)
+    }
+    /// A key changed. The lock of the key is held.
+    pub fn touch(&self, db: u32, key: &[u8], ready: &mut VecDeque<(u32, Vec<u8>)>) {
+        let waits = self.look(db, key, |e| {
+            e.watch.iter().for_each(|w| w.store(true, SeqCst));
+            !e.wait.is_empty()
+        });
+        if waits == Some(true) && !ready.iter().any(|r| r.0 == db && r.1 == key) {
+            ready.push_back((db, key.to_vec()));
+        }
+    }
+    /// Marks all watchers of a database, for commands that change it as a whole. `hit` tells which keys changed.
+    pub fn touch_all(&self, db: u32, mut hit: impl FnMut(&[u8]) -> bool, ready: &mut VecDeque<(u32, Vec<u8>)>) {
+        for s in &self.shards {
+            for (n, e) in s.lock().unwrap().iter() {
+                if n[..4] == db.to_le_bytes() && hit(&n[4..]) {
+                    e.watch.iter().for_each(|w| w.store(true, SeqCst));
+                    if !e.wait.is_empty() {
+                        ready.push_back((db, n[4..].to_vec()));
+                    }
+                }
+            }
+        }
+    }
+    /// The lock of the key is held, at least shared.
+    pub fn watch(&self, me: &mut Client, db: u32, key: &[u8], stale: bool) {
+        self.change(db, key, 1, |e| e.watch.push(me.spoiled.clone()));
+        me.watch.push(Watch { db, key: key.to_vec(), stale });
+    }
+    pub fn unwatch(&self, me: &Client) {
+        for w in &me.watch {
+            self.change(w.db, &w.key, -1, |e| {
+                if let Some(i) = e.watch.iter().position(|x| Arc::ptr_eq(x, &me.spoiled)) {
+                    e.watch.swap_remove(i);
+                }
+            });
+        }
+    }
+    pub fn waiters(&self, db: u32, key: &[u8]) -> Vec<Arc<Waiter>> {
+        self.look(db, key, |e| e.wait.clone()).unwrap_or_default()
+    }
+    /// Clients that wait for a key, over all keys.
+    pub fn waiting_keys(&self) -> u32 {
+        self.blocked_keys.load(Relaxed)
+    }
+}
+
+const WAITING: u8 = 0;
+const TAKEN: u8 = 1;
+/// Somebody else changed a key while the command was being tried.
+const TAKEN_AGAIN: u8 = 2;
+const DONE: u8 = 3;
+
+/// A client that waits. Any thread may run its command for it.
+pub struct Waiter {
+    state: AtomicU8,
+    pub cmd: &'static Command,
+    pub args: Vec<Vec<u8>>,
+    pub db: usize,
+    v3: bool,
+    keys: Vec<Vec<u8>>,
+    pub until: u64,
+    pub nil: Nil,
+    pub why: Why,
+    pub info: Arc<Info>,
+    user: Arc<crate::acl::User>,
+    flags: u32,
+    /// Offset of the last change its command made, for WAIT.
+    pub sent: AtomicU64,
+}
+impl Waiter {
+    /// Claims the right to run the command.
+    pub fn take(&self) -> bool {
+        loop {
+            match self.state.compare_exchange(WAITING, TAKEN, SeqCst, SeqCst) {
+                Ok(_) => return true,
+                Err(TAKEN) => {
+                    if self.state.compare_exchange(TAKEN, TAKEN_AGAIN, SeqCst, SeqCst).is_ok() {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+    /// Gives it back. False: something changed meanwhile, try once more.
+    pub fn release(&self) -> bool {
+        if self.state.compare_exchange(TAKEN, WAITING, SeqCst, SeqCst).is_ok() {
+            return true;
+        }
+        self.state.store(TAKEN, SeqCst);
+        false
+    }
+    pub fn finish(&self) {
+        self.leave();
+    }
+    /// Ends the wait from outside: time over, connection closed. False while another thread serves the client.
+    pub fn cancel(&self) -> bool {
+        if self.state.compare_exchange(WAITING, DONE, SeqCst, SeqCst).is_err() {
+            return false;
+        }
+        self.leave();
+        true
+    }
+    fn leave(&self) {
+        let i = &srv().interest;
+        for k in &self.keys {
+            i.change(self.db as u32, k, -1, |e| e.wait.retain(|w| !std::ptr::eq(&**w, self)));
+            i.blocked_keys.fetch_sub(1, Relaxed);
+        }
+    }
+    /// A client that runs the command in place of the one that waits.
+    pub fn stand_in(&self) -> Client {
+        let mut c = Client::inner(self.flags & (state::NO_LOOP | state::TRACKING) | state::STAND_IN);
+        c.flags &= !state::NO_BLOCK;
+        c.id = self.info.id;
+        c.db = self.db;
+        c.out.v3 = self.v3;
+        c.info = self.info.clone();
+        c.user = self.user.clone();
+        c
+    }
+    pub fn reply(&self, t: &mut Thread, b: Vec<u8>, sent: u64) {
+        self.state.store(DONE, SeqCst);
+        crate::net::post(t, self.info.thread, Mail::Woken { id: self.info.id, b, sent });
+    }
+}
+/// Puts a client in line for its keys. The locks of the keys are held, so nothing can change before this is done.
+pub fn wait(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args, b: Block) -> Arc<Waiter> {
+    me.flags |= state::BLOCKED;
+    let sv = srv();
+    let again = me.flags & state::STAND_IN != 0;
+    let mut keys = b.keys;
+    keys.sort();
+    keys.dedup();
+    let w = Arc::new(Waiter {
+        state: AtomicU8::new(WAITING),
+        cmd,
+        args: b.args.unwrap_or_else(|| a.iter().map(|x| x.to_vec()).collect()),
+        db: me.db,
+        v3: me.out.v3,
+        keys: if again { vec![] } else { keys },
+        until: b.until,
+        nil: b.nil,
+        why: b.why,
+        info: me.info.clone(),
+        user: me.user.clone(),
+        flags: me.flags,
+        sent: AtomicU64::new(0),
+    });
+    for k in &w.keys {
+        sv.interest.change(me.db as u32, k, 1, |e| e.wait.push(w.clone()));
+        sv.interest.blocked_keys.fetch_add(1, Relaxed);
+    }
+    let _ = t;
+    w
+}
+/// The locks are free again.
+pub fn settle(me: &mut Client, w: Arc<Waiter>) {
+    if me.flags & state::STAND_IN == 0 {
+        srv().interest.blocked.fetch_add(1, Relaxed);
+        *me.info.waiter.lock().unwrap() = Some(w.clone());
+        me.waiter = Some(w);
+    }
+}
+/// What a client hears when nothing came in time.
+pub fn time_is_over(c: &mut Client, w: &Waiter) {
+    match w.why {
+        Why::Copies(..) => crate::repl::count_copies(c, w),
+        _ => crate::net::empty_reply(&mut c.out, w.nil),
+    }
+}

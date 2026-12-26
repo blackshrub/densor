@@ -273,6 +273,10 @@ impl Rng {
     pub fn new(seed: u64) -> Rng {
         Rng(seed | 1)
     }
+    /// Another one that goes its own way.
+    pub fn split(&mut self) -> Rng {
+        Rng::new(self.next())
+    }
     #[inline]
     pub fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;

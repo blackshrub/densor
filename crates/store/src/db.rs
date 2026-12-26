@@ -438,6 +438,31 @@ impl Db {
         let v = if r.has(HEAP) { unsafe { View::large(r.kind(), r.heap(), &mut tmp) } } else { r.small(&mut tmp) };
         f(Some((v, r.exp)))
     }
+    /// Appends a string to `o`, behind what `head` writes for its length. This is the short way for GET: no copy in
+    /// between, and no lock. None: the value is not a plain string in the log, or not there. `o` is as before then.
+    #[inline(always)]
+    pub fn text_into(&self, s: &Store, k: &Key, now: u64, o: &mut Vec<u8>, head: impl Fn(&mut Vec<u8>, usize)) -> bool {
+        let from = o.len();
+        let done = self.seg(k.h).peek(&s.arena, k.h, k.b, |r| {
+            o.truncate(from);
+            if r.kind() != Kind::Str || r.has(HEAP | PACKED) || r.expired(now) {
+                return false;
+            }
+            r.seen();
+            o.reserve(r.vlen + 32);
+            head(o, r.vlen);
+            // SAFETY: the room is there; a torn copy is made again.
+            unsafe {
+                racy_copy(r.val_ptr(), o.as_mut_ptr().add(o.len()), r.vlen);
+                o.set_len(o.len() + r.vlen);
+            }
+            true
+        });
+        if done != Some(true) {
+            o.truncate(from);
+        }
+        done == Some(true)
+    }
     /// The record without a look at its value. Nothing but kind, expiry and sizes may be used.
     pub fn head(&self, s: &Store, k: &Key, now: u64, held: bool) -> Option<Rec> {
         let r = if held { self.find(s, k).map(|x| x.rec) } else { self.seg(k.h).peek(&s.arena, k.h, k.b, |r| *r) };

@@ -31,9 +31,9 @@ impl Kind {
         ["string", "list", "set", "zset", "hash", "stream"][self as usize]
     }
 }
-/// Expiries count milliseconds from here, which fits 5 bytes until 2054. Later ones are kept as "2054".
+/// Expiries count milliseconds from here, in 5 bytes. With the top bit set they count seconds, for those after 2037.
 pub const EPOCH_MS: u64 = 1_577_836_800_000;
-const EXP_MAX: u64 = (1 << 40) - 1;
+const SECONDS: u64 = 1 << 39;
 
 // Key head: prefix flag, encoding (2 bits), stored length (5 bits, 31 = a number follows).
 const PREFIXED: u8 = 128;
@@ -175,7 +175,9 @@ pub fn room(code: &KeyCode, exp: bool, vlen: usize) -> usize {
     (size(code, exp, vlen) + 1) & !1
 }
 fn exp_bytes(exp: u64) -> [u8; 8] {
-    exp.saturating_sub(EPOCH_MS).clamp(1, EXP_MAX).to_le_bytes()
+    let v = exp.saturating_sub(EPOCH_MS).max(1);
+    let v = if v < SECONDS { v } else { SECONDS | ((v + 500) / 1000).min(SECONDS - 1) };
+    v.to_le_bytes()
 }
 /// Writes a record and returns its size.
 /// # Safety
@@ -269,7 +271,8 @@ impl Rec {
             let mut exp = 0;
             if flags & EXP != 0 {
                 let low = (q as *const u32).read_unaligned() as u64;
-                exp = (low | (*q.add(4) as u64) << 32) + EPOCH_MS;
+                exp = low | (*q.add(4) as u64) << 32;
+                exp = if exp < SECONDS { exp } else { (exp - SECONDS) * 1000 } + EPOCH_MS;
                 q = q.add(5);
             }
             Rec { p, flags, head, prefix, stored, exp, key: q, val: q.add(stored), vlen }

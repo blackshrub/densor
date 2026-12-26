@@ -1,0 +1,809 @@
+//! Sorted sets.
+use super::{List, is, pick, sample_size};
+use crate::config;
+use crate::exec::{Args, Ctx, NOT_FLOAT, NOT_INT, Nil, Opened, Res, SYNTAX, WRONG_TYPE, Why};
+use crate::notify::{GENERIC, ZSET as CLASS};
+use crate::resp::Out;
+use crate::text;
+use densor_store::bytes::{IntText, Item};
+use densor_store::map::SetRef;
+use densor_store::record::Kind;
+use densor_store::value::{Value, View};
+use densor_store::zset::{ZSet, ZSetRef};
+use std::collections::HashMap;
+
+pub const LIST: List = &[
+    ("zadd", |c, a| zadd(c, a, false)),
+    ("zincrby", |c, a| zadd(c, a, true)),
+    ("zrem", |c, a| {
+        let n = c.edit::<ZSet, _>(a[1], |_, z, e| {
+            let n = a[2..].iter().filter(|m| z.remove(Item::new(m)).is_some()).count();
+            e.same = n == 0;
+            n
+        })?;
+        removed(c, a[1], n, "zrem");
+        c.out.count(n);
+        Ok(())
+    }),
+    ("zcard", |c, a| c.zset(a[1], |o, z| o.count(z.map_or(0, |z| z.len())))),
+    ("zscore", |c, a| {
+        c.zset(a[1], |o, z| match z.and_then(|z| z.score(Item::new(a[2]))) {
+            Some(s) => o.double(s),
+            None => o.nil(),
+        })
+    }),
+    ("zmscore", |c, a| {
+        c.zset(a[1], |o, z| {
+            o.array(a.len() - 2);
+            for m in &a[2..] {
+                match z.and_then(|z| z.score(Item::new(m))) {
+                    Some(s) => o.double(s),
+                    None => o.nil(),
+                }
+            }
+        })
+    }),
+    ("zrank", |c, a| rank(c, a, false)),
+    ("zrevrank", |c, a| rank(c, a, true)),
+    ("zcount", |c, a| {
+        let r = scores(a[2], a[3])?;
+        c.zset(a[1], |o, z| o.count(z.map_or(0, |z| r.bounds(z).1)))
+    }),
+    ("zlexcount", |c, a| {
+        let r = names(a[2], a[3])?;
+        c.zset(a[1], |o, z| o.count(z.map_or(0, |z| r.bounds(z).1)))
+    }),
+    ("zrange", |c, a| show_range(c, a[1], parse(a, 2, Form::New)?)),
+    ("zrevrange", |c, a| show_range(c, a[1], parse(a, 2, Form::Rank)?)),
+    ("zrangebyscore", |c, a| show_range(c, a[1], parse(a, 2, Form::Score(false))?)),
+    ("zrevrangebyscore", |c, a| show_range(c, a[1], parse(a, 2, Form::Score(true))?)),
+    ("zrangebylex", |c, a| show_range(c, a[1], parse(a, 2, Form::Name(false))?)),
+    ("zrevrangebylex", |c, a| show_range(c, a[1], parse(a, 2, Form::Name(true))?)),
+    ("zrangestore", |c, a| {
+        let q = parse(a, 3, Form::Store)?;
+        let mut new = ZSet::default();
+        c.zset(a[2], |_, z| {
+            if let Some(z) = z {
+                q.walk(z, |m, s| {
+                    m.with(|m| add(&mut new, m, s));
+                });
+            }
+        })?;
+        store(c, a[1], new);
+        Ok(())
+    }),
+    ("zremrangebyrank", |c, a| {
+        let r = Range::Rank(text::int(a[2]).ok_or(NOT_INT)?, text::int(a[3]).ok_or(NOT_INT)?);
+        remove_range(c, a[1], r)
+    }),
+    ("zremrangebyscore", |c, a| remove_range(c, a[1], scores(a[2], a[3])?)),
+    ("zremrangebylex", |c, a| remove_range(c, a[1], names(a[2], a[3])?)),
+    ("zpopmin", |c, a| pop(c, a, false)),
+    ("zpopmax", |c, a| pop(c, a, true)),
+    ("bzpopmin", |c, a| wait_pop(c, a, false)),
+    ("bzpopmax", |c, a| wait_pop(c, a, true)),
+    ("zmpop", |c, a| {
+        let (keys, max, count) = many(a, 1)?;
+        if !pop_many(c, keys, max, count)? {
+            c.out.nil_array();
+        }
+        Ok(())
+    }),
+    ("bzmpop", |c, a| {
+        let until = c.deadline(a[1], false)?;
+        let (keys, max, count) = many(a, 2)?;
+        if pop_many(c, keys, max, count)? {
+            return Ok(());
+        }
+        if !c.may_block() {
+            c.out.nil_array();
+            return Ok(());
+        }
+        c.wait_for(keys, until, Nil::Array, Why::Pop(Kind::ZSet));
+        Ok(())
+    }),
+    ("zrandmember", zrandmember),
+    ("zscan", |c, a| {
+        let opt = super::keys::scan_options(a, 2, false, false)?;
+        c.zset(a[1], |o, z| {
+            let (mut b, mut n) = (Out::new(false), 0);
+            let next = z.map_or(0, |z| {
+                z.scan(opt.cursor, opt.count, |m, s| {
+                    if opt.pattern.is_none_or(|p| m.with(|k| text::glob(p, k, false))) {
+                        b.item(m);
+                        b.double(s);
+                        n += 2;
+                    }
+                })
+            });
+            o.array(2);
+            o.text(&next.to_string());
+            o.array(n);
+            o.raw(&b.b);
+        })
+    }),
+    ("zunion", |c, a| combine(c, a, Op::Union, false)),
+    ("zinter", |c, a| combine(c, a, Op::Inter, false)),
+    ("zdiff", |c, a| combine(c, a, Op::Diff, false)),
+    ("zunionstore", |c, a| combine(c, a, Op::Union, true)),
+    ("zinterstore", |c, a| combine(c, a, Op::Inter, true)),
+    ("zdiffstore", |c, a| combine(c, a, Op::Diff, true)),
+    ("zintercard", |c, a| {
+        let n = text::int(a[1]).filter(|n| *n > 0).ok_or("ERR numkeys should be greater than 0")? as usize;
+        if n > a.len() - 2 {
+            return Err("ERR Number of keys can't be greater than number of args".into());
+        }
+        let most = match &a[2 + n..] {
+            [] => 0,
+            [w, v] if is(w, "limit") => {
+                text::int(v).filter(|n| *n >= 0).ok_or("ERR LIMIT can't be negative")? as usize
+            }
+            _ => return Err(SYNTAX),
+        };
+        let v = open(c, &a[2..2 + n])?;
+        let mut hits = 0;
+        inter(&sources(&v), |_, _| {
+            hits += 1;
+            hits != most
+        });
+        c.out.count(hits);
+        Ok(())
+    }),
+];
+
+/// Sets a score and keeps track of the form the set is reported in.
+pub fn add(z: &mut ZSet, m: &[u8], score: f64) -> Option<f64> {
+    let old = z.set(Item::new(m), score);
+    if old.is_none()
+        && z.view().enc() == 0
+        && (z.len() > config::ZSET_ENTRIES.size() || m.len() > config::ZSET_VALUE.size())
+    {
+        z.set_enc(1);
+    }
+    old
+}
+pub fn removed(c: &mut Ctx, key: &[u8], n: usize, event: &str) {
+    if n > 0 {
+        c.changed(CLASS, event, key);
+        c.dirty += n as u64 - 1;
+        if !c.exists(key) {
+            c.event(GENERIC, "del", key);
+        }
+    }
+}
+/// Puts a result into its key. An empty one removes what was there.
+pub fn store(c: &mut Ctx, key: &[u8], new: ZSet) {
+    let n = new.len();
+    let was = c.exists(key);
+    if n > 0 {
+        c.put(key, Value::ZSet(new), 0);
+        let name = c.cmd.name.clone();
+        c.changed(CLASS, if name.starts_with("geo") { if name == "geosearchstore" { "geosearchstore" } else { "georadiusstore" } } else { &name }, key);
+    } else if was {
+        c.remove(key);
+        c.changed(GENERIC, "del", key);
+    }
+    c.out.count(n);
+}
+
+/// What ZADD was asked to do.
+#[derive(Default, Clone, Copy)]
+pub struct Rules {
+    pub nx: bool,
+    pub xx: bool,
+    pub gt: bool,
+    pub lt: bool,
+    pub changes: bool,
+    pub incr: bool,
+}
+impl Rules {
+    /// Reads an option. False: it is another word.
+    pub fn read(&mut self, w: &[u8]) -> bool {
+        let f = match () {
+            _ if is(w, "nx") => &mut self.nx,
+            _ if is(w, "xx") => &mut self.xx,
+            _ if is(w, "gt") => &mut self.gt,
+            _ if is(w, "lt") => &mut self.lt,
+            _ if is(w, "ch") => &mut self.changes,
+            _ if is(w, "incr") => &mut self.incr,
+            _ => return false,
+        };
+        *f = true;
+        true
+    }
+}
+fn zadd(c: &mut Ctx, a: Args, incrby: bool) -> Res {
+    let (mut r, mut i) = (Rules { incr: incrby, ..Default::default() }, 2);
+    while !incrby && i < a.len() && r.read(a[i]) {
+        i += 1;
+    }
+    let pairs = &a[i..];
+    if pairs.is_empty() || pairs.len() % 2 != 0 {
+        return Err(SYNTAX);
+    }
+    if r.nx && r.xx {
+        return Err("ERR XX and NX options at the same time are not compatible".into());
+    }
+    if (r.gt && r.nx) || (r.lt && r.nx) || (r.gt && r.lt) {
+        return Err("ERR GT, LT, and/or NX options at the same time are not compatible".into());
+    }
+    if r.incr && pairs.len() > 2 {
+        return Err("ERR INCR option supports a single increment-element pair".into());
+    }
+    let list: Option<Vec<(f64, &[u8])>> = pairs.chunks(2).map(|p| Some((text::float(p[0])?, p[1]))).collect();
+    add_all(c, a[1], &list.ok_or(NOT_FLOAT)?, r)
+}
+/// ZADD, and GEOADD, which works the same way.
+pub fn add_all(c: &mut Ctx, key: &[u8], list: &[(f64, &[u8])], r: Rules) -> Res {
+    let (new, moved, last) = c.edit::<ZSet, _>(key, |_, z, e| -> Res<(usize, usize, Option<f64>)> {
+        let (mut new, mut moved, mut last) = (0, 0, None);
+        for &(mut s, m) in list {
+            let old = z.view().score(Item::new(m));
+            if (old.is_some() && r.nx) || (old.is_none() && r.xx) {
+                continue;
+            }
+            if let Some(o) = old {
+                if r.incr {
+                    s += o;
+                    if s.is_nan() {
+                        e.same = true;
+                        return Err("ERR resulting score is not a number (NaN)".into());
+                    }
+                }
+                if (r.gt && s <= o) || (r.lt && s >= o) {
+                    continue;
+                }
+                last = Some(s);
+                if s != o {
+                    add(z, m, s);
+                    moved += 1;
+                }
+            } else {
+                add(z, m, s);
+                last = Some(s);
+                new += 1;
+            }
+        }
+        e.same = new + moved == 0;
+        Ok((new, moved, last))
+    })??;
+    if new + moved > 0 {
+        c.changed(CLASS, if r.incr { "zincr" } else { "zadd" }, key);
+        c.dirty += (new + moved) as u64 - 1;
+    }
+    match last {
+        _ if !r.incr => c.out.count(if r.changes { new + moved } else { new }),
+        Some(s) => c.out.double(s),
+        None => c.out.nil(),
+    }
+    Ok(())
+}
+fn rank(c: &mut Ctx, a: Args, rev: bool) -> Res {
+    let with = match a.len() {
+        3 => false,
+        4 if is(a[3], "withscore") => true,
+        4 => return Err(SYNTAX),
+        _ => return Err(crate::exec::wrong_arity(c.cmd).into()),
+    };
+    c.zset(a[1], |o, z| match z.and_then(|z| z.rank(Item::new(a[2])).map(|r| (r, z.len()))) {
+        Some(((i, s), n)) => {
+            let i = if rev { n - 1 - i } else { i };
+            if with {
+                o.array(2);
+            }
+            o.count(i);
+            if with {
+                o.double(s);
+            }
+        }
+        None if with => o.nil_array(),
+        None => o.nil(),
+    })
+}
+
+// ---- ranges
+
+#[derive(Debug, Clone, Copy)]
+pub enum End<'a> {
+    First,
+    Last,
+    With(&'a [u8]),
+    Without(&'a [u8]),
+}
+#[derive(Debug, Clone, Copy)]
+pub enum Range<'a> {
+    Rank(i64, i64),
+    /// Lowest and highest score, each with a mark for "not this one itself".
+    Score(f64, bool, f64, bool),
+    Name(End<'a>, End<'a>),
+}
+pub fn scores<'a>(min: &[u8], max: &[u8]) -> Res<Range<'a>> {
+    let one = |b: &[u8]| {
+        let (b, out) = b.strip_prefix(b"(").map_or((b, false), |b| (b, true));
+        text::float(b).map(|v| (v, out)).ok_or("ERR min or max is not a float")
+    };
+    let ((a, x), (b, y)) = (one(min)?, one(max)?);
+    Ok(Range::Score(a, x, b, y))
+}
+fn names<'a>(min: &'a [u8], max: &'a [u8]) -> Res<Range<'a>> {
+    let one = |b: &'a [u8]| match b {
+        b"-" => Ok(End::First),
+        b"+" => Ok(End::Last),
+        [b'(', r @ ..] => Ok(End::Without(r)),
+        [b'[', r @ ..] => Ok(End::With(r)),
+        _ => Err("ERR min or max not valid string range item"),
+    };
+    Ok(Range::Name(one(min)?, one(max)?))
+}
+impl Range<'_> {
+    /// Place of the first entry in the usual order, and how many there are.
+    pub fn bounds(&self, z: ZSetRef) -> (usize, usize) {
+        match *self {
+            Range::Rank(a, b) => match super::strings::span(a, b, z.len()) {
+                Some((a, b)) => (a, b - a + 1),
+                None => (0, 0),
+            },
+            Range::Score(a, x, b, y) => {
+                let (lo, hi) = (z.below(a, x), z.below(b, !y));
+                (lo, hi.saturating_sub(lo))
+            }
+            Range::Name(a, b) => {
+                // Entries in front of `e`, with those equal to it when `same`.
+                let front = |e: End, low: bool| match e {
+                    End::First => 0,
+                    End::Last => z.len(),
+                    End::With(k) | End::Without(k) => {
+                        let same = matches!(e, End::Without(_)) == low;
+                        let k = Item::new(k);
+                        z.count_while(
+                            |_| None,
+                            |m| {
+                                let o = m.cmp(&k);
+                                o.is_lt() || (same && o.is_eq())
+                            },
+                        )
+                    }
+                };
+                let (lo, hi) = (front(a, true), front(b, false));
+                (lo, hi.saturating_sub(lo))
+            }
+        }
+    }
+}
+struct Query<'a> {
+    range: Range<'a>,
+    rev: bool,
+    skip: i64,
+    most: i64,
+    with: bool,
+}
+impl Query<'_> {
+    /// First place and number of entries, in the direction asked for.
+    fn span(&self, z: ZSetRef) -> (usize, usize) {
+        let n = z.len();
+        if let (Range::Rank(a, b), true) = (self.range, self.rev) {
+            return match super::strings::span(a, b, n) {
+                Some((a, b)) => (n - 1 - a, b - a + 1),
+                None => (0, 0),
+            };
+        }
+        let (from, count) = self.range.bounds(z);
+        if self.skip < 0 || self.skip as usize >= count {
+            return (0, 0);
+        }
+        let skip = self.skip as usize;
+        let left = if self.most < 0 { count - skip } else { (count - skip).min(self.most as usize) };
+        (if self.rev { from + count - 1 - skip } else { from + skip }, left)
+    }
+    fn walk(&self, z: ZSetRef, mut f: impl FnMut(Item, f64)) {
+        let (from, n) = self.span(z);
+        if n > 0 {
+            let f = |m: Item, s: f64| {
+                f(m, s);
+                true
+            };
+            if self.rev { z.range_back(from, n, f) } else { z.range(from, n, f) }
+        }
+    }
+}
+#[derive(PartialEq, Clone, Copy)]
+enum Form {
+    New,
+    Store,
+    /// ZREVRANGE.
+    Rank,
+    /// ZRANGEBYSCORE, or its reverse.
+    Score(bool),
+    Name(bool),
+}
+fn parse<'a>(a: &'a [&'a [u8]], at: usize, form: Form) -> Res<Query<'a>> {
+    let (mut by, mut rev) = match form {
+        Form::New | Form::Store => (0, false),
+        Form::Rank => (0, true),
+        Form::Score(r) => (1, r),
+        Form::Name(r) => (2, r),
+    };
+    let free = matches!(form, Form::New | Form::Store);
+    let (mut skip, mut most, mut limit, mut with, mut i) = (0, -1, false, false, at + 2);
+    while i < a.len() {
+        match () {
+            _ if form != Form::Store && is(a[i], "withscores") => with = true,
+            _ if is(a[i], "limit") && i + 2 < a.len() => {
+                skip = text::int(a[i + 1]).ok_or(NOT_INT)?;
+                most = text::int(a[i + 2]).ok_or(NOT_INT)?;
+                limit = true;
+                i += 2;
+            }
+            _ if free && is(a[i], "rev") => rev = true,
+            _ if free && by == 0 && is(a[i], "bylex") => by = 2,
+            _ if free && by == 0 && is(a[i], "byscore") => by = 1,
+            _ => return Err(SYNTAX),
+        }
+        i += 1;
+    }
+    if limit && by == 0 {
+        return Err("ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX".into());
+    }
+    if with && by == 2 {
+        return Err("ERR syntax error, WITHSCORES not supported in combination with BYLEX".into());
+    }
+    let (x, y) = if rev && by != 0 { (a[at + 1], a[at]) } else { (a[at], a[at + 1]) };
+    let range = match by {
+        0 => Range::Rank(text::int(x).ok_or(NOT_INT)?, text::int(y).ok_or(NOT_INT)?),
+        1 => scores(x, y)?,
+        _ => names(x, y)?,
+    };
+    Ok(Query { range, rev, skip, most, with })
+}
+/// One entry of a reply, with its score where that was asked for.
+fn show(o: &mut Out, m: Item, s: f64, with: bool) {
+    if with && o.v3 {
+        o.array(2);
+    }
+    o.item(m);
+    if with {
+        o.double(s);
+    }
+}
+fn show_range(c: &mut Ctx, key: &[u8], q: Query) -> Res {
+    c.zset(key, |o, z| {
+        let Some(z) = z else { return o.array(0) };
+        let (_, n) = q.span(z);
+        o.array(if q.with && !o.v3 { n * 2 } else { n });
+        q.walk(z, |m, s| show(o, m, s, q.with));
+    })
+}
+fn remove_range(c: &mut Ctx, key: &[u8], r: Range) -> Res {
+    let n = c.edit::<ZSet, _>(key, |_, z, e| {
+        let (from, n) = r.bounds(z.view());
+        if n > 0 {
+            z.remove_range(from, n, |_, _| {});
+        }
+        e.same = n == 0;
+        n
+    })?;
+    let name = c.cmd.name.clone();
+    removed(c, key, n, &name);
+    c.out.count(n);
+    Ok(())
+}
+
+// ---- taking entries away
+
+fn pop_event(max: bool) -> &'static str {
+    if max { "zpopmax" } else { "zpopmin" }
+}
+/// Takes up to `n` entries from one end.
+fn take(z: &mut ZSet, max: bool, n: usize) -> Vec<(Vec<u8>, f64)> {
+    let len = z.len();
+    let n = n.min(len);
+    let mut v = Vec::with_capacity(n);
+    if n > 0 {
+        z.remove_range(if max { len - n } else { 0 }, n, |m, s| v.push((m.to_vec(), s)));
+    }
+    if max {
+        v.reverse();
+    }
+    v
+}
+fn pop(c: &mut Ctx, a: Args, max: bool) -> Res {
+    if a.len() > 3 {
+        return Err(SYNTAX);
+    }
+    let count = match a.get(2) {
+        None => None,
+        Some(b) => {
+            Some(text::int(b).filter(|n| *n >= 0).ok_or("ERR value is out of range, must be positive")? as usize)
+        }
+    };
+    let n = c.edit::<ZSet, _>(a[1], |o, z, e| {
+        let v = take(z, max, count.unwrap_or(1));
+        e.same = v.is_empty();
+        let nested = count.is_some() && o.v3;
+        o.array(if nested { v.len() } else { v.len() * 2 });
+        for (m, s) in &v {
+            if nested {
+                o.array(2);
+            }
+            o.bulk(m);
+            o.double(*s);
+        }
+        v.len()
+    })?;
+    removed(c, a[1], n, pop_event(max));
+    Ok(())
+}
+fn many<'a>(a: &'a [&'a [u8]], at: usize) -> Res<(&'a [&'a [u8]], bool, usize)> {
+    let n = text::int(a[at]).filter(|n| *n > 0).ok_or("ERR numkeys should be greater than 0")? as usize;
+    let rest = at + 1 + n;
+    if n > a.len() || rest >= a.len() {
+        return Err(SYNTAX);
+    }
+    let max = match () {
+        _ if is(a[rest], "max") => true,
+        _ if is(a[rest], "min") => false,
+        _ => return Err(SYNTAX),
+    };
+    let mut count = 1;
+    match &a[rest + 1..] {
+        [] => {}
+        [w, v] if is(w, "count") => {
+            count = text::int(v).filter(|n| *n > 0).ok_or("ERR count should be greater than 0")? as usize
+        }
+        _ => return Err(SYNTAX),
+    }
+    Ok((&a[at + 1..rest], max, count))
+}
+fn send_pop(c: &mut Ctx, key: &[u8], max: bool, n: usize) {
+    c.send(&[if max { b"ZPOPMAX" } else { b"ZPOPMIN" }, key, &IntText::new(n as i64)]);
+}
+fn pop_many(c: &mut Ctx, keys: Args, max: bool, count: usize) -> Res<bool> {
+    for k in keys {
+        if !c.check_kind(k, Kind::ZSet)? {
+            continue;
+        }
+        let n = c.edit::<ZSet, _>(k, |o, z, _| {
+            let v = take(z, max, count);
+            o.array(2);
+            o.bulk(k);
+            o.array(v.len());
+            for (m, s) in &v {
+                o.array(2);
+                o.bulk(m);
+                o.double(*s);
+            }
+            v.len()
+        })?;
+        removed(c, k, n, pop_event(max));
+        send_pop(c, k, max, n);
+        return Ok(true);
+    }
+    Ok(false)
+}
+fn wait_pop(c: &mut Ctx, a: Args, max: bool) -> Res {
+    let keys = &a[1..a.len() - 1];
+    let until = c.deadline(a[a.len() - 1], false)?;
+    for k in keys {
+        if !c.check_kind(k, Kind::ZSet)? {
+            continue;
+        }
+        c.edit::<ZSet, _>(k, |o, z, _| {
+            let v = take(z, max, 1);
+            o.array(3);
+            o.bulk(k);
+            o.bulk(&v[0].0);
+            o.double(v[0].1);
+        })?;
+        removed(c, k, 1, pop_event(max));
+        send_pop(c, k, max, 1);
+        return Ok(());
+    }
+    if !c.may_block() {
+        c.out.nil_array();
+        return Ok(());
+    }
+    c.wait_for(keys, until, Nil::Array, Why::Pop(Kind::ZSet));
+    Ok(())
+}
+fn zrandmember(c: &mut Ctx, a: Args) -> Res {
+    let mut rng = c.t.l.rng.split();
+    if a.len() == 2 {
+        return c.zset(a[1], |o, z| match z {
+            Some(z) => z.range(rng.below(z.len() as u64) as usize, 1, |m, _| {
+                o.item(m);
+                false
+            }),
+            None => o.nil(),
+        });
+    }
+    let with = match a.len() {
+        3 => false,
+        4 if is(a[3], "withscores") => true,
+        _ => return Err(SYNTAX),
+    };
+    let count = sample_size(a[2])?;
+    if with && !(-(i64::MAX / 2)..=i64::MAX / 2).contains(&count) {
+        return Err("ERR value is out of range".into());
+    }
+    c.zset(a[1], |o, z| {
+        let Some(z) = z.filter(|_| count != 0) else { return o.array(0) };
+        let (len, n) = (z.len(), count.unsigned_abs() as usize);
+        let places: Vec<usize> = if count < 0 {
+            (0..n).map(|_| rng.below(len as u64) as usize).collect()
+        } else if n >= len {
+            (0..len).collect()
+        } else {
+            pick(&mut rng, len, n)
+        };
+        o.array(if with && !o.v3 { places.len() * 2 } else { places.len() });
+        if places.len() > 64 && len < places.len() * 64 {
+            // One walk is cheaper than many searches.
+            let mut all = Vec::with_capacity(len);
+            z.range(0, len, |m, s| {
+                all.push((m.to_vec(), s));
+                true
+            });
+            places.iter().for_each(|p| show(o, Item::new(&all[*p].0), all[*p].1, with));
+        } else {
+            for p in places {
+                z.range(p, 1, |m, s| {
+                    show(o, m, s, with);
+                    false
+                });
+            }
+        }
+    })
+}
+
+// ---- several sets
+
+#[derive(Clone, Copy, PartialEq)]
+enum Op {
+    Union,
+    Inter,
+    Diff,
+}
+/// A sorted set, or a set whose members all count as 1.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Scores(ZSetRef<'a>),
+    Ones(SetRef<'a>),
+}
+impl Source<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Source::Scores(z) => z.len(),
+            Source::Ones(s) => s.len(),
+        }
+    }
+    fn score(&self, m: Item) -> Option<f64> {
+        match self {
+            Source::Scores(z) => z.score(m),
+            Source::Ones(s) => s.has(m).then_some(1.0),
+        }
+    }
+    fn each(&self, mut f: impl FnMut(Item, f64) -> bool) {
+        match self {
+            Source::Scores(z) => z.range(0, z.len(), f),
+            Source::Ones(s) => s.each(|e| f(e.key, 1.0)),
+        }
+    }
+}
+fn source<'a>(v: &View<'a>) -> Option<Source<'a>> {
+    match v {
+        View::ZSet(z) => Some(Source::Scores(*z)),
+        View::Set(s) => Some(Source::Ones(*s)),
+        _ => None,
+    }
+}
+fn open(c: &mut Ctx, keys: &[&[u8]]) -> Res<Vec<Option<Opened>>> {
+    let v: Vec<Option<Opened>> = keys.iter().map(|k| c.open(k)).collect();
+    if v.iter().flatten().any(|x| source(x.view()).is_none()) { Err(WRONG_TYPE) } else { Ok(v) }
+}
+fn sources(v: &[Option<Opened>]) -> Vec<Option<Source<'_>>> {
+    v.iter().map(|x| x.as_ref().and_then(|x| source(x.view()))).collect()
+}
+/// Calls `f` with each member that is in all sets and its scores in them, until it says false.
+fn inter(v: &[Option<Source>], mut f: impl FnMut(Item, &[f64]) -> bool) {
+    if v.iter().any(|s| s.is_none()) {
+        return;
+    }
+    let all: Vec<Source> = v.iter().flatten().copied().collect();
+    let small = (0..all.len()).min_by_key(|i| all[*i].len()).unwrap();
+    let mut s = vec![0.0; all.len()];
+    all[small].each(|m, x| {
+        s[small] = x;
+        for (i, o) in all.iter().enumerate() {
+            if i != small {
+                match o.score(m) {
+                    Some(x) => s[i] = x,
+                    None => return true,
+                }
+            }
+        }
+        f(m, &s)
+    });
+}
+fn combine(c: &mut Ctx, a: Args, op: Op, keep: bool) -> Res {
+    let at = 1 + keep as usize;
+    let n = text::int(a[at]).ok_or(NOT_INT)?;
+    if n < 1 {
+        return Err(format!("ERR at least 1 input key is needed for '{}' command", c.cmd.name).into());
+    }
+    let (n, from) = (n as usize, at + 1);
+    if n > a.len() - from {
+        return Err(SYNTAX);
+    }
+    let v = open(c, &a[from..from + n])?;
+    let (mut weights, mut how, mut with, mut i) = (vec![1.0; n], 0, false, from + n);
+    while i < a.len() {
+        match () {
+            _ if op != Op::Diff && is(a[i], "weights") && i + n < a.len() => {
+                for (w, b) in weights.iter_mut().zip(&a[i + 1..]) {
+                    *w = text::float(b).ok_or("ERR weight value is not a float")?;
+                }
+                i += n;
+            }
+            _ if op != Op::Diff && is(a[i], "aggregate") && i + 1 < a.len() => {
+                i += 1;
+                how = ["sum", "min", "max"].iter().position(|w| is(a[i], w)).ok_or(SYNTAX)?;
+            }
+            _ if !keep && is(a[i], "withscores") => with = true,
+            _ => return Err(SYNTAX),
+        }
+        i += 1;
+    }
+    // Infinity minus infinity, and infinity times zero, count as zero.
+    let real = |x: f64| if x.is_nan() { 0.0 } else { x };
+    let join = |x: f64, y: f64| match how {
+        0 => real(x + y),
+        1 => x.min(y),
+        _ => x.max(y),
+    };
+    let src = sources(&v);
+    let mut all: Vec<(Vec<u8>, f64)> = vec![];
+    match op {
+        Op::Inter => inter(&src, |m, s| {
+            let s = s.iter().zip(&weights).map(|(s, w)| real(s * w)).reduce(join).unwrap();
+            all.push((m.to_vec(), s));
+            true
+        }),
+        Op::Diff => {
+            if let Some(first) = src[0] {
+                first.each(|m, s| {
+                    if !src[1..].iter().flatten().any(|o| o.score(m).is_some()) {
+                        all.push((m.to_vec(), s));
+                    }
+                    true
+                });
+            }
+        }
+        Op::Union => {
+            let mut m: HashMap<Vec<u8>, f64> = HashMap::new();
+            for (s, w) in src.iter().zip(&weights) {
+                if let Some(s) = s {
+                    s.each(|k, x| {
+                        let x = real(x * w);
+                        m.entry(k.to_vec()).and_modify(|o| *o = join(*o, x)).or_insert(x);
+                        true
+                    });
+                }
+            }
+            all.extend(m);
+        }
+    }
+    drop(src);
+    drop(v);
+    all.sort_by(|x, y| x.1.partial_cmp(&y.1).unwrap().then_with(|| x.0.cmp(&y.0)));
+    if keep {
+        let mut z = ZSet::default();
+        all.iter().for_each(|(m, s)| {
+            add(&mut z, m, *s);
+        });
+        store(c, a[1], z);
+    } else {
+        c.out.array(if with && !c.out.v3 { all.len() * 2 } else { all.len() });
+        all.iter().for_each(|(m, s)| show(&mut c.out, Item::new(m), *s, with));
+    }
+    Ok(())
+}
