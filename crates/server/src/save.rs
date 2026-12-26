@@ -355,11 +355,16 @@ pub fn write_snapshot(
         w.clear();
         r
     };
-    each_part(snap, stop, || Packer::new(Writer::fragment(opt)), |b| {
-        w.append(&b);
-        let full = w.bytes().len() > 1 << 20 || config::SAVE_DELAY.get() != 0;
-        if full { flush(&mut w) } else { Ok(()) }
-    })?;
+    each_part(
+        snap,
+        stop,
+        || Packer::new(Writer::fragment(opt)),
+        |b| {
+            w.append(&b);
+            let full = w.bytes().len() > 1 << 20 || config::SAVE_DELAY.get() != 0;
+            if full { flush(&mut w) } else { Ok(()) }
+        },
+    )?;
     w.end();
     flush(&mut w)
 }
@@ -479,7 +484,11 @@ pub fn replace<R>(
     let why = |e: std::io::Error| text::os(&e);
     let mut file = std::fs::File::create(tmp).map_err(|e| {
         let dir = std::env::current_dir().map_or(String::new(), |d| d.display().to_string());
-        format!("Failed opening the temp file {} (in server root dir {dir}) for saving: {}", tmp.display(), text::os(&e))
+        format!(
+            "Failed opening the temp file {} (in server root dir {dir}) for saving: {}",
+            tmp.display(),
+            text::os(&e)
+        )
     })?;
     let fd = file.as_raw_fd();
     let (mut at, mut sent) = (0i64, 0i64);
@@ -506,9 +515,7 @@ pub fn replace<R>(
 /// Gives a file its name, for good.
 fn rename(from: &PathBuf, to: &PathBuf) -> Result<(), String> {
     let dir = to.parent().filter(|p| !p.as_os_str().is_empty()).map_or(PathBuf::from("."), |p| p.into());
-    std::fs::rename(from, to)
-        .and_then(|()| std::fs::File::open(dir)?.sync_all())
-        .map_err(|e| text::os(&e))
+    std::fs::rename(from, to).and_then(|()| std::fs::File::open(dir)?.sync_all()).map_err(|e| text::os(&e))
 }
 /// Saves with a snapshot. The caller began the job and is thread `me`, which holds no locks.
 fn save(me: usize) -> Result<(), String> {
@@ -578,7 +585,11 @@ pub fn now(me: usize) -> Option<Result<(), String>> {
     let r = save(me);
     st.count.fetch_add(1, Relaxed);
     st.end();
+    // Who asked hears about an error. It does not stop other clients from writing.
+    let before = st.failed.load(Relaxed);
     ended(&r);
+    st.failed.store(before && r.is_err(), Relaxed);
+    srv().look_at_disk();
     Some(r)
 }
 fn ended(r: &Result<(), String>) {
@@ -646,7 +657,7 @@ pub fn emptied() {
 pub fn cron() {
     let sv = srv();
     let st = &sv.save;
-    if st.busy() || sv.has(gate::LOADING) {
+    if st.busy() || sv.has(gate::LOADING | gate::ASIDE) {
         return;
     }
     if st.scheduled.load(Relaxed) {
@@ -686,6 +697,8 @@ pub struct Loader<'a> {
     pub libs: script::Policy,
     /// The thread is not inside a turn, and starts one now and then.
     pub turns: bool,
+    /// Everything goes where clients do not see it. The libraries stay in the list.
+    pub aside: bool,
     pub libraries: Vec<Vec<u8>>,
     pub aux: Vec<(Vec<u8>, Vec<u8>)>,
     pub keys: u64,
@@ -702,6 +715,7 @@ impl<'a> Loader<'a> {
         Loader {
             t,
             turns,
+            aside: false,
             db: 0,
             now: clock::now_ms(),
             merge: false,
@@ -732,6 +746,9 @@ impl<'a> Loader<'a> {
     }
 }
 impl rdb::Sink for Loader<'_> {
+    fn version(&mut self, v: u32) -> Result<(), Error> {
+        readable(v)
+    }
     fn key(&mut self, key: Vec<u8>, value: rdb::Value, exp: Option<u64>, _: Access) -> Result<(), Error> {
         let (sv, s) = (srv(), &srv().store);
         if self.now != 0 && exp.is_some_and(|e| e <= self.now) {
@@ -749,8 +766,9 @@ impl rdb::Sink for Loader<'_> {
         }
         self.keys += 1;
         sv.save.load.keys.fetch_add(1, Relaxed);
-        let (k, db) = (s.key(&key), s.db(self.db));
-        let seg = [(self.db as u32, db.seg_of(k.h) as u32)];
+        let n = if self.aside { s.hidden(self.db) } else { self.db };
+        let (k, db) = (s.key(&key), s.db(n));
+        let seg = [(n as u32, db.seg_of(k.h) as u32)];
         s.lock_all(self.t.id, &seg, true, false);
         let there = db.find(s, &k).is_some();
         if there && self.merge {
@@ -767,7 +785,10 @@ impl rdb::Sink for Loader<'_> {
     }
     fn select(&mut self, db: u32) -> Result<(), Error> {
         if db as usize >= srv().store.dbs() {
-            return Err(Error::Sink(format!("FATAL: Data file was created with a server configured to handle more than {} databases. Exiting", srv().store.dbs())));
+            return Err(Error::Sink(format!(
+                "FATAL: Data file was created with a server configured to handle more than {} databases. Exiting",
+                srv().store.dbs()
+            )));
         }
         self.db = db as usize;
         Ok(())
@@ -781,12 +802,19 @@ impl rdb::Sink for Loader<'_> {
         if self.begins && self.past.is_none() {
             self.past = repl::Past::of_head(&self.aux);
             if let Some(p) = &self.past {
-                srv().feed.keep(config::BACKLOG.size() as u64);
+                srv().feed.keep(crate::repl::backlog());
                 srv().feed.restart(p.at);
             }
         }
         Ok(())
     }
+}
+/// Newer forms are left alone unless `rdb-version-check` says that they may be tried.
+pub fn readable(version: u32) -> Result<(), Error> {
+    if rdb::known(version) || srv().config.text("rdb-version-check") == "relaxed" {
+        return Ok(());
+    }
+    Err(Error::Sink(format!("Can't handle RDB format version {version}")))
 }
 /// Reads a file into the store. The numbers of the load are ready for INFO meanwhile.
 pub fn load_file(l: &mut Loader, path: &std::path::Path) -> Result<(), Error> {
@@ -804,7 +832,9 @@ pub fn load_from(l: &mut Loader, input: &mut dyn BufRead) -> Result<u64, Error> 
         srv().store.epochs.leave(l.t.id);
     }
     let end = end?;
-    script::load_libraries(&std::mem::take(&mut l.libraries), l.libs).map_err(Error::Sink)?;
+    if !l.aside {
+        script::load_libraries(&std::mem::take(&mut l.libraries), l.libs).map_err(Error::Sink)?;
+    }
     Ok(end)
 }
 /// What the last save told.
@@ -828,8 +858,13 @@ pub fn load_last(t: &mut Thread) -> Result<Option<Last>, String> {
             Ok(Some(Last { past: l.past.take() }))
         }
         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => {
+        Err(e @ (Error::Io(_) | Error::Sink(_))) => {
             Err(format!("Fatal error loading the DB, check server logs. {}: {e}. Exiting.", path.display()))
+        }
+        Err(e) => {
+            let at = srv().save.load.read.load(Relaxed);
+            log::warn(&format!("Internal error in RDB reading {}, before offset {at} -> {e}", path.display()));
+            Err(format!("Terminating server after rdb file reading failure. {e}"))
         }
     }
 }

@@ -122,6 +122,8 @@ pub struct Info {
     pub commands: Count,
     /// The connection is closed.
     pub dead: AtomicBool,
+    /// The descriptor went back to the system, and may stand for something else by now.
+    pub given_back: Mutex<bool>,
     pub net_in: Count,
     pub net_out: Count,
     /// What the client waits for, so that others can end it.
@@ -131,6 +133,14 @@ pub struct Info {
 impl Info {
     pub fn thread(&self) -> usize {
         self.thread.load(SeqCst)
+    }
+    /// The other side hears at once that this connection is over, also when the thread that serves it is held up.
+    pub fn hang_up(&self) {
+        let gone = self.given_back.lock().unwrap();
+        if self.fd >= 0 && !*gone {
+            // SAFETY: the descriptor stays ours while we hold the lock.
+            unsafe { libc::shutdown(self.fd, libc::SHUT_RDWR) };
+        }
     }
     /// Bytes this client costs.
     pub fn memory(&self) -> u64 {
@@ -221,6 +231,10 @@ impl Hold {
             }
         }
         self.free
+    }
+    /// The stream ends at `head`. Places behind it are those of an earlier history, whose log is gone.
+    pub fn no_later(&mut self, head: u64) {
+        (self.first, self.last) = (self.first.min(head), self.last.min(head));
     }
     /// The change that the first of the waiting bytes need.
     pub fn waits_for(&self) -> u64 {

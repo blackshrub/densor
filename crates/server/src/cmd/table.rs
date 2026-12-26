@@ -122,12 +122,8 @@ fn key_flags(o: &mut Out, l: &[String], place: bool) {
 fn info(o: &mut Out, x: &Command) {
     let ((first, last, step), movable) = span(x);
     let flags = x.flags & !flag::MOVABLE | if movable { flag::MOVABLE } else { 0 };
-    let secret = flag::MAY_REPLICATE
-        | flag::SENTINEL
-        | flag::ONLY_SENTINEL
-        | flag::PROTECTED
-        | flag::ARBITRARY
-        | flag::ALL_DBS;
+    let secret =
+        flag::MAY_REPLICATE | flag::SENTINEL | flag::ONLY_SENTINEL | flag::PROTECTED | flag::ARBITRARY | flag::ALL_DBS;
     o.array(10);
     o.text(&x.name);
     o.int(x.arity as i64);
@@ -189,7 +185,7 @@ fn info(o: &mut Out, x: &Command) {
             Find::Unknown => kind(o, "find_keys", "unknown", 0),
         }
     }
-    o.set(x.subs.len());
+    o.array(x.subs.len());
     x.subs.iter().for_each(|i| info(o, &srv().table.all[*i]));
 }
 fn docs(o: &mut Out, x: &Command) {

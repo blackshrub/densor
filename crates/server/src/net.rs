@@ -86,7 +86,8 @@ impl Mailbox {
     pub fn poll(&self, fd: i32, events: i16, ms: i32) -> bool {
         self.sleeps.store(true, SeqCst);
         let ms = if self.full.load(SeqCst) { 0 } else { ms };
-        let mut p = [(fd, events), (self.bell, libc::POLLIN)].map(|(fd, events)| libc::pollfd { fd, events, revents: 0 });
+        let mut p =
+            [(fd, events), (self.bell, libc::POLLIN)].map(|(fd, events)| libc::pollfd { fd, events, revents: 0 });
         // SAFETY: two entries that live long enough.
         unsafe { libc::poll(p.as_mut_ptr(), 2, ms) };
         self.sleeps.store(false, SeqCst);
@@ -294,11 +295,13 @@ impl Worker {
     /// others are.
     fn release(&mut self) {
         let needs = self.conns().needs;
-        srv().log.hurry(self.t.id, needs);
+        // A place behind the end of the stream is one of an earlier history.
+        let head = srv().feed.position();
+        srv().log.hurry(self.t.id, needs.min(head));
         let safe = srv().log.safe();
         let ready: Vec<_> = {
             let mut l = self.conns();
-            let r = l.held.extract_if(.., |h| h.0 <= safe).collect();
+            let r = l.held.extract_if(.., |h| h.0 <= safe || h.0 > head).collect();
             if l.held.is_empty() {
                 l.needs = 0;
             }
@@ -332,8 +335,11 @@ impl Worker {
         let place = if sv.log.strict() { sv.feed.position() } else { c.sent };
         let go = c.net.hold.look(end, place, safe);
         if go < end {
+            let head = sv.feed.position();
+            c.net.hold.no_later(head);
+            c.sent = c.sent.min(head);
             let mut l = self.conns();
-            l.needs = l.needs.max(place);
+            l.needs = l.needs.max(place.min(head));
             if !c.net.hold.listed {
                 c.net.hold.listed = true;
                 let age = l.slots[s as usize].age;
@@ -585,6 +591,7 @@ impl Worker {
         c.info.dead.store(true, SeqCst);
         sv.clients[self.t.id].lock().unwrap().remove(&c.id);
         sv.client_count.fetch_sub(1, SeqCst);
+        *c.info.given_back.lock().unwrap() = true;
         // SAFETY: the descriptor belongs to this client.
         unsafe { libc::close(c.net.fd) };
         self.conns().free.push(s);
@@ -862,7 +869,10 @@ impl Worker {
             let name = c.cmd.checked_sub(1).map_or("<unknown>", |n| srv().table.all[n as usize].real());
             if !name.ends_with("sync") {
                 // A reply would end up in the middle of the stream.
-                c.out.b.truncate(from);
+                let reply = c.out.b.split_off(from);
+                if reply[0] == b'-' {
+                    crate::replay::odd(("master", "replica"), &text::lossy(reply[1..].trim_ascii_end()), name);
+                }
                 c.flags |= state::CLOSING;
                 let line = crate::cmd::client::line(&c.info, self.t.now);
                 crate::log::warn(&format!("Replica generated a reply to command '{name}', disconnecting it: {line}"));
@@ -969,7 +979,8 @@ impl Worker {
             if c.net.soft_since == 0 {
                 c.net.soft_since = self.t.now;
             }
-            over |= self.t.now - c.net.soft_since > secs * 1000;
+            // In whole seconds, so that nobody is closed too early.
+            over |= self.t.now / 1000 - c.net.soft_since / 1000 > secs;
         } else {
             c.net.soft_since = 0;
         }
@@ -1084,7 +1095,7 @@ fn output_limit(c: &Client) -> [u64; 3] {
     }
     let [hard, soft, secs] = l[1];
     // What is kept for replicas anyway may also wait for them. Without a limit there is still an end.
-    let hard = if hard == 0 { u64::MAX } else { hard.max(config::BACKLOG.size() as u64) };
+    let hard = if hard == 0 { u64::MAX } else { hard.max(crate::repl::backlog()) };
     [hard.min(feed::FAR), soft, secs]
 }
 /// The size from which on a reply is of no use, because the client is closed.
@@ -1140,7 +1151,11 @@ pub fn relisten() -> Result<(), String> {
     let stays = |x: &Listener| x.unix || want.iter().any(|w| w.0 == x.name && w.1 == x.tls);
     let (mut now, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut *l).into_iter().partition(stays);
     // SAFETY: the sockets are ours, and the main thread uses them only with the lock.
-    let close = |l: &[Listener]| l.iter().for_each(|x| drop(unsafe { libc::close(x.fd) }));
+    let close = |l: &[Listener]| {
+        for x in l {
+            unsafe { libc::close(x.fd) };
+        }
+    };
     close(&gone);
     let open = |name: &str, tls: bool| {
         let (ip, port) = name.split_once(' ').unwrap();
@@ -1177,7 +1192,7 @@ pub fn relisten() -> Result<(), String> {
     crate::cron::wake();
     Ok(())
 }
-fn resolve(host: &str, port: u16) -> std::io::Result<std::net::SocketAddr> {
+pub fn resolve(host: &str, port: u16) -> std::io::Result<std::net::SocketAddr> {
     use std::net::ToSocketAddrs;
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
         return Ok((ip, port).into());
@@ -1387,4 +1402,6 @@ pub fn keepalive(fd: i32, secs: i32) {
 pub fn resume() {
     srv().gate(gate::PAUSED, false);
     srv().mail[..srv().workers].iter().for_each(|m| m.put(Mail::Resume));
+    // What a primary sent waits as well.
+    srv().mail[srv().workers + crate::server::helper::REPLICA].call();
 }

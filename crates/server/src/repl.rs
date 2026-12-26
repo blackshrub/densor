@@ -275,6 +275,7 @@ fn all() -> Vec<Arc<Copy>> {
 }
 fn kill(i: &Info) {
     i.dead.store(true, SeqCst);
+    i.hang_up();
     srv().mail[i.thread()].put(Mail::Kill { id: i.id });
 }
 /// Ends the connections of all replicas. They come back and ask under the name that counts then.
@@ -296,7 +297,7 @@ pub fn want(who: u8) {
     }
     let new = who == feed::COPY && !sv.feed.wanted(feed::COPY);
     if who == feed::COPY {
-        sv.feed.keep(config::BACKLOG.size() as u64);
+        sv.feed.keep(backlog());
     }
     sv.feed.want(who, true);
     if new {
@@ -322,13 +323,17 @@ pub fn rename(id: String) {
     sv.repl.names.lock().unwrap().go_on_as(id, sv.feed.position());
     note();
 }
+/// How much of the stream stays for replicas that come back.
+pub fn backlog() -> u64 {
+    (config::BACKLOG.size() as u64).max(16 << 10)
+}
 /// This server has the data of another one, up to the place `p`, and follows the stream from there. All other threads
 /// are stopped, and there is no log.
 pub fn move_to(p: &Past) {
     let sv = srv();
     *sv.repl.names.lock().unwrap() = Names::of(p.id.clone());
     sv.feed.restart(p.at);
-    sv.feed.keep(config::BACKLOG.size() as u64);
+    sv.feed.keep(backlog());
     sv.feed.want(feed::COPY | feed::RAW, true);
     sv.repl.asked.store(0, SeqCst);
     sv.repl.asked_disk.store(0, SeqCst);
@@ -346,7 +351,7 @@ pub fn begin(t: &mut Thread, past: Option<&Past>) {
             n.go_on_as(random_name(40), p.at);
         }
         *sv.repl.names.lock().unwrap() = n;
-        sv.feed.keep(config::BACKLOG.size() as u64);
+        sv.feed.keep(backlog());
         sv.feed.want(feed::COPY, true);
         sv.repl.lonely.store(clock::now_ms(), SeqCst);
     }
@@ -373,7 +378,7 @@ pub fn no_more(who: u8) {
 pub fn adjust() {
     let sv = srv();
     if sv.feed.wanted(feed::COPY) {
-        sv.feed.keep(config::BACKLOG.size() as u64);
+        sv.feed.keep(backlog());
     }
     let needs = config::MIN_REPLICAS.get() > 0 && config::MIN_LAG.get() > 0 && !sv.has(gate::REPLICA);
     sv.gate(gate::MIN_REPLICAS, needs);
@@ -395,11 +400,18 @@ const GETACK_DISK: &[u8] = b"*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n!\r\n
 /// Asks all replicas how far they are, unless they were asked behind this place already. The thread is in a turn.
 fn ask(t: &mut Thread, place: u64, disk: bool) {
     let sv = srv();
-    if !sv.feed.wanted(feed::COPY) || sv.feed.wanted(feed::RAW) {
-        return;
-    }
     let before = if disk { &sv.repl.asked_disk } else { &sv.repl.asked };
-    if before.load(SeqCst) >= place && place != 0 {
+    // A replica that is about to take over must not find more in the stream.
+    if (before.load(SeqCst) < place || place == 0) && !sv.failover.runs() {
+        put_question(t, disk);
+    }
+}
+pub fn ask_now(t: &mut Thread) {
+    put_question(t, false);
+}
+fn put_question(t: &mut Thread, disk: bool) {
+    let sv = srv();
+    if !sv.feed.wanted(feed::COPY) || sv.feed.wanted(feed::RAW) {
         return;
     }
     let at = sv.feed.push_plain(t.id, if disk { GETACK_DISK } else { GETACK }) - GETACK.len() as u64;
@@ -410,7 +422,7 @@ fn ask(t: &mut Thread, place: u64, disk: bool) {
     t.pushed = true;
 }
 /// Up to where a replica has to be to have every change. A request for an answer at the end is none.
-fn needed() -> u64 {
+pub fn needed() -> u64 {
     let (at, asked) = (srv().feed.position(), srv().repl.asked.load(SeqCst));
     if asked + GETACK.len() as u64 == at { asked } else { at }
 }
@@ -585,6 +597,9 @@ pub fn sync(c: &mut Ctx, from: Option<(&[u8], &[u8])>) -> Res {
     if c.me.flags & state::REPLICA != 0 {
         return Ok(());
     }
+    if c.sv.failover.runs() {
+        return Err("NOMASTERLINK Can't SYNC while failing over".into());
+    }
     if c.sv.has(gate::REPLICA) && !linked() {
         return Err("NOMASTERLINK Can't SYNC while not connected with my master".into());
     }
@@ -652,6 +667,7 @@ fn go_on(c: &mut Ctx, r: &Arc<Copy>, id: &[u8], at: i64) -> bool {
         return false;
     }
     let on = sv.feed.wanted(feed::COPY);
+    sv.feed.trim();
     let Some(reader) = u64::try_from(at - 1).ok().filter(|_| on).and_then(|n| sv.feed.reader(Some(n))) else {
         log::note(&format!(
             "Unable to partial resync with replica {} for lack of backlog (Replica request was: {at}).",
@@ -692,6 +708,7 @@ pub fn answered(c: &mut Ctx, at: i64, disk: Option<i64>) {
     }
     look_at_good();
     serve_waiters();
+    c.sv.failover.look(c.t);
 }
 
 // ---- the copy of all data
@@ -708,7 +725,8 @@ fn start(asked: bool) {
     let same = |r: &&Arc<Copy>| r.state() == WAITS && wish(r) == wish(first) && (r.eof || !direct);
     let same: Vec<Arc<Copy>> = list.iter().filter(same).cloned().collect();
     if direct {
-        let (delay, most) = (sv.config.num("repl-diskless-sync-delay"), sv.config.num("repl-diskless-sync-max-replicas"));
+        let (delay, most) =
+            (sv.config.num("repl-diskless-sync-delay"), sv.config.num("repl-diskless-sync-max-replicas"));
         let longest = same.iter().map(|r| now.saturating_sub(r.since)).max().unwrap_or(0);
         if longest < delay as u64 * 1000 && !(most > 0 && same.len() as i64 >= most) {
             if asked {
@@ -825,10 +843,7 @@ fn copy(list: &[Arc<Copy>], direct: bool) -> Result<(), String> {
     r
 }
 /// Writes the data to a file without a name, which is gone when nobody reads it any more.
-fn file_copy(
-    write: &dyn Fn(save::Put) -> Result<(), String>,
-    alone: &dyn Fn() -> bool,
-) -> Result<(File, u64), String> {
+fn file_copy(write: &dyn Fn(save::Put) -> Result<(), String>, alone: &dyn Fn() -> bool) -> Result<(File, u64), String> {
     use std::io::Write;
     let name = format!("temp-{}.copy.rdb", std::process::id());
     let why = |e: std::io::Error| text::os(&e);
@@ -888,9 +903,9 @@ fn have(at: u64, disk: bool) -> i64 {
     let l = srv().repl.list.lock().unwrap();
     l.iter().filter(|r| r.online() && if disk { &r.disk } else { &r.ack }.load(SeqCst) >= at).count() as i64
 }
-/// Whether this server has everything up to a place on its disk.
+/// Whether this server has everything up to a place on its disk. A log that has no base yet does not.
 fn here(at: u64) -> bool {
-    srv().log.on() && srv().log.synced() >= at
+    srv().log.whole() && srv().log.synced() >= at
 }
 fn enough(w: &Why) -> bool {
     match *w {
@@ -930,6 +945,7 @@ pub fn waits(w: &Arc<Waiter>) {
     srv().repl.waiters.lock().unwrap().push(w.clone());
     serve_waiters();
 }
+pub const NO_LOG: &str = "ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.";
 /// Answers those who waited long enough.
 pub fn serve_waiters() {
     let sv = srv();
@@ -938,10 +954,11 @@ pub fn serve_waiters() {
         if w.over() {
             return false;
         }
-        if !enough(&w.why) || !w.cancel() {
+        let off = matches!(w.why, Why::Copies(_, Some(1..), _)) && !config::APPEND_ONLY.on();
+        if !(off || enough(&w.why)) || !w.cancel() {
             return true;
         }
-        let b = w.answer(None);
+        let b = w.answer(off.then_some(NO_LOG));
         sv.mail[w.info.thread()].put(Mail::Woken { id: w.info.id, b, sent: 0 });
         false
     });
@@ -980,17 +997,21 @@ pub fn last_words() {
 
 /// Ten times in a second.
 pub fn cron() {
-    static LOOPS: AtomicU64 = AtomicU64::new(0);
+    static LOOPS: AtomicU64 = AtomicU64::new(1);
     let (sv, now) = (srv(), clock::now_ms());
     let me = sv.workers + helper::MAIN;
     start(false);
     serve_waiters();
+    if sv.feed.wanted(feed::COPY) {
+        sv.feed.trim();
+    }
     if sv.repl.second.swap(now / 1000, SeqCst) == now / 1000 {
         return;
     }
     let list = all();
     let every = config::REPL_PING.get().max(1) as u64;
-    if LOOPS.fetch_add(1, Relaxed) % every == 0 && !list.is_empty() && !sv.has(gate::REPLICA) {
+    let alive = LOOPS.fetch_add(1, Relaxed) % every == 0 && !list.is_empty();
+    if alive && !sv.has(gate::REPLICA) && !sv.failover.runs() {
         say(me, PING);
     }
     let most = config::REPL_TIMEOUT.get().max(1) as u64 * 1000;
@@ -1017,7 +1038,6 @@ pub fn cron() {
 }
 
 // ---- what others ask
-
 
 /// A server that copies from this one.
 pub struct Replica {
@@ -1063,11 +1083,12 @@ pub fn info(f: &mut dyn FnMut(&str, String)) {
         let (ip, port, state, ack) = (r.ip(), r.port, r.word(), r.ack.load(SeqCst));
         f(&format!("slave{i}"), format!("ip={ip},port={port},state={state},offset={ack},lag={lag}"));
     }
-    f("master_failover_state", "no-failover".into());
+    f("master_failover_state", sv.failover.word().into());
     let n = sv.repl.names.lock().unwrap().clone();
     f("master_replid", n.id);
     f("master_replid2", n.old);
-    let (on, at, tail) = (sv.feed.wanted(feed::COPY), sv.feed.position(), sv.feed.tail());
+    sv.feed.trim();
+    let (on, tail, at) = (sv.feed.wanted(feed::COPY), sv.feed.tail(), sv.feed.position());
     f("master_repl_offset", at.to_string());
     f("second_repl_offset", n.until.to_string());
     f("repl_backlog_active", (on as u8).to_string());
@@ -1075,4 +1096,3 @@ pub fn info(f: &mut dyn FnMut(&str, String)) {
     f("repl_backlog_first_byte_offset", if on { tail + 1 } else { 0 }.to_string());
     f("repl_backlog_histlen", if on { at - tail } else { 0 }.to_string());
 }
-

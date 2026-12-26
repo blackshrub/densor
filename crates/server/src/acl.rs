@@ -162,7 +162,8 @@ impl Rules {
     fn say(&mut self, what: &str, yes: bool) {
         let what = what.to_ascii_lowercase();
         // What was said before about the same command or its subcommands does not count any more.
-        self.said.retain(|s| s[1..].strip_prefix(&what[..]).is_none_or(|rest| !rest.is_empty() && !rest.starts_with('|')));
+        self.said
+            .retain(|s| s[1..].strip_prefix(&what[..]).is_none_or(|rest| !rest.is_empty() && !rest.starts_with('|')));
         self.said.push(format!("{}{what}", if yes { '+' } else { '-' }));
     }
     fn set(&mut self, op: &[u8], t: &Table) -> Result<(), Wrong> {
@@ -289,7 +290,9 @@ impl Rules {
             let s = &cmd.specs[0];
             let fits = |read, write| self.key(a[1], &Place { at: 1, read, write, spec: 0 });
             let less = |f: &[&str]| fits(f.contains(&"access"), f.contains(&"update"));
-            if !fits(s.read, s.write) && !cmd.exact_flags(a).is_some_and(less) && !s.flags.iter().any(|f| f == "NOT_KEY")
+            if !fits(s.read, s.write)
+                && !cmd.exact_flags(a).is_some_and(less)
+                && !s.flags.iter().any(|f| f == "NOT_KEY")
             {
                 return Err(Denied::Key(1));
             }
@@ -883,13 +886,12 @@ impl Acl {
         if has_spaces(name) {
             return Err("Usernames can't contain spaces or null characters".into());
         }
-        let ops = joined(ops).map_err(|i| {
-            format!("Unmatched parenthesis in acl selector starting at '{}'.", text::lossy(ops[i]))
-        })?;
+        let ops = joined(ops)
+            .map_err(|i| format!("Unmatched parenthesis in acl selector starting at '{}'.", text::lossy(ops[i])))?;
         let born = self.born.fetch_add(1, Relaxed);
-        self.all().set_user(name, born, &ops, t).map_err(|(op, e)| {
-            format!("Error in ACL SETUSER modifier '{}': {}", text::lossy(&op), e.text())
-        })?;
+        self.all()
+            .set_user(name, born, &ops, t)
+            .map_err(|(op, e)| format!("Error in ACL SETUSER modifier '{}': {}", text::lossy(&op), e.text()))?;
         self.changed();
         Ok(())
     }
@@ -898,9 +900,9 @@ impl Acl {
         let ops = joined(ops).map_err(|i| {
             format!("Unmatched parenthesis in selector definition starting at '{}'.", text::lossy(ops[i]))
         })?;
-        self.all().set_role(name, &ops, t).map_err(|(op, e)| {
-            format!("Error in ACL SETROLE modifier '{}': {}", text::lossy(&op), e.text())
-        })?;
+        self.all()
+            .set_role(name, &ops, t)
+            .map_err(|(op, e)| format!("Error in ACL SETROLE modifier '{}': {}", text::lossy(&op), e.text()))?;
         self.changed();
         Ok(())
     }
@@ -978,8 +980,8 @@ impl Acl {
     /// Reads the file of the setting `aclfile` and takes its users in place of all others. A default user that it
     /// does not name keeps the password of the setting `requirepass`.
     pub fn load(&self, file: &str, t: &Table) -> Result<(), String> {
-        let b = std::fs::read(file)
-            .map_err(|e| format!("Error loading ACLs, opening file '{file}': {}", text::os(&e)))?;
+        let b =
+            std::fs::read(file).map_err(|e| format!("Error loading ACLs, opening file '{file}': {}", text::os(&e)))?;
         let mut new = All::read(&b, file, t, &self.born)?;
         let password = self.password.lock().unwrap().clone();
         let mut all = self.all();
@@ -1240,7 +1242,10 @@ mod tests {
         assert_eq!(show("on +get +set -get"), "on resetchannels -@all +set -get");
         assert_eq!(show("+@all -config|get -config"), "off resetchannels +@all -config");
         assert_eq!(show("nopass ~a %R~b %W~b &c +@read"), "off nopass ~a ~b resetchannels &c -@all +@read");
-        assert_eq!(show("(+get ~a) (%R~c)"), "off resetchannels -@all (~a resetchannels -@all +get) (%R~c resetchannels -@all)");
+        assert_eq!(
+            show("(+get ~a) (%R~c)"),
+            "off resetchannels -@all (~a resetchannels -@all +get) (%R~c resetchannels -@all)"
+        );
         assert_eq!(show(">x reset"), "off resetchannels -@all");
     }
 }

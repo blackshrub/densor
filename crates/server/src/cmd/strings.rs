@@ -1,5 +1,6 @@
 //! Strings.
-use super::{List, is};
+use super::keys::end_now;
+use super::{List, Time, is};
 use crate::config;
 use crate::exec::{Args, Ctx, NOT_FLOAT, NOT_INT, Res, SYNTAX};
 use crate::notify::{GENERIC, STRING};
@@ -78,15 +79,6 @@ fn delete_if(c: &mut Ctx, key: &[u8], f: impl FnOnce(&[u8]) -> bool) -> Res {
     c.out.int(hit as i64);
     Ok(())
 }
-/// Reads the words that say when a key ends. None: the word is none of them.
-fn read_expiry(c: &Ctx, w: &[u8], next: Option<&&[u8]>) -> Option<Res<u64>> {
-    let unit = match () {
-        _ if is(w, "ex") || is(w, "exat") => 1000,
-        _ if is(w, "px") || is(w, "pxat") => 1,
-        _ => return None,
-    };
-    Some(next.ok_or(SYNTAX).and_then(|n| expiry(c, n, unit, w.len() == 2)))
-}
 /// MSETEX count key value ... [NX|XX] [EX s|PX ms|EXAT s|PXAT ms|KEEPTTL]
 fn msetex(c: &mut Ctx, a: Args) -> Res {
     let bad = "ERR invalid numkeys value or out of range";
@@ -95,22 +87,18 @@ fn msetex(c: &mut Ctx, a: Args) -> Res {
     if from > a.len() {
         return Err(SYNTAX);
     }
-    let (mut cond, mut exp, mut i) = (None, Expiry::None, from);
+    let (mut cond, mut keep, mut time, mut i) = (None, false, Time::default(), from);
     while i < a.len() {
-        if cond.is_none() && (is(a[i], "nx") || is(a[i], "xx")) {
-            cond = Some(is(a[i], "xx"));
-        } else if exp == Expiry::None && is(a[i], "keepttl") {
-            exp = Expiry::Keep;
-        } else if exp == Expiry::None
-            && let Some(at) = read_expiry(c, a[i], a.get(i + 1))
-        {
-            exp = Expiry::At(at?);
-            i += 1;
-        } else {
-            return Err(SYNTAX);
+        match () {
+            _ if is(a[i], "nx") && cond != Some(true) => cond = Some(false),
+            _ if is(a[i], "xx") && cond != Some(false) => cond = Some(true),
+            _ if is(a[i], "keepttl") && time.none() => keep = true,
+            _ if !keep && time.take(a, &mut i) => {}
+            _ => return Err(SYNTAX),
         }
         i += 1;
     }
+    let exp = Expiry::new(c, &time, keep)?;
     if let Some(there) = cond
         && a[2..from].iter().step_by(2).any(|k| c.exists(k) != there)
     {
@@ -129,7 +117,9 @@ fn msetex(c: &mut Ctx, a: Args) -> Res {
             c.event(GENERIC, "expire", p[0]);
         }
     }
-    if let Expiry::At(t) = exp {
+    if let Expiry::At(t) = exp
+        && !time.exact()
+    {
         let t = IntText::new(t as i64);
         let mut v = a[..from].to_vec();
         v.extend([b"PXAT" as &[u8], &t]);
@@ -140,7 +130,7 @@ fn msetex(c: &mut Ctx, a: Args) -> Res {
 }
 /// INCREX key [NX|XX] [EX s|PX ms|EXAT s|PXAT ms|PERSIST] [ENX] [BYINT n|BYFLOAT f] [LBOUND l] [UBOUND u] [SATURATE]
 fn increx(c: &mut Ctx, a: Args) -> Res {
-    let (mut cond, mut at, mut keep_time, mut full) = (None, None, false, false);
+    let (mut cond, mut persist, mut time, mut keep_time, mut full) = (None, false, Time::default(), false, false);
     let (mut by, mut low, mut high): (Option<(&[u8], bool)>, Option<&[u8]>, Option<&[u8]>) = (None, None, None);
     let mut i = 2;
     while i < a.len() {
@@ -148,19 +138,22 @@ fn increx(c: &mut Ctx, a: Args) -> Res {
         let mut two = true;
         match next {
             _ if cond.is_none() && (is(w, "nx") || is(w, "xx")) => (cond, two) = (Some(is(w, "xx")), false),
-            _ if at.is_none() && is(w, "persist") => (at, two) = (Some(0), false),
+            _ if time.none() && !persist && is(w, "persist") => (persist, two) = (true, false),
             _ if is(w, "enx") => (keep_time, two) = (true, false),
             _ if is(w, "saturate") => (full, two) = (true, false),
             Some(n) if by.is_none() && (is(w, "byint") || is(w, "byfloat")) => by = Some((n, w.len() == 7)),
             Some(n) if low.is_none() && is(w, "lbound") => low = Some(n),
             Some(n) if high.is_none() && is(w, "ubound") => high = Some(n),
-            n => match read_expiry(c, w, n).filter(|_| at.is_none()) {
-                Some(t) => at = Some(t?),
-                None => return Err(SYNTAX),
-            },
+            // Here an option may come only once.
+            _ if time.none() && !persist && time.take(a, &mut i) => two = false,
+            _ => return Err(SYNTAX),
         }
         i += 1 + two as usize;
     }
+    let mut at = match time.parts() {
+        Some((n, unit, from_now)) => Some(expiry(c, n, unit, from_now)?),
+        None => persist.then_some(0),
+    };
     let (by, float) = by.unwrap_or((b"1", false));
     let (kind, by_kind) = if float {
         ("is not a valid float", "ERR Increment is not a valid float")
@@ -318,6 +311,15 @@ enum Expiry {
     Keep,
     At(u64),
 }
+impl Expiry {
+    fn new(c: &Ctx, time: &Time, keep: bool) -> Res<Expiry> {
+        Ok(match time.parts() {
+            Some((n, unit, from_now)) => Expiry::At(expiry(c, n, unit, from_now)?),
+            None if keep => Expiry::Keep,
+            None => Expiry::None,
+        })
+    }
+}
 fn size_ok(n: usize) -> Res {
     if n > config::MAX_BULK.size() {
         return Err("ERR string exceeds maximum allowed size (proto-max-bulk-len)".into());
@@ -346,6 +348,10 @@ fn store(c: &mut Ctx, key: &[u8], val: &[u8], exp: Expiry, cond: If, as_sent: bo
     let at = match exp {
         Expiry::None => 0,
         Expiry::Keep => c.expiry(key).unwrap_or(0),
+        Expiry::At(t) if t <= c.now && c.sv.may_expire() && c.at != 0 => {
+            end_now(c, key);
+            return Ok(true);
+        }
         Expiry::At(t) => t,
     };
     c.set(key, val, at);
@@ -368,36 +374,28 @@ fn set(c: &mut Ctx, a: Args) -> Res {
         c.out.ok();
         return Ok(());
     }
-    let (mut exp, mut cond, mut old, mut i) = (Expiry::None, If::Always, false, 3);
-    let mut time = None;
+    let (mut time, mut keep, mut cond, mut old, mut i) = (Time::default(), false, If::Always, false, 3);
     while i < a.len() {
         let (w, next) = (a[i], a.get(i + 1).copied());
-        let free = exp == Expiry::None && time.is_none();
         match next {
-            _ if is(w, "nx") && cond == If::Always => cond = If::Absent,
-            _ if is(w, "xx") && cond == If::Always => cond = If::Present,
+            _ if is(w, "nx") && matches!(cond, If::Always | If::Absent) => cond = If::Absent,
+            _ if is(w, "xx") && matches!(cond, If::Always | If::Present) => cond = If::Present,
             _ if is(w, "get") => old = true,
-            _ if is(w, "keepttl") && free => exp = Expiry::Keep,
+            _ if is(w, "keepttl") && time.none() => keep = true,
             Some(n) if (is(w, "ifeq") || is(w, "ifne")) && cond == If::Always => {
                 cond = if is(w, "ifeq") { If::Is(n) } else { If::Not(n) };
                 i += 1;
             }
-            Some(n) if free && ["ex", "px", "exat", "pxat"].iter().any(|x| is(w, x)) => {
-                let secs = !matches!(w[0], b'p' | b'P');
-                time = Some((n, if secs { 1000 } else { 1 }, w.len() == 2));
-                i += 1;
-            }
+            _ if !keep && time.take(a, &mut i) => {}
             _ => return Err(SYNTAX),
         }
         i += 1;
     }
-    if let Some((n, unit, from_now)) = time {
-        exp = Expiry::At(expiry(c, n, unit, from_now)?);
-    }
+    let exp = Expiry::new(c, &time, keep)?;
     if old {
         reply_get(c, key)?;
     }
-    let done = store(c, key, val, exp, cond, matches!(time, Some((_, 1, false))))?;
+    let done = store(c, key, val, exp, cond, time.exact())?;
     match (old, done) {
         (true, _) => {}
         (_, true) => c.out.ok(),
@@ -412,16 +410,19 @@ fn set_for(c: &mut Ctx, a: Args, unit: i64) -> Res {
     Ok(())
 }
 fn getex(c: &mut Ctx, a: Args) -> Res {
-    let mut time = None;
-    match a.len() {
-        2 => {}
-        3 if is(a[2], "persist") => time = Some(0),
-        4 if ["ex", "px", "exat", "pxat"].iter().any(|x| is(a[2], x)) => {
-            let secs = !matches!(a[2][0], b'p' | b'P');
-            time = Some(expiry(c, a[3], if secs { 1000 } else { 1 }, a[2].len() == 2)?);
+    let (mut time, mut persist, mut i) = (Time::default(), false, 2);
+    while i < a.len() {
+        match () {
+            _ if is(a[i], "persist") && time.none() => persist = true,
+            _ if !persist && time.take(a, &mut i) => {}
+            _ => return Err(SYNTAX),
         }
-        _ => return Err(SYNTAX),
+        i += 1;
     }
+    let time = match time.parts() {
+        Some((n, unit, from_now)) => Some(expiry(c, n, unit, from_now)?),
+        None => persist.then_some(0),
+    };
     reply_get(c, a[1])?;
     let Some(was) = c.expiry(a[1]) else { return Ok(()) };
     match time {

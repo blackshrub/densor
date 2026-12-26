@@ -8,7 +8,9 @@ mod cmd;
 mod command;
 mod config;
 mod cron;
+mod digits;
 mod exec;
+mod failover;
 mod feed;
 mod gate;
 mod interest;
@@ -18,6 +20,7 @@ mod link;
 mod log;
 mod manifest;
 mod memory;
+mod migrate;
 mod net;
 mod notify;
 mod repl;
@@ -111,7 +114,10 @@ fn read_args(c: &config::Config, args: &[String]) -> Result<(), String> {
         if w.len() == 1 && w[0] == "save" {
             w.push(String::new());
         }
-        c.line(&w).map_err(|e| format!("Reading the command line\n>>> '{}'\n{e}", w.join(" ")))?;
+        c.line(&w).map_err(|e| {
+            let values: String = w[1..].iter().map(|v| " ".to_string() + &text::quoted(v.as_bytes())).collect();
+            format!("Reading the command line\n>>> '{}{values}'\n{e}", w[0])
+        })?;
     }
     Ok(())
 }
@@ -121,9 +127,8 @@ fn read_lines(c: &config::Config, t: &[u8], depth: usize) -> Result<(), String> 
         if l.is_empty() || l[0] == b'#' {
             continue;
         }
-        let why = |e: String| {
-            format!("Reading the configuration file, at line {}\n>>> '{}'\n{e}", n + 1, text::lossy(l))
-        };
+        let why =
+            |e: String| format!("Reading the configuration file, at line {}\n>>> '{}'\n{e}", n + 1, text::lossy(l));
         let w = text::words(l).ok_or_else(|| why("Unbalanced quotes in configuration line".into()))?;
         let w: Vec<String> = w.iter().map(|x| text::lossy(x)).collect();
         if !w[0].eq_ignore_ascii_case("include") {
@@ -169,7 +174,9 @@ fn leave_terminal() {
         libc::setsid();
         let fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
         if fd >= 0 {
-            (0..3).for_each(|i| drop(libc::dup2(fd, i)));
+            for i in 0..3 {
+                libc::dup2(fd, i);
+            }
             if fd > 2 {
                 libc::close(fd);
             }
@@ -188,8 +195,8 @@ fn tell_supervisor(c: &config::Config) {
         Some(name) => SocketAddr::from_abstract_name(name),
         None => SocketAddr::from_pathname(&path),
     };
-    let sent = addr
-        .and_then(|a| UnixDatagram::unbound()?.send_to_addr(b"STATUS=Ready to accept connections\nREADY=1\n", &a));
+    let sent =
+        addr.and_then(|a| UnixDatagram::unbound()?.send_to_addr(b"STATUS=Ready to accept connections\nREADY=1\n", &a));
     if let Err(e) = sent {
         log::warn(&format!("systemd supervision error: {}", text::os(&e)));
     }
@@ -247,9 +254,7 @@ fn run(c: config::Config) {
     if !path.is_empty() {
         let mode = u32::from_str_radix(&c.text("unixsocketperm"), 8).unwrap_or(0);
         match net::listen_unix(&path, mode, c.num("tcp-backlog") as i32) {
-            Ok(fd) => {
-                net::LISTENERS.lock().unwrap().push(net::Listener { name: path, fd, tls: false, unix: true })
-            }
+            Ok(fd) => net::LISTENERS.lock().unwrap().push(net::Listener { name: path, fd, tls: false, unix: true }),
             Err(e) => end(format!("Failed opening Unix socket: bind: {}", text::os(&e))),
         }
     }
@@ -273,6 +278,8 @@ fn run(c: config::Config) {
         let mut t = exec::Thread::new(sv.workers + server::helper::TIDY);
         loop {
             let more = sv.store.tidy(&mut t.l, clock::now_ms());
+            sv.link.expire_own(&mut t);
+            sv.failover.look(&mut t);
             exec::after_gone();
             if !more {
                 sv.store.tidy.rest(std::time::Duration::from_millis(50));

@@ -29,6 +29,14 @@ pub struct Runner<'a> {
     open: Vec<u8>,
     inside: bool,
 }
+/// An error where nobody reads one: in the stream between a primary and a replica, or in the log.
+#[cold]
+pub fn odd((we, they): (&str, &str), e: &str, name: &str) {
+    log::warn(&format!(
+        "== CRITICAL == This {we} is sending an error to its {they}: '{e}' after processing the command '{name}'"
+    ));
+    srv().repl.odd.fetch_add(1, Relaxed);
+}
 /// How a file ended.
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum End {
@@ -73,13 +81,15 @@ impl<'a> Runner<'a> {
         let e = text::lossy(self.me.out.b[1..].trim_ascii_end());
         let name = text::lossy(&name[..name.len().min(64)]);
         let (we, they) = self.names;
-        log::warn(&format!(
-            "== CRITICAL == This {we} is sending an error to its {they}: '{e}' after processing the command '{name}'"
-        ));
-        srv().repl.odd.fetch_add(1, Relaxed);
-        let all = config::ERRORS_END.get();
-        if all == config::PANIC || we == "replica" && all == config::PANIC_REPLICA && config::REPLICA_READ_ONLY.on() {
-            log::warn(&format!("This {we} panicked sending an error to its {they} after processing the command '{name}'"));
+        odd(self.names, &e, &name);
+        let (all, replica) = (config::ERRORS_END.get(), we == "replica");
+        // A replica that clients may write to can differ from its primary.
+        if (!replica && all == config::PANIC)
+            || (replica && matches!(all, config::PANIC | config::PANIC_REPLICA) && config::REPLICA_READ_ONLY.on())
+        {
+            log::warn(&format!(
+                "This {we} panicked sending an error to its {they} after processing the command '{name}'"
+            ));
             std::process::exit(1);
         }
     }
@@ -117,7 +127,7 @@ impl<'a> Runner<'a> {
     fn go_on_with(&mut self, new: Past) {
         let feed = &srv().feed;
         if self.past.as_ref().is_none_or(|p| p.at != new.at) {
-            feed.keep(config::BACKLOG.size() as u64);
+            feed.keep(crate::repl::backlog());
             feed.restart(new.at);
         }
         self.past = Some(new);
@@ -181,9 +191,8 @@ impl<'a> Runner<'a> {
         Ok((good, end))
     }
     fn commands(&mut self, input: &mut impl Read, name: &str, start: u64) -> Result<(u64, End), String> {
-        let io = |e: std::io::Error| {
-            format!("Unrecoverable error reading the append only file {name}: {}", text::os(&e))
-        };
+        let io =
+            |e: std::io::Error| format!("Unrecoverable error reading the append only file {name}: {}", text::os(&e));
         let format = || {
             format!(
                 "Bad file format reading the append only file {name}: make a backup of your AOF file, then use \
@@ -221,7 +230,7 @@ impl<'a> Runner<'a> {
                                     if srv().table.find(word).is_none() {
                                         let word = text::lossy(word);
                                         return Err(format!(
-                                            "Unknown command '{word}' reading the append only file {name}"
+                                            "Unknown command '{word}' reading the append only file {name}: unknown command '{word}'"
                                         ));
                                     }
                                     if r.run_at(&b, &places) && word.eq_ignore_ascii_case(b"select") {
@@ -292,11 +301,14 @@ impl<'a> Runner<'a> {
                 }
             }
         }
-        Ok((good, match () {
-            _ if b.len() > at => End::Short,
-            _ if self.me.multi.is_some() => End::Multi,
-            _ => End::Whole,
-        }))
+        Ok((
+            good,
+            match () {
+                _ if b.len() > at => End::Short,
+                _ if self.me.multi.is_some() => End::Multi,
+                _ => End::Whole,
+            },
+        ))
     }
 }
 /// Forgets what the commands of a file did to the statistics.

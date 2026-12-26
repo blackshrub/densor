@@ -6,9 +6,10 @@ use crate::server::gate;
 use crate::{clock, config, link, log, repl, text};
 
 pub const LIST: List = &[
+    ("failover", failover),
     ("psync", |c, a| {
-        if a.len() > 3 && is(a[3], "failover") {
-            return Err("ERR PSYNC FAILOVER can't be sent to a master.".into());
+        if a.len() > 3 && is(a[3], "failover") && c.me.flags & state::REPLICA == 0 {
+            take_over(c, a)?;
         }
         repl::sync(c, Some((a[1], a[2])))
     }),
@@ -41,16 +42,70 @@ pub const LIST: List = &[
                 .into());
         }
         if here == 1 && !c.sv.log.on() {
-            return Err("ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.".into());
+            return Err(repl::NO_LOG.into());
         }
         repl::wait(c, n, Some(here), until);
         Ok(())
     }),
 ];
+fn port(b: &[u8]) -> Res<u16> {
+    text::int(b).and_then(|n| u16::try_from(n).ok()).ok_or("ERR Invalid master port".into())
+}
+/// FAILOVER: a replica becomes the primary, and this server follows it.
+fn failover(c: &mut Ctx, a: Args) -> Res {
+    if config::CLUSTER.on() {
+        return Err("ERR FAILOVER not allowed in cluster mode. Use CLUSTER FAILOVER command instead.".into());
+    }
+    if a.len() == 2 && is(a[1], "abort") {
+        if !c.sv.failover.stop(c.t, "Failover manually aborted") {
+            return Err("ERR No failover in progress.".into());
+        }
+        c.out.ok();
+        return Ok(());
+    }
+    let (mut ms, mut force, mut to, mut i) = (0, false, None, 1);
+    while i < a.len() {
+        if is(a[i], "timeout") && i + 1 < a.len() && ms == 0 {
+            ms = text::int(a[i + 1]).ok_or(NOT_INT)?;
+            if ms <= 0 {
+                return Err("ERR FAILOVER timeout must be greater than 0".into());
+            }
+            i += 2;
+        } else if is(a[i], "to") && i + 2 < a.len() && to.is_none() {
+            let n = text::int(a[i + 2]).ok_or(NOT_INT)?;
+            to = Some((text::lossy(a[i + 1]), u16::try_from(n).unwrap_or(0)));
+            i += 3;
+        } else if is(a[i], "force") && !force {
+            force = true;
+            i += 1;
+        } else {
+            return Err(SYNTAX);
+        }
+    }
+    c.sv.failover.begin(c, to, ms as u64, force)
+}
+/// The primary of this server asks it to take over.
+fn take_over(c: &mut Ctx, a: Args) -> Res {
+    log::note(&format!("Failover request received for replid {}.", text::lossy(a[1])));
+    if !c.sv.has(gate::REPLICA) {
+        return Err("ERR PSYNC FAILOVER can't be sent to a master.".into());
+    }
+    if !a[1].eq_ignore_ascii_case(c.sv.repl.names.lock().unwrap().id.as_bytes()) {
+        return Err("ERR PSYNC FAILOVER replid must match my replid.".into());
+    }
+    link::catch_up(c.t, text::int(a[2]).unwrap_or(1).max(1) as u64 - 1);
+    let by = super::client::line(&c.me.info, clock::now_ms());
+    link::lead(c.t);
+    log::note(&format!("MASTER MODE enabled (failover request from '{by}')"));
+    Ok(())
+}
 /// REPLICAOF: copies from another server, or stops that.
 fn replicaof(c: &mut Ctx, a: Args) -> Res {
     if config::CLUSTER.on() {
         return Err("ERR REPLICAOF not allowed in cluster mode.".into());
+    }
+    if c.sv.failover.runs() {
+        return Err("ERR REPLICAOF not allowed while failing over.".into());
     }
     let by = super::client::line(&c.me.info, clock::now_ms());
     if is(a[1], "no") && is(a[2], "one") {
@@ -64,10 +119,12 @@ fn replicaof(c: &mut Ctx, a: Args) -> Res {
     if c.me.flags & state::REPLICA != 0 {
         return Err("ERR Command is not valid when client is a replica.".into());
     }
-    let port = text::int(a[2]).and_then(|n| u16::try_from(n).ok()).ok_or("ERR Invalid master port")?;
+    let port = port(a[2])?;
     let host = text::lossy(a[1]);
     if link::upstream().is_some_and(|l| l.host.eq_ignore_ascii_case(&host) && l.port == port) {
-        log::note("REPLICAOF would result into synchronization with the master we are already connected with. No operation performed.");
+        log::note(
+            "REPLICAOF would result into synchronization with the master we are already connected with. No operation performed.",
+        );
         c.out.status("OK Already connected to specified master");
         return Ok(());
     }

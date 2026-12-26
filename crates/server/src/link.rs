@@ -9,12 +9,13 @@ use crate::repl::{self, Past};
 use crate::replay::Runner;
 use crate::resp::{Limits, Parsed, encode, parse};
 use crate::server::{gate, helper, random_name, srv};
-use crate::{clock, config, cron, feed, log, memory, save, text};
+use crate::{clock, config, cron, feed, log, memory, save, script, text};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Error, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Mutex, Once};
+use std::sync::{Arc, Mutex, Once};
 
 /// How far the link is.
 const NONE: u8 = 0;
@@ -46,8 +47,57 @@ pub struct Link {
     got: AtomicU64,
     /// The primary waits until our disk has everything before this place. 0: it does not.
     owes: AtomicU64,
+    /// Keys with an end that clients of this server wrote, by that moment. The primary does not know them, so it never
+    /// tells that they are over.
+    own: Mutex<BTreeSet<(u64, usize, Box<[u8]>)>>,
+    has_own: AtomicBool,
 }
 impl Link {
+    /// A client wrote a key while this server follows another one.
+    pub fn note_own(&self, end: u64, db: usize, key: &[u8]) {
+        let mut l = self.own.lock().unwrap();
+        l.insert((end, db, key.into()));
+        self.has_own.store(true, SeqCst);
+    }
+    fn forget_own(&self) {
+        let mut l = self.own.lock().unwrap();
+        l.clear();
+        self.has_own.store(false, SeqCst);
+    }
+    pub fn own_keys(&self) -> usize {
+        self.own.lock().unwrap().len()
+    }
+    /// Removes those keys whose time is over.
+    pub fn expire_own(&self, t: &mut Thread) {
+        if !self.has_own.load(Relaxed) || srv().passive_expire.load(Relaxed) {
+            return;
+        }
+        if !srv().has(gate::REPLICA) {
+            // A server that follows nobody finds them like all others.
+            return self.forget_own();
+        }
+        let s = &srv().store;
+        t.sync_clock();
+        loop {
+            let (_, n, key) = {
+                let mut l = self.own.lock().unwrap();
+                match l.first() {
+                    Some(x) if x.0 <= t.now => l.pop_first().unwrap(),
+                    x => return self.has_own.store(x.is_some(), SeqCst),
+                }
+            };
+            s.epochs.enter(t.id);
+            let (k, now) = (s.key(&key), t.now);
+            let end = exec::locked(t, n, &k, |t, db| match exec::purge(t, db, &k, now) {
+                true => 0,
+                false => db.find(s, &k).map_or(0, |h| h.rec.exp),
+            });
+            s.epochs.leave(t.id);
+            if end != 0 {
+                self.note_own(end, n, &key);
+            }
+        }
+    }
     pub fn db(&self) -> usize {
         self.db.load(SeqCst)
     }
@@ -100,7 +150,9 @@ pub fn follow(t: &mut Thread, host: &str, port: u16) {
         t.feeding = false;
     }
     changed(&format!("{host} {port}"));
-    unblock(t);
+    if !sv.failover.goes() {
+        unblock(t);
+    }
     start();
     call();
 }
@@ -150,7 +202,7 @@ fn changed(setting: &str) {
     let _ = cron::oom_score();
 }
 /// Clients that wait would wait for changes that others make now.
-fn unblock(t: &mut Thread) {
+pub fn unblock(t: &mut Thread) {
     let e = "UNBLOCKED force unblock from blocking operation, instance state changed (master -> replica?)";
     for i in srv().all_clients() {
         let w = i.waiter.lock().unwrap().clone();
@@ -161,6 +213,14 @@ fn unblock(t: &mut Thread) {
             net::post(t, i.thread(), Mail::Woken { id: i.id, b: w.answer(Some(e)), sent: 0 });
             net::post(t, i.thread(), Mail::Kill { id: i.id });
         }
+    }
+}
+/// What the primary sent before this moment may still be on its way. Waits for it, but not for long.
+pub fn catch_up(t: &Thread, at: u64) {
+    let (sv, until) = (srv(), clock::mono_ms() + 500);
+    while sv.feed.position() < at && linked() && clock::mono_ms() < until {
+        sv.store.epochs.step_aside(t.id);
+        std::thread::sleep(std::time::Duration::from_micros(100));
     }
 }
 /// The settings may name a server to follow. Nothing is loaded yet.
@@ -313,9 +373,7 @@ fn work() {
             ),
             (Stop::Late, _) => log::warn("Timeout connecting to the MASTER..."),
             (Stop::Ended | Stop::Closed, UP) => log::note("Connection with master lost."),
-            (Stop::Ended | Stop::Closed, SYNC) => {
-                log::warn("I/O error trying to sync with MASTER: connection lost")
-            }
+            (Stop::Ended | Stop::Closed, SYNC) => log::warn("I/O error trying to sync with MASTER: connection lost"),
             (Stop::Ended | Stop::Closed, _) => log::warn("Master did not respond to command during SYNC handshake"),
             (Stop::Lost(e), _) => log::warn(&e),
         }
@@ -418,6 +476,8 @@ enum Never {}
 const READ: usize = 1 << 20;
 /// Commands that run before others may stop all threads.
 const TURN: usize = 256;
+/// So much may wait here while clients are paused.
+const WAITS: usize = 256 << 20;
 /// The connection to a primary.
 struct Wire {
     fd: OwnedFd,
@@ -435,6 +495,14 @@ struct Wire {
     old: bool,
     /// Why a read failed.
     why: Option<Stop>,
+    /// What others see of this connection.
+    info: Arc<Info>,
+}
+impl Drop for Wire {
+    fn drop(&mut self) {
+        // The descriptor goes right after this.
+        *self.info.given_back.lock().unwrap() = true;
+    }
 }
 impl Wire {
     fn new(fd: OwnedFd, version: u64, r: &mut Runner) -> Wire {
@@ -464,7 +532,8 @@ impl Wire {
         r.me.show();
         sv.clients[me].lock().unwrap().insert(id, r.me.info.clone());
         sv.link.heard.store(now, SeqCst);
-        Wire { fd, version, id, b: vec![], at: 0, places: vec![], told: now, old: false, why: None }
+        let info = r.me.info.clone();
+        Wire { fd, version, id, b: vec![], at: 0, places: vec![], told: now, old: false, why: None, info }
     }
     /// Whether anybody still wants this link.
     fn look(&self) -> Result<(), Stop> {
@@ -493,6 +562,15 @@ impl Wire {
             self.b.reserve(room.max(READ));
         }
         for wait in [true, false] {
+            if sv.has(gate::PAUSED) && self.b.len() - self.at > WAITS {
+                // The rest waits at the primary.
+                sv.link.heard.store(clock::now_ms(), Relaxed);
+                if self.wait(0, 100) {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                self.look()?;
+                break;
+            }
             let spare = self.b.spare_capacity_mut();
             // SAFETY: the system writes into memory that belongs to the buffer.
             let n = unsafe { libc::recv(self.fd.as_raw_fd(), spare.as_mut_ptr() as *mut _, spare.len(), 0) };
@@ -647,14 +725,32 @@ impl Wire {
         let sv = srv();
         let (at, id) = (sv.feed.position(), sv.repl.names.lock().unwrap().id.clone());
         let known = sv.link.known.load(SeqCst);
+        if crate::cmd::debug::PAUSE_BEFORE_PSYNC.swap(false, Relaxed) {
+            // SAFETY: stops this process until somebody lets it go on.
+            unsafe { libc::raise(libc::SIGSTOP) };
+        }
+        // The other one shall take over the role that this server had until now.
+        let hand = sv.failover.goes();
+        let from = (at + 1).to_string();
+        let mut q = [&b"PSYNC"[..], id.as_bytes(), from.as_bytes(), b"FAILOVER"];
         if known {
-            log::note(&format!("Trying a partial resynchronization (request {id}:{}).", at + 1));
-            self.ask(&[b"PSYNC", id.as_bytes(), (at + 1).to_string().as_bytes()])?;
+            log::note(&format!("Trying a partial resynchronization (request {id}:{from})."));
         } else {
             log::note("Partial resynchronization not possible (no cached master)");
-            self.ask(&[b"PSYNC", b"?", b"-1"])?;
+            (q[1], q[2]) = (b"?", b"-1");
         }
-        let l = self.line()?;
+        self.ask(&q[..3 + hand as usize])?;
+        let mut l = self.line()?;
+        if hand && l.contains("can't be sent to a master") {
+            // An earlier request got there, and only its answer was lost.
+            self.ask(&q[..3])?;
+            l = self.line()?;
+        }
+        if hand && !["+CONTINUE", "+FULLRESYNC"].iter().any(|x| l.starts_with(x)) {
+            log::note(&format!("The replica does not take over: {l}"));
+            sv.failover.stop(r.t, "Failover target rejected psync request");
+            return Err(Stop::Changed);
+        }
         if let Some(x) = l.strip_prefix("+FULLRESYNC") {
             let mut w = x.split_whitespace();
             let new = w.next().filter(|x| x.len() == 40).zip(w.next().and_then(|x| x.parse().ok()));
@@ -664,6 +760,7 @@ impl Wire {
                 return Ok(Start::All(None));
             };
             log::note(&format!("Full resync from master: {id}:{at}"));
+            sv.failover.done(r.t);
             return Ok(Start::All(Some(Past { id: id.into(), at, db: 0 })));
         }
         if let Some(new) = l.strip_prefix("+CONTINUE") {
@@ -672,14 +769,17 @@ impl Wire {
             }
             log::note("Successful partial resynchronization with master.");
             let new = new.trim();
-            let _alone = sv.store.epochs.stop_world(r.t.id);
-            self.look()?;
-            if new.len() == 40 && new != id {
-                repl::rename(new.into());
-                log::note(&format!("Master replication ID changed to {new}"));
-                // Our own replicas come back and hear the new name.
-                repl::part_with_all();
+            {
+                let _alone = sv.store.epochs.stop_world(r.t.id);
+                self.look()?;
+                if new.len() == 40 && new != id {
+                    repl::rename(new.into());
+                    log::note(&format!("Master replication ID changed to {new}"));
+                    // Our own replicas come back and hear the new name.
+                    repl::part_with_all();
+                }
             }
+            sv.failover.done(r.t);
             let id = sv.repl.names.lock().unwrap().id.clone();
             r.past = Some(Past { id, at, db: sv.link.db() });
             r.me.db = sv.link.db();
@@ -719,9 +819,11 @@ impl Wire {
         let mark = size.strip_prefix("EOF:").filter(|m| m.len() == 40);
         let size = if mark.is_some() { 0 } else { size.parse().unwrap_or(0) };
         link.size.store(size, SeqCst);
-        let direct = match &sv.config.text("repl-diskless-load")[..] {
+        let how = sv.config.text("repl-diskless-load");
+        let aside = how == "swapdb";
+        let direct = match &how[..] {
             "on-empty-db" => (0..sv.store.dbs()).all(|n| sv.store.db_if(n).is_none_or(|d| d.len() == 0)),
-            "flush-before-load" => true,
+            "flush-before-load" | "swapdb" => true,
             _ => false,
         };
         let to = if direct { "parser" } else { "disk" };
@@ -750,7 +852,7 @@ impl Wire {
             })
         });
         let file = file.transpose()?;
-        self.take_over(r, past, file, mark, size)
+        self.take_over(r, past, aside, file, mark, size)
     }
     /// Writes the copy to a file, and returns its name.
     fn to_file(&mut self, mark: Option<&str>, size: u64) -> Result<std::path::PathBuf, Stop> {
@@ -816,11 +918,13 @@ impl Wire {
             self.need(READ)?;
         }
     }
-    /// Puts the copy in the place of our data. Without a file it comes from the connection meanwhile.
+    /// Puts the copy in the place of our data. Without a file it comes from the connection meanwhile. `aside`: our data
+    /// stays until all of the copy is here, and clients can still read it when it has the same history.
     fn take_over(
         &mut self,
         r: &mut Runner,
         past: Option<Past>,
+        aside: bool,
         file: Option<std::path::PathBuf>,
         mark: Option<&str>,
         size: u64,
@@ -831,23 +935,26 @@ impl Wire {
             // From here on nobody can choose another primary.
             let _alone = sv.store.epochs.stop_world(me);
             self.look()?;
-            sv.gate(gate::LOADING, true);
-            link.known.store(false, SeqCst);
-            repl::part_with_all();
+            let same = aside && past.as_ref().is_some_and(|p| p.id == sv.repl.names.lock().unwrap().id);
+            sv.gate(if same { gate::ASIDE } else { gate::LOADING }, true);
+            if !aside {
+                link.known.store(false, SeqCst);
+                repl::part_with_all();
+            }
         }
-        if sv.log.on() {
-            sv.log.turn_off(r.t);
-        }
-        log::note("MASTER <-> REPLICA sync: Flushing old data");
-        r.t.now = clock::now_ms();
-        {
+        if !aside {
+            if sv.log.on() {
+                sv.log.turn_off(r.t);
+            }
+            log::note("MASTER <-> REPLICA sync: Flushing old data");
+            r.t.now = clock::now_ms();
             let _alone = sv.store.epochs.stop_world(me);
             crate::cmd::keys::empty_all(r.t, None, 0);
         }
         self.alive();
         log::note("MASTER <-> REPLICA sync: Loading DB in memory");
         let begun = clock::mono_ms();
-        let done = self.load(r, file.as_deref(), mark, size);
+        let done = self.load(r, aside, file.as_deref(), mark, size);
         let (keys, db) = match done {
             Ok(x) => x,
             Err(e) => {
@@ -856,8 +963,13 @@ impl Wire {
                     "Failed trying to load the MASTER synchronization DB from {from}, check server logs."
                 ));
                 let _alone = sv.store.epochs.stop_world(me);
-                crate::cmd::keys::empty_all(r.t, None, 0);
-                sv.gate(gate::LOADING, false);
+                if aside {
+                    log::note("MASTER <-> REPLICA sync: Discarding temporary DB in background");
+                    sv.store.discard();
+                } else {
+                    crate::cmd::keys::empty_all(r.t, None, 0);
+                }
+                sv.gate(gate::LOADING | gate::ASIDE, false);
                 return Err(self.why.take().unwrap_or(Stop::Lost(e)));
             }
         };
@@ -865,8 +977,19 @@ impl Wire {
         log::note(&format!("Done loading RDB, keys loaded: {keys}, in {secs:.3} seconds"));
         let mut past = past.unwrap_or_else(|| Past { id: random_name(40), at: 0, db: 0 });
         past.db = db;
+        if aside && sv.log.on() {
+            sv.log.turn_off(r.t);
+        }
         {
             let _alone = sv.store.epochs.stop_world(me);
+            if aside {
+                log::note("MASTER <-> REPLICA sync: Swapping active DB with loaded DB");
+                r.t.now = clock::now_ms();
+                crate::cmd::keys::show_hidden(r.t);
+                log::note("MASTER <-> REPLICA sync: Discarding old DB in background");
+                repl::part_with_all();
+            }
+            link.forget_own();
             repl::move_to(&past);
             link.db.store(db, SeqCst);
             link.known.store(!self.old, SeqCst);
@@ -874,7 +997,7 @@ impl Wire {
                 // The file is a save of what is here.
                 sv.unsaved_from.store(sv.sum(|s| &s.dirty), Relaxed);
             }
-            sv.gate(gate::LOADING, false);
+            sv.gate(gate::LOADING | gate::ASIDE, false);
         }
         r.me.db = db;
         r.past = Some(past);
@@ -904,12 +1027,14 @@ impl Wire {
     fn load(
         &mut self,
         r: &mut Runner,
+        aside: bool,
         file: Option<&std::path::Path>,
         mark: Option<&str>,
         size: u64,
     ) -> Result<(u64, usize), String> {
         let sv = srv();
         let mut l = save::Loader::new(r.t, true);
+        l.aside = aside;
         // The primary tells when keys are over.
         l.now = 0;
         let end = match file {
@@ -941,6 +1066,9 @@ impl Wire {
                 _ => {}
             }
         }
+        if aside {
+            script::load_libraries(&l.libraries, script::Policy::Flush)?;
+        }
         Ok((keys, db))
     }
 
@@ -954,7 +1082,7 @@ impl Wire {
         loop {
             let need = self.run(r)?;
             let (now, owes) = (clock::now_ms(), link.owes.load(SeqCst));
-            let synced = owes != 0 && sv.log.synced() >= owes;
+            let synced = owes != 0 && sv.log.whole() && sv.log.synced() >= owes;
             if synced {
                 link.owes.store(0, SeqCst);
             }
@@ -987,7 +1115,7 @@ impl Wire {
         }
         let sv = srv();
         let (a, disk) = (at.to_string(), sv.log.synced().min(at).to_string());
-        match sv.log.on() {
+        match sv.log.whole() {
             true => self.ask(&[b"REPLCONF", b"ACK", a.as_bytes(), b"FACK", disk.as_bytes()]),
             false => self.ask(&[b"REPLCONF", b"ACK", a.as_bytes()]),
         }
@@ -1002,9 +1130,11 @@ impl Wire {
         let sv = srv();
         let (link, me) = (&sv.link, r.t.id);
         sv.store.epochs.enter(me);
-        if link.version.load(SeqCst) != self.version {
+        let changed = link.version.load(SeqCst) != self.version;
+        if changed || sv.has(gate::PAUSED) {
             sv.store.epochs.leave(me);
-            return Err(Stop::Changed);
+            // During a pause the changes wait here. `net::resume` calls this thread.
+            return if changed { Err(Stop::Changed) } else { Ok(1) };
         }
         r.t.quiet = true;
         r.t.sync_clock();
@@ -1069,7 +1199,7 @@ impl Wire {
             return Err(Stop::Lost(e));
         }
         if let Some((at, disk)) = asked {
-            if disk && sv.log.on() {
+            if disk && sv.log.on() && config::APPEND_SYNC.get() != config::NEVER {
                 link.owes.store(at.max(1), SeqCst);
                 sv.log.sync_soon(at);
             }

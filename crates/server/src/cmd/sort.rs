@@ -5,8 +5,8 @@ use crate::exec::{Args, Ctx, NOT_INT, Res, SYNTAX, WRONG_TYPE};
 use crate::notify::{GENERIC, LIST as LIST_CLASS};
 use crate::text;
 use densor_store::bytes::Item;
-use densor_store::record::Kind;
 use densor_store::list::List as Items;
+use densor_store::record::Kind;
 use densor_store::value::{Value, View};
 use std::cmp::Ordering;
 

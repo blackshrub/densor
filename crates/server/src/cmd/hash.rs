@@ -1,5 +1,5 @@
 //! Hashes. A field may have an expiry of its own.
-use super::{List, is, pick, sample_size};
+use super::{List, Time, is, pick, sample_size};
 use crate::config;
 use crate::exec::{Args, Ctx, Fail, NOT_FLOAT, NOT_INT, Res, SYNTAX};
 use crate::notify::{GENERIC, HASH};
@@ -258,21 +258,6 @@ fn moment(c: &Ctx, b: &[u8], unit: i64, from_now: bool) -> Res<u64> {
     let v = if from_now { v.checked_add(c.now as i64).ok_or_else(bad)? } else { v };
     Ok(v as u64)
 }
-/// The options of HGETEX and HSETEX that set a time: EX, PX, EXAT, PXAT. None when the word is another one.
-fn time_option(c: &Ctx, a: Args, i: &mut usize, end: usize) -> Res<Option<u64>> {
-    let (unit, from_now) = match () {
-        _ if is(a[*i], "ex") => (1000, true),
-        _ if is(a[*i], "px") => (1, true),
-        _ if is(a[*i], "exat") => (1000, false),
-        _ if is(a[*i], "pxat") => (1, false),
-        _ => return Ok(None),
-    };
-    *i += 1;
-    if *i >= end {
-        return Err(SYNTAX);
-    }
-    moment(c, a[*i], unit, from_now).map(Some)
-}
 /// Sends a command about some fields: `head`, FIELDS, their number, the fields.
 fn send_fields(c: &mut Ctx, head: &[&[u8]], f: &[&[u8]]) {
     let n = IntText::new(f.len() as i64);
@@ -424,18 +409,16 @@ fn hgetdel(c: &mut Ctx, a: Args) -> Res {
 }
 fn hgetex(c: &mut Ctx, a: Args) -> Res {
     let (word, from) = fields(a, 2, 1)?;
-    let (mut when, mut keep, mut i) = (None, false, 2);
+    let (mut time, mut keep, mut i) = (Time::default(), false, 2);
     while i < word {
-        if when.is_some() || keep {
-            return Err(SYNTAX);
-        }
-        match time_option(c, a, &mut i, word)? {
-            Some(t) => when = Some(t),
-            None if is(a[i], "persist") => keep = true,
-            None => return Err(SYNTAX),
+        match () {
+            _ if is(a[i], "persist") && time.none() => keep = true,
+            _ if !keep && time.take(&a[..word], &mut i) => {}
+            _ => return Err(SYNTAX),
         }
         i += 1;
     }
+    let when = time.parts().map(|(n, unit, from_now)| moment(c, n, unit, from_now)).transpose()?;
     let over = when.is_some_and(|w| w <= c.now) && c.at != 0 && c.sv.may_expire();
     let mut hit = vec![];
     edit(c, a[1], |o, h, e, now| {
@@ -477,19 +460,20 @@ fn hgetex(c: &mut Ctx, a: Args) -> Res {
 }
 fn hsetex(c: &mut Ctx, a: Args) -> Res {
     let (word, from) = fields(a, 2, 2)?;
-    let (mut when, mut keep, mut key_if, mut field_if, mut i) = (None, false, None, None, 2);
+    let (mut time, mut keep, mut key_if, mut field_if, mut i) = (Time::default(), false, None, None, 2);
     while i < word {
         match () {
-            _ if is(a[i], "nx") && key_if.is_none() => key_if = Some(false),
-            _ if is(a[i], "xx") && key_if.is_none() => key_if = Some(true),
-            _ if is(a[i], "fnx") && field_if.is_none() => field_if = Some(false),
-            _ if is(a[i], "fxx") && field_if.is_none() => field_if = Some(true),
-            _ if is(a[i], "keepttl") && when.is_none() && !keep => keep = true,
-            _ if when.is_none() && !keep => when = Some(time_option(c, a, &mut i, word)?.ok_or(SYNTAX)?),
+            _ if is(a[i], "nx") && key_if != Some(true) => key_if = Some(false),
+            _ if is(a[i], "xx") && key_if != Some(false) => key_if = Some(true),
+            _ if is(a[i], "fnx") && field_if != Some(true) => field_if = Some(false),
+            _ if is(a[i], "fxx") && field_if != Some(false) => field_if = Some(true),
+            _ if is(a[i], "keepttl") && time.none() => keep = true,
+            _ if !keep && time.take(&a[..word], &mut i) => {}
             _ => return Err(SYNTAX),
         }
         i += 1;
     }
+    let when = time.parts().map(|(n, unit, from_now)| moment(c, n, unit, from_now)).transpose()?;
     let there = c.check_kind(a[1], densor_store::record::Kind::Hash)?;
     if key_if.is_some_and(|x| x != there) {
         c.out.int(0);

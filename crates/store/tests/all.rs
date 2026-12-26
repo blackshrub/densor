@@ -652,3 +652,47 @@ fn expires() {
     // 50 hashes lose all 3 fields, 200 lose 2 of 3, 250 lose 150 of 300.
     assert_eq!(*told.lock().unwrap(), (40_000, 150 + 400 + 37_500, 50));
 }
+
+#[test]
+fn hidden_databases() {
+    let s = Store::new(2, 3, 1 << 30, false);
+    let mut l = s.local(0);
+    let mut fill = |n: usize, what: &str, count: usize| {
+        for i in 0..count {
+            let v = format!("{what} value {i}");
+            locked(&s, &mut l, n, format!("{what}:{i}").as_bytes(), |db, l, k| db.set(&s, l, k, v.as_bytes(), 0));
+        }
+    };
+    let there = |n: usize, what: &str, count: usize| {
+        s.epochs.enter(0);
+        let all = (0..count).all(|i| {
+            let (key, v) = (format!("{what}:{i}"), format!("{what} value {i}"));
+            let is = |x: Option<(View, u64)>| matches!(x, Some((View::Str(b), 0)) if b == v.as_bytes());
+            s.db(n).read(&s, &s.key(key.as_bytes()), 0, false, is)
+        });
+        s.epochs.leave(0);
+        all && s.db(n).len() == count
+    };
+    let (seen, hidden) = (1, s.hidden(1));
+    fill(seen, "old", 1000);
+    fill(hidden, "new", 5000);
+    assert_eq!((s.dbs(), hidden), (3, 4));
+    assert!(there(seen, "old", 1000) && there(hidden, "new", 5000));
+    // The new data take the place of the old, which goes.
+    let both = s.live();
+    let world = s.epochs.stop_world(0);
+    s.swap(seen, hidden);
+    s.discard();
+    drop(world);
+    assert!(s.live() < both && s.db_if(hidden).is_none() && s.db(seen).number.load(Relaxed) == 1);
+    assert!(there(seen, "new", 5000));
+    // New data that turn out to be of no use go, and nobody sees a change.
+    fill(hidden, "bad", 100);
+    let world = s.epochs.stop_world(0);
+    s.discard();
+    drop(world);
+    for i in 0..60 {
+        s.tidy(&mut l, now() + i * 60);
+    }
+    assert!(there(seen, "new", 5000) && s.db_if(hidden).is_none());
+}

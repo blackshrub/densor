@@ -1,7 +1,7 @@
 //! Values in the form of a file: DUMP and RESTORE.
 use super::{List, is};
-use crate::exec::{Args, Ctx, NOT_INT, Res, SYNTAX};
-use crate::{notify, save, text};
+use crate::exec::{Args, Ctx, NOT_INT, Nil, Res, SYNTAX, Why};
+use crate::{log, migrate, notify, save, text};
 use densor_rdb as rdb;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 
@@ -22,6 +22,18 @@ pub const LIST: List = &[
     }),
     ("restore", restore),
     ("restore-asking", restore),
+    ("migrate", |c, a| {
+        let p = migrate::plan(a)?;
+        if !p.keys.iter().any(|k| c.exists(k)) {
+            c.out.status("NOKEY");
+            return Ok(());
+        }
+        if !c.may_block() {
+            return migrate::now(c, &p);
+        }
+        c.wait_for(&[], 0, Nil::Bulk, Why::Move);
+        Ok(())
+    }),
 ];
 /// A value as DUMP gives it. Only hashes with fields that expire need the newer form.
 pub fn dump(v: &densor_store::value::View) -> Result<Vec<u8>, String> {
@@ -61,12 +73,18 @@ fn restore(c: &mut Ctx, a: Args) -> Res {
     if ttl < 0 {
         return Err("ERR Invalid TTL value, must be >= 0".into());
     }
+    if !absolute && ttl.checked_add(c.now as i64).is_none() {
+        return Err("ERR invalid expire time in 'restore' command".into());
+    }
     let v = match read(a[3]) {
         Ok(v) => v,
-        Err(rdb::Error::Checksum | rdb::Error::Unsupported(_)) => {
+        Err(rdb::Error::Checksum | rdb::Error::Unsupported(_) | rdb::Error::Sink(_)) => {
             return Err("ERR DUMP payload version or checksum are wrong".into());
         }
-        Err(_) => return Err("ERR Bad data format".into()),
+        Err(e) => {
+            log::verbose(&format!("Internal error in RDB of a RESTORE command -> {e}"));
+            return Err("ERR Bad data format".into());
+        }
     };
     let exp = match ttl as u64 {
         0 => 0,
@@ -77,7 +95,7 @@ fn restore(c: &mut Ctx, a: Args) -> Res {
     let v = if exp != 0 && exp <= c.now { None } else { save::accept(v, c.now) };
     let Some(v) = v else {
         if gone {
-            c.send(&[b"DEL", key]);
+            c.send(&[if c.sv.config.on("lazyfree-lazy-server-del") { b"UNLINK" } else { b"DEL" }, key]);
             c.changed(notify::GENERIC, "del", key);
         }
         c.out.ok();
@@ -96,6 +114,9 @@ fn restore(c: &mut Ctx, a: Args) -> Res {
     Ok(())
 }
 fn read(b: &[u8]) -> Result<rdb::Value, rdb::Error> {
+    if let [.., low, high, _, _, _, _, _, _, _, _] = *b {
+        save::readable(u16::from_le_bytes([low, high]).into())?;
+    }
     if !ANY_CHECKSUM.load(Relaxed) || b.len() < 10 {
         return rdb::restore(b);
     }

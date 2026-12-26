@@ -25,6 +25,8 @@ pub mod gate {
     pub const MIN_REPLICAS: u32 = 1 << 7;
     /// A script runs for longer than it should.
     pub const BUSY: u32 = 1 << 8;
+    /// The data of a primary comes in, and clients see the old data until all of it is here.
+    pub const ASIDE: u32 = 1 << 9;
 }
 
 /// A counter that one thread changes and all may read.
@@ -207,14 +209,15 @@ impl Pause {
     pub const FAILOVER: usize = 1;
     /// The server is about to end.
     pub const END: usize = 2;
-    /// Starts one, or makes it longer or stricter. When this returns no command that shall wait still runs.
-    pub fn start(&self, who: usize, until: u64, all: bool, me: usize) {
+    /// Starts one, or makes it longer or stricter. When this returns no command that shall wait still runs. `me`: the
+    /// thread, unless it is alone already.
+    pub fn start(&self, who: usize, until: u64, all: bool, me: Option<usize>) {
         let mut p = self.parts.lock().unwrap();
         p[who] = (p[who].0.max(until), p[who].1 || all);
         self.all.store(p.iter().any(|x| x.1), SeqCst);
         srv().gate(gate::PAUSED, true);
         drop(p);
-        drop(srv().store.epochs.stop_world(me));
+        drop(me.map(|me| srv().store.epochs.stop_world(me)));
     }
     /// Ends those that are over, or one of them now.
     pub fn end(&self, now: u64, who: Option<usize>) {
@@ -291,6 +294,7 @@ pub struct Server {
     pub save: save::State,
     pub repl: repl::Repl,
     pub link: link::Link,
+    pub failover: crate::failover::Failover,
     /// Refused by the access rules: logins, commands, keys, channels.
     pub denied: [AtomicU64; 5],
     pub errors: Mutex<BTreeMap<String, u64>>,
@@ -339,7 +343,8 @@ pub mod helper {
     pub const REPLICA: usize = 3;
     /// Serves the replicas of this server.
     pub const COPY: usize = 4;
-    pub const SPARE: usize = 5;
+    /// Hands keys over to other servers.
+    pub const MOVE: usize = 5;
     pub const ALL: usize = 6;
 }
 impl Server {
@@ -383,6 +388,7 @@ impl Server {
             save: Default::default(),
             repl: Default::default(),
             link: Default::default(),
+            failover: Default::default(),
             denied: Default::default(),
             errors: Default::default(),
             error_count: Default::default(),

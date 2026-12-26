@@ -356,9 +356,7 @@ fn options(c: &Ctx, a: Args, add: bool) -> Res<Options> {
             break;
         } else if (most || min) && left > 0 {
             if x.trim.is_some() {
-                return Err(
-                    "ERR syntax error, MAXLEN and MINID options at the same time are not compatible".into()
-                );
+                return Err("ERR syntax error, MAXLEN and MINID options at the same time are not compatible".into());
             }
             let rough = left >= 2 && a[i + 1] == b"~";
             i += 1 + (rough || (left >= 2 && a[i + 1] == b"=")) as usize;
@@ -390,9 +388,7 @@ fn options(c: &Ctx, a: Args, add: bool) -> Res<Options> {
     }
     let Some(t) = &mut x.trim else {
         return match limit {
-            Some(1..) => {
-                Err("ERR syntax error, LIMIT cannot be used without specifying a trimming strategy".into())
-            }
+            Some(1..) => Err("ERR syntax error, LIMIT cannot be used without specifying a trimming strategy".into()),
             _ if !add => Err("ERR syntax error, XTRIM must be called with a trimming strategy".into()),
             _ => Ok(x),
         };
@@ -433,9 +429,9 @@ fn xadd(c: &mut Ctx, a: Args) -> Res {
             return Ok(None);
         }
         let last = s.last;
-        let next = last.next().ok_or(Fail::from(
-            "ERR The stream has exhausted the last possible ID, unable to add more items",
-        ))?;
+        let next = last
+            .next()
+            .ok_or(Fail::from("ERR The stream has exhausted the last possible ID, unable to add more items"))?;
         let id = match x.id {
             None if now > last.ms => Id { ms: now, seq: 0 },
             None => next,
@@ -525,7 +521,11 @@ fn xrange(c: &mut Ctx, a: Args, back: bool) -> Res {
             n += 1;
             n < most
         };
-        if back { s.range_back(lo, hi, f) } else { s.range(lo, hi, f) }
+        if back {
+            s.range_back(lo, hi, f)
+        } else {
+            s.range(lo, hi, f)
+        }
         o.close(at, |o| o.array(n));
     })
 }
@@ -925,9 +925,7 @@ fn xsetid(c: &mut Ctx, a: Args) -> Res {
         } else if i + 1 < a.len() && is(a[i], "maxdeletedid") {
             deleted = id(a[i + 1])?;
             if new < deleted {
-                return Err(
-                    "ERR The ID specified in XSETID is smaller than the provided max_deleted_entry_id".into()
-                );
+                return Err("ERR The ID specified in XSETID is smaller than the provided max_deleted_entry_id".into());
             }
         } else {
             return Err(SYNTAX);
@@ -1367,7 +1365,11 @@ fn info_stream(c: &mut Ctx, a: Args) -> Res {
                     entry(o, id, f);
                     false
                 };
-                if back { s.range_back(Id::ZERO, Id::MAX, show) } else { s.range(Id::ZERO, Id::MAX, show) }
+                if back {
+                    s.range_back(Id::ZERO, Id::MAX, show)
+                } else {
+                    s.range(Id::ZERO, Id::MAX, show)
+                }
                 if o.at() == at {
                     o.nil();
                 }

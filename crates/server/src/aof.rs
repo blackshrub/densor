@@ -64,6 +64,8 @@ pub struct Log {
     synced: AtomicU64,
     /// Somebody waits until the disk has the changes before this place.
     asked: AtomicU64,
+    /// The first base is there, and the work that made it is about to end.
+    young: AtomicBool,
     bell: Bell,
     thread: AtomicBool,
     /// The rewrite that runs shall end.
@@ -96,6 +98,7 @@ impl Default for Log {
             written: Default::default(),
             synced: Default::default(),
             asked: Default::default(),
+            young: Default::default(),
             bell: Default::default(),
             thread: Default::default(),
             stop: Default::default(),
@@ -134,7 +137,8 @@ impl Files {
     }
 }
 fn create(p: &Place, name: &str) -> Result<Out, String> {
-    let file = File::create(p.file(name)).map_err(|e| format!("Can't open the append-only file {name}: {}", text::os(&e)))?;
+    let file =
+        File::create(p.file(name)).map_err(|e| format!("Can't open the append-only file {name}: {}", text::os(&e)))?;
     Ok(Out { file: Arc::new(file), size: 0, db: None })
 }
 /// The name of the history, when others may ask for it.
@@ -150,6 +154,10 @@ impl Log {
     }
     pub fn on(&self) -> bool {
         self.state() != OFF
+    }
+    /// It is on and has its base, so that everything is on the disk that was flushed.
+    pub fn whole(&self) -> bool {
+        self.state() == ON && !self.young.load(SeqCst)
     }
     /// Replies to changes before this place may go out.
     #[inline(always)]
@@ -230,10 +238,13 @@ impl Log {
             self.write(&mut f, at);
         }
     }
-    /// Somebody waits until the disk has everything before a place, whatever the settings say about that.
+    /// Somebody waits until the disk has everything before a place. It does not wait for the next second then. Only
+    /// with `appendfsync no` that is left to the system.
     pub fn sync_soon(&self, at: u64) {
-        self.asked.fetch_max(at, SeqCst);
-        self.bell.ring();
+        if config::APPEND_SYNC.get() != config::NEVER {
+            self.asked.fetch_max(at, SeqCst);
+            self.bell.ring();
+        }
     }
     /// Rewrites so far, for INFO.
     pub fn rewrites(&self) -> u64 {
@@ -363,10 +374,8 @@ impl Log {
         };
         let strict = self.always.load(SeqCst);
         // What the disk has is not known while one of these holds.
-        let wanted = strict || config::APPEND_SYNC.get() != config::NEVER || self.asked.load(SeqCst) > self.synced();
-        let skip = !wanted
-            || self.broken.load(Relaxed)
-            || (config::FSYNC_REWRITE.on() && srv().save.busy());
+        let wanted = strict || config::APPEND_SYNC.get() != config::NEVER || self.owes();
+        let skip = !wanted || self.broken.load(Relaxed) || (config::FSYNC_REWRITE.on() && srv().save.busy());
         if to > self.synced() && !skip {
             let start = clock::ticks();
             match files.iter().try_for_each(|f| f.sync_data()) {
@@ -393,10 +402,14 @@ impl Log {
         }
         self.call();
     }
+    /// Somebody waits for the disk. What was asked for in an earlier history does not count.
+    fn owes(&self) -> bool {
+        self.asked.load(SeqCst).min(srv().feed.position()) > self.synced()
+    }
     /// The thread that cares for the disk.
     fn run(&self) {
         let mut next = 0;
-        let waits = || self.asked.load(SeqCst) > self.synced();
+        let waits = || self.owes();
         loop {
             if !self.on() {
                 self.bell.sleep(Duration::from_secs(1), || self.on());
@@ -496,6 +509,10 @@ impl Log {
                 rdb = sv.config.on("aof-use-rdb-preamble");
             }
             sv.save.end();
+            if self.young.swap(false, SeqCst) {
+                repl::serve_waiters();
+                sv.link.synced(self.synced());
+            }
         });
         true
     }
@@ -624,6 +641,7 @@ impl Log {
         self.size.store(base + now, SeqCst);
         self.base_size.store(base + now, SeqCst);
         if state == WAIT {
+            self.young.store(true, SeqCst);
             self.state.store(ON, SeqCst);
         }
         drop(f);
@@ -705,7 +723,7 @@ impl Log {
     /// Starts rewrites when they are due. Called ten times in a second.
     pub fn cron(&'static self) {
         let sv = srv();
-        if sv.save.busy() || sv.has(gate::LOADING) {
+        if sv.save.busy() || sv.has(gate::LOADING | gate::ASIDE) {
             return;
         }
         if self.scheduled.load(SeqCst) {
@@ -851,8 +869,7 @@ impl Log {
             file.set_len(size)?;
             Ok(file)
         };
-        let file = open()
-            .map_err(|e: Error| format!("Can't open the append-only file {name}: {}", text::os(&e)))?;
+        let file = open().map_err(|e: Error| format!("Can't open the append-only file {name}: {}", text::os(&e)))?;
         log::note(&format!("{word} AOF incr file {name} on server start"));
         if list != before {
             list.save(&place)?;
@@ -1004,7 +1021,10 @@ fn load(t: &mut Thread, turns: bool, p: &Place, list: &Manifest) -> Result<(u64,
             log::warn(&format!("AOF {name} loaded anyway because aof-load-truncated is enabled"));
         }
         let what = if i == 0 && list.base.is_some() { "base" } else { "incr" };
-        log::note(&format!("DB loaded from {what} file {name}: {:.3} seconds", (clock::mono_ms() - from) as f64 / 1000.0));
+        log::note(&format!(
+            "DB loaded from {what} file {name}: {:.3} seconds",
+            (clock::mono_ms() - from) as f64 / 1000.0
+        ));
     }
     Ok((if list.incr.is_empty() { 0 } else { good }, r.past))
 }

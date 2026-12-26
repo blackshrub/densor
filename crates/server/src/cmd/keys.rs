@@ -62,8 +62,9 @@ pub const LIST: List = &[
     }),
     ("scan", scan),
     ("randomkey", |c, _| {
+        let mut k = vec![];
         for _ in 0..100 {
-            let mut k = vec![];
+            k.clear();
             let now = c.now;
             let mut r = std::mem::replace(&mut c.t.l.rng, densor_store::bytes::Rng(1));
             let hit = c.db.random(c.s, &mut r, |r| {
@@ -83,7 +84,11 @@ pub const LIST: List = &[
                 }
             }
         }
-        c.out.nil();
+        match k.is_empty() || c.sv.may_expire() {
+            true => c.out.nil(),
+            // Many keys whose time is over, which must not go yet.
+            false => c.out.bulk(&k),
+        }
         Ok(())
     }),
     ("dbsize", |c, _| {
@@ -228,9 +233,7 @@ fn expire(c: &mut Ctx, a: Args, unit: i64, from_now: bool) -> Res {
         return Ok(());
     }
     if at <= c.now as i64 && c.sv.may_expire() && c.at != 0 {
-        c.remove(a[1]);
-        c.changed(GENERIC, "del", a[1]);
-        c.send(&[if c.sv.lazy_expire() { b"UNLINK" } else { b"DEL" }, a[1]]);
+        end_now(c, a[1]);
     } else {
         // Zero stands for no expiry, and everything this long ago is the same.
         expire_at(c, a[1], at.max(1) as u64);
@@ -238,12 +241,19 @@ fn expire(c: &mut Ctx, a: Args, unit: i64, from_now: bool) -> Res {
     c.out.int(1);
     Ok(())
 }
+/// A command gave a key a moment that is over already: the key goes, if there is one.
+pub fn end_now(c: &mut Ctx, key: &[u8]) {
+    if !c.remove(key) {
+        return c.send_nothing();
+    }
+    c.t.st.expired.add(1);
+    c.changed(GENERIC, "del", key);
+    c.send(&[if c.sv.lazy_expire() { b"UNLINK" } else { b"DEL" }, key]);
+}
 /// Gives a key an expiry, or removes it when that moment is over already.
 pub fn expire_at(c: &mut Ctx, key: &[u8], at: u64) {
     if at <= c.now && c.sv.may_expire() && c.at != 0 {
-        c.remove(key);
-        c.changed(GENERIC, "del", key);
-        return c.send(&[if c.sv.lazy_expire() { b"UNLINK" } else { b"DEL" }, key]);
+        return end_now(c, key);
     }
     c.set_expiry(key, at);
     c.changed(GENERIC, "expire", key);
@@ -517,6 +527,23 @@ fn swap(c: &mut Ctx, a: Args) -> Res {
     c.dirty += 1;
     c.out.ok();
     Ok(())
+}
+/// Puts the hidden databases in the place of those that clients see, which go. All other threads are stopped.
+pub fn show_hidden(t: &mut Thread) {
+    let sv = srv();
+    let (s, now) = (&sv.store, t.now);
+    let there = |d: Option<&'static densor_store::db::Db>, k: &[u8]| {
+        d.and_then(|d| d.head(s, &s.key(k), 0, true)).map(|r| r.expired(now))
+    };
+    for n in 0..s.dbs() {
+        let (old, new) = (s.db_if(n), s.db_if(s.hidden(n)));
+        if old.is_some() || new.is_some() {
+            sv.interest.touch_all(n as u32, |k| there(old, k), |k| there(new, k), &mut t.ready);
+            s.swap(n, s.hidden(n));
+        }
+    }
+    s.discard();
+    sv.tracking.flushed(t, 0);
 }
 /// Kinds by the names clients use.
 pub fn kind_of(b: &[u8]) -> Option<Kind> {

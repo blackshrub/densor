@@ -197,7 +197,7 @@ fn config_set(c: &mut Ctx, a: Args) -> Res {
         if i.has('P') && !open {
             return Err(failed(&n, "can't set protected config"));
         }
-        if i.has('L') && c.sv.has(gate::LOADING) {
+        if i.has('L') && c.sv.has(gate::LOADING | gate::ASIDE) {
             return Err(crate::gate::LOADING.into());
         }
         if list.iter().any(|x| std::ptr::eq(x.0, i)) {
@@ -232,9 +232,7 @@ fn config_set(c: &mut Ctx, a: Args) -> Res {
 fn apply(c: &mut Ctx, name: &str) -> Result<(), String> {
     let sv = c.sv;
     match name {
-        "port" | "tls-port" => {
-            net::relisten().map_err(|_| "Unable to listen on this port. Check server logs.".into())
-        }
+        "port" | "tls-port" => net::relisten().map_err(|_| "Unable to listen on this port. Check server logs.".into()),
         "bind" => net::relisten().map_err(|_| "Failed to bind to specified addresses.".into()),
         "dir" => enter_dir(),
         "maxclients" => {
@@ -381,12 +379,8 @@ pub fn secret(cmd: &Command, a: Args, i: usize) -> bool {
         "auth" => i > 0,
         "hello" => a[..i].iter().rposition(|w| is(w, "auth")).is_some_and(|k| k > 1 && i - k <= 2),
         "acl|setuser" => i > 1,
-        "config|set" => {
-            i > 2 && i % 2 == 1 && srv().config.find(&text::lossy(a[i - 1])).is_some_and(|x| x.has('S'))
-        }
-        "migrate" => {
-            is(a[i - 1], "auth") || is(a[i - 1], "auth2") || (i > 1 && is(a[i - 2], "auth2"))
-        }
+        "config|set" => i > 2 && i % 2 == 1 && srv().config.find(&text::lossy(a[i - 1])).is_some_and(|x| x.has('S')),
+        "migrate" => is(a[i - 1], "auth") || is(a[i - 1], "auth2") || (i > 1 && is(a[i - 2], "auth2")),
         _ => false,
     }
 }

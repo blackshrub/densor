@@ -1,4 +1,5 @@
 //! Numbers as text, and patterns, exactly as clients of Redis know them.
+use crate::digits::digits;
 use densor_store::bytes::{IntText, parse_i64};
 
 /// A whole number in its only valid form: no spaces, no `+`, no leading zeros.
@@ -15,7 +16,7 @@ pub fn float(b: &[u8]) -> Option<f64> {
     let word = s.trim_start_matches(['+', '-']).starts_with(['i', 'I']);
     (!v.is_nan() && (v.is_finite() || word)).then_some(v)
 }
-/// Shortest text that reads back as the same number.
+/// A text that reads back as the same number, nearly always the shortest one.
 pub fn show(o: &mut Vec<u8>, v: f64) {
     if v.is_nan() {
         return o.extend_from_slice(b"nan");
@@ -32,21 +33,18 @@ pub fn show(o: &mut Vec<u8>, v: f64) {
     if v < 0.0 {
         o.push(b'-');
     }
-    let t = format!("{:e}", v.abs());
-    let (m, e) = t.split_once('e').unwrap();
-    let digits: Vec<u8> = m.bytes().filter(|c| *c != b'.').collect();
-    let n = digits.len() as i32;
-    let k = e.parse::<i32>().unwrap() - n + 1;
+    let (digits, n, k) = digits(v.abs());
+    let (digits, n) = (&digits[..n], n as i32);
     let exp = (k + n - 1).abs();
     if k >= 0 && exp < n + 7 {
-        o.extend_from_slice(&digits);
+        o.extend_from_slice(digits);
         o.resize(o.len() + k as usize, b'0');
     } else if k < 0 && (k > -7 || exp < 4) {
         let whole = n + k;
         if whole <= 0 {
             o.extend_from_slice(b"0.");
             o.resize(o.len() + (-whole) as usize, b'0');
-            o.extend_from_slice(&digits);
+            o.extend_from_slice(digits);
         } else {
             o.extend_from_slice(&digits[..whole as usize]);
             o.push(b'.');

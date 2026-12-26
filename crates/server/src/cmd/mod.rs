@@ -107,6 +107,33 @@ pub fn sample_size(b: &[u8]) -> Res<i64> {
     let n = crate::text::int(b).ok_or(NOT_INT)?;
     if n < -(i64::MAX / 2) || n > i64::MAX / 2 { Err("ERR value is out of range".into()) } else { Ok(n) }
 }
+/// The options EX, PX, EXAT and PXAT of a command. One of them at most, but the same one may come again: then its last
+/// value counts, as in Redis.
+#[derive(Default)]
+pub struct Time<'a>(Option<(usize, &'a [u8])>);
+impl<'a> Time<'a> {
+    /// Takes the option at `i` and moves `i` to its value. False: it is another word or does not fit here.
+    pub fn take(&mut self, a: &[&'a [u8]], i: &mut usize) -> bool {
+        let Some(n) = ["ex", "px", "exat", "pxat"].iter().position(|w| is(a[*i], w)) else { return false };
+        let fits = self.0.is_none_or(|(was, _)| was == n) && *i + 1 < a.len();
+        if fits {
+            *i += 1;
+            self.0 = Some((n, a[*i]));
+        }
+        fits
+    }
+    pub fn none(&self) -> bool {
+        self.0.is_none()
+    }
+    /// The value, the milliseconds in its unit, and whether it counts from now.
+    pub fn parts(&self) -> Option<(&'a [u8], i64, bool)> {
+        self.0.map(|(n, v)| (v, [1000, 1][n % 2], n < 2))
+    }
+    /// It came as a moment in milliseconds, the form that goes to replicas and to the log.
+    pub fn exact(&self) -> bool {
+        self.0.is_some_and(|(n, _)| n == 3)
+    }
+}
 /// Compares a word of a request with a keyword in small letters.
 #[inline(always)]
 pub fn is(a: &[u8], word: &str) -> bool {

@@ -321,4 +321,3 @@ fn restore(c: &mut Ctx, a: Args) -> Res {
     c.out.ok();
     Ok(())
 }
-

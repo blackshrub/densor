@@ -158,13 +158,17 @@ impl Thread {
     }
     /// Somebody may want changes since the last look. The answer holds as long as this thread does not wait for others.
     #[inline(always)]
-    fn look_at_feed(&mut self) {
+    pub fn look_at_feed(&mut self) {
         self.feeding = !self.quiet && srv().feed.on();
     }
     #[inline(always)]
     fn tick(&mut self, ticks: u64) {
         self.now_us = self.mark.0 + (ticks.wrapping_sub(self.mark.1) as f64 * srv().us_per_tick) as u64;
         self.now = self.now_us / 1000;
+    }
+    /// The memory is over its limit.
+    pub fn full(&self) -> bool {
+        self.full && srv().has(gate::MEMORY)
     }
     /// All other threads are stopped.
     #[inline(always)]
@@ -205,6 +209,8 @@ pub enum Why {
     Copies(i64, Option<i64>, u64),
     /// SHUTDOWN: the end of the server.
     End,
+    /// MIGRATE: another thread hands keys over.
+    Move,
 }
 
 /// A value that may be looked at next to others, while the locks of the command are held.
@@ -580,6 +586,26 @@ fn note(t: &mut Thread, db: usize, cmd: &'static Command, a: Args) {
         t.locks.push((n as u32, s.db(n).seg_of(s.key(key).h) as u32));
     }
 }
+/// A client changed keys of a replica. The primary will not tell when their time is over.
+#[cold]
+fn note_own(t: &mut Thread, db: usize, cmd: &'static Command, a: Args) {
+    let sv = srv();
+    let look = |n: usize, key: &[u8]| {
+        if let Some(h) = sv.store.db(n).find(&sv.store, &sv.store.key(key)).filter(|h| h.rec.exp != 0) {
+            sv.link.note_own(h.rec.exp, n, key);
+        }
+    };
+    let mut places = std::mem::take(&mut t.places);
+    if cmd.keys(a, &mut places).is_ok() {
+        places.iter().for_each(|p| look(db, a[p.at]));
+    }
+    t.places = places;
+    if cmd.has(flag::OTHER_DB)
+        && let Some((n, key)) = crate::cmd::keys::other_db(cmd, a).filter(|x| x.0 < sv.store.dbs())
+    {
+        look(n, key);
+    }
+}
 /// Whether a command looks at keys that its arguments do not name.
 fn roams(cmd: &Command, a: Args) -> bool {
     cmd.has(flag::ALONE | flag::WALKS) || (cmd.has(flag::SORT) && crate::cmd::sort::looks_elsewhere(a))
@@ -719,7 +745,7 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     let db = sv.store.db(me.db);
     let at = if me.flags & state::PRIMARY != 0 { 0 } else { t.now };
     let held = inside || matches!(need, Need::Shared | Need::Writer);
-    if held && at != 0 && cmd.has(flag::WRITE) && db.timed_ever() && sv.may_expire() {
+    if held && at != 0 && cmd.has(flag::WRITE) && db.timed_ever() && !sv.has(gate::PAUSED | gate::LOADING) {
         purge_all(t, cmd, a, db, at);
     }
     let v3 = me.out.v3;
@@ -739,6 +765,9 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
         t.st.dirty.add(dirty);
         if t.feeding && !custom {
             t.fx.add(me.db, a);
+        }
+        if sv.has(gate::REPLICA) && me.flags & state::PRIMARY == 0 {
+            note_own(t, me.db, cmd, a);
         }
     }
     if t.feeding {

@@ -120,7 +120,7 @@ impl Store {
         Store {
             arena: Arena::new(),
             epochs: Epochs::new(threads),
-            dbs: null(dbs),
+            dbs: null(2 * dbs),
             owners: null(OWNERS),
             bits,
             cluster,
@@ -144,7 +144,12 @@ impl Store {
         Key { b, h: if self.cluster { (slot(b) as u64) << 50 | h >> 14 } else { h } }
     }
     pub fn dbs(&self) -> usize {
-        self.dbs.len()
+        self.dbs.len() / 2
+    }
+    /// Every database has another one behind it that no client sees. New data can be loaded there, and then the two
+    /// are swapped.
+    pub fn hidden(&self, n: usize) -> usize {
+        n + self.dbs()
     }
     #[inline(always)]
     pub fn db(&self, n: usize) -> &Db {
@@ -209,15 +214,26 @@ impl Store {
     }
     /// Empties a database in a moment. The memory goes later. All other threads are stopped.
     pub fn flush(&self, n: usize) -> usize {
-        let Some(db) = self.db_if(n).filter(|d| d.len() > 0) else { return 0 };
-        let (len, id) = (db.len(), db.id);
-        let old = self.dbs[n].swap(self.new_db(n), AcqRel);
-        // The background pass loses it at once, together with its blocks.
-        self.owners[id as usize % OWNERS].store(std::ptr::null_mut(), Release);
-        // SAFETY: it was made by `new_db`, and other threads give up their references with their turn.
-        self.flushed.lock().unwrap().push((self.epochs.retire(), unsafe { Box::from_raw(old) }));
-        self.tidy.wake();
+        let Some(len) = self.db_if(n).map(|d| d.len()).filter(|n| *n > 0) else { return 0 };
+        self.leave(self.dbs[n].swap(self.new_db(n), AcqRel));
         len
+    }
+    /// Gives up what is in the hidden databases. All other threads are stopped.
+    pub fn discard(&self) {
+        for d in &self.dbs[self.dbs()..] {
+            let old = d.swap(std::ptr::null_mut(), AcqRel);
+            if !old.is_null() {
+                self.leave(old);
+            }
+        }
+    }
+    fn leave(&self, old: *mut Db) {
+        // SAFETY: it was made by `new_db`, and other threads give up their references with their turn.
+        let old = unsafe { Box::from_raw(old) };
+        // The background pass loses it at once, together with its blocks.
+        self.owners[old.id as usize % OWNERS].store(std::ptr::null_mut(), Release);
+        self.flushed.lock().unwrap().push((self.epochs.retire(), old));
+        self.tidy.wake();
     }
     /// Bytes of records in use, over all databases.
     pub fn live(&self) -> u64 {

@@ -262,8 +262,10 @@ fn field_type(b: &[u8]) -> Res<(bool, u32)> {
     match (b.first(), n) {
         (Some(b'i'), Some(n @ 1..=64)) => Ok((true, n as u32)),
         (Some(b'u'), Some(n @ 1..=63)) => Ok((false, n as u32)),
-        _ => Err("ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is."
-            .into()),
+        _ => {
+            Err("ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is."
+                .into())
+        }
     }
 }
 fn bitfield(c: &mut Ctx, a: Args, only_read: bool) -> Res {

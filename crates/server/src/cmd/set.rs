@@ -75,9 +75,9 @@ pub const LIST: List = &[
     ("sinter", |c, a| reply(c, &a[1..], inter)),
     ("sunion", |c, a| reply(c, &a[1..], union)),
     ("sdiff", |c, a| reply(c, &a[1..], diff)),
-    ("sinterstore", |c, a| store(c, a, inter)),
-    ("sunionstore", |c, a| store(c, a, union)),
-    ("sdiffstore", |c, a| store(c, a, diff)),
+    ("sinterstore", |c, a| store(c, a, inter, true)),
+    ("sunionstore", |c, a| store(c, a, union, false)),
+    ("sdiffstore", |c, a| store(c, a, diff, false)),
     ("sintercard", |c, a| {
         let n = text::int(a[1]).filter(|n| *n > 0).ok_or("ERR numkeys should be greater than 0")? as usize;
         if n > a.len() - 2 {
@@ -345,12 +345,12 @@ fn reply(c: &mut Ctx, keys: Args, f: Algebra) -> Res {
     o.close(at, |o| o.set(n));
     Ok(())
 }
-fn store(c: &mut Ctx, a: Args, f: Algebra) -> Res {
+fn store(c: &mut Ctx, a: Args, f: Algebra, least: bool) -> Res {
     let sets = open(c, &a[2..])?;
     let r = refs(&sets);
     // The form of the result is chosen for the largest size it can have.
     let sizes = r.iter().map(|s| s.map_or(0, |s| s.len()));
-    let hint = if f as usize == inter as usize { sizes.min().unwrap_or(0) } else { 0 };
+    let hint = if least { sizes.min().unwrap_or(0) } else { 0 };
     let mut new = Set::default();
     f(&r, &mut |m| {
         m.with(|b| add(&mut new, b, hint));

@@ -13,7 +13,8 @@ pub const LOADING: &str = "LOADING Valkey is loading the dataset in memory";
 pub const STALE: &str = "MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.";
 pub const FEW: &str = "NOREPLICAS Not enough good replicas to write.";
 pub const BUSY: &str = "BUSY Valkey is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.";
-pub const BUSY_FUNCTION: &str = "BUSY Valkey is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE.";
+pub const BUSY_FUNCTION: &str =
+    "BUSY Valkey is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE.";
 
 /// The error for clients that would have to wait for a script.
 pub fn busy() -> &'static str {
@@ -139,8 +140,18 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     if gates & gate::LOADING != 0 && !loading_ok && me.id != 0 {
         return no(me, LOADING);
     }
-    if busy_now && !cmd.has(flag::ALLOW_BUSY) {
-        reject(t, me, Some(cmd), busy());
+    if gates & gate::ASIDE != 0 && any & flag::NO_ASYNC_LOADING != 0 {
+        return no(me, LOADING);
+    }
+    // What a primary sends goes on. A change waits for the script if it has to.
+    if busy_now && !cmd.has(flag::ALLOW_BUSY) && !obeyed {
+        if sv.has(gate::BUSY) {
+            reject(t, me, Some(cmd), busy());
+        } else {
+            // This thread only waits for another one. The client comes again right after that.
+            me.flags |= state::PAUSED;
+            sv.mail[t.id].put(crate::net::Mail::Resume);
+        }
         return false;
     }
     if me.flags & (state::REPLICA | state::MONITOR) != 0 && (write || read || may_send) {

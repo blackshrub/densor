@@ -125,6 +125,15 @@ impl Interest {
         self.change(db, key, 1, |e| e.watch.push(Watcher { spoiled: me.spoiled.clone(), stale: stale.clone() }));
         me.watch.push(Watch { db, key: key.to_vec(), stale });
     }
+    /// Tells from now on whether a key changed. The lock of the key is held, at least shared.
+    pub fn mark(&self, db: u32, key: &[u8]) -> Arc<AtomicBool> {
+        let m = Arc::new(AtomicBool::new(false));
+        self.change(db, key, 1, |e| e.watch.push(Watcher { spoiled: m.clone(), stale: Default::default() }));
+        m
+    }
+    pub fn unmark(&self, db: u32, key: &[u8], m: &Arc<AtomicBool>) {
+        self.change(db, key, -1, |e| e.watch.retain(|w| !Arc::ptr_eq(&w.spoiled, m)));
+    }
     pub fn unwatch(&self, me: &Client) {
         for w in &me.watch {
             self.change(w.db, &w.key, -1, |e| {
@@ -162,7 +171,7 @@ pub struct Waiter {
     pub cmd: &'static Command,
     pub args: Vec<Vec<u8>>,
     pub db: usize,
-    v3: bool,
+    pub v3: bool,
     keys: Vec<Vec<u8>>,
     pub until: u64,
     pub nil: Nil,
@@ -296,8 +305,10 @@ pub fn settle(me: &mut Client, w: Arc<Waiter>) {
     if me.flags & state::STAND_IN == 0 {
         srv().interest.blocked.fetch_add(1, Relaxed);
         *me.info.waiter.lock().unwrap() = Some(w.clone());
-        if let Why::Copies(..) = w.why {
-            crate::repl::waits(&w);
+        match w.why {
+            Why::Copies(..) => crate::repl::waits(&w),
+            Why::Move => crate::migrate::begin(&w),
+            _ => {}
         }
         me.waiter = Some(w);
     }

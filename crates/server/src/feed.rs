@@ -207,7 +207,10 @@ impl Feed {
         }
         // Whoever needs a new block gives back the old ones first, also when nobody else does it.
         self.trim();
-        assert!(at - self.tail.load(Acquire) < ((SLOTS - 1) * BLOCK) as u64, "too many changes wait for the log or replicas");
+        assert!(
+            at - self.tail.load(Acquire) < ((SLOTS - 1) * BLOCK) as u64,
+            "too many changes wait for the log or replicas"
+        );
         let new = self.spare.lock().unwrap().pop().map_or_else(null_mut, |p| p.0);
         // SAFETY: the layout is not empty.
         let new = if new.is_null() { unsafe { alloc(LAYOUT) } } else { new };
@@ -246,12 +249,13 @@ impl Feed {
         let done = self.marks.iter().fold(head, |n, m| n.min(m.0.load(Acquire)));
         done.max(self.tail.load(Relaxed))
     }
-    /// Waits until everything before a place is complete.
+    /// Waits until everything before a place is complete. A place behind the end of the stream is one of an earlier
+    /// history, before `restart`, and nothing will ever reach it.
     pub fn wait_for(&self, at: u64) -> u64 {
         let mut n = 0u32;
         loop {
             let done = self.done();
-            if done >= at {
+            if done >= at.min(self.position()) {
                 return done;
             }
             // A copy takes less than a microsecond, unless the system took the processor from that thread.
@@ -310,6 +314,11 @@ impl Feed {
     /// The oldest place that is still here.
     pub fn tail(&self) -> u64 {
         self.tail.load(Acquire)
+    }
+    /// Memory behind what can still be read, in pages.
+    pub fn held(&self) -> u64 {
+        const PAGE: u64 = 4096;
+        self.position().next_multiple_of(PAGE) - self.tail() / PAGE * PAGE
     }
     /// Memory in use.
     pub fn bytes(&self) -> u64 {

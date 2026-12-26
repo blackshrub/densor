@@ -133,7 +133,8 @@ impl Item {
         }
     }
     pub fn is_default(&self, v: &str) -> bool {
-        let d = if self.has('O') { format!("{:o}", self.default.parse::<i64>().unwrap_or(0)) } else { self.default.into() };
+        let d =
+            if self.has('O') { format!("{:o}", self.default.parse::<i64>().unwrap_or(0)) } else { self.default.into() };
         d == v
     }
     /// The value in its usual form, or why it cannot be used.
@@ -318,18 +319,14 @@ fn rules(name: &str, old: &str, v: String) -> Result<String, String> {
         }
         "client-output-buffer-limit" => limits(old, &v),
         "hz" => Ok(v.parse::<i64>().unwrap_or(10).clamp(1, 500).to_string()),
-        "dbfilename" | "appendfilename" if v.contains('/') => {
-            Err(format!("{name} can't be a path, just a filename"))
-        }
+        "dbfilename" | "appendfilename" if v.contains('/') => Err(format!("{name} can't be a path, just a filename")),
         "appenddirname" if v.contains('/') => Err("appenddirname can't be a path, just a dirname".into()),
         "latency-tracking-info-percentiles" => {
             let Ok(n) = w.iter().map(|x| x.parse::<f64>()).collect::<Result<Vec<_>, _>>() else {
                 return Err("Invalid latency-tracking-info-percentiles parameters".into());
             };
             if n.iter().any(|x| !(0.0..=100.0).contains(x)) {
-                return Err(
-                    "latency-tracking-info-percentiles parameters should sit between [0.0,100.0]".into()
-                );
+                return Err("latency-tracking-info-percentiles parameters should sit between [0.0,100.0]".into());
             }
             let l: Vec<String> = n.iter().map(|x| text::lossy(&text::show_text(*x))).collect();
             Ok(l.join(" "))

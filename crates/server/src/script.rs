@@ -176,7 +176,9 @@ impl Scripts {
                         cannot be killed."
                 .into());
         }
-        if r.state.load(SeqCst) == WROTE || (r.eval == eval && r.state.compare_exchange(RUNS, KILLED, SeqCst, SeqCst) == Err(WROTE)) {
+        if r.state.load(SeqCst) == WROTE
+            || (r.eval == eval && r.state.compare_exchange(RUNS, KILLED, SeqCst, SeqCst) == Err(WROTE))
+        {
             return Err("UNKILLABLE Sorry the script already executed write commands against the dataset. You can \
                         either wait the script termination or kill the server in a hard way using the SHUTDOWN NOSAVE \
                         command."
@@ -190,7 +192,9 @@ impl Scripts {
     }
     /// Ends every slow script that has not changed anything: the server wants to stop.
     pub fn stop(&self) {
-        self.running.lock().unwrap().iter().for_each(|r| drop(r.state.compare_exchange(RUNS, KILLED, SeqCst, SeqCst)));
+        for r in self.running.lock().unwrap().iter() {
+            let _ = r.state.compare_exchange(RUNS, KILLED, SeqCst, SeqCst);
+        }
     }
     /// Changes several libraries at once, or none when `f` fails.
     fn change(&self, f: impl FnOnce(&mut Libraries) -> Result<(), String>) -> Result<(), String> {
@@ -466,8 +470,7 @@ const LOG: Api = &[("log", |vm, h, a| {
     if !(0..=3).contains(&level) {
         return Err(raise(vm, h, "Invalid debug level."));
     }
-    let parts: Vec<String> =
-        (1..a.len()).filter_map(|i| bytes_of(vm, vm.arg(a, i))).map(|b| text::lossy(&b)).collect();
+    let parts: Vec<String> = (1..a.len()).filter_map(|i| bytes_of(vm, vm.arg(a, i))).map(|b| text::lossy(&b)).collect();
     [log::debug, log::verbose, log::note, log::warn][level as usize](&parts.join(" "));
     Ok(())
 })];
@@ -882,7 +885,7 @@ impl Run {
                 return Err(format!("-{}", crate::gate::FEW).into());
             }
         }
-        if t.full && cmd.has(flag::DENYOOM) && !self.allow_oom && !self.obeyed && !self.wrote {
+        if t.full() && cmd.has(flag::DENYOOM) && !self.allow_oom && !self.obeyed && !self.wrote {
             return Err(format!("-{}", crate::gate::OOM).into());
         }
         if cmd.has(flag::WRITE) && !self.wrote {
@@ -1179,7 +1182,9 @@ pub struct Lua {
 }
 impl Drop for Lua {
     fn drop(&mut self) {
-        (0..2).for_each(|i| drop(MEMORY[i].fetch_sub(self.bytes[i], Relaxed)));
+        for (m, n) in MEMORY.iter().zip(self.bytes) {
+            m.fetch_sub(n, Relaxed);
+        }
     }
 }
 impl Lua {
@@ -1309,9 +1314,10 @@ impl Lua {
     fn library(&mut self, code: &[u8], limit: u64) -> Result<(Library, Vec<(Function, Func)>), String> {
         let (name, head) = library_line(code)?;
         let st = self.fun.get_or_insert_with(|| State::new(true));
-        let f = st.vm.compile("@user_function", &code[head..]).map_err(|e| {
-            format!("ERR Error compiling function: {}", text::lossy(&st.vm.error_text(&e)))
-        })?;
+        let f = st
+            .vm
+            .compile("@user_function", &code[head..])
+            .map_err(|e| format!("ERR Error compiling function: {}", text::lossy(&st.vm.error_text(&e))))?;
         let mut r = Run::new(st.names);
         r.lib = Some(Loading { limit, functions: vec![] });
         st.loading(true);
@@ -1326,7 +1332,8 @@ impl Lua {
             }
             Ok(_) if funcs.is_empty() => "ERR No functions registered".into(),
             Ok(_) => {
-                let functions = funcs.iter().map(|(f, _)| Function { name: f.name.clone(), about: f.about.clone(), says: f.says });
+                let functions =
+                    funcs.iter().map(|(f, _)| Function { name: f.name.clone(), about: f.about.clone(), says: f.says });
                 let functions = functions.collect();
                 return Ok((Library { name, code: code.to_vec(), functions, dead: AtomicBool::new(false) }, funcs));
             }
@@ -1389,9 +1396,11 @@ fn prepare(c: &mut Ctx, s: u32, read_only: bool, names: Names) -> Res<Run> {
                 return Err("READONLY Can not run script with write flag on readonly replica".into());
             }
             if sv.has(gate::DISK) && !obeyed && save::disk_error().is_some() {
-                return Err("MISCONF Valkey is configured to save RDB snapshots, but it's currently unable to persist \
+                return Err(
+                    "MISCONF Valkey is configured to save RDB snapshots, but it's currently unable to persist \
                             to disk. Writable scripts are blocked. Use 'no-writes' flag for read only scripts."
-                    .into());
+                        .into(),
+                );
             }
             if read_only {
                 return Err("ERR Can not execute a script with write flag using *_ro command.".into());
@@ -1400,8 +1409,10 @@ fn prepare(c: &mut Ctx, s: u32, read_only: bool, names: Names) -> Res<Run> {
                 return Err(crate::gate::FEW.into());
             }
         }
-        if c.t.full && !obeyed && !has(says::ALLOW_OOM | says::NO_WRITES) {
-            return Err("OOM allow-oom flag is not set on the script, can not run it when used memory > 'maxmemory'".into());
+        if c.t.full() && !obeyed && !has(says::ALLOW_OOM | says::NO_WRITES) {
+            return Err(
+                "OOM allow-oom flag is not set on the script, can not run it when used memory > 'maxmemory'".into()
+            );
         }
     }
     let mut r = Run::new(names);
@@ -1605,7 +1616,9 @@ fn by_name(vm: &mut Vm, t: Value) -> Result<Named, &'static str> {
             b"callback" => return Err("callback argument given to redis.register_function must be a function"),
             b"flags" => {
                 let Value::Table(l) = v else {
-                    return Err("flags argument to redis.register_function must be a table representing function flags");
+                    return Err(
+                        "flags argument to redis.register_function must be a table representing function flags",
+                    );
                 };
                 for i in 1.. {
                     let v = vm.get(l, Value::Num(i as f64));

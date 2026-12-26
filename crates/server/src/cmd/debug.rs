@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering::*};
 
 /// DEBUG PAUSE-CRON.
 pub static NO_CRON: AtomicBool = AtomicBool::new(false);
+/// DEBUG PAUSE-BEFORE-PSYNC: a replica stops its own process once, right before it asks for data.
+pub static PAUSE_BEFORE_PSYNC: AtomicBool = AtomicBool::new(false);
 /// For tests: every reply counts as one that fills a buffer.
 pub static FULL_BUFFERS: AtomicBool = AtomicBool::new(false);
 /// DEBUG SET-DISABLE-DENY-SCRIPTS.
@@ -36,6 +38,8 @@ const HELP: &[&str] = &[
     "    Show how a value is stored.",
     "POPULATE <count> [<prefix>] [<size>]",
     "    Make <count> string keys named key:<num>.",
+    "PAUSE-BEFORE-PSYNC <0|1>",
+    "    Stop this process with SIGSTOP once, right before the next PSYNC to a primary.",
     "PROTOCOL <type>",
     "    Reply with a value of the given type.",
     "RELOAD [MERGE] [NOFLUSH] [NOSAVE]",
@@ -54,11 +58,10 @@ fn debug(c: &mut Ctx, a: Args) -> Res {
         ("help", 2) => return help_lines(c, HELP),
         ("sleep", 3) => {
             let secs = text::float(a[2]).unwrap_or(0.0).clamp(0.0, 1e6);
-            // The whole server sleeps, unless this is part of a script or transaction.
-            let alone = (c.t.depth == 0 && !c.held).then(|| c.s.epochs.stop_world(c.t.id));
+            // DEBUG runs alone, so the whole server sleeps.
             std::thread::sleep(std::time::Duration::from_secs_f64(secs));
-            drop(alone);
         }
+        ("pause-before-psync", 3) => PAUSE_BEFORE_PSYNC.store(number(2)? != 0, Relaxed),
         ("error", 3) => {
             let t: Vec<u8> = a[2].iter().map(|b| if matches!(b, b'\r' | b'\n') { b' ' } else { *b }).collect();
             c.out.raw(b"-");
@@ -151,16 +154,31 @@ fn debug(c: &mut Ctx, a: Args) -> Res {
             let (keys, timed) = c.s.db_if(i as usize).map_or((0, 0), |d| (d.len(), d.timed()));
             let part = |name: &str, n: usize| {
                 if n == 0 {
-                    return format!("[{name} HT]\nHash table 0 stats (main hash table):\nNo stats available for empty dictionaries\n");
+                    return format!(
+                        "[{name} HT]\nHash table 0 stats (main hash table):\nNo stats available for empty dictionaries\n"
+                    );
                 }
-                format!("[{name} HT]\nHash table 0 stats (main hash table):\n table size: {}\n number of elements: {n}\n", n.next_power_of_two())
+                format!(
+                    "[{name} HT]\nHash table 0 stats (main hash table):\n table size: {}\n number of elements: {n}\n",
+                    n.next_power_of_two()
+                )
             };
             c.out.verbatim("txt", (part("Dictionary", keys) + &part("Expires", timed)).as_bytes());
             return Ok(());
         }
         ("htstats-key", 3 | 4) => {
             let r = c.look(a[2], |_, v| {
-                v.map(|v| (encoding(match &v { View::Set(s) => View::Set(*s), View::Hash(h) => View::Hash(*h), View::ZSet(z) => View::ZSet(*z), _ => View::Str(b"") }), size(&v)))
+                v.map(|v| {
+                    (
+                        encoding(match &v {
+                            View::Set(s) => View::Set(*s),
+                            View::Hash(h) => View::Hash(*h),
+                            View::ZSet(z) => View::ZSet(*z),
+                            _ => View::Str(b""),
+                        }),
+                        size(&v),
+                    )
+                })
             });
             let (e, n) = r.ok_or(NO_KEY)?;
             if !matches!(e, "hashtable" | "skiplist") {
@@ -206,8 +224,9 @@ fn debug(c: &mut Ctx, a: Args) -> Res {
             c.send(&l);
         }
         ("change-repl-id", 2) => crate::repl::new_id(),
-        ("config-rewrite-force-all", 2) => super::admin::rewrite(true)
-            .map_err(|e| format!("ERR CONFIG-REWRITE-FORCE-ALL failed: {e}"))?,
+        ("config-rewrite-force-all", 2) => {
+            super::admin::rewrite(true).map_err(|e| format!("ERR CONFIG-REWRITE-FORCE-ALL failed: {e}"))?
+        }
         ("restart" | "crash-and-recover", _) => {
             return Err("ERR failed to restart the server. Check server logs.".into());
         }
@@ -233,7 +252,9 @@ fn debug(c: &mut Ctx, a: Args) -> Res {
         }
         _ => {
             let w = String::from_utf8_lossy(&a[1][..a[1].len().min(128)]).into_owned();
-            return Err(format!("ERR unknown subcommand or wrong number of arguments for '{w}'. Try DEBUG HELP.").into());
+            return Err(
+                format!("ERR unknown subcommand or wrong number of arguments for '{w}'. Try DEBUG HELP.").into()
+            );
         }
     }
     c.out.ok();

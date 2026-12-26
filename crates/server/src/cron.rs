@@ -5,7 +5,7 @@ use crate::net::Mail;
 use crate::server::{Pause, gate, helper, srv};
 use crate::{clock, cmd, config, log, memory, net, repl, save, text};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering::*};
 
 /// How the server shall end.
 #[derive(Default, Clone, Copy)]
@@ -65,12 +65,19 @@ fn stay() {
 }
 extern "C" fn on_signal(n: libc::c_int) {
     if SIGNAL.swap(n, SeqCst) != 0 && n == libc::SIGINT {
-        // SAFETY: ends the process at once, which a handler may do.
-        unsafe { libc::_exit(1) };
+        // SAFETY: a handler may call both. The name stays for good.
+        unsafe {
+            libc::unlink(TEMP.load(SeqCst));
+            libc::_exit(1);
+        }
     }
     wake();
 }
+/// The file of a save that goes on. The working folder is the one it is in.
+static TEMP: AtomicPtr<libc::c_char> = AtomicPtr::new(c"".as_ptr() as *mut _);
 pub fn catch_signals() {
+    let temp = std::ffi::CString::new(format!("temp-{}.rdb", std::process::id())).unwrap();
+    TEMP.store(temp.into_raw(), SeqCst);
     // SAFETY: plain calls. The handler only uses what is allowed there.
     unsafe {
         WAKE.store(libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK), SeqCst);
@@ -140,7 +147,8 @@ fn work() {
     }
     let calls = sv.stats.iter().map(|s| s.per.iter().map(|x| x.calls.get()).sum::<u64>()).sum();
     let (copied_in, copied_out) = repl::bytes();
-    let turns = sv.sum(|s| &s.turns);
+    // Of one worker, on average.
+    let turns = sv.sum(|s| &s.turns) / sv.workers as u64;
     sv.rates.sample(now, [calls, sv.sum(|s| &s.net_in), sv.sum(|s| &s.net_out), copied_in, copied_out, turns]);
     memory::used();
     sv.pause.end(now, None);
@@ -229,7 +237,7 @@ fn try_to_end(e: Ending) {
     let me = sv.workers + helper::MAIN;
     if UNTIL.load(Relaxed) == 0 {
         // From here on no write is answered that the last save would not hold.
-        sv.pause.start(Pause::END, u64::MAX, true, me);
+        sv.pause.start(Pause::END, u64::MAX, false, Some(me));
         let secs = sv.config.num("shutdown-timeout") as u64;
         UNTIL.store(now + secs * 1000, Relaxed);
         if !e.now && secs > 0 && repl::behind() > 0 {
@@ -245,6 +253,7 @@ fn try_to_end(e: Ending) {
         log::warn("Densor is now ready to exit, bye bye...");
         std::process::exit(0);
     }
+    log::warn("Errors trying to shut down the server. Check the logs for more information.");
     REQUEST.lock().unwrap().take();
     SIGNAL.store(0, SeqCst);
     stay();
@@ -273,17 +282,24 @@ fn finish(e: Ending, me: usize) -> bool {
     if wants {
         log::note("Saving the final RDB snapshot before exiting.");
         if !matches!(save::now(me), Some(Ok(()))) {
-            log::warn("Error trying to save the DB, can't exit.");
             if !e.force {
+                log::warn("Error trying to save the DB, can't exit.");
                 return false;
             }
+            log::warn("Error trying to save the DB. Exit anyway.");
         }
     }
     remove_files();
     true
 }
+/// The last things before the end.
 fn remove_files() {
     let sv = srv();
+    // Who hears that this server ended must not reach it any more. The system would close these last.
+    // SAFETY: nobody else uses the descriptors, and the list forgets them.
+    for l in net::LISTENERS.lock().unwrap().drain(..) {
+        unsafe { libc::close(l.fd) };
+    }
     let pid = sv.config.text("pidfile");
     if !pid.is_empty() {
         log::note("Removing the pid file.");

@@ -261,7 +261,8 @@ fn section(c: &Ctx, name: &str, p: &mut Page) {
         "replication" => crate::repl::info(&mut |k, v| p.put(k, v)),
         "cpu" => about_cpu(p),
         "debug" => {
-            let most = |f: fn(&crate::server::Stats) -> &crate::server::Count| c.sv.stats.iter().map(|s| f(s).get()).max();
+            let most =
+                |f: fn(&crate::server::Stats) -> &crate::server::Count| c.sv.stats.iter().map(|s| f(s).get()).max();
             p.put("eventloop_duration_aof_sum", 0);
             p.put("eventloop_duration_cron_sum", clock::to_us(crate::cron::BUSY.load(Relaxed)));
             p.put("eventloop_duration_max", clock::to_us(most(|s| &s.longest).unwrap_or(0)));
@@ -463,9 +464,10 @@ fn about_memory(p: &mut Page) {
     p.put("mem_fragmentation_ratio", format_args!("{:.2}", ratio(r.resident, r.used)));
     p.put("mem_fragmentation_bytes", less(r.resident, r.used));
     p.put("mem_not_counted_for_evict", r.replicas + r.log);
-    p.put("mem_replication_backlog", r.backlog);
-    p.put("mem_total_replication_buffers", r.backlog + r.replicas);
-    p.put("mem_clients_slaves", r.replicas);
+    let (stream, keeps) = (sv.feed.held(), sv.config.num("repl-backlog-size") as u64);
+    p.put("mem_replication_backlog", stream.min(keeps));
+    p.put("mem_total_replication_buffers", stream);
+    p.put("mem_clients_slaves", stream.saturating_sub(keeps) + r.replicas);
     p.put("mem_clients_normal", r.clients);
     p.put("mem_cluster_links", 0);
     p.put("mem_aof_buffer", r.log);
@@ -480,7 +482,7 @@ fn about_disk(p: &mut Page) {
     let saving = s.saves();
     let now = clock::now_ms();
     p.put("loading", sv.has(gate::LOADING) as u8);
-    p.put("async_loading", 0);
+    p.put("async_loading", sv.has(gate::ASIDE) as u8);
     for k in ["current_cow_peak", "current_cow_size", "current_cow_size_age"] {
         p.put(k, 0);
     }
@@ -502,7 +504,7 @@ fn about_disk(p: &mut Page) {
     sv.log.info(&mut |k, v| p.put(k, v));
     p.put("module_fork_in_progress", 0);
     p.put("module_fork_last_cow_size", 0);
-    if sv.has(gate::LOADING) {
+    if sv.has(gate::LOADING | gate::ASIDE) {
         let l = &s.load;
         let (size, read, since) = (l.size.load(Relaxed), l.read.load(Relaxed), l.since.load(Relaxed));
         let secs = (now / 1000).saturating_sub(since);
@@ -555,8 +557,8 @@ fn about_work(p: &mut Page) {
     p.put("latest_fork_usec", 0);
     let done = sv.save.count.load(Relaxed) + sv.log.rewrites() + crate::repl::copies();
     p.put("total_forks", done + sv.save.busy() as u64);
-    p.put("migrate_cached_sockets", 0);
-    p.put("slave_expires_tracked_keys", 0);
+    p.put("migrate_cached_sockets", crate::migrate::idle());
+    p.put("slave_expires_tracked_keys", sv.link.own_keys());
     for k in ["hits", "misses", "key_hits", "key_misses"] {
         p.put(&format!("active_defrag_{k}"), 0);
     }
@@ -648,7 +650,11 @@ fn memory_stats(c: &mut Ctx, _: Args) -> Res {
         o.text(&format!("db.{i}"));
         o.map(3);
         for (k, v) in [("main", memory::index(d)), ("expires", 0), ("slot-to-keys", 0)] {
-            o.text(&if k == "slot-to-keys" { format!("overhead.hashtable.{k}") } else { format!("overhead.hashtable.{k}") });
+            o.text(&if k == "slot-to-keys" {
+                format!("overhead.hashtable.{k}")
+            } else {
+                format!("overhead.hashtable.{k}")
+            });
             o.int(v as i64);
         }
     }

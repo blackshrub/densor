@@ -156,7 +156,11 @@ impl Command {
             return Ok(());
         }
         if self.has(flag::SORT | flag::GEO) {
-            if self.has(flag::SORT) { sort_keys(a, out) } else { geo_keys(a, out) }
+            if self.has(flag::SORT) {
+                sort_keys(a, out)
+            } else {
+                geo_keys(a, out)
+            }
             return Ok(());
         }
         for (n, s) in self.specs.iter().enumerate() {
@@ -324,7 +328,8 @@ impl Table {
         let mut hidden = vec![false; t.all.len()];
         for (old, new) in renamed {
             let find = |t: &Table, n: &str| {
-                let same = |i: &usize| t.all[*i].parent.is_none() && !hidden[*i] && t.all[*i].name.eq_ignore_ascii_case(n);
+                let same =
+                    |i: &usize| t.all[*i].parent.is_none() && !hidden[*i] && t.all[*i].name.eq_ignore_ascii_case(n);
                 (0..t.all.len()).find(same)
             };
             let i = find(&t, old).ok_or("No such command in rename-command")?;
@@ -398,6 +403,8 @@ fn special(name: &str) -> u64 {
         | "shutdown"
         | "replicaof"
         | "slaveof"
+        | "client|pause"
+        | "failover"
         | "function|restore" => flag::WALKS,
         "exec" => flag::EXEC | flag::SKIP_SLOWLOG,
         "georadius" | "georadiusbymember" => flag::GEO,

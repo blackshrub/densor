@@ -57,7 +57,11 @@ pub const LIST: List = &[
     }),
     ("client|getname", |c, _| {
         let n = c.me.info.names.lock().unwrap().name.clone();
-        if n.is_empty() { c.out.nil() } else { c.out.bulk(&n) }
+        if n.is_empty() {
+            c.out.nil()
+        } else {
+            c.out.bulk(&n)
+        }
         Ok(())
     }),
     ("client|setname", |c, a| {
@@ -90,8 +94,7 @@ pub const LIST: List = &[
         c.me.show();
         let mut f = Filter { me: c.me.id, ..Default::default() };
         f.read(a)?;
-        let l: String =
-            c.sv.all_clients().iter().filter(|i| f.fits(i, c.now)).map(|i| line(i, c.now) + "\n").collect();
+        let l: String = c.sv.all_clients().iter().filter(|i| f.fits(i, c.now)).map(|i| line(i, c.now) + "\n").collect();
         c.out.verbatim("txt", l.as_bytes());
         Ok(())
     }),
@@ -123,7 +126,8 @@ pub const LIST: List = &[
             _ => return Err("ERR CLIENT PAUSE mode must be WRITE or ALL".into()),
         };
         let until = c.deadline(a[2], true)?;
-        c.sv.pause.start(Pause::CLIENT, if until == 0 { c.now } else { until }, all, c.t.id);
+        let me = (!c.t.alone()).then_some(c.t.id);
+        c.sv.pause.start(Pause::CLIENT, if until == 0 { c.now } else { until }, all, me);
         c.out.ok();
         Ok(())
     }),
@@ -415,8 +419,9 @@ impl Filter {
                 _ => Ok(()),
             };
             match w {
-                "type" if !["normal", "slave", "replica", "pubsub", "master", "primary"]
-                    .contains(&v.to_ascii_lowercase().as_str()) =>
+                "type"
+                    if !["normal", "slave", "replica", "pubsub", "master", "primary"]
+                        .contains(&v.to_ascii_lowercase().as_str()) =>
                 {
                     return Err(format!("ERR Unknown client type '{v}'").into());
                 }
@@ -485,9 +490,7 @@ impl Filter {
                 "lib-ver" => n.lib_ver == v.as_bytes(),
                 "db" => i.db.load(Relaxed).to_string() == *v,
                 "maxage" => (now.saturating_sub(i.since) / 1000) as i64 >= v.parse().unwrap_or(i64::MAX),
-                "idle" => {
-                    (now.saturating_sub(i.last.load(Relaxed)) / 1000) as i64 >= v.parse().unwrap_or(i64::MAX)
-                }
+                "idle" => (now.saturating_sub(i.last.load(Relaxed)) / 1000) as i64 >= v.parse().unwrap_or(i64::MAX),
                 _ => false,
             };
             hit != *not
@@ -497,6 +500,7 @@ impl Filter {
 /// Ends the connection of another client. From now on nobody finds it any more.
 pub fn end(t: &mut Thread, i: &Info) {
     i.dead.store(true, SeqCst);
+    i.hang_up();
     srv().clients[i.thread()].lock().unwrap().remove(&i.id);
     if let Some(w) = i.waiter.lock().unwrap().clone() {
         w.cancel();

@@ -273,7 +273,8 @@ mod tests {
             let Parsed::More(m) = parse(&b[..n], 0, &mut a, &lim) else { panic!("{n}") };
             assert!(m > n && m <= 20, "{n} {m}");
         }
-        for x in ["*x\r\n", "*1\r\n+3\r\n", "*1\r\n$-1\r\n", "*1\r\n$2000000\r\n", "*\r\n", "*1\rx", "*1\r\n$1\r\nabc"] {
+        for x in ["*x\r\n", "*1\r\n+3\r\n", "*1\r\n$-1\r\n", "*1\r\n$2000000\r\n", "*\r\n", "*1\rx", "*1\r\n$1\r\nabc"]
+        {
             assert!(matches!(parse(x.as_bytes(), 0, &mut a, &lim), Parsed::Bad(_)), "{x}");
         }
         assert_eq!(parse(b"\0a\nPING\r\n", 0, &mut a, &lim), Parsed::More(10));

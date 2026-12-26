@@ -241,9 +241,9 @@ impl Find {
             Shape::None => 0.0,
             Shape::Circle(r) => *r,
             Shape::Rect(w, h) => ((w / 2.0) * (w / 2.0) + (h / 2.0) * (h / 2.0)).sqrt(),
-            Shape::Polygon(_) => [(lo.0, hi.1), hi, lo, (hi.0, lo.1)]
-                .into_iter()
-                .fold(0.0, |m, p| distance(self.at, p).max(m)),
+            Shape::Polygon(_) => {
+                [(lo.0, hi.1), hi, lo, (hi.0, lo.1)].into_iter().fold(0.0, |m, p| distance(self.at, p).max(m))
+            }
         } * self.unit;
         let mut step = if far == 0.0 {
             STEP as i32
