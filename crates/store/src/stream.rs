@@ -236,6 +236,13 @@ impl Stream {
         r
     }
     pub fn delete(&mut self, id: Id) -> bool {
+        let hit = self.take_out(id);
+        if hit {
+            self.max_deleted = self.max_deleted.max(id);
+        }
+        hit
+    }
+    fn take_out(&mut self, id: Id) -> bool {
         let Some(at) = self.seq.search(|first, _| first <= id) else { return false };
         if !self.has(id) {
             return false;
@@ -254,7 +261,6 @@ impl Stream {
                 }
             }
         });
-        self.max_deleted = self.max_deleted.max(id);
         true
     }
     /// Removes entries from the start while more than `most` are left, or while ids are below `min`. `rough` removes
@@ -271,7 +277,6 @@ impl Stream {
                     break;
                 }
                 self.seq.remove_pieces(at, self.seq.next(at));
-                self.max_deleted = self.max_deleted.max(last);
                 continue;
             }
             if rough {
@@ -287,10 +292,13 @@ impl Stream {
                 }
                 go
             });
-            ids.into_iter().for_each(|id| assert!(self.delete(id)));
+            ids.into_iter().for_each(|id| assert!(self.take_out(id)));
             break;
         }
         old - self.len()
+    }
+    pub fn pieces(&self) -> usize {
+        std::iter::successors(self.seq.first(), |a| self.seq.next(*a)).count()
     }
     /// Group for changes.
     pub fn group(&mut self, name: &[u8]) -> Option<&mut Group> {

@@ -107,7 +107,10 @@ fn debug(c: &mut Ctx, a: Args) -> Res {
                     } else {
                         r.small(&mut tmp)
                     };
-                    add(&mut h, c.me.db, &r, v);
+                    let mut inner = [1u64, 2, 3];
+                    of_value(&mut inner, &v);
+                    let parts = inner.map(|x| x.to_le_bytes()).concat();
+                    mix(&mut h, 11, &[&parts, &[(r.exp != 0) as u8]]);
                 }
                 c.out.status(&show(h));
             }
@@ -324,25 +327,33 @@ fn mix(h: &mut [u64; 3], seed: u64, parts: &[&[u8]]) {
 }
 fn add(all: &mut [u64; 3], db: usize, r: &Rec, v: View) {
     let mut h = [1u64, 2, 3];
+    of_value(&mut h, &v);
+    let mut key = vec![];
+    r.put_key(&mut key);
+    let h = h.map(|x| x.to_le_bytes()).concat();
+    let timed = [(r.exp != 0) as u8];
+    mix(all, 10, &[&(db as u32).to_le_bytes(), &key, &[v.kind() as u8], &h, &timed]);
+}
+fn of_value(h: &mut [u64; 3], v: &View) {
     let mut at = 0u64;
     let score = |s: f64| text::show_text(s);
-    match &v {
-        View::Str(b) => mix(&mut h, 1, &[b]),
+    match v {
+        View::Str(b) => mix(h, 1, &[b]),
         View::List(l) => l.range(0, l.len(), |i| {
             at += 1;
-            i.with(|b| mix(&mut h, 2, &[&at.to_le_bytes(), b]));
+            i.with(|b| mix(h, 2, &[&at.to_le_bytes(), b]));
             true
         }),
         View::Set(s) => s.each(|e| {
-            e.key.with(|b| mix(&mut h, 3, &[b]));
+            e.key.with(|b| mix(h, 3, &[b]));
             true
         }),
         View::ZSet(z) => z.range(0, z.len(), |i, s| {
-            i.with(|b| mix(&mut h, 4, &[b, &score(s)]));
+            i.with(|b| mix(h, 4, &[b, &score(s)]));
             true
         }),
         View::Hash(x) => x.each(|e| {
-            e.key.with(|k| e.val.with(|v| mix(&mut h, 5, &[k, v, &e.exp.to_le_bytes()])));
+            e.key.with(|k| e.val.with(|v| mix(h, 5, &[k, v, &e.exp.to_le_bytes()])));
             true
         }),
         View::Stream(s) => {
@@ -350,23 +361,18 @@ fn add(all: &mut [u64; 3], db: usize, r: &Rec, v: View) {
             s.range(Id::ZERO, Id::MAX, |id, f| {
                 let mut p: Vec<Vec<u8>> = vec![id.ms.to_le_bytes().to_vec(), id.seq.to_le_bytes().to_vec()];
                 f.iter().for_each(|(k, v)| p.extend([k.to_vec(), v.to_vec()]));
-                mix(&mut h, 6, &p.iter().map(|x| &x[..]).collect::<Vec<_>>());
+                mix(h, 6, &p.iter().map(|x| &x[..]).collect::<Vec<_>>());
                 true
             });
-            mix(&mut h, 7, &[&s.last.ms.to_le_bytes(), &s.last.seq.to_le_bytes()]);
+            mix(h, 7, &[&s.last.ms.to_le_bytes(), &s.last.seq.to_le_bytes()]);
             for (n, g) in &s.groups {
-                mix(&mut h, 8, &[n, &g.last.ms.to_le_bytes(), &g.last.seq.to_le_bytes()]);
+                mix(h, 8, &[n, &g.last.ms.to_le_bytes(), &g.last.seq.to_le_bytes()]);
                 for (id, p) in &g.pending {
-                    mix(&mut h, 9, &[n, &p.consumer, &id.ms.to_le_bytes(), &id.seq.to_le_bytes()]);
+                    mix(h, 9, &[n, &p.consumer, &id.ms.to_le_bytes(), &id.seq.to_le_bytes()]);
                 }
             }
         }
     }
-    let mut key = vec![];
-    r.put_key(&mut key);
-    let h = h.map(|x| x.to_le_bytes()).concat();
-    let timed = [(r.exp != 0) as u8];
-    mix(all, 10, &[&(db as u32).to_le_bytes(), &key, &[v.kind() as u8], &h, &timed]);
 }
 fn show(h: [u64; 3]) -> String {
     format!("{:016x}{:016x}{:08x}", h[0], h[1], h[2] as u32)

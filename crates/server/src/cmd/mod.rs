@@ -3,11 +3,38 @@ use crate::exec::{Handler, NOT_INT, Res};
 use densor_store::bytes::Rng;
 use std::collections::HashMap;
 
+/// Compiles loops twice, once for any processor and once for those with AVX2, and picks when they are called.
+macro_rules! wide {
+    ($($(#[$m:meta])* fn $n:ident($($a:ident: $t:ty),*) $(-> $r:ty)? $b:block)*) => {$(
+        $(#[$m])*
+        fn $n($($a: $t),*) $(-> $r)? {
+            #[inline(always)]
+            fn plain($($a: $t),*) $(-> $r)? $b
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2,popcnt,bmi1,bmi2")]
+                fn fast($($a: $t),*) $(-> $r)? {
+                    plain($($a),*)
+                }
+                use std::is_x86_feature_detected as has;
+                if has!("avx2") && has!("popcnt") && has!("bmi1") && has!("bmi2") {
+                    // SAFETY: the processor knows these instructions.
+                    return unsafe { fast($($a),*) };
+                }
+            }
+            plain($($a),*)
+        }
+    )*};
+}
+
 pub mod admin;
+pub mod bits;
 pub mod client;
 pub mod debug;
 pub mod dump;
+pub mod geo;
 pub mod hash;
+pub mod hll;
 pub mod info;
 pub mod keys;
 pub mod list;
@@ -15,6 +42,7 @@ pub mod multi;
 pub mod pubsub;
 pub mod set;
 pub mod sort;
+pub mod stream;
 pub mod strings;
 pub mod table;
 pub mod zset;
@@ -23,10 +51,13 @@ pub type List = &'static [(&'static str, Handler)];
 pub fn handlers() -> HashMap<&'static str, Handler> {
     let all: &[List] = &[
         admin::LIST,
+        bits::LIST,
         client::LIST,
         debug::LIST,
         dump::LIST,
+        geo::LIST,
         hash::LIST,
+        hll::LIST,
         info::LIST,
         keys::LIST,
         list::LIST,
@@ -34,6 +65,7 @@ pub fn handlers() -> HashMap<&'static str, Handler> {
         pubsub::LIST,
         set::LIST,
         sort::LIST,
+        stream::LIST,
         strings::LIST,
         table::LIST,
         zset::LIST,

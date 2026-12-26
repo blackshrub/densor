@@ -138,12 +138,17 @@ pub fn human_size(n: u64) -> String {
 /// Patterns of KEYS, SCAN, PSUBSCRIBE and ACL. Works through both texts once, with one place to go back to.
 pub fn glob(p: &[u8], s: &[u8], nocase: bool) -> bool {
     let same = |a: u8, b: u8| if nocase { a.eq_ignore_ascii_case(&b) } else { a == b };
-    let (mut i, mut j, mut back) = (0, 0, None);
+    let (mut i, mut j, mut back, mut stars) = (0, 0, None, 0);
     loop {
         let ok = match p.get(i) {
             Some(b'*') => {
                 while p.get(i) == Some(&b'*') {
                     i += 1;
+                }
+                // The limit clients know from Valkey.
+                stars += 1;
+                if stars > 1000 {
+                    return false;
                 }
                 if i == p.len() {
                     return true;

@@ -161,6 +161,8 @@ pub enum Why {
     /// Takes elements away, so nobody else can be served once the key is gone.
     Pop(Kind),
     Read,
+    /// Reads for a group: also ends when the stream or its group goes away.
+    Group,
     /// WAIT: replicas, log on this server, offset.
     Copies(i64, i64, u64),
     /// SHUTDOWN: the end of the server.
@@ -694,7 +696,15 @@ fn serve(t: &mut Thread) {
     t.serving = true;
     while let Some((db, key)) = t.ready.pop_front() {
         for w in srv().interest.waiters(db, &key) {
-            if !w.take() {
+            let (kind, any) = match w.why {
+                Why::Pop(k) => (k, false),
+                Why::Read => (Kind::Stream, false),
+                _ => (Kind::Stream, true),
+            };
+            // Another type under this name is no reason to wake up.
+            let s = &srv().store;
+            let there = |t: &Thread| s.db(db as usize).head(s, &s.key(&key), t.now, false).map(|r| r.kind());
+            if (!any && there(t) != Some(kind)) || !w.take() {
                 continue;
             }
             loop {
@@ -706,11 +716,8 @@ fn serve(t: &mut Thread) {
                     break;
                 }
             }
-            if let Why::Pop(_) = w.why {
-                let s = &srv().store;
-                if s.db(db as usize).head(s, &s.key(&key), t.now, false).is_none() {
-                    break;
-                }
+            if matches!(w.why, Why::Pop(_)) && there(t).is_none() {
+                break;
             }
         }
     }

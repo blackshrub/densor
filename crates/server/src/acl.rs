@@ -14,6 +14,10 @@ impl User {
     pub fn logs_in_alone(&self) -> bool {
         true
     }
+    /// Whether the user may read every key with this command.
+    pub fn reads_all_keys(&self, _: &Command) -> bool {
+        true
+    }
 }
 pub struct Acl {
     default: Arc<User>,
