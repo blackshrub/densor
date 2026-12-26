@@ -3,8 +3,9 @@
 An in-memory data store that speaks the Redis protocol. It packs your values by itself, runs commands on every core,
 and is Apache-2.0.
 
-**Status: early.** The commands below answer today. Densor saves snapshots, but it has no append-only file, no TLS and no
-replication yet. Do not keep anything in it that you cannot load again from somewhere else.
+**Status: early.** The commands below answer today. Densor writes an append-only file and snapshots, and it replicates
+with other Densor servers and with Valkey, in both directions. TLS, eviction and the cluster are missing, and nobody has
+run it in production. Do not keep anything in it that you cannot load again from somewhere else.
 
 ## Why
 
@@ -45,11 +46,26 @@ As long as no password is set, only clients on the same machine are served.
 | `MULTI` with the conditions of Valkey 9.2, blocking commands, publish and subscribe | Eviction when memory is full, client side caching |
 | Lua scripts and functions, with slow scripts that can always be stopped | Scripts on many cores at once |
 | Users, roles, rights on keys, channels and databases | TLS |
-| Snapshots in the file format of Redis and Valkey, `DUMP` and `RESTORE` | Append-only file, replicas, `MIGRATE`, cluster |
+| Append-only file and snapshots in the formats of Redis 7 and Valkey, `DUMP`, `RESTORE` and `MIGRATE` | |
+| Replicas, also of and for a Valkey server, `WAIT`, `WAITAOF`, planned `FAILOVER` | Cluster, failover without an operator |
 | `INFO`, `CONFIG`, `CLIENT`, `MONITOR`, slow log, latency monitor, `MEMORY` | `HOTKEYS` |
 
-That is 354 of the 425 commands and subcommands of Valkey 9.2.2. The missing ones are being added in this order: files on
-disk and replicas, eviction, client side caching, TLS, cluster.
+That is 364 of the 425 commands and subcommands of Valkey 9.2.2. The missing ones are being added in this order:
+eviction, client side caching, TLS, cluster.
+
+## Moving from Redis or Valkey
+
+Start Densor as a replica of the server you have, wait for `master_link_status:up` in `INFO replication`, and point the
+clients to it. The other way works too, so you can go back:
+
+```sh
+redis-cli -p 6380 replicaof 127.0.0.1 6379
+redis-cli -p 6380 info replication
+redis-cli -p 6380 replicaof no one
+```
+
+This was tested with Valkey 9.2.2. Both servers also read the `dump.rdb` and the `appendonlydir` of the other, and
+`DEBUG DIGEST` gives the same number on both sides for the same data.
 
 ## Measured so far
 
@@ -67,6 +83,11 @@ Run it yourself:
 cargo run --release -p densor-store --features jemalloc --example speed 10000000 8
 RUST_TEST_NOCAPTURE=1 cargo test --release -p densor-store packs_by_itself
 ```
+
+What happens to answered writes is a test too. `cargo test --release -p densor-server --test server` kills a server that
+eight clients write to, moves counters to another server while they are being changed, cuts the connection of a replica
+ten times, switches primary and replica, and starts the log, all under load. After each of these every number a client was
+told has to be there, and both sides, or the memory and the file, have to hold the same data.
 
 Comparisons with other servers will be published here together with the scripts that produce them, once Densor passes
 the test suite of Valkey. That includes the ones where another server is faster.
