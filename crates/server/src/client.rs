@@ -6,7 +6,7 @@ use crate::resp::Out;
 use crate::server::{Count, srv};
 use crate::text::lossy;
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex};
 
 /// What a client is and does.
@@ -94,7 +94,8 @@ pub struct Names {
 pub struct Info {
     pub id: u64,
     pub fd: i32,
-    pub thread: usize,
+    /// The thread that serves the connection. It changes once, when the client becomes a replica.
+    pub thread: AtomicUsize,
     pub addr: String,
     pub laddr: String,
     pub tls: bool,
@@ -128,6 +129,9 @@ pub struct Info {
 }
 
 impl Info {
+    pub fn thread(&self) -> usize {
+        self.thread.load(SeqCst)
+    }
     /// Bytes this client costs.
     pub fn memory(&self) -> u64 {
         let own = size_of::<Client>() + size_of::<Info>() + self.watched.load(Relaxed) as usize * 120;
@@ -138,7 +142,6 @@ impl Info {
 }
 pub struct Client {
     pub id: u64,
-    pub thread: usize,
     pub db: usize,
     pub out: Out,
     pub flags: u32,
@@ -164,6 +167,8 @@ pub struct Client {
     /// Place in the feed behind the last change of this client.
     pub sent: u64,
     pub net: Net,
+    /// What a replica told about itself, and what it gets.
+    pub copy: Option<Box<crate::repl::Side>>,
 }
 /// The connection.
 #[derive(Default)]
@@ -234,7 +239,6 @@ impl Client {
         let authed = user.logs_in_alone();
         let mut c = Client {
             id: info.id,
-            thread: info.thread,
             db: 0,
             out: Out::new(crate::config::DEFAULT_RESP.get() == 3),
             flags: 0,
@@ -255,6 +259,7 @@ impl Client {
             info: Arc::new(info),
             waiter: None,
             sent: 0,
+            copy: None,
         };
         c.belong();
         c.regate();
@@ -267,7 +272,11 @@ impl Client {
     }
     /// A client without a connection, for the server itself.
     pub fn inner(flags: u32) -> Client {
-        let mut c = Client::new(Info { fd: -1, ..Default::default() });
+        Client::of_server(Info { fd: -1, ..Default::default() }, flags)
+    }
+    /// Another server, whose commands are changes that happened already.
+    pub fn of_server(info: Info, flags: u32) -> Client {
+        let mut c = Client::new(info);
         c.flags = flags | state::NO_BLOCK;
         c.user = User::server();
         c.authed = true;

@@ -14,6 +14,7 @@ mod gate;
 mod interest;
 mod json;
 mod latency;
+mod link;
 mod log;
 mod manifest;
 mod memory;
@@ -223,6 +224,9 @@ fn run(c: config::Config) {
     if c.extra.read().unwrap().iter().any(|l| l[0].eq_ignore_ascii_case("loadmodule")) {
         end("Modules cannot be loaded. Remove the loadmodule lines from the settings.".into());
     }
+    if let Err(e) = link::at_start() {
+        end(format!("replicaof: {e}"));
+    }
     cron::catch_signals();
     let most = cron::allow_files();
     if most < config::MAX_CLIENTS.get() {
@@ -280,6 +284,9 @@ fn run(c: config::Config) {
     memory::thread("load", move || {
         load(sv);
         sv.gate(server::gate::LOADING, false);
+        if sv.has(server::gate::REPLICA) {
+            link::start();
+        }
         let mut told = vec![];
         for l in net::LISTENERS.lock().unwrap().iter() {
             let line = match (l.unix, l.tls) {
@@ -304,11 +311,7 @@ fn run(c: config::Config) {
 }
 /// Reads what the disk holds.
 fn load(sv: &'static server::Server) {
-    let last = |done| match done {
-        true => Ok(true),
-        false => save::load_last(&mut exec::Thread::new(sv.workers + server::helper::SAVE)),
-    };
-    if let Err(e) = sv.log.start().and_then(last) {
+    if let Err(e) = sv.log.start() {
         log::warn(&e);
         std::process::exit(1);
     }

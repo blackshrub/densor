@@ -2,8 +2,9 @@
 use super::{List, is};
 use crate::command::Command;
 use crate::config;
-use crate::exec::{Args, Ctx, Fail, NO_KEY, NOT_INT, Res, SYNTAX};
+use crate::exec::{Args, Ctx, Fail, NO_KEY, NOT_INT, Res, SYNTAX, Thread};
 use crate::notify::GENERIC;
+use crate::server::srv;
 use crate::text;
 use densor_store::bytes::IntText;
 use densor_store::record::Kind;
@@ -42,17 +43,21 @@ pub const LIST: List = &[
     ("move", move_to),
     ("copy", copy),
     ("keys", |c, a| {
-        let mut names = vec![];
-        let now = c.now;
+        let (now, most) = (c.now, crate::net::most_output(c.me));
         let all = a[1] == b"*";
+        let (mut k, mut n, at) = (vec![], 0, c.out.at());
         c.db.each(c.s, 0..c.db.segments().len(), |r| {
-            let mut k = vec![];
+            if r.expired(now) || c.out.at() > most {
+                return;
+            }
+            k.clear();
             r.put_key(&mut k);
-            if !r.expired(now) && (all || text::glob(a[1], &k, false)) {
-                names.push(k);
+            if all || text::glob(a[1], &k, false) {
+                c.out.bulk(&k);
+                n += 1;
             }
         });
-        c.out.texts(&names);
+        c.out.close(at, |o| o.array(n));
         Ok(())
     }),
     ("scan", scan),
@@ -446,13 +451,13 @@ fn scan(c: &mut Ctx, a: Args) -> Res {
     Ok(())
 }
 /// Tells everybody who cares that all keys of a database are gone.
-fn emptied(c: &mut Ctx, n: usize) {
-    let (s, sv) = (c.s, c.sv);
+fn emptied(t: &mut Thread, n: usize) {
+    let (sv, now) = (srv(), t.now);
+    let s = &sv.store;
     if sv.interest.active() {
         let db = s.db(n);
-        let now = c.now;
         let old = |k: &[u8]| db.head(s, &s.key(k), 0, true).map(|r| r.expired(now));
-        sv.interest.touch_all(n as u32, old, |_| None, &mut c.t.ready);
+        sv.interest.touch_all(n as u32, old, |_| None, &mut t.ready);
     }
 }
 fn flush(c: &mut Ctx, a: Args, one: Option<usize>) -> Res {
@@ -473,14 +478,19 @@ fn flush(c: &mut Ctx, a: Args, one: Option<usize>) -> Res {
 }
 /// Empties one database or all. All other threads are stopped.
 pub fn empty(c: &mut Ctx, one: Option<usize>) {
-    for n in 0..c.s.dbs() {
-        if one.is_none_or(|x| x == n) && c.s.db_if(n).is_some() {
-            emptied(c, n);
-            c.s.flush(n);
+    empty_all(c.t, one, c.me.id);
+    c.db = c.s.db(c.me.db);
+}
+/// The same without a command. `by`: the client that wants it.
+pub fn empty_all(t: &mut Thread, one: Option<usize>, by: u64) {
+    let sv = srv();
+    for n in 0..sv.store.dbs() {
+        if one.is_none_or(|x| x == n) && sv.store.db_if(n).is_some() {
+            emptied(t, n);
+            sv.store.flush(n);
         }
     }
-    c.sv.tracking.flushed(c.t, c.me.id);
-    c.db = c.s.db(c.me.db);
+    sv.tracking.flushed(t, by);
 }
 fn swap(c: &mut Ctx, a: Args) -> Res {
     if config::CLUSTER.on() {

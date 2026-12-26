@@ -1,0 +1,138 @@
+//! What replicas send, and commands that wait for replicas.
+use super::{List, is};
+use crate::client::state;
+use crate::exec::{Args, Ctx, NOT_INT, Res, SYNTAX};
+use crate::server::gate;
+use crate::{clock, config, link, log, repl, text};
+
+pub const LIST: List = &[
+    ("psync", |c, a| {
+        if a.len() > 3 && is(a[3], "failover") {
+            return Err("ERR PSYNC FAILOVER can't be sent to a master.".into());
+        }
+        repl::sync(c, Some((a[1], a[2])))
+    }),
+    ("replconf", tell),
+    ("replicaof", replicaof),
+    ("slaveof", replicaof),
+    ("sync", |c, _| repl::sync(c, None)),
+    ("wait", |c, a| {
+        if c.sv.has(gate::REPLICA) {
+            return Err("ERR WAIT cannot be used with replica instances. Please also note that since Redis 4.0 if a \
+                        replica is configured to be writable (which is not the default) writes to replicas are just \
+                        local and are not propagated."
+                .into());
+        }
+        let n = text::int(a[1]).ok_or(NOT_INT)?;
+        let until = c.deadline(a[2], true)?;
+        repl::wait(c, n, None, until);
+        Ok(())
+    }),
+    ("waitaof", |c, a| {
+        let here = text::int(a[1]).ok_or(NOT_INT)?;
+        if !(0..=1).contains(&here) {
+            return Err("ERR value is out of range, value must between 0 and 1".into());
+        }
+        let n = text::int(a[2]).filter(|n| *n >= 0).ok_or("ERR value is out of range, must be positive")?;
+        let until = c.deadline(a[3], true)?;
+        if c.sv.has(gate::REPLICA) {
+            return Err("ERR WAITAOF cannot be used with replica instances. Please also note that writes to replicas \
+                        are just local and are not propagated."
+                .into());
+        }
+        if here == 1 && !c.sv.log.on() {
+            return Err("ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.".into());
+        }
+        repl::wait(c, n, Some(here), until);
+        Ok(())
+    }),
+];
+/// REPLICAOF: copies from another server, or stops that.
+fn replicaof(c: &mut Ctx, a: Args) -> Res {
+    if config::CLUSTER.on() {
+        return Err("ERR REPLICAOF not allowed in cluster mode.".into());
+    }
+    let by = super::client::line(&c.me.info, clock::now_ms());
+    if is(a[1], "no") && is(a[2], "one") {
+        if c.sv.has(gate::REPLICA) {
+            link::lead(c.t);
+            log::note(&format!("MASTER MODE enabled (user request from '{by}')"));
+        }
+        c.out.ok();
+        return Ok(());
+    }
+    if c.me.flags & state::REPLICA != 0 {
+        return Err("ERR Command is not valid when client is a replica.".into());
+    }
+    let port = text::int(a[2]).and_then(|n| u16::try_from(n).ok()).ok_or("ERR Invalid master port")?;
+    let host = text::lossy(a[1]);
+    if link::upstream().is_some_and(|l| l.host.eq_ignore_ascii_case(&host) && l.port == port) {
+        log::note("REPLICAOF would result into synchronization with the master we are already connected with. No operation performed.");
+        c.out.status("OK Already connected to specified master");
+        return Ok(());
+    }
+    link::follow(c.t, &host, port);
+    log::note(&format!("REPLICAOF {host}:{port} enabled (user request from '{by}')"));
+    c.out.ok();
+    Ok(())
+}
+/// REPLCONF: a replica tells about itself, before it asks for data and then from time to time.
+fn tell(c: &mut Ctx, a: Args) -> Res {
+    if a.len() % 2 == 0 {
+        return Err(SYNTAX);
+    }
+    for p in a[1..].chunks(2) {
+        let (what, v) = (p[0], p[1]);
+        let number = || text::int(v).ok_or(NOT_INT);
+        if is(what, "ack") {
+            let more = a.get(3..5).filter(|m| is(m[0], "fack")).and_then(|m| text::int(m[1]));
+            if let Some(at) = text::int(v) {
+                repl::answered(c, at, more);
+            }
+            return Ok(());
+        }
+        if is(what, "getack") {
+            return Ok(());
+        }
+        if c.me.flags & state::REPLICA != 0 {
+            continue;
+        }
+        let side = c.me.copy.get_or_insert_default();
+        match () {
+            _ if is(what, "listening-port") => side.port = number()? as u16,
+            _ if is(what, "ip-address") => {
+                if v.len() > 255 {
+                    let n = v.len();
+                    return Err(
+                        format!("ERR REPLCONF ip-address provided by replica instance is too long: {n} bytes").into()
+                    );
+                }
+                side.ip = text::lossy(v);
+            }
+            _ if is(what, "capa") => {
+                side.eof |= is(v, "eof");
+                side.psync2 |= is(v, "psync2");
+            }
+            // Which version the replica has. All get the same.
+            _ if is(what, "version") => {}
+            _ if is(what, "rdb-only") => match number()? {
+                n @ (0 | 1) => side.copy_only = n == 1,
+                _ => return Err("ERR value is out of range, value must between 0 and 1".into()),
+            },
+            _ if is(what, "rdb-filter-only") => {
+                let Some(words) = text::words(v) else { return Err("ERR Missing rdb-filter-only values".into()) };
+                (side.no_data, side.no_functions) = (true, true);
+                for w in words {
+                    if !is(&w, "functions") {
+                        let w = text::lossy(&w);
+                        return Err(format!("ERR Unsupported rdb-filter-only option: {w}").into());
+                    }
+                    side.no_functions = false;
+                }
+            }
+            _ => return Err(format!("ERR Unrecognized REPLCONF option: {}", text::lossy(what)).into()),
+        }
+    }
+    c.out.ok();
+    Ok(())
+}

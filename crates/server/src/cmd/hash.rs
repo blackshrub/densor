@@ -586,6 +586,7 @@ fn hrandfield(c: &mut Ctx, a: Args) -> Res {
     if vals && !(-(i64::MAX / 2)..=i64::MAX / 2).contains(&count) {
         return Err("ERR value is out of range".into());
     }
+    let most = crate::net::most_output(c.me);
     c.hash(a[1], |o, h| {
         let mut all: Vec<(Vec<u8>, Vec<u8>)> = vec![];
         let n = h.map_or(0, |h| h.len());
@@ -634,6 +635,9 @@ fn hrandfield(c: &mut Ctx, a: Args) -> Res {
             for _ in 0..count.unsigned_abs() {
                 let x = &all[rng.below(all.len() as u64) as usize];
                 one(o, &x.0, &x.1);
+                if o.at() > most {
+                    break;
+                }
             }
         } else {
             let p = if count as usize >= all.len() {

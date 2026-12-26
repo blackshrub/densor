@@ -331,8 +331,8 @@ fn expiry(c: &Ctx, b: &[u8], unit: i64, from_now: bool) -> Res<u64> {
     let at = at.and_then(|v| if from_now { v.checked_add(c.now as i64) } else { Some(v) });
     at.map(|v| v as u64).ok_or_else(|| format!("ERR invalid expire time in '{}' command", c.cmd.name).into())
 }
-/// Stores a string. False: the condition does not hold.
-fn store(c: &mut Ctx, key: &[u8], val: &[u8], exp: Expiry, cond: If, quiet: bool) -> Res<bool> {
+/// Stores a string. False: the condition does not hold. `as_sent`: replicas and the log get the command as it is.
+fn store(c: &mut Ctx, key: &[u8], val: &[u8], exp: Expiry, cond: If, as_sent: bool) -> Res<bool> {
     let ok = match cond {
         If::Always => true,
         If::Absent => !c.exists(key),
@@ -352,8 +352,10 @@ fn store(c: &mut Ctx, key: &[u8], val: &[u8], exp: Expiry, cond: If, quiet: bool
     c.changed(STRING, "set", key);
     if let Expiry::At(t) = exp {
         c.event(GENERIC, "expire", key);
-        c.send(&[b"SET", key, val, b"PXAT", &IntText::new(t as i64)]);
-    } else if !quiet {
+        if !as_sent {
+            c.send(&[b"SET", key, val, b"PXAT", &IntText::new(t as i64)]);
+        }
+    } else if !as_sent {
         if exp == Expiry::Keep { c.send(&[b"SET", key, val, b"KEEPTTL"]) } else { c.send(&[b"SET", key, val]) }
     }
     Ok(true)
@@ -395,7 +397,7 @@ fn set(c: &mut Ctx, a: Args) -> Res {
     if old {
         reply_get(c, key)?;
     }
-    let done = store(c, key, val, exp, cond, false)?;
+    let done = store(c, key, val, exp, cond, matches!(time, Some((_, 1, false))))?;
     match (old, done) {
         (true, _) => {}
         (_, true) => c.out.ok(),

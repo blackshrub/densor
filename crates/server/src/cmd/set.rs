@@ -280,6 +280,7 @@ fn srandmember(c: &mut Ctx, a: Args) -> Res {
         return Err(SYNTAX);
     }
     let count = sample_size(a[2])?;
+    let most = crate::net::most_output(c.me);
     c.members(a[1], |o, s| {
         let Some(s) = s.filter(|_| count != 0) else { return o.array(0) };
         if count > 0 {
@@ -288,13 +289,16 @@ fn srandmember(c: &mut Ctx, a: Args) -> Res {
         }
         let n = count.unsigned_abs() as usize;
         o.array(n);
-        if s.len() <= 1000 && n > 20 {
-            let v = some(s, &mut rng, s.len());
-            (0..n).for_each(|_| o.bulk(&v[rng.below(v.len() as u64) as usize]));
-        } else {
-            (0..n).for_each(|_| {
+        let all = if s.len() <= 1000 && n > 20 { some(s, &mut rng, s.len()) } else { vec![] };
+        for _ in 0..n {
+            if all.is_empty() {
                 s.random(&mut rng, |e| o.item(e.key));
-            });
+            } else {
+                o.bulk(&all[rng.below(all.len() as u64) as usize]);
+            }
+            if o.at() > most {
+                break;
+            }
         }
     })
 }

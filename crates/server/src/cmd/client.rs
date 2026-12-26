@@ -147,7 +147,7 @@ pub const LIST: List = &[
                 let error = error.then_some("UNBLOCKED client unblocked via CLIENT UNBLOCK");
                 w.count(c.t, error);
                 let b = w.answer(error);
-                post(c.t, w.info.thread, Mail::Woken { id: id as u64, b, sent: 0 });
+                post(c.t, w.info.thread(), Mail::Woken { id: id as u64, b, sent: 0 });
             }
             hit
         });
@@ -497,11 +497,11 @@ impl Filter {
 /// Ends the connection of another client. From now on nobody finds it any more.
 pub fn end(t: &mut Thread, i: &Info) {
     i.dead.store(true, SeqCst);
-    srv().clients[i.thread].lock().unwrap().remove(&i.id);
+    srv().clients[i.thread()].lock().unwrap().remove(&i.id);
     if let Some(w) = i.waiter.lock().unwrap().clone() {
         w.cancel();
     }
-    post(t, i.thread, Mail::Kill { id: i.id });
+    post(t, i.thread(), Mail::Kill { id: i.id });
 }
 fn kill(c: &mut Ctx, a: Args) -> Res {
     let mut f = Filter { me: c.me.id, ..Default::default() };

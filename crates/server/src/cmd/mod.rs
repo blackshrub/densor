@@ -41,6 +41,7 @@ pub mod keys;
 pub mod list;
 pub mod multi;
 pub mod pubsub;
+pub mod repl;
 pub mod script;
 pub mod set;
 pub mod sort;
@@ -66,6 +67,7 @@ pub fn handlers() -> HashMap<&'static str, Handler> {
         list::LIST,
         multi::LIST,
         pubsub::LIST,
+        repl::LIST,
         script::LIST,
         set::LIST,
         sort::LIST,

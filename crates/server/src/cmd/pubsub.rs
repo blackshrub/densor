@@ -61,7 +61,7 @@ impl Channels {
     }
     fn join(&self, me: &Client, n: &[u8], k: Kind) {
         self.count.fetch_add(1, SeqCst);
-        let who = (me.id, me.thread);
+        let who = (me.id, me.info.thread());
         match k {
             Kind::Pattern => self.patterns.write().unwrap().entry(n.to_vec()).or_default().push(who),
             _ => self.part(n, k == Kind::Shard).write().unwrap().entry(n.to_vec()).or_default().push(who),

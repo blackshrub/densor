@@ -202,6 +202,10 @@ impl Waiter {
     pub fn finish(&self) {
         self.leave();
     }
+    /// Nobody waits any more.
+    pub fn over(&self) -> bool {
+        self.state.load(SeqCst) == DONE
+    }
     /// Ends the wait from outside: time over, connection closed. False while another thread serves the client.
     pub fn cancel(&self) -> bool {
         if self.state.compare_exchange(WAITING, DONE, SeqCst, SeqCst).is_err() {
@@ -253,7 +257,7 @@ impl Waiter {
     }
     pub fn reply(&self, t: &mut Thread, b: Vec<u8>, sent: u64) {
         self.state.store(DONE, SeqCst);
-        crate::net::post(t, self.info.thread, Mail::Woken { id: self.info.id, b, sent });
+        crate::net::post(t, self.info.thread(), Mail::Woken { id: self.info.id, b, sent });
     }
 }
 /// Puts a client in line for its keys. The locks of the keys are held, so nothing can change before this is done.
@@ -292,13 +296,16 @@ pub fn settle(me: &mut Client, w: Arc<Waiter>) {
     if me.flags & state::STAND_IN == 0 {
         srv().interest.blocked.fetch_add(1, Relaxed);
         *me.info.waiter.lock().unwrap() = Some(w.clone());
+        if let Why::Copies(..) = w.why {
+            crate::repl::waits(&w);
+        }
         me.waiter = Some(w);
     }
 }
 /// What a client hears when nothing came in time.
 pub fn time_is_over(o: &mut Out, w: &Waiter) {
     match w.why {
-        Why::Copies(..) => crate::repl::count_copies(o, w),
+        Why::Copies(..) => crate::repl::count_copies(o, &w.why),
         _ => crate::net::empty_reply(o, w.nil),
     }
 }

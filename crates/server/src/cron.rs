@@ -59,7 +59,7 @@ fn stay() {
     for i in sv.all_clients() {
         if let Some(w) = mine(&i).filter(|w| w.cancel()) {
             let b = w.answer(Some("ERR Errors trying to SHUTDOWN. Check logs."));
-            sv.mail[i.thread].put(Mail::Woken { id: i.id, b, sent: 0 });
+            sv.mail[i.thread()].put(Mail::Woken { id: i.id, b, sent: 0 });
         }
     }
 }
@@ -232,16 +232,15 @@ fn try_to_end(e: Ending) {
         sv.pause.start(Pause::END, u64::MAX, true, me);
         let secs = sv.config.num("shutdown-timeout") as u64;
         UNTIL.store(now + secs * 1000, Relaxed);
-        if !e.now && !e.force && secs > 0 && repl::behind() > 0 {
-            log::note(&format!("{} of the replicas are behind. Waiting for them before shutting down.", repl::behind()));
+        if !e.now && secs > 0 && repl::behind() > 0 {
+            repl::ask_all(me);
+            log::note("Waiting for replicas before shutting down.");
         }
     }
-    if !e.now && repl::behind() > 0 && now < UNTIL.load(Relaxed) {
+    if !e.now && now < UNTIL.load(Relaxed) && repl::behind() > 0 {
         return;
     }
-    if repl::behind() > 0 {
-        log::note(&format!("{} replicas are still behind.", repl::behind()));
-    }
+    repl::last_words();
     if finish(e, me) {
         log::warn("Densor is now ready to exit, bye bye...");
         std::process::exit(0);
@@ -255,6 +254,7 @@ fn finish(e: Ending, me: usize) -> bool {
     if sv.save.saves() {
         log::warn("There is a child saving an .rdb. Killing it!");
         save::stop();
+        repl::stop();
     }
     if sv.log.rewriting() {
         // Without its first base the log is of no use, and the data would be lost.

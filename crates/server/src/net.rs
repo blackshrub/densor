@@ -1,22 +1,27 @@
 //! Connections. Every worker thread waits for its own clients, reads what they send, runs it, and writes the replies.
 //! A client stays with its thread. Other threads reach it through the mailbox of that thread.
-use crate::client::{Client, Info, state};
+use crate::client::{Client, Info, Net, state};
 use crate::command::Command;
 use crate::exec::{Nil, Thread, request};
 use crate::resp::{Limits, Out, Parsed, parse};
-use crate::server::{gate, srv};
-use crate::{clock, config, text};
+use crate::server::{gate, helper, srv};
+use crate::{clock, config, feed, repl, text};
 use densor_store::index::{Segment, prefetch};
 use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeSet, HashMap};
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*, fence};
 use std::sync::{Arc, Mutex};
 
 pub type Job = Box<dyn FnOnce(&mut Worker) + Send>;
 pub enum Mail {
     /// A new connection.
     Accept(Box<Info>),
+    /// A client that became a replica. It comes from another worker.
+    Adopt(Box<Client>),
     /// The reply for a client that waited, written by another thread.
     Woken {
         id: u64,
@@ -65,15 +70,48 @@ impl Mailbox {
             unsafe { libc::write(self.bell, &1u64 as *const u64 as *const _, 8) };
         }
     }
+    /// Rings when the worker sleeps. What it shall look at is there already, and is not a mail.
+    #[inline]
+    pub fn nudge(&self) {
+        fence(SeqCst);
+        if self.sleeps.load(Relaxed) && self.sleeps.swap(false, SeqCst) {
+            // SAFETY: writes 8 bytes to a descriptor of ours.
+            unsafe { libc::write(self.bell, &1u64 as *const u64 as *const _, 8) };
+        }
+    }
+}
+/// For threads that wait for one connection.
+impl Mailbox {
+    /// Waits until this descriptor is ready for `events`, somebody calls, or the time is over. True when it is ready.
+    pub fn poll(&self, fd: i32, events: i16, ms: i32) -> bool {
+        self.sleeps.store(true, SeqCst);
+        let ms = if self.full.load(SeqCst) { 0 } else { ms };
+        let mut p = [(fd, events), (self.bell, libc::POLLIN)].map(|(fd, events)| libc::pollfd { fd, events, revents: 0 });
+        // SAFETY: two entries that live long enough.
+        unsafe { libc::poll(p.as_mut_ptr(), 2, ms) };
+        self.sleeps.store(false, SeqCst);
+        if p[1].revents != 0 {
+            let mut b = 0u64;
+            // SAFETY: reads 8 bytes from a descriptor of ours.
+            unsafe { libc::read(self.bell, &mut b as *mut u64 as *mut _, 8) };
+        }
+        p[0].revents != 0
+    }
+    pub fn take(&self) -> Vec<Mail> {
+        match self.full.swap(false, SeqCst) {
+            true => std::mem::take(&mut *self.mails.lock().unwrap()),
+            false => vec![],
+        }
+    }
 }
 /// Sends something to another worker, or keeps it for this one.
 pub fn post(t: &mut Thread, thread: usize, m: Mail) {
     if thread == t.id { t.own.push(m) } else { srv().mail[thread].put(m) }
 }
-/// Runs `f` on every worker and waits for all results. The caller is not a worker, or gives its own result later.
+/// Runs `f` on every worker, some time soon.
 pub fn everywhere(f: impl Fn(&mut Worker) + Send + Sync + 'static) {
     let f = Arc::new(f);
-    for m in &srv().mail {
+    for m in &srv().mail[..srv().workers] {
         let f = f.clone();
         m.put(Mail::Run(Box::new(move |w| f(w))));
     }
@@ -127,6 +165,12 @@ pub struct Worker {
     batch: Vec<(u32, u32, u32)>,
     hot: Vec<(&'static Segment, u64)>,
     checked: u64,
+    /// This one serves the replicas.
+    copies: bool,
+    /// Some of them did not get everything yet that is there for them.
+    more: bool,
+    /// Up to where all of them got the stream.
+    passed: u64,
     pub stop: bool,
 }
 thread_local! {
@@ -175,6 +219,9 @@ impl Worker {
             batch: vec![],
             hot: vec![],
             checked: 0,
+            copies: id == srv().workers + helper::COPY,
+            more: false,
+            passed: 0,
             stop: false,
         }
     }
@@ -183,6 +230,7 @@ impl Worker {
         second.t.aside = true;
         SECOND.set(Some(second));
         densor_store::epoch::meanwhile(serve_others);
+        self.buf = vec![0; READ];
         while !self.stop {
             self.round(1000);
         }
@@ -213,12 +261,34 @@ impl Worker {
                 self.release();
             }
         }
-        if !self.conns().ends.is_empty() || self.t.now >= self.checked + 1000 {
+        // Without any turn the clock of the thread stands still.
+        let now = if n == 0 { clock::now_ms() } else { self.t.now };
+        if !self.conns().ends.is_empty() || now >= self.checked + 1000 {
             self.turn(|w| w.clock());
         }
         if !self.conns().held.is_empty() {
             self.release();
         }
+        if self.copies {
+            self.pass_on();
+        }
+    }
+    /// Sends every replica what is new for it.
+    fn pass_on(&mut self) {
+        (self.more, self.passed) = (false, srv().feed.done());
+        let mut hungry = false;
+        for id in self.clients() {
+            // The stream may only be read inside of a turn.
+            self.turn(|w| {
+                w.client(id, |w, s, c| {
+                    if !c.net.polls_write {
+                        w.write(s, c);
+                    }
+                    hungry |= !c.net.polls_write && repl::streams(c);
+                });
+            });
+        }
+        repl::hungry(hungry);
     }
     /// Has the changes written that replies wait for, and sends those that are ready. The log calls this worker when
     /// others are.
@@ -255,7 +325,7 @@ impl Worker {
     fn may_go(&mut self, s: u32, c: &mut Client) -> usize {
         let (sv, end) = (srv(), c.out.b.len());
         let safe = sv.log.safe();
-        if safe == u64::MAX || !c.authed {
+        if safe == u64::MAX || !c.authed || c.flags & state::REPLICA != 0 {
             return end;
         }
         // Where the disk counts, a client does not see changes of others either before they are safe.
@@ -276,7 +346,9 @@ impl Worker {
         let mb = &srv().mail[self.t.id];
         let most = self.conns().ends.first().map_or(most, |e| e.0.saturating_sub(clock::now_ms()).min(most)) as i32;
         mb.sleeps.store(true, SeqCst);
-        let most = if mb.full.load(SeqCst) { 0 } else { most };
+        let news = || self.more || repl::is_hungry() && srv().feed.done() != self.passed;
+        let news = mb.full.load(SeqCst) || (self.copies && news());
+        let most = if news { 0 } else { most };
         // SAFETY: the buffer has room for this many events.
         let n = unsafe { libc::epoll_wait(self.poll, events.as_mut_ptr(), events.len() as i32, most) };
         mb.sleeps.store(false, SeqCst);
@@ -309,6 +381,9 @@ impl Worker {
         }
         sv.store.epochs.leave(self.t.id);
         sv.store.collect(&mut self.t.l, self.t.now);
+        if std::mem::take(&mut self.t.pushed) {
+            repl::wake();
+        }
         let (st, took) = (self.t.st, clock::ticks().wrapping_sub(start));
         st.turns.add(1);
         st.busy.add(took);
@@ -326,7 +401,7 @@ impl Worker {
             let conns = self.conns();
             let here = |id: &u64| conns.ids.get(id).is_some_and(|s| conns.slots[*s as usize].c.is_some());
             let urgent = |m: &mut Mail| match m {
-                Mail::Accept(_) => true,
+                Mail::Accept(_) | Mail::Adopt(_) => true,
                 Mail::Kill { id } => here(id),
                 _ => false,
             };
@@ -343,6 +418,7 @@ impl Worker {
     fn mail(&mut self, m: Mail) {
         match m {
             Mail::Accept(i) => self.accept(*i),
+            Mail::Adopt(c) => self.adopt(c),
             Mail::Woken { id, b, sent } => {
                 self.client(id, |w, s, c| {
                     if c.waiter.is_some() {
@@ -373,7 +449,11 @@ impl Worker {
                 }
             }
             Mail::Kill { id } => {
-                self.client(id, |_, _, c| c.flags |= state::CLOSING);
+                let to = srv().workers + helper::COPY;
+                if !self.client(id, |_, _, c| c.flags |= state::CLOSING) && !self.copies {
+                    // It may have moved after the mail was sent.
+                    srv().mail[to].put(Mail::Kill { id });
+                }
             }
             Mail::Resume => {
                 let paused = std::mem::take(&mut self.conns().paused);
@@ -403,12 +483,42 @@ impl Worker {
         self.conns().ids.keys().copied().collect()
     }
     /// Puts a client back after work on it, or ends it.
-    fn keep(&mut self, s: u32, mut c: Box<Client>) {
+    fn keep(&mut self, s: u32, c: Box<Client>) {
         if c.flags & state::CLOSING != 0 && !(c.net.closing && c.out.b.len() > c.net.written) {
             return self.close(s, c);
         }
         c.show();
+        if c.flags & state::REPLICA != 0 && !self.copies {
+            return self.hand_over(s, c);
+        }
         self.conns().slots[s as usize].c = Some(c);
+    }
+    /// A client became a replica: from now on the worker of the replicas serves it.
+    fn hand_over(&mut self, s: u32, mut c: Box<Client>) {
+        let (sv, to) = (srv(), srv().workers + helper::COPY);
+        ctl(self.poll, libc::EPOLL_CTL_DEL, c.net.fd, 0, 0);
+        let mut l = self.conns();
+        l.ids.remove(&c.id);
+        l.free.push(s);
+        drop(l);
+        (c.net.polls_write, c.net.queued) = (false, false);
+        c.net.hold = Default::default();
+        sv.clients[to].lock().unwrap().insert(c.id, c.info.clone());
+        c.info.thread.store(to, SeqCst);
+        sv.clients[self.t.id].lock().unwrap().remove(&c.id);
+        repl::start_worker();
+        sv.mail[to].put(Mail::Adopt(c));
+    }
+    fn adopt(&mut self, mut c: Box<Client>) {
+        if c.info.dead.load(SeqCst) {
+            c.flags |= state::CLOSING;
+        }
+        let s = self.place(&c);
+        if srv().config.on("repl-disable-tcp-nodelay") {
+            option(c.net.fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 0);
+        }
+        self.write(s, &mut c);
+        self.keep(s, c);
     }
     /// Notes that a client has something to write.
     pub fn say(&mut self, s: u32, c: &mut Client) {
@@ -437,6 +547,12 @@ impl Worker {
         if c.info.addr.starts_with('/') {
             c.flags |= state::UNIX;
         }
+        let s = self.place(&c);
+        sv.clients[self.t.id].lock().unwrap().insert(c.id, c.info.clone());
+        self.keep(s, c);
+    }
+    /// Gives a client a place, and listens to it from now on.
+    fn place(&mut self, c: &Client) -> u32 {
         let mut l = self.conns();
         let s = l.free.pop().unwrap_or(l.slots.len() as u32);
         if s as usize == l.slots.len() {
@@ -446,9 +562,7 @@ impl Worker {
         slot.age = slot.age.wrapping_add(1) & 0x7FFF_FFFF;
         ctl(self.poll, libc::EPOLL_CTL_ADD, c.net.fd, IN, (slot.age as u64) << 32 | s as u64);
         l.ids.insert(c.id, s);
-        drop(l);
-        sv.clients[self.t.id].lock().unwrap().insert(c.id, c.info.clone());
-        self.keep(s, c);
+        s
     }
     fn close(&mut self, s: u32, mut c: Box<Client>) {
         let sv = srv();
@@ -463,7 +577,7 @@ impl Worker {
         c.unwatch();
         crate::cmd::pubsub::leave_all(&mut c);
         sv.tracking.forget(&mut c);
-        crate::repl::gone(&mut c);
+        repl::gone(&mut c);
         if c.flags & state::MONITOR != 0 {
             crate::cmd::admin::end_monitor(c.id);
         }
@@ -490,6 +604,7 @@ impl Worker {
         // A long value goes to its place at once, without a detour through the shared buffer.
         let direct = c.net.need > rest + READ;
         if self.buf.is_empty() {
+            // Only the second worker gets here, and only when a script takes long.
             self.buf = vec![0; READ];
         }
         let (p, room) = if direct {
@@ -521,6 +636,9 @@ impl Worker {
         if direct {
             // SAFETY: the system filled this many bytes.
             unsafe { c.net.rest.set_len(rest + n) };
+        }
+        if let Some(x) = &c.copy {
+            x.heard();
         }
         let full = c.net.rest.len() + if direct { 0 } else { n };
         if full > config::QUERY_LIMIT.size() {
@@ -740,6 +858,16 @@ impl Worker {
     /// CLIENT REPLY OFF and SKIP: takes back the reply that was just written.
     fn after(&mut self, c: &mut Client, from: usize) {
         c.info.commands.add(1);
+        if c.flags & state::REPLICA != 0 && c.flags & state::MONITOR == 0 && c.out.b.len() > from {
+            let name = c.cmd.checked_sub(1).map_or("<unknown>", |n| srv().table.all[n as usize].real());
+            if !name.ends_with("sync") {
+                // A reply would end up in the middle of the stream.
+                c.out.b.truncate(from);
+                c.flags |= state::CLOSING;
+                let line = crate::cmd::client::line(&c.info, self.t.now);
+                crate::log::warn(&format!("Replica generated a reply to command '{name}', disconnecting it: {line}"));
+            }
+        }
         if c.flags & (state::REPLY_OFF | state::REPLY_SKIP | state::REPLY_SKIP_NEXT) != 0 {
             // What tells about subscriptions is news, not a reply.
             let news = c.cmd > 0
@@ -758,39 +886,51 @@ impl Worker {
     // ---- writing
 
     fn write(&mut self, s: u32, c: &mut Client) {
-        if c.net.tls.as_ref().is_some_and(|t| t.waits_to_write()) {
-            // Handshakes and alerts go out even without a reply.
+        let copies = self.copies && c.copy.is_some();
+        if c.net.tls.as_ref().is_some_and(|t| t.waits_to_write()) || copies {
+            // Handshakes and alerts go out even without a reply, and replicas get more than replies.
         } else if c.out.b.len() == c.net.written {
             return;
+        }
+        if c.out.b.len() - c.net.written > 64 << 10 {
+            // Whoever is over the limit gets nothing of it.
+            self.limit(c);
+            if c.flags & state::CLOSING != 0 && !c.net.closing {
+                return;
+            }
         }
         if !c.known && crate::cmd::debug::FULL_BUFFERS.load(Relaxed) {
             return self.limit(c);
         }
         let go = self.may_go(s, c).max(c.net.written);
         while c.net.written < go || c.net.tls.as_ref().is_some_and(|t| t.waits_to_write()) {
-            let b = &c.out.b[c.net.written..go];
-            let n = match &mut c.net.tls {
-                // SAFETY: the bytes are ours.
-                None => unsafe { libc::send(c.net.fd, b.as_ptr() as *const _, b.len(), libc::MSG_NOSIGNAL) },
-                Some(t) => t.write(c.net.fd, b),
+            let from = c.net.written;
+            let Some(n) = send(&mut c.net, &c.out.b[from..go]) else {
+                c.flags |= state::CLOSING;
+                c.net.closing = false;
+                return;
             };
-            if n < 0 {
-                match std::io::Error::last_os_error().raw_os_error() {
-                    Some(libc::EINTR) => continue,
-                    Some(libc::EAGAIN) => break,
-                    _ => {
-                        c.flags |= state::CLOSING;
-                        c.net.closing = false;
-                        return;
-                    }
-                }
+            if n == 0 {
+                break;
             }
             self.t.st.writes.add(1);
             self.t.st.net_out.add(n as u64);
             c.info.net_out.add(n as u64);
-            c.net.written += n as usize;
+            c.net.written += n;
         }
-        let left = c.net.written < go || c.net.tls.as_ref().is_some_and(|t| t.waits_to_write());
+        let mut left = c.net.written < go || c.net.tls.as_ref().is_some_and(|t| t.waits_to_write());
+        if copies && !left {
+            match repl::pour(c) {
+                repl::Pour::Done => {}
+                repl::Pour::More => self.more = true,
+                repl::Pour::Full => left = true,
+                repl::Pour::Gone => {
+                    c.flags |= state::CLOSING;
+                    c.net.closing = false;
+                    return;
+                }
+            }
+        }
         if c.net.written == c.out.b.len() && !left {
             c.net.hold.drop_front(usize::MAX);
             c.net.written = 0;
@@ -818,17 +958,11 @@ impl Worker {
             c.net.closing = false;
             return;
         }
+        let waiting = waiting + repl::waiting(c);
         if waiting < 64 << 10 || c.flags & state::PRIMARY != 0 {
             return;
         }
-        let class = if c.flags & state::REPLICA != 0 && c.flags & state::MONITOR == 0 {
-            1
-        } else if c.subscriptions() > 0 {
-            2
-        } else {
-            0
-        };
-        let [hard, soft, secs] = output_limits()[class];
+        let [hard, soft, secs] = output_limit(c);
         let waiting = waiting as u64;
         let mut over = hard != 0 && waiting >= hard;
         if soft != 0 && waiting >= soft {
@@ -840,7 +974,8 @@ impl Worker {
             c.net.soft_since = 0;
         }
         if over && c.flags & state::CLOSING == 0 {
-            crate::log::warn(&format!("Client {} closed for overcoming of output buffer limits.", c.info.addr));
+            let line = crate::cmd::client::line(&c.info, self.t.now);
+            crate::log::warn(&format!("Client {line} closed for overcoming of output buffer limits."));
             c.flags |= state::CLOSING;
             c.net.closing = false;
         }
@@ -876,7 +1011,7 @@ impl Worker {
         self.checked = now;
         let limit = config::TIMEOUT.get().max(0) as u64 * 1000;
         for id in self.clients() {
-            self.client(id, |w, _, c| {
+            self.client(id, |w, s, c| {
                 let special = state::REPLICA | state::PRIMARY | state::BLOCKED;
                 if limit != 0
                     && c.flags & special == 0
@@ -886,8 +1021,49 @@ impl Worker {
                     crate::log::verbose("Closing idle client");
                     c.flags |= state::CLOSING;
                 }
+                if w.copies && repl::keep_alive(c) {
+                    w.say(s, c);
+                }
                 w.limit(c);
             });
+        }
+    }
+}
+/// Hands bytes to a connection. Tells how many it took, 0 when it is full, and None when it is gone.
+pub fn send(net: &mut Net, b: &[u8]) -> Option<usize> {
+    loop {
+        let n = match &mut net.tls {
+            // SAFETY: the bytes are ours.
+            None => unsafe { libc::send(net.fd, b.as_ptr() as *const _, b.len(), libc::MSG_NOSIGNAL) },
+            Some(t) => t.write(net.fd, b),
+        };
+        if n >= 0 {
+            return Some(n as usize);
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(libc::EAGAIN) => return Some(0),
+            _ => return None,
+        }
+    }
+}
+/// The same with a part of a file, from byte `at` to at most its end.
+pub fn send_file(net: &mut Net, f: &File, at: u64, end: u64, most: u64) -> Option<usize> {
+    let size = (end - at).min(most) as usize;
+    if net.tls.is_some() {
+        let mut b = vec![0; size.min(256 << 10)];
+        let n = f.read_at(&mut b, at).ok().filter(|n| *n > 0)?;
+        return send(net, &b[..n]);
+    }
+    let mut at = at as libc::off_t;
+    loop {
+        // SAFETY: a plain call with two descriptors of ours.
+        let n = unsafe { libc::sendfile(net.fd, f.as_raw_fd(), &mut at, size) };
+        match std::io::Error::last_os_error().raw_os_error() {
+            _ if n > 0 => return Some(n as usize),
+            Some(libc::EINTR) if n < 0 => {}
+            Some(libc::EAGAIN) if n < 0 => return Some(0),
+            _ => return None,
         }
     }
 }
@@ -899,8 +1075,24 @@ fn start(data: &[u8], places: &[(u32, u32)], from: u32) -> usize {
 
 type OutputLimits = [[u64; 3]; 3];
 static OUTPUT: std::sync::RwLock<OutputLimits> = std::sync::RwLock::new([[0; 3]; 3]);
-fn output_limits() -> OutputLimits {
-    *OUTPUT.read().unwrap()
+
+/// How much may wait for a client: at most, and for how many seconds. 0 stands for no limit.
+fn output_limit(c: &Client) -> [u64; 3] {
+    let l = *OUTPUT.read().unwrap();
+    if c.flags & state::REPLICA == 0 || c.flags & state::MONITOR != 0 {
+        return l[if c.subscriptions() > 0 { 2 } else { 0 }];
+    }
+    let [hard, soft, secs] = l[1];
+    // What is kept for replicas anyway may also wait for them. Without a limit there is still an end.
+    let hard = if hard == 0 { u64::MAX } else { hard.max(config::BACKLOG.size() as u64) };
+    [hard.min(feed::FAR), soft, secs]
+}
+/// The size from which on a reply is of no use, because the client is closed.
+pub fn most_output(c: &Client) -> usize {
+    match output_limit(c)[0] {
+        0 => usize::MAX,
+        n => n as usize,
+    }
 }
 /// Reads the limits from the settings again.
 pub fn read_output_limits() {
@@ -1002,19 +1194,15 @@ pub struct Listener {
 fn check(n: i32) -> std::io::Result<i32> {
     if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n) }
 }
-fn option(fd: i32, level: i32, name: i32, v: i32) {
+pub fn option(fd: i32, level: i32, name: i32, v: i32) {
     // SAFETY: passes a number that lives long enough.
     unsafe { libc::setsockopt(fd, level, name, &v as *const i32 as *const _, 4) };
 }
-/// Listens on an address and port.
-pub fn listen(addr: std::net::SocketAddr, backlog: i32) -> std::io::Result<i32> {
-    use std::os::fd::IntoRawFd;
-    let family = if addr.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 };
-    // SAFETY: plain calls. The address structures are made by hand below.
-    unsafe {
-        let fd = check(libc::socket(family, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0))?;
-        let owned: std::os::fd::OwnedFd = std::os::fd::FromRawFd::from_raw_fd(fd);
-        option(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1);
+type AddressCall = unsafe extern "C" fn(i32, *const libc::sockaddr, u32) -> i32;
+/// Calls `f`, which is `bind` or `connect`, with this address.
+fn with_address(fd: i32, addr: std::net::SocketAddr, f: AddressCall) -> std::io::Result<i32> {
+    // SAFETY: the structures are complete and live as long as the call.
+    check(unsafe {
         match addr {
             std::net::SocketAddr::V4(a) => {
                 let s = libc::sockaddr_in {
@@ -1023,10 +1211,9 @@ pub fn listen(addr: std::net::SocketAddr, backlog: i32) -> std::io::Result<i32> 
                     sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(a.ip().octets()) },
                     sin_zero: [0; 8],
                 };
-                check(libc::bind(fd, &s as *const _ as *const _, size_of_val(&s) as u32))?;
+                f(fd, &s as *const _ as *const _, size_of_val(&s) as u32)
             }
             std::net::SocketAddr::V6(a) => {
-                option(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1);
                 let s = libc::sockaddr_in6 {
                     sin6_family: libc::AF_INET6 as u16,
                     sin6_port: a.port().to_be(),
@@ -1034,12 +1221,60 @@ pub fn listen(addr: std::net::SocketAddr, backlog: i32) -> std::io::Result<i32> 
                     sin6_addr: libc::in6_addr { s6_addr: a.ip().octets() },
                     sin6_scope_id: a.scope_id(),
                 };
-                check(libc::bind(fd, &s as *const _ as *const _, size_of_val(&s) as u32))?;
+                f(fd, &s as *const _ as *const _, size_of_val(&s) as u32)
             }
         }
-        check(libc::listen(fd, backlog))?;
-        Ok(owned.into_raw_fd())
+    })
+}
+fn new_socket(addr: std::net::SocketAddr) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let family = if addr.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 };
+    // SAFETY: a new descriptor that nobody else knows.
+    unsafe {
+        let fd = check(libc::socket(family, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0))?;
+        Ok(FromRawFd::from_raw_fd(fd))
     }
+}
+/// Listens on an address and port.
+pub fn listen(addr: std::net::SocketAddr, backlog: i32) -> std::io::Result<i32> {
+    use std::os::fd::{AsRawFd, IntoRawFd};
+    let s = new_socket(addr)?;
+    let fd = s.as_raw_fd();
+    option(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1);
+    if addr.is_ipv6() {
+        option(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1);
+    }
+    with_address(fd, addr, libc::bind)?;
+    // SAFETY: a plain call.
+    check(unsafe { libc::listen(fd, backlog) })?;
+    Ok(s.into_raw_fd())
+}
+/// Begins to connect to another server. The connection stands when the descriptor can be written to and `error_of`
+/// says nothing. `from`: an address of this machine, or nothing.
+pub fn connect(to: std::net::SocketAddr, from: &str) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::AsRawFd;
+    let s = new_socket(to)?;
+    let fd = s.as_raw_fd();
+    if !from.is_empty() {
+        option(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1);
+        with_address(fd, resolve(from, 0)?, libc::bind)?;
+    }
+    match with_address(fd, to, libc::connect) {
+        Err(e) if e.raw_os_error() != Some(libc::EINPROGRESS) => Err(e),
+        _ => Ok(s),
+    }
+}
+/// What went wrong with a connection.
+pub fn error_of(fd: i32) -> Option<std::io::Error> {
+    let (mut e, mut n) = (0i32, 4u32);
+    // SAFETY: the system writes a number of this size.
+    unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR, &mut e as *mut i32 as *mut _, &mut n) };
+    (e != 0).then(|| std::io::Error::from_raw_os_error(e))
+}
+/// The addresses of both ends of a connection, the other one first.
+pub fn names(fd: i32) -> (String, String) {
+    let show = |a: Option<std::net::SocketAddr>| a.map_or("?:0".into(), |a| a.to_string());
+    (show(name_of(fd, libc::getpeername)), show(name_of(fd, libc::getsockname)))
 }
 pub fn listen_unix(path: &str, mode: u32, backlog: i32) -> std::io::Result<i32> {
     use std::os::fd::IntoRawFd;
@@ -1095,8 +1330,7 @@ pub fn take_new(l: &Listener) {
         } else {
             option(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1);
             keepalive(fd, config::KEEPALIVE.get() as i32);
-            let show = |a: Option<std::net::SocketAddr>| a.map_or("?:0".into(), |a| a.to_string());
-            (show(name_of(fd, libc::getpeername)), show(name_of(fd, libc::getsockname)))
+            names(fd)
         };
         let refuse = |s: &str| {
             // SAFETY: a new descriptor that nobody else knows.
@@ -1128,7 +1362,7 @@ pub fn take_new(l: &Listener) {
         let info = Info {
             id: sv.next_client.fetch_add(1, SeqCst),
             fd,
-            thread,
+            thread: thread.into(),
             addr,
             laddr,
             since: clock::now_ms(),
@@ -1152,5 +1386,5 @@ pub fn keepalive(fd: i32, secs: i32) {
 /// Ends the pause of clients.
 pub fn resume() {
     srv().gate(gate::PAUSED, false);
-    srv().mail.iter().for_each(|m| m.put(Mail::Resume));
+    srv().mail[..srv().workers].iter().for_each(|m| m.put(Mail::Resume));
 }

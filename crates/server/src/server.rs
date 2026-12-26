@@ -4,7 +4,7 @@ use crate::command::{Command, Table, flag};
 use crate::config::Config;
 use crate::exec::{Args, Thread};
 use crate::interest::Interest;
-use crate::{acl, aof, clock, config, feed, latency, net, repl, save, script, tracking};
+use crate::{acl, aof, clock, config, feed, latency, link, net, repl, save, script, tracking};
 use densor_store::db::Store;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*};
@@ -290,6 +290,7 @@ pub struct Server {
     pub rates: Rates,
     pub save: save::State,
     pub repl: repl::Repl,
+    pub link: link::Link,
     /// Refused by the access rules: logins, commands, keys, channels.
     pub denied: [AtomicU64; 5],
     pub errors: Mutex<BTreeMap<String, u64>>,
@@ -334,7 +335,9 @@ pub mod helper {
     pub const MAIN: usize = 1;
     /// Writes and reads files.
     pub const SAVE: usize = 2;
+    /// Follows a primary.
     pub const REPLICA: usize = 3;
+    /// Serves the replicas of this server.
     pub const COPY: usize = 4;
     pub const SPARE: usize = 5;
     pub const ALL: usize = 6;
@@ -379,14 +382,15 @@ impl Server {
             rates: Default::default(),
             save: Default::default(),
             repl: Default::default(),
+            link: Default::default(),
             denied: Default::default(),
             errors: Default::default(),
             error_count: Default::default(),
             us_per_tick: 1.0 / clock::rate(),
             started: now,
             run_id: random_name(40),
-            mail: (0..workers).map(|_| net::Mailbox::new()).collect(),
-            clients: (0..workers).map(|_| Default::default()).collect(),
+            mail: (0..threads).map(|_| net::Mailbox::new()).collect(),
+            clients: (0..threads).map(|_| Default::default()).collect(),
             client_count: Default::default(),
             next_client: AtomicU64::new(1),
             pause: Default::default(),
@@ -415,6 +419,7 @@ impl Server {
         self.gate(gate::MEMORY, config::MAX_MEMORY.on());
         self.gate(gate::CLUSTER, config::CLUSTER.on());
         self.log.adjust();
+        repl::adjust();
     }
     /// Commands look at the reason only when there may be one.
     pub fn look_at_disk(&self) {

@@ -136,7 +136,7 @@ pub const LIST: List = &[
         }
         if c.me.flags & state::MONITOR == 0 {
             c.me.flags |= state::MONITOR;
-            c.sv.monitors.lock().unwrap().push((c.me.id, c.me.info.thread));
+            c.sv.monitors.lock().unwrap().push((c.me.id, c.me.info.thread()));
             c.sv.gate(gate::MONITOR, true);
             c.me.regate();
         }

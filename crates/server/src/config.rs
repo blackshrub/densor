@@ -92,11 +92,15 @@ fast! {
     LOAD_DELAY "key-load-delay"
     SAVE_DELAY "rdb-key-save-delay"
     DEFAULT_RESP "client-default-resp"
+    ERRORS_END "propagation-error-behavior"
 }
 
 /// Values of `appendfsync`, by their place in the table.
 pub const ALWAYS: i64 = 1;
 pub const NEVER: i64 = 2;
+/// Values of `propagation-error-behavior`.
+pub const PANIC: i64 = 1;
+pub const PANIC_REPLICA: i64 = 2;
 
 pub struct Item {
     pub name: &'static str,

@@ -160,7 +160,7 @@ fn slow_get(c: &mut Ctx, count: Option<&[u8]>, kind: usize) -> Res {
     Ok(())
 }
 fn role(c: &mut Ctx, _: Args) -> Res {
-    if let Some(l) = crate::repl::upstream() {
+    if let Some(l) = crate::link::upstream() {
         c.out.array(5);
         c.out.text("slave");
         c.out.text(&l.host);
@@ -553,7 +553,8 @@ fn about_work(p: &mut Page) {
     p.put("pubsub_patterns", sv.channels.patterns.read().unwrap().len());
     p.put("pubsubshard_channels", sv.channels.list(true, None).len());
     p.put("latest_fork_usec", 0);
-    p.put("total_forks", sv.save.count.load(Relaxed) + sv.log.rewrites() + sv.save.busy() as u64);
+    let done = sv.save.count.load(Relaxed) + sv.log.rewrites() + crate::repl::copies();
+    p.put("total_forks", done + sv.save.busy() as u64);
     p.put("migrate_cached_sockets", 0);
     p.put("slave_expires_tracked_keys", 0);
     for k in ["hits", "misses", "key_hits", "key_misses"] {
@@ -565,7 +566,7 @@ fn about_work(p: &mut Page) {
     p.put("tracking_total_keys", keys);
     p.put("tracking_total_items", items);
     p.put("tracking_total_prefixes", prefixes);
-    p.put("unexpected_error_replies", 0);
+    p.put("unexpected_error_replies", sv.repl.odd.load(Relaxed));
     p.put("total_error_replies", sv.error_count.load(Relaxed));
     p.put("dump_payload_sanitizations", 0);
     p.put("total_reads_processed", sv.sum(|s| &s.reads));

@@ -139,9 +139,9 @@ pub const LIST: List = &[
     ("lpos", lpos),
     ("lmove", |c, a| {
         let (f, t) = (side(a[3])?, side(a[4])?);
-        move_one(c, a[1], a[2], f, t).map(|_| ())
+        move_one(c, a, f, t).map(|_| ())
     }),
-    ("rpoplpush", |c, a| move_one(c, a[1], a[2], false, true).map(|_| ())),
+    ("rpoplpush", |c, a| move_one(c, a, false, true).map(|_| ())),
     ("blmove", |c, a| {
         let (f, t) = (side(a[3])?, side(a[4])?);
         let until = c.deadline(a[5], false)?;
@@ -193,8 +193,19 @@ fn bytes(l: &Items) -> usize {
 /// Reports the list as large once it outgrew the limits.
 pub fn fit(l: &mut Items) {
     let (most, count) = limits();
-    if l.view().enc() == 0 && (l.len() > count || bytes(l) > most) {
+    if l.view().enc() == 0 && (l.len() > count || bytes(l) > most && !few_long_ones(l, most)) {
         l.set_enc(1);
+    }
+}
+/// Long entries take more room here than their text. A list of few of them may still be small.
+fn few_long_ones(l: &Items, most: usize) -> bool {
+    let mut size = 7;
+    l.len() <= 64 && {
+        l.view().range(0, l.len(), |x| {
+            size += x.text_len() + 8;
+            true
+        });
+        size <= most
     }
 }
 /// Reports it as small again when it is far below them.
@@ -355,7 +366,8 @@ fn wait_pop(c: &mut Ctx, a: Args, front: bool) -> Res {
     Ok(())
 }
 /// Moves one entry. False: there is none.
-fn move_one(c: &mut Ctx, from: &[u8], to: &[u8], front: bool, to_front: bool) -> Res<bool> {
+fn move_one(c: &mut Ctx, a: Args, front: bool, to_front: bool) -> Res<bool> {
+    let (from, to) = (a[1], a[2]);
     if !c.check_kind(from, Kind::List)? {
         c.out.nil();
         return Ok(false);
@@ -381,18 +393,17 @@ fn move_one(c: &mut Ctx, from: &[u8], to: &[u8], front: bool, to_front: bool) ->
         c.event(GENERIC, "del", from);
     }
     c.changed(CLASS, if to_front { "lpush" } else { "rpush" }, to);
-    let word = |f: bool| if f { &b"LEFT"[..] } else { b"RIGHT" };
-    if !front && to_front && matches!(c.cmd.name.as_str(), "rpoplpush" | "brpoplpush") {
-        c.send(&[b"RPOPLPUSH", from, to]);
-    } else {
-        c.send(&[b"LMOVE", from, to, word(front), word(to_front)]);
+    match c.cmd.name.as_str() {
+        "brpoplpush" => c.send(&[b"RPOPLPUSH", from, to]),
+        "blmove" => c.send(&[b"LMOVE", from, to, a[3], a[4]]),
+        _ => {}
     }
     c.out.bulk(&x);
     Ok(true)
 }
 fn wait_move(c: &mut Ctx, a: Args, front: bool, to_front: bool, until: u64) -> Res {
     if c.check_kind(a[1], Kind::List)? || !c.may_block() {
-        return move_one(c, a[1], a[2], front, to_front).map(|_| ());
+        return move_one(c, a, front, to_front).map(|_| ());
     }
     c.wait_for(&a[1..2], until, Nil::Bulk, Why::Pop(Kind::List));
     Ok(())

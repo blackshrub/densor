@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 const BLOCK: usize = 1 << 20;
 /// So many of them can wait for readers at most.
 const SLOTS: usize = 1 << 16;
+/// So far one reader may be behind. Half of the ring then is free for changes until somebody ends it.
+pub const FAR: u64 = (SLOTS * BLOCK / 2) as u64;
 /// Blocks that nobody needs any more, kept for the next bytes.
 const SPARE: usize = 16;
 /// The next change has to say which database it is for.
@@ -20,6 +22,8 @@ const NO_DB: u64 = 255;
 /// Who wants changes: the log on disk, and replicas.
 pub const LOG: u8 = 1;
 pub const COPY: u8 = 2;
+/// The stream comes from another server as it is, so changes of this one do not belong in it.
+pub const RAW: u8 = 4;
 
 /// A value that shares its cache line with nothing.
 #[repr(align(128))]
@@ -60,7 +64,8 @@ const LAYOUT: Layout = match Layout::from_size_align(BLOCK, 4096) {
 };
 const MULTI: &[u8] = b"*1\r\n$5\r\nMULTI\r\n";
 const EXEC: &[u8] = b"*1\r\n$4\r\nEXEC\r\n";
-fn select(db: u32) -> Vec<u8> {
+/// The command that chooses a database.
+pub fn select(db: u32) -> Vec<u8> {
     let n = db.to_string();
     format!("*2\r\n$6\r\nSELECT\r\n${}\r\n{n}\r\n", n.len()).into_bytes()
 }
@@ -84,9 +89,14 @@ impl Feed {
             on: AtomicU8::new(0),
         }
     }
+    /// Changes of this server belong in the stream.
     #[inline(always)]
     pub fn on(&self) -> bool {
-        self.on.load(Relaxed) != 0
+        self.on.load(Relaxed).wrapping_sub(1) < RAW - 1
+    }
+    /// Somebody wants the stream, or one of those in `who` does.
+    pub fn wanted(&self, who: u8) -> bool {
+        self.on.load(SeqCst) & who != 0
     }
     /// One side wants changes from now on, or not any more. All other threads are stopped.
     pub fn want(&self, who: u8, on: bool) {
@@ -151,9 +161,16 @@ impl Feed {
         self.marks[id].0.store(u64::MAX, Release);
         at
     }
-    /// Adds bytes as they are. They may end in the middle of a command. Returns the place behind them.
+    /// Adds bytes as they are. Returns the place behind them.
     pub fn push_raw(&self, id: usize, b: &[u8]) -> u64 {
-        let start = self.reserve(id, |_| (b.len(), NO_DB)).0;
+        self.bytes_as_they_are(id, b, |_| NO_DB)
+    }
+    /// Adds a command that has nothing to do with a database.
+    pub fn push_plain(&self, id: usize, b: &[u8]) -> u64 {
+        self.bytes_as_they_are(id, b, |db| db)
+    }
+    fn bytes_as_they_are(&self, id: usize, b: &[u8], db: impl Fn(u64) -> u64) -> u64 {
+        let start = self.reserve(id, |old| (b.len(), db(old))).0;
         let at = self.copy(start, b);
         self.marks[id].0.store(u64::MAX, Release);
         at
@@ -188,6 +205,8 @@ impl Feed {
         if !p.is_null() {
             return p;
         }
+        // Whoever needs a new block gives back the old ones first, also when nobody else does it.
+        self.trim();
         assert!(at - self.tail.load(Acquire) < ((SLOTS - 1) * BLOCK) as u64, "too many changes wait for the log or replicas");
         let new = self.spare.lock().unwrap().pop().map_or_else(null_mut, |p| p.0);
         // SAFETY: the layout is not empty.
@@ -219,7 +238,8 @@ impl Feed {
 
     // ---- reading
 
-    /// Everything before this place is complete. It never lies inside of changes that belong together.
+    /// Everything before this place is complete. It never lies inside of changes that belong together. A later answer
+    /// can be a little less, when a thread took its mark from an older head.
     pub fn done(&self) -> u64 {
         // The order matters: a mark that is set later belongs to a place behind this head.
         let head = self.head.0.load(SeqCst) >> 8;
@@ -371,6 +391,8 @@ mod tests {
         fx.add(3, &[b"INCR", b"y"]);
         assert_eq!(f.push(1, &fx), f.position());
         one(3, &[b"DEL", b"y"]);
+        f.push_plain(0, b"*1\r\n$4\r\nPING\r\n");
+        one(3, &[b"DEL", b"y"]);
         f.name_db();
         one(3, &[b"DEL", b"z"]);
         let t = all(&f, 0);
@@ -378,9 +400,28 @@ mod tests {
         assert_eq!(
             short(&t),
             "SELECT 9 SET a 1 DEL a SELECT 300 DEL b SELECT 300 DEL c MULTI SELECT 0 INCR x SELECT 3 INCR y EXEC \
-             DEL y SELECT 3 DEL z"
+             DEL y PING DEL y SELECT 3 DEL z"
         );
         assert!(t.contains("*2\r\n$6\r\nSELECT\r\n$3\r\n300\r\n"));
+    }
+    #[test]
+    fn who_wants_changes() {
+        let f = Feed::new(1);
+        assert!(!f.on());
+        f.want(COPY, true);
+        assert!(f.on() && f.wanted(COPY) && !f.wanted(LOG));
+        f.want(LOG, true);
+        assert!(f.on());
+        f.want(RAW, true);
+        assert!(!f.on() && f.wanted(COPY));
+        f.want(RAW, false);
+        f.want(COPY, false);
+        assert!(f.on() && !f.wanted(COPY));
+        // Blocks go back without anybody who trims.
+        for _ in 0..5000 {
+            f.push_plain(0, &[b'x'; 40_000]);
+        }
+        assert!(f.bytes() <= (SPARE as u64 + 2) * BLOCK as u64, "{}", f.bytes());
     }
     #[test]
     fn many_threads_and_a_reader() {
@@ -389,9 +430,10 @@ mod tests {
         const EACH: usize = 60_000;
         let f = Feed::new(THREADS);
         let r = f.reader(Some(0)).unwrap();
+        let ended = AtomicU64::new(0);
         let bytes = std::thread::scope(|s| {
             for id in 0..THREADS {
-                let f = &f;
+                let (f, ended) = (&f, &ended);
                 s.spawn(move || {
                     let mut fx = Effects::default();
                     for i in 0..EACH {
@@ -401,14 +443,12 @@ mod tests {
                         f.push(id, &fx);
                         fx.clear();
                     }
+                    ended.fetch_add(1, SeqCst);
                 });
             }
             let mut b = Vec::new();
-            let mut last = usize::MAX;
-            while b.len() != last || f.done() == 0 || b.iter().filter(|c| **c == b'*').count() < THREADS * EACH {
-                last = b.len();
-                let to = f.done();
-                assert!(to >= r.at());
+            while ended.load(SeqCst) < THREADS as u64 || r.at() < f.position() {
+                let to = f.done().max(r.at());
                 f.pieces(r.at(), to).for_each(|p| b.extend_from_slice(p));
                 assert!(b.is_empty() || b.ends_with(b"\r\n"));
                 r.go_to(to);

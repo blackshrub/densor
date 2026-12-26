@@ -54,7 +54,10 @@ fn debug(c: &mut Ctx, a: Args) -> Res {
         ("help", 2) => return help_lines(c, HELP),
         ("sleep", 3) => {
             let secs = text::float(a[2]).unwrap_or(0.0).clamp(0.0, 1e6);
+            // The whole server sleeps, unless this is part of a script or transaction.
+            let alone = (c.t.depth == 0 && !c.held).then(|| c.s.epochs.stop_world(c.t.id));
             std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+            drop(alone);
         }
         ("error", 3) => {
             let t: Vec<u8> = a[2].iter().map(|b| if matches!(b, b'\r' | b'\n') { b' ' } else { *b }).collect();

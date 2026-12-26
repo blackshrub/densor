@@ -1,0 +1,1121 @@
+//! Replication, the side that follows a primary. It copies all data once, then runs the same changes in the same order.
+//!
+//! One thread does all of that. The stream of this server is the one of its primary then, byte for byte, so its own
+//! replicas can go on with another server of the family, and a restart goes on where the disk ends.
+use crate::client::{Client, Info, state};
+use crate::exec::{self, Thread, Why};
+use crate::net::{self, Mail};
+use crate::repl::{self, Past};
+use crate::replay::Runner;
+use crate::resp::{Limits, Parsed, encode, parse};
+use crate::server::{gate, helper, random_name, srv};
+use crate::{clock, config, cron, feed, log, memory, save, text};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Error, Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Mutex, Once};
+
+/// How far the link is.
+const NONE: u8 = 0;
+const CONNECT: u8 = 1;
+const CONNECTING: u8 = 2;
+const HANDSHAKE: u8 = 3;
+/// All data is being copied.
+const SYNC: u8 = 4;
+const UP: u8 = 5;
+
+#[derive(Default)]
+pub struct Link {
+    /// The server to follow.
+    to: Mutex<Option<(String, u16)>>,
+    /// Raised whenever that changes. What an old link still brings counts for nothing.
+    version: AtomicU64,
+    state: AtomicU8,
+    /// Our data is the one of our history at our place in it, so a primary may let us go on from there.
+    known: AtomicBool,
+    /// The database of the last change.
+    db: AtomicUsize,
+    /// Up to where the stream came in.
+    read: AtomicU64,
+    /// When the primary was heard last, and since when the link is down.
+    heard: AtomicU64,
+    down: AtomicU64,
+    /// The copy of all data: its size when that is known, and what is here.
+    size: AtomicU64,
+    got: AtomicU64,
+    /// The primary waits until our disk has everything before this place. 0: it does not.
+    owes: AtomicU64,
+}
+impl Link {
+    pub fn db(&self) -> usize {
+        self.db.load(SeqCst)
+    }
+    /// The disk has everything before this place.
+    pub fn synced(&self, to: u64) {
+        let at = self.owes.load(SeqCst);
+        if at != 0 && at <= to {
+            call();
+        }
+    }
+    /// False when this link is not wanted any more.
+    fn set(&self, version: u64, s: u8) -> Result<(), Stop> {
+        let _to = self.to.lock().unwrap();
+        if self.version.load(SeqCst) != version {
+            return Err(Stop::Changed);
+        }
+        self.state.store(s, SeqCst);
+        Ok(())
+    }
+}
+fn call() {
+    let sv = srv();
+    sv.mail[sv.workers + helper::REPLICA].call();
+}
+
+// ---- roles
+
+/// Copies from another server from now on.
+pub fn follow(t: &mut Thread, host: &str, port: u16) {
+    let sv = srv();
+    let link = &sv.link;
+    {
+        let _alone = (!t.alone()).then(|| sv.store.epochs.stop_world(t.id));
+        if !sv.has(gate::REPLICA) {
+            let known = sv.feed.wanted(feed::LOG | feed::COPY);
+            if known {
+                log::note(
+                    "Before turning into a replica, using my own master parameters to synthesize a cached master: I may \
+                     be able to synchronize with the new master with just a partial transfer.",
+                );
+            }
+            repl::want(feed::COPY);
+            sv.feed.want(feed::RAW, true);
+            // The stream of a server that was a replica until now starts with a choice of the database.
+            link.db.store(0, SeqCst);
+            link.known.store(known, SeqCst);
+        }
+        go_to(Some((host.into(), port)), CONNECT);
+        sv.gate(gate::REPLICA, true);
+        t.feeding = false;
+    }
+    changed(&format!("{host} {port}"));
+    unblock(t);
+    start();
+    call();
+}
+/// Follows nobody any more. The history goes on under a name of its own.
+pub fn lead(t: &mut Thread) {
+    let sv = srv();
+    if !sv.has(gate::REPLICA) {
+        return;
+    }
+    {
+        let _alone = (!t.alone()).then(|| sv.store.epochs.stop_world(t.id));
+        go_to(None, NONE);
+        repl::rename(random_name(40));
+        let n = sv.repl.names.lock().unwrap().clone();
+        log::note(&format!(
+            "Setting secondary replication ID to {}, valid up to offset: {}. New replication ID is {}",
+            n.old, n.until, n.id
+        ));
+        sv.feed.want(feed::RAW, false);
+        sv.gate(gate::REPLICA, false);
+        // They come back at once, and hear the new name.
+        repl::part_with_all();
+        t.feeding = !t.quiet && sv.feed.on();
+    }
+    sv.link.down.store(0, SeqCst);
+    repl::alone_since_now();
+    changed("");
+    if config::APPEND_ONLY.on() && !sv.log.on() {
+        log::note("Restarting AOF after becoming master");
+        if let Err(e) = sv.log.turn_on(t) {
+            log::warn(&e);
+        }
+    }
+    call();
+}
+fn go_to(to: Option<(String, u16)>, s: u8) {
+    let link = &srv().link;
+    let mut l = link.to.lock().unwrap();
+    *l = to;
+    link.version.fetch_add(1, SeqCst);
+    link.state.store(s, SeqCst);
+    link.owes.store(0, SeqCst);
+}
+fn changed(setting: &str) {
+    srv().config.find("replicaof").expect("a known setting").put(setting);
+    repl::adjust();
+    let _ = cron::oom_score();
+}
+/// Clients that wait would wait for changes that others make now.
+fn unblock(t: &mut Thread) {
+    let e = "UNBLOCKED force unblock from blocking operation, instance state changed (master -> replica?)";
+    for i in srv().all_clients() {
+        let w = i.waiter.lock().unwrap().clone();
+        if let Some(w) = w.filter(|w| w.why != Why::End)
+            && w.cancel()
+        {
+            w.count(t, Some(e));
+            net::post(t, i.thread(), Mail::Woken { id: i.id, b: w.answer(Some(e)), sent: 0 });
+            net::post(t, i.thread(), Mail::Kill { id: i.id });
+        }
+    }
+}
+/// The settings may name a server to follow. Nothing is loaded yet.
+pub fn at_start() -> Result<(), String> {
+    let sv = srv();
+    let v = sv.config.text("replicaof");
+    let w: Vec<&str> = v.split_whitespace().collect();
+    match w[..] {
+        [] => return Ok(()),
+        [a, b] if a.eq_ignore_ascii_case("no") && b.eq_ignore_ascii_case("one") => return Ok(()),
+        [host, port] => {
+            let port = port.parse().map_err(|_| "Invalid master port")?;
+            go_to(Some((host.into(), port)), CONNECT);
+            sv.gate(gate::REPLICA, true);
+        }
+        _ => return Err("wrong number of arguments for 'replicaof'".into()),
+    }
+    Ok(())
+}
+/// The data came from the disk, and with it perhaps its place in the history. All other threads are stopped.
+pub fn resume(past: Option<&Past>) {
+    let sv = srv();
+    repl::want(feed::COPY);
+    sv.feed.want(feed::RAW, true);
+    sv.link.db.store(past.map_or(0, |p| p.db), SeqCst);
+    sv.link.known.store(past.is_some(), SeqCst);
+}
+/// Starts the thread that follows, once.
+pub fn start() {
+    static ONE: Once = Once::new();
+    ONE.call_once(|| {
+        memory::thread("follow", work);
+    });
+}
+
+// ---- what others ask
+
+/// The server this one copies from.
+pub struct Upstream {
+    pub host: String,
+    pub port: u16,
+    pub state: &'static str,
+    pub offset: i64,
+}
+pub fn upstream() -> Option<Upstream> {
+    let l = &srv().link;
+    let (host, port) = l.to.lock().unwrap().clone()?;
+    let state = match l.state.load(SeqCst) {
+        NONE => "none",
+        CONNECT => "connect",
+        CONNECTING => "connecting",
+        HANDSHAKE => "handshake",
+        SYNC => "sync",
+        _ => "connected",
+    };
+    Some(Upstream { host, port, state, offset: if linked() { srv().feed.position() as i64 } else { -1 } })
+}
+/// Changes of the primary arrive.
+pub fn linked() -> bool {
+    srv().link.state.load(SeqCst) == UP
+}
+/// The first fields of INFO about replication.
+pub fn info(f: &mut dyn FnMut(&str, String)) {
+    let (sv, l, now) = (srv(), &srv().link, clock::now_ms());
+    let Some((host, port)) = l.to.lock().unwrap().clone() else { return f("role", "master".into()) };
+    let s = l.state.load(SeqCst);
+    let known = s == UP || l.known.load(SeqCst);
+    let at = if known { sv.feed.position() } else { 1 };
+    let since = |t: &AtomicU64| (now.saturating_sub(t.load(SeqCst)) / 1000) as i64;
+    f("role", "slave".into());
+    f("master_host", host);
+    f("master_port", port.to_string());
+    f("master_link_status", if s == UP { "up" } else { "down" }.into());
+    f("master_last_io_seconds_ago", if s == UP { since(&l.heard) } else { -1 }.to_string());
+    f("master_sync_in_progress", ((s == SYNC) as u8).to_string());
+    f("slave_read_repl_offset", if s == UP { l.read.load(SeqCst).max(at) } else { at }.to_string());
+    f("slave_repl_offset", at.to_string());
+    if s == SYNC {
+        let (size, got) = (l.size.load(SeqCst), l.got.load(SeqCst));
+        let perc = if size > 0 { got as f64 / size as f64 * 100.0 } else { 0.0 };
+        f("master_sync_total_bytes", size.to_string());
+        f("master_sync_read_bytes", got.to_string());
+        f("master_sync_left_bytes", (size as i64 - got as i64).to_string());
+        f("master_sync_perc", format!("{perc:.2}"));
+        f("master_sync_last_io_seconds_ago", since(&l.heard).to_string());
+    }
+    if s != UP {
+        let down = if l.down.load(SeqCst) == 0 { -1 } else { since(&l.down) };
+        f("master_link_down_since_seconds", down.to_string());
+    }
+    f("slave_priority", sv.config.num("replica-priority").to_string());
+    f("slave_read_only", (config::REPLICA_READ_ONLY.on() as u8).to_string());
+    f("replica_announced", (sv.config.on("replica-announced") as u8).to_string());
+}
+
+// ---- the thread
+
+/// Why a link ended.
+#[derive(Debug)]
+enum Stop {
+    /// Another primary is wanted, or none.
+    Changed,
+    /// Somebody ended the connection here.
+    Ended,
+    /// The other side did.
+    Closed,
+    /// Nothing came for too long.
+    Late,
+    Lost(String),
+}
+fn lost<T>(e: impl Into<String>) -> Result<T, Stop> {
+    Err(Stop::Lost(e.into()))
+}
+/// Pause before the next try, in milliseconds. A server that starts again is back within a moment.
+fn pause(tries: u32) -> u64 {
+    if tries == 0 { 0 } else { (50 << tries.min(5)).min(1000) }
+}
+fn work() {
+    let sv = srv();
+    let (link, me) = (&sv.link, sv.workers + helper::REPLICA);
+    let mail = &sv.mail[me];
+    let mut t = Thread::new(me);
+    t.quiet = true;
+    let mut r = Runner::new(&mut t, false, ("replica", "master"));
+    let mut tries = 0;
+    loop {
+        let version = link.version.load(SeqCst);
+        let Some((host, port)) = link.to.lock().unwrap().clone() else {
+            mail.poll(-1, 0, 1000);
+            mail.take();
+            tries = 0;
+            continue;
+        };
+        let stop = attempt(&mut r, version, &host, port);
+        let i = std::mem::replace(&mut r.me, Client::inner(state::PRIMARY)).info.clone();
+        sv.clients[me].lock().unwrap().remove(&i.id);
+        r.cut();
+        r.past = None;
+        let was = link.state.load(SeqCst);
+        if link.set(version, CONNECT).is_err() {
+            tries = 0;
+            continue;
+        }
+        match (stop, was) {
+            (Stop::Changed, _) => {}
+            (Stop::Late, UP) => log::warn("MASTER timeout: no data nor PING received..."),
+            (Stop::Late, SYNC) => log::warn(
+                "Timeout receiving bulk data from MASTER... If the problem persists try to set the 'repl-timeout' \
+                 parameter in redis.conf to a larger value.",
+            ),
+            (Stop::Late, _) => log::warn("Timeout connecting to the MASTER..."),
+            (Stop::Ended | Stop::Closed, UP) => log::note("Connection with master lost."),
+            (Stop::Ended | Stop::Closed, SYNC) => {
+                log::warn("I/O error trying to sync with MASTER: connection lost")
+            }
+            (Stop::Ended | Stop::Closed, _) => log::warn("Master did not respond to command during SYNC handshake"),
+            (Stop::Lost(e), _) => log::warn(&e),
+        }
+        if was == UP {
+            link.down.store(clock::now_ms(), SeqCst);
+            log::note("Caching the disconnected master state.");
+            tries = 0;
+        }
+        let until = clock::now_ms() + pause(tries);
+        tries += 1;
+        while link.version.load(SeqCst) == version && clock::now_ms() < until {
+            mail.poll(-1, 0, (until - clock::now_ms().min(until)) as i32);
+            mail.take();
+        }
+        let how = if was == UP { "" } else { " after failure" };
+        log::note(&format!("Reconnecting to MASTER {host}:{port}{how}"));
+    }
+}
+/// One connection, from its start to its end.
+fn attempt(r: &mut Runner, version: u64, host: &str, port: u16) -> Stop {
+    let e = (|| {
+        let link = &srv().link;
+        link.set(version, CONNECTING)?;
+        log::note(&format!("Connecting to MASTER {host}:{port}"));
+        log::note("MASTER <-> REPLICA sync started");
+        let fd = connect(host, port, version)?;
+        log::note("Non blocking connect for SYNC fired the event.");
+        link.set(version, HANDSHAKE)?;
+        let mut w = Wire::new(fd, version, r);
+        w.hello()?;
+        match w.begin(r)? {
+            Start::GoOn => {}
+            Start::All(p) => {
+                link.set(version, SYNC)?;
+                w.copy(r, p)?;
+            }
+        }
+        link.set(version, UP)?;
+        w.stream(r)
+    })();
+    match e {
+        Ok(never) => match never {},
+        Err(e) => e,
+    }
+}
+fn connect(host: &str, port: u16, version: u64) -> Result<OwnedFd, Stop> {
+    use std::net::ToSocketAddrs;
+    let sv = srv();
+    let mail = &sv.mail[sv.workers + helper::REPLICA];
+    let no = |e: &dyn std::fmt::Display| Stop::Lost(format!("Unable to connect to MASTER: {e}"));
+    if sv.config.on("tls-replication") {
+        return lost("Unable to connect to MASTER: this server cannot use TLS yet");
+    }
+    let list = (host, port).to_socket_addrs().map_err(|e| no(&text::os(&e)))?;
+    let from = sv.config.text("bind-source-addr");
+    let mut last = Stop::Lost("Unable to connect to MASTER: the name has no address".into());
+    for a in list {
+        let fd = match net::connect(a, &from) {
+            Ok(fd) => fd,
+            Err(e) => {
+                last = no(&text::os(&e));
+                continue;
+            }
+        };
+        let end = clock::now_ms() + timeout();
+        loop {
+            if srv().link.version.load(SeqCst) != version {
+                return Err(Stop::Changed);
+            }
+            let now = clock::now_ms();
+            if now >= end {
+                last = Stop::Late;
+                break;
+            }
+            mail.take();
+            if mail.poll(fd.as_raw_fd(), libc::POLLOUT, (end - now).min(1000) as i32) {
+                match net::error_of(fd.as_raw_fd()) {
+                    None => return Ok(fd),
+                    Some(e) => last = Stop::Lost(format!("Error condition on socket for SYNC: {}", text::os(&e))),
+                }
+                break;
+            }
+        }
+    }
+    Err(last)
+}
+fn timeout() -> u64 {
+    config::REPL_TIMEOUT.get().max(1) as u64 * 1000
+}
+
+/// What the primary gives us.
+enum Start {
+    GoOn,
+    /// All data, and the place in the history that it belongs to if the primary knows such things.
+    All(Option<Past>),
+}
+enum Never {}
+
+/// Bytes read at once.
+const READ: usize = 1 << 20;
+/// Commands that run before others may stop all threads.
+const TURN: usize = 256;
+/// The connection to a primary.
+struct Wire {
+    fd: OwnedFd,
+    version: u64,
+    /// Our number among the clients.
+    id: u64,
+    /// What came in. The part before `at` is used.
+    b: Vec<u8>,
+    at: usize,
+    /// Where the parts of a command lie in `b`.
+    places: Vec<(u32, u32)>,
+    /// When a sign of life went out last.
+    told: u64,
+    /// The primary knows no places in the history.
+    old: bool,
+    /// Why a read failed.
+    why: Option<Stop>,
+}
+impl Wire {
+    fn new(fd: OwnedFd, version: u64, r: &mut Runner) -> Wire {
+        let sv = srv();
+        let raw = fd.as_raw_fd();
+        net::option(raw, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1);
+        net::keepalive(raw, config::REPL_TIMEOUT.get() as i32);
+        let (addr, laddr) = net::names(raw);
+        let (id, now, me) = (sv.next_client.fetch_add(1, SeqCst), clock::now_ms(), sv.workers + helper::REPLICA);
+        r.me = Client::of_server(
+            Info {
+                id,
+                fd: raw,
+                thread: me.into(),
+                addr,
+                laddr,
+                since: now,
+                last: now.into(),
+                queued: (-1).into(),
+                redir: (-1).into(),
+                ..Default::default()
+            },
+            state::PRIMARY,
+        );
+        // The descriptor belongs to this link.
+        r.me.net.fd = -1;
+        r.me.show();
+        sv.clients[me].lock().unwrap().insert(id, r.me.info.clone());
+        sv.link.heard.store(now, SeqCst);
+        Wire { fd, version, id, b: vec![], at: 0, places: vec![], told: now, old: false, why: None }
+    }
+    /// Whether anybody still wants this link.
+    fn look(&self) -> Result<(), Stop> {
+        let sv = srv();
+        if sv.link.version.load(SeqCst) != self.version {
+            return Err(Stop::Changed);
+        }
+        let mails = sv.mail[sv.workers + helper::REPLICA].take();
+        match mails.iter().any(|m| matches!(m, Mail::Kill { id } if *id == self.id)) {
+            true => Err(Stop::Ended),
+            false => Ok(()),
+        }
+    }
+    /// Reads what is there. Waits for something, but not longer than `until`, or until this thread is called. Returns
+    /// how much came.
+    fn more(&mut self, room: usize, until: u64) -> Result<usize, Stop> {
+        let sv = srv();
+        if self.at == self.b.len() {
+            self.b.clear();
+            self.at = 0;
+        } else if self.at > 0 && self.b.capacity() - self.b.len() < room.max(READ / 4) {
+            self.b.drain(..self.at);
+            self.at = 0;
+        }
+        if self.b.capacity() - self.b.len() < room.max(READ / 4) {
+            self.b.reserve(room.max(READ));
+        }
+        for wait in [true, false] {
+            let spare = self.b.spare_capacity_mut();
+            // SAFETY: the system writes into memory that belongs to the buffer.
+            let n = unsafe { libc::recv(self.fd.as_raw_fd(), spare.as_mut_ptr() as *mut _, spare.len(), 0) };
+            if n > 0 {
+                // SAFETY: so many bytes were written.
+                unsafe { self.b.set_len(self.b.len() + n as usize) };
+                sv.link.heard.store(clock::now_ms(), Relaxed);
+                sv.repl.bytes_in.fetch_add(n as u64, Relaxed);
+                return Ok(n as usize);
+            }
+            if n == 0 {
+                return Err(Stop::Closed);
+            }
+            let e = Error::last_os_error();
+            match e.kind() {
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted => {}
+                _ => return Err(Stop::Closed),
+            }
+            self.look()?;
+            let now = clock::now_ms();
+            if !wait || now >= until || !self.wait(libc::POLLIN, until - now) {
+                break;
+            }
+        }
+        Ok(0)
+    }
+    /// Waits until the connection is ready for this. False: the time is over, or somebody called.
+    fn wait(&self, events: i16, ms: u64) -> bool {
+        let sv = srv();
+        sv.mail[sv.workers + helper::REPLICA].poll(self.fd.as_raw_fd(), events, ms.min(1000) as i32)
+    }
+    /// Waits until something came.
+    fn need(&mut self, room: usize) -> Result<usize, Stop> {
+        loop {
+            let end = srv().link.heard.load(Relaxed) + timeout();
+            let n = self.more(room, end)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            if clock::now_ms() >= end {
+                return Err(Stop::Late);
+            }
+        }
+    }
+    fn send(&mut self, mut b: &[u8]) -> Result<(), Stop> {
+        let end = clock::now_ms() + timeout();
+        while !b.is_empty() {
+            // SAFETY: the bytes stay where they are during the call.
+            let n = unsafe { libc::send(self.fd.as_raw_fd(), b.as_ptr() as *const _, b.len(), libc::MSG_NOSIGNAL) };
+            if n >= 0 {
+                b = &b[n as usize..];
+                continue;
+            }
+            match Error::last_os_error().kind() {
+                std::io::ErrorKind::WouldBlock => {}
+                std::io::ErrorKind::Interrupted => continue,
+                _ => return Err(Stop::Closed),
+            }
+            self.look()?;
+            let now = clock::now_ms();
+            if now >= end {
+                return Err(Stop::Late);
+            }
+            self.wait(libc::POLLOUT, end - now);
+        }
+        self.told = clock::now_ms();
+        Ok(())
+    }
+    fn ask(&mut self, a: &[&[u8]]) -> Result<(), Stop> {
+        let mut b = vec![];
+        encode(&mut b, a);
+        self.send(&b)
+    }
+    /// The next line. Empty ones only say that the other side is still there.
+    fn line(&mut self) -> Result<String, Stop> {
+        loop {
+            if let Some(n) = self.b[self.at..].iter().position(|c| *c == b'\n') {
+                let l = text::lossy(self.b[self.at..self.at + n].trim_ascii());
+                self.at += n + 1;
+                if !l.is_empty() {
+                    return Ok(l);
+                }
+                continue;
+            }
+            if self.b.len() - self.at > 64 << 10 {
+                return lost("The primary sent a line without an end.");
+            }
+            self.need(0)?;
+        }
+    }
+    /// The primary shall not give up while something takes long here.
+    fn alive(&mut self) {
+        let now = clock::now_ms();
+        if now >= self.told + 1000 {
+            self.told = now;
+            // SAFETY: one byte that stays where it is.
+            unsafe { libc::send(self.fd.as_raw_fd(), b"\n".as_ptr() as *const _, 1, libc::MSG_NOSIGNAL) };
+        }
+    }
+
+    // ---- the start
+
+    /// Tells who we are.
+    fn hello(&mut self) -> Result<(), Stop> {
+        let sv = srv();
+        self.ask(&[b"PING"])?;
+        let l = self.line()?;
+        let fine = ["+", "-NOAUTH", "-NOPERM", "-ERR operation not permitted"].iter().any(|x| l.starts_with(x));
+        if !fine {
+            return lost(format!("Error reply to PING from master: '{l}'"));
+        }
+        log::note("Master replied to PING, replication can continue...");
+        let c = |name: &str| sv.config.text(name);
+        let (user, password, ip) = (c("primaryuser"), c("primaryauth"), c("replica-announce-ip"));
+        let port = match (sv.config.num("replica-announce-port"), sv.config.on("tls-replication")) {
+            (0, false) => sv.config.num("port"),
+            (0, true) => sv.config.num("tls-port"),
+            (n, _) => n,
+        };
+        let mut all = vec![];
+        if !password.is_empty() {
+            match user.is_empty() {
+                true => encode(&mut all, &[b"AUTH", password.as_bytes()]),
+                false => encode(&mut all, &[b"AUTH", user.as_bytes(), password.as_bytes()]),
+            }
+        }
+        encode(&mut all, &[b"REPLCONF", b"listening-port", port.to_string().as_bytes()]);
+        if !ip.is_empty() {
+            encode(&mut all, &[b"REPLCONF", b"ip-address", ip.as_bytes()]);
+        }
+        encode(&mut all, &[b"REPLCONF", b"capa", b"eof", b"capa", b"psync2"]);
+        encode(&mut all, &[b"REPLCONF", b"version", crate::cmd::info::VERSION.as_bytes()]);
+        self.send(&all)?;
+        if !password.is_empty() {
+            let l = self.line()?;
+            if let Some(e) = l.strip_prefix('-') {
+                return lost(format!("Unable to AUTH to MASTER: -{e}"));
+            }
+        }
+        for what in ["listening-port", "ip-address", "capa", "version"] {
+            if what != "ip-address" || !ip.is_empty() {
+                let l = self.line()?;
+                if l.starts_with('-') {
+                    log::note(&format!("(Non critical) Master does not understand REPLCONF {what}: {l}"));
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Asks for what is missing here.
+    fn begin(&mut self, r: &mut Runner) -> Result<Start, Stop> {
+        let sv = srv();
+        let (at, id) = (sv.feed.position(), sv.repl.names.lock().unwrap().id.clone());
+        let known = sv.link.known.load(SeqCst);
+        if known {
+            log::note(&format!("Trying a partial resynchronization (request {id}:{}).", at + 1));
+            self.ask(&[b"PSYNC", id.as_bytes(), (at + 1).to_string().as_bytes()])?;
+        } else {
+            log::note("Partial resynchronization not possible (no cached master)");
+            self.ask(&[b"PSYNC", b"?", b"-1"])?;
+        }
+        let l = self.line()?;
+        if let Some(x) = l.strip_prefix("+FULLRESYNC") {
+            let mut w = x.split_whitespace();
+            let new = w.next().filter(|x| x.len() == 40).zip(w.next().and_then(|x| x.parse().ok()));
+            let Some((id, at)) = new else {
+                log::warn("Master replied with wrong +FULLRESYNC syntax.");
+                self.old = true;
+                return Ok(Start::All(None));
+            };
+            log::note(&format!("Full resync from master: {id}:{at}"));
+            return Ok(Start::All(Some(Past { id: id.into(), at, db: 0 })));
+        }
+        if let Some(new) = l.strip_prefix("+CONTINUE") {
+            if !known {
+                return lost("The primary wants to go on where nothing is.");
+            }
+            log::note("Successful partial resynchronization with master.");
+            let new = new.trim();
+            let _alone = sv.store.epochs.stop_world(r.t.id);
+            self.look()?;
+            if new.len() == 40 && new != id {
+                repl::rename(new.into());
+                log::note(&format!("Master replication ID changed to {new}"));
+                // Our own replicas come back and hear the new name.
+                repl::part_with_all();
+            }
+            let id = sv.repl.names.lock().unwrap().id.clone();
+            r.past = Some(Past { id, at, db: sv.link.db() });
+            r.me.db = sv.link.db();
+            log::note("MASTER <-> REPLICA sync: Master accepted a Partial Resynchronization.");
+            return Ok(Start::GoOn);
+        }
+        if ["-NOMASTERLINK", "-LOADING", "-BUSY"].iter().any(|x| l.starts_with(x)) {
+            return lost(format!("Master is currently unable to PSYNC but should be in the future: {l}"));
+        }
+        if l.starts_with("-ERR") {
+            log::note(&format!("Master does not support PSYNC or is in error state (reply: {l})"));
+        } else {
+            log::warn(&format!("Unexpected reply to PSYNC from master: {l}"));
+        }
+        log::note("Retrying with SYNC...");
+        self.old = true;
+        self.send(b"SYNC\r\n")?;
+        Ok(Start::All(None))
+    }
+
+    // ---- all data
+
+    fn copy(&mut self, r: &mut Runner, past: Option<Past>) -> Result<(), Stop> {
+        let sv = srv();
+        let link = &sv.link;
+        [&link.size, &link.got].iter().for_each(|x| x.store(0, SeqCst));
+        let head = self.line()?;
+        if let Some(e) = head.strip_prefix('-') {
+            return lost(format!("MASTER aborted replication with an error: {e}"));
+        }
+        let Some(size) = head.strip_prefix('$') else {
+            return lost(format!(
+                "Bad protocol from MASTER, the first byte is not '$' (we received '{head}'), are you sure the host and \
+                 port are right?"
+            ));
+        };
+        let mark = size.strip_prefix("EOF:").filter(|m| m.len() == 40);
+        let size = if mark.is_some() { 0 } else { size.parse().unwrap_or(0) };
+        link.size.store(size, SeqCst);
+        let direct = match &sv.config.text("repl-diskless-load")[..] {
+            "on-empty-db" => (0..sv.store.dbs()).all(|n| sv.store.db_if(n).is_none_or(|d| d.len() == 0)),
+            "flush-before-load" => true,
+            _ => false,
+        };
+        let to = if direct { "parser" } else { "disk" };
+        log::note(&match mark {
+            Some(_) => format!("MASTER <-> REPLICA sync: receiving streamed RDB from master with EOF to {to}"),
+            None => format!("MASTER <-> REPLICA sync: receiving {size} bytes from master to {to}"),
+        });
+        let file = if direct { None } else { Some(self.to_file(mark, size)?) };
+        if sv.save.job() == save::SAVE {
+            log::note(&format!(
+                "Replica is about to load the RDB file received from the master, but there is a pending RDB child \
+                 running. Killing process {} and removing its temp file to avoid any race",
+                std::process::id()
+            ));
+            save::stop();
+        }
+        let file = file.map(|tmp| {
+            let to = save::paths().0;
+            std::fs::rename(&tmp, &to).map(|()| to.clone()).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                Stop::Lost(format!(
+                    "Failed trying to rename the temp DB into {} in MASTER <-> REPLICA synchronization: {}",
+                    to.display(),
+                    text::os(&e)
+                ))
+            })
+        });
+        let file = file.transpose()?;
+        self.take_over(r, past, file, mark, size)
+    }
+    /// Writes the copy to a file, and returns its name.
+    fn to_file(&mut self, mark: Option<&str>, size: u64) -> Result<std::path::PathBuf, Stop> {
+        let name = format!("temp-{}.{}.rdb", clock::now_ms() / 1000, std::process::id());
+        let mut f = File::create(&name).map_err(|e| {
+            let e = text::os(&e);
+            Stop::Lost(format!("Opening the temp file needed for MASTER <-> REPLICA synchronization: {e}"))
+        })?;
+        let r = self.receive(&mut f, mark, size);
+        let r = r.and_then(|()| {
+            f.sync_all().map_err(|e| {
+                let e = text::os(&e);
+                let what = "Failed trying to sync the temp DB to disk in MASTER <-> REPLICA synchronization";
+                Stop::Lost(format!("{what}: {e}"))
+            })
+        });
+        if r.is_err() {
+            let _ = std::fs::remove_file(&name);
+        }
+        r.map(|()| name.into())
+    }
+    fn receive(&mut self, f: &mut File, mark: Option<&str>, size: u64) -> Result<(), Stop> {
+        let link = &srv().link;
+        let (mut got, mut begun) = (0u64, 0u64);
+        // The end of what came, to find the mark in it.
+        let mut last = vec![];
+        loop {
+            let have = &self.b[self.at..];
+            let n = if mark.is_some() { have.len() } else { have.len().min((size - got) as usize) };
+            let have = &have[..n];
+            f.write_all(have).map_err(|e| {
+                let what = "Write error or short write writing to the DB dump file needed for MASTER <-> REPLICA \
+                            synchronization";
+                Stop::Lost(format!("{what}: {}", text::os(&e)))
+            })?;
+            if mark.is_some() {
+                last.extend_from_slice(&have[n.saturating_sub(40)..]);
+                last.drain(..last.len().saturating_sub(40));
+            }
+            self.at += n;
+            got += n as u64;
+            link.got.store(got, Relaxed);
+            // The disk begins early, so that the wait at the end is short.
+            if got - begun >= 8 << 20 {
+                // SAFETY: a plain call with a descriptor of ours.
+                unsafe {
+                    libc::sync_file_range(
+                        f.as_raw_fd(),
+                        begun as i64,
+                        (got - begun) as i64,
+                        libc::SYNC_FILE_RANGE_WRITE,
+                    )
+                };
+                begun = got;
+            }
+            match mark {
+                Some(m) if last == m.as_bytes() => {
+                    return f.set_len(got - 40).map_err(|e| Stop::Lost(text::os(&e)));
+                }
+                None if got == size => return Ok(()),
+                _ => {}
+            }
+            self.need(READ)?;
+        }
+    }
+    /// Puts the copy in the place of our data. Without a file it comes from the connection meanwhile.
+    fn take_over(
+        &mut self,
+        r: &mut Runner,
+        past: Option<Past>,
+        file: Option<std::path::PathBuf>,
+        mark: Option<&str>,
+        size: u64,
+    ) -> Result<(), Stop> {
+        let sv = srv();
+        let (link, me) = (&sv.link, r.t.id);
+        {
+            // From here on nobody can choose another primary.
+            let _alone = sv.store.epochs.stop_world(me);
+            self.look()?;
+            sv.gate(gate::LOADING, true);
+            link.known.store(false, SeqCst);
+            repl::part_with_all();
+        }
+        if sv.log.on() {
+            sv.log.turn_off(r.t);
+        }
+        log::note("MASTER <-> REPLICA sync: Flushing old data");
+        r.t.now = clock::now_ms();
+        {
+            let _alone = sv.store.epochs.stop_world(me);
+            crate::cmd::keys::empty_all(r.t, None, 0);
+        }
+        self.alive();
+        log::note("MASTER <-> REPLICA sync: Loading DB in memory");
+        let begun = clock::mono_ms();
+        let done = self.load(r, file.as_deref(), mark, size);
+        let (keys, db) = match done {
+            Ok(x) => x,
+            Err(e) => {
+                let from = if file.is_some() { "disk" } else { "socket" };
+                log::warn(&format!(
+                    "Failed trying to load the MASTER synchronization DB from {from}, check server logs."
+                ));
+                let _alone = sv.store.epochs.stop_world(me);
+                crate::cmd::keys::empty_all(r.t, None, 0);
+                sv.gate(gate::LOADING, false);
+                return Err(self.why.take().unwrap_or(Stop::Lost(e)));
+            }
+        };
+        let secs = (clock::mono_ms() - begun) as f64 / 1000.0;
+        log::note(&format!("Done loading RDB, keys loaded: {keys}, in {secs:.3} seconds"));
+        let mut past = past.unwrap_or_else(|| Past { id: random_name(40), at: 0, db: 0 });
+        past.db = db;
+        {
+            let _alone = sv.store.epochs.stop_world(me);
+            repl::move_to(&past);
+            link.db.store(db, SeqCst);
+            link.known.store(!self.old, SeqCst);
+            if file.is_some() {
+                // The file is a save of what is here.
+                sv.unsaved_from.store(sv.sum(|s| &s.dirty), Relaxed);
+            }
+            sv.gate(gate::LOADING, false);
+        }
+        r.me.db = db;
+        r.past = Some(past);
+        log::note("MASTER <-> REPLICA sync: Finished with success");
+        if config::APPEND_ONLY.on()
+            && let Err(e) = sv.log.turn_on(r.t)
+        {
+            log::warn(&e);
+        }
+        if let Some(f) = file
+            && sv.config.on("rdb-del-sync-files")
+            && !config::APPEND_ONLY.on()
+            && save::points().is_empty()
+        {
+            log::note("Removing the RDB file obtained from the master. This replica has persistence disabled");
+            let _ = std::fs::remove_file(f);
+        }
+        // Who waits for keys that are other ones now hears about it.
+        sv.store.epochs.enter(me);
+        r.t.sync_clock();
+        exec::serve(r.t);
+        sv.store.epochs.leave(me);
+        repl::wake();
+        Ok(())
+    }
+    /// Reads the copy into the store. Returns the number of keys, and the database that the stream goes on with.
+    fn load(
+        &mut self,
+        r: &mut Runner,
+        file: Option<&std::path::Path>,
+        mark: Option<&str>,
+        size: u64,
+    ) -> Result<(u64, usize), String> {
+        let sv = srv();
+        let mut l = save::Loader::new(r.t, true);
+        // The primary tells when keys are over.
+        l.now = 0;
+        let end = match file {
+            Some(path) => {
+                let f = File::open(path).map_err(|e| text::os(&e))?;
+                sv.save.load.begin(f.metadata().map_or(0, |m| m.len()));
+                let f = Alive { from: save::Counting(f), wire: self };
+                save::load_from(&mut l, &mut BufReader::with_capacity(READ, f))
+            }
+            None => {
+                sv.save.load.begin(size);
+                save::load_from(&mut l, self)
+            }
+        };
+        let end = end.map_err(|e| e.to_string())?;
+        let db = l.aux.iter().find(|a| a.0 == b"repl-stream-db").and_then(|a| text::int(&a.1));
+        let db = db.map_or(0, |n| n.clamp(0, sv.store.dbs() as i64 - 1) as usize);
+        let keys = l.keys;
+        if file.is_none() {
+            match mark {
+                None if end != size => return Err(format!("the copy has {end} bytes instead of {size}")),
+                Some(m) => {
+                    let mut got = [0; 40];
+                    self.read_exact(&mut got).map_err(|e| e.to_string())?;
+                    if got != m.as_bytes() {
+                        return Err("Replication stream EOF marker is broken".into());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok((keys, db))
+    }
+
+    // ---- the stream
+
+    fn stream(&mut self, r: &mut Runner) -> Result<Never, Stop> {
+        let sv = srv();
+        let link = &sv.link;
+        self.ack(r)?;
+        let mut next = clock::now_ms() + 1000;
+        loop {
+            let need = self.run(r)?;
+            let (now, owes) = (clock::now_ms(), link.owes.load(SeqCst));
+            let synced = owes != 0 && sv.log.synced() >= owes;
+            if synced {
+                link.owes.store(0, SeqCst);
+            }
+            if synced || now >= next {
+                r.me.show();
+                r.me.info.last.store(now, Relaxed);
+                self.ack(r)?;
+                next = now + 1000;
+            }
+            if need == 0 {
+                self.look()?;
+                continue;
+            }
+            self.more(need, next)?;
+            let at = r.past.as_ref().map_or(0, |p| p.at) + (self.b.len() - self.at) as u64;
+            link.read.store(at, Relaxed);
+            if clock::now_ms() > link.heard.load(Relaxed) + timeout() {
+                return Err(Stop::Late);
+            }
+        }
+    }
+    /// Tells how far we are.
+    fn ack(&mut self, r: &Runner) -> Result<(), Stop> {
+        let at = r.past.as_ref().map_or(0, |p| p.at);
+        self.ack_at(at)
+    }
+    fn ack_at(&mut self, at: u64) -> Result<(), Stop> {
+        if self.old {
+            return Ok(());
+        }
+        let sv = srv();
+        let (a, disk) = (at.to_string(), sv.log.synced().min(at).to_string());
+        match sv.log.on() {
+            true => self.ask(&[b"REPLCONF", b"ACK", a.as_bytes(), b"FACK", disk.as_bytes()]),
+            false => self.ask(&[b"REPLCONF", b"ACK", a.as_bytes()]),
+        }
+    }
+    /// Runs commands that are there, in one turn. Returns how many bytes are missing for the next one, 0 when it may be
+    /// there already.
+    fn run(&mut self, r: &mut Runner) -> Result<usize, Stop> {
+        const LIMITS: Limits = Limits { bulk: u32::MAX as usize, line: 64 << 10, trusted: true };
+        if self.at == self.b.len() {
+            return Ok(1);
+        }
+        let sv = srv();
+        let (link, me) = (&sv.link, r.t.id);
+        sv.store.epochs.enter(me);
+        if link.version.load(SeqCst) != self.version {
+            sv.store.epochs.leave(me);
+            return Err(Stop::Changed);
+        }
+        r.t.quiet = true;
+        r.t.sync_clock();
+        let begun = r.past.as_ref().map_or(0, |p| p.at);
+        // What lies before `start` is in our stream already.
+        let (mut start, mut need, mut asked, mut bad) = (self.at, 0, None, None);
+        let first = start;
+        let mut places = std::mem::take(&mut self.places);
+        for _ in 0..TURN {
+            if self.at == self.b.len() {
+                need = 1;
+                break;
+            }
+            places.clear();
+            match parse(&self.b, self.at, &mut places, &LIMITS) {
+                Parsed::Done(end) if !places.is_empty() => {
+                    let word = |i: usize| places.get(i).map_or(&b""[..], |p| &self.b[p.0 as usize..p.1 as usize]);
+                    if word(1).eq_ignore_ascii_case(b"getack") && word(0).eq_ignore_ascii_case(b"replconf") {
+                        asked = Some((begun + (self.at - first) as u64, word(2) == b"!"));
+                    } else {
+                        r.run_at(&self.b, &places);
+                        if r.begins(&self.b[start..self.at]) {
+                            start = self.at;
+                        }
+                    }
+                    self.at = end;
+                }
+                // An empty line.
+                Parsed::Done(end) => self.at = end,
+                Parsed::More(n) => {
+                    need = n - (self.b.len() - self.at).min(n - 1);
+                    break;
+                }
+                Parsed::Bad(e) => {
+                    bad = Some(format!("Protocol error from the primary: {e}"));
+                    break;
+                }
+                _ => {
+                    bad = Some(
+                        "WARNING: Receiving inline protocol from master, master stream corruption? Closing the master \
+                         connection and discarding the cached master."
+                            .into(),
+                    );
+                    break;
+                }
+            }
+        }
+        self.places = places;
+        r.pass_on(&self.b[start..self.at]);
+        if let Some(p) = &r.past {
+            link.db.store(p.db, SeqCst);
+        }
+        sv.store.epochs.leave(me);
+        sv.store.collect(&mut r.t.l, r.t.now);
+        r.t.own.clear();
+        repl::wake();
+        if sv.log.on() {
+            sv.log.keep_up(need != 0);
+        }
+        if let Some(e) = bad {
+            link.known.store(false, SeqCst);
+            return Err(Stop::Lost(e));
+        }
+        if let Some((at, disk)) = asked {
+            if disk && sv.log.on() {
+                link.owes.store(at.max(1), SeqCst);
+                sv.log.sync_soon(at);
+            }
+            self.ack_at(at)?;
+        }
+        Ok(need)
+    }
+}
+impl Read for Wire {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let have = self.fill_buf()?;
+        let n = have.len().min(b.len());
+        b[..n].copy_from_slice(&have[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+impl BufRead for Wire {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.at == self.b.len() {
+            match self.need(READ) {
+                Ok(n) => {
+                    srv().link.got.fetch_add(n as u64, Relaxed);
+                    srv().save.load.read.fetch_add(n as u64, Relaxed);
+                }
+                Err(e) => {
+                    self.why = Some(e);
+                    return Err(Error::other("the connection ended"));
+                }
+            }
+        }
+        self.alive();
+        Ok(&self.b[self.at..])
+    }
+    fn consume(&mut self, n: usize) {
+        self.at += n;
+    }
+}
+/// A file that is read while the primary waits.
+struct Alive<'a> {
+    from: save::Counting<File>,
+    wire: &'a mut Wire,
+}
+impl Read for Alive<'_> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        self.wire.alive();
+        self.from.read(b)
+    }
+}

@@ -3,7 +3,7 @@
 //! A save reads a snapshot while all commands go on. Several threads turn records into file form, one writes them.
 use crate::exec::Thread;
 use crate::server::{gate, helper, srv};
-use crate::{clock, cmd, config, latency, log, memory, script, text};
+use crate::{clock, cmd, config, feed, latency, log, memory, repl, script, text};
 use densor_rdb::{self as rdb, Access, Error, Options, StreamId, StreamRef, Target, ValueRef, Writer};
 use densor_store::bytes::Item;
 use densor_store::db::Store;
@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex, mpsc};
 pub const SAVE: u8 = 1;
 /// The log gets a new base.
 pub const REWRITE: u8 = 2;
+/// Replicas get all data.
+pub const COPY: u8 = 3;
 
 /// What INFO tells about saves and loads.
 pub struct State {
@@ -63,9 +65,9 @@ impl State {
     pub fn busy(&self) -> bool {
         self.job() != 0
     }
-    /// A save runs, by a thread of its own or by a command.
+    /// Data are written in the form of a file, for the disk or for replicas.
     pub fn saves(&self) -> bool {
-        self.job() == SAVE
+        matches!(self.job(), SAVE | COPY)
     }
     /// Starts a job, unless another one runs.
     pub fn begin(&self, job: u8) -> bool {
@@ -361,12 +363,16 @@ pub fn write_snapshot(
     w.end();
     flush(&mut w)
 }
-/// A file without any data.
-pub fn write_empty(put: Put) -> Result<(), String> {
+/// What comes before the data, and no data.
+pub fn write_head(extra: &Head, libs: &[Vec<u8>], put: Put) -> Result<(), String> {
     let mut w = Writer::new(options());
-    head(&mut w, &vec![("aof-base", "1".into())], &[]);
+    head(&mut w, extra, libs);
     w.end();
     put(w.bytes()).map_err(|e| text::os(&e))
+}
+/// A file without any data.
+pub fn write_empty(put: Put) -> Result<(), String> {
+    write_head(&vec![("aof-base", "1".into())], &[], put)
 }
 /// Several threads turn a snapshot into bytes, and `take` gets them in pieces.
 pub fn each_part<F: Form>(
@@ -624,7 +630,7 @@ pub fn cancel() {
 }
 /// Ends the save that runs, and waits for that.
 pub fn stop() {
-    while srv().save.saves() {
+    while srv().save.job() == SAVE {
         cancel();
         std::thread::sleep(std::time::Duration::from_micros(200));
     }
@@ -685,21 +691,51 @@ pub struct Loader<'a> {
     pub keys: u64,
     pub expired: u64,
     pub delay: i64,
+    /// Our stream goes on where this data ends, if it says where that is.
+    begins: bool,
+    pub past: Option<repl::Past>,
+    /// The database that our stream talks about.
+    told: Option<usize>,
 }
 impl<'a> Loader<'a> {
     pub fn new(t: &'a mut Thread, turns: bool) -> Loader<'a> {
-        let now = clock::now_ms();
-        let delay = config::LOAD_DELAY.get();
-        let libs = script::Policy::Flush;
-        Loader { t, db: 0, now, merge: false, libs, turns, libraries: vec![], aux: vec![], keys: 0, expired: 0, delay }
+        Loader {
+            t,
+            turns,
+            db: 0,
+            now: clock::now_ms(),
+            merge: false,
+            libs: script::Policy::Flush,
+            libraries: vec![],
+            aux: vec![],
+            keys: 0,
+            expired: 0,
+            delay: config::LOAD_DELAY.get(),
+            begins: false,
+            past: None,
+            told: None,
+        }
+    }
+    /// A key is left out because its time is over. Whoever goes on from the same data has it still.
+    fn leave_out(&mut self, key: &[u8]) {
+        self.expired += 1;
+        srv().save.load.expired.fetch_add(1, Relaxed);
+        if self.past.is_some() && !srv().has(gate::REPLICA) {
+            let mut b = match self.told.replace(self.db) {
+                Some(db) if db == self.db => vec![],
+                _ => feed::select(self.db as u32),
+            };
+            let word = if srv().config.on("lazyfree-lazy-expire") { "UNLINK" } else { "DEL" };
+            crate::resp::encode(&mut b, &[word.as_bytes(), key]);
+            srv().feed.push_raw(self.t.id, &b);
+        }
     }
 }
 impl rdb::Sink for Loader<'_> {
     fn key(&mut self, key: Vec<u8>, value: rdb::Value, exp: Option<u64>, _: Access) -> Result<(), Error> {
         let (sv, s) = (srv(), &srv().store);
         if self.now != 0 && exp.is_some_and(|e| e <= self.now) {
-            self.expired += 1;
-            sv.save.load.expired.fetch_add(1, Relaxed);
+            self.leave_out(&key);
             return Ok(());
         }
         let Some(v) = accept(value, self.now) else { return Ok(()) };
@@ -742,6 +778,13 @@ impl rdb::Sink for Loader<'_> {
     }
     fn aux(&mut self, k: &[u8], v: &[u8]) -> Result<(), Error> {
         self.aux.push((k.to_vec(), v.to_vec()));
+        if self.begins && self.past.is_none() {
+            self.past = repl::Past::of_head(&self.aux);
+            if let Some(p) = &self.past {
+                srv().feed.keep(config::BACKLOG.size() as u64);
+                srv().feed.restart(p.at);
+            }
+        }
         Ok(())
     }
 }
@@ -764,17 +807,27 @@ pub fn load_from(l: &mut Loader, input: &mut dyn BufRead) -> Result<u64, Error> 
     script::load_libraries(&std::mem::take(&mut l.libraries), l.libs).map_err(Error::Sink)?;
     Ok(end)
 }
-/// Loads the last save. False when there is none.
-pub fn load_last(t: &mut Thread) -> Result<bool, String> {
+/// What the last save told.
+pub struct Last {
+    /// The history that its data comes from.
+    pub past: Option<repl::Past>,
+}
+/// Loads the last save, if there is one. It is the start of the server.
+pub fn load_last(t: &mut Thread) -> Result<Option<Last>, String> {
     let (from, path) = (clock::mono_ms(), paths().0);
     let mut l = Loader::new(t, true);
+    l.begins = true;
+    if srv().has(gate::REPLICA) {
+        // The primary tells when keys are over.
+        l.now = 0;
+    }
     match load_file(&mut l, &path) {
         Ok(()) => {
             log::note(&format!("Done loading RDB, keys loaded: {}, keys expired: {}.", l.keys, l.expired));
             log::note(&format!("DB loaded from disk: {:.3} seconds", (clock::mono_ms() - from) as f64 / 1000.0));
-            Ok(true)
+            Ok(Some(Last { past: l.past.take() }))
         }
-        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => {
             Err(format!("Fatal error loading the DB, check server logs. {}: {e}. Exiting.", path.display()))
         }

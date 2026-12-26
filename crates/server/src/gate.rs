@@ -132,7 +132,7 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
         );
         return no(me, &e);
     }
-    if gates & gate::REPLICA != 0 && !stale_ok && !config::REPLICA_STALE.on() && !crate::repl::linked() {
+    if gates & gate::REPLICA != 0 && !stale_ok && !config::REPLICA_STALE.on() && !crate::link::linked() {
         return no(me, STALE);
     }
     // The commands that are loaded run as a client of the server itself.

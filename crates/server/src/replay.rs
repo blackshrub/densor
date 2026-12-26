@@ -1,6 +1,7 @@
 //! Runs commands that come from a file or from another server, not from a client.
 use crate::client::{Client, state};
 use crate::exec::{Args, Thread, request};
+use crate::repl::Past;
 use crate::resp::{Limits, Parsed, parse};
 use crate::server::srv;
 use crate::{config, log, save, text};
@@ -20,8 +21,13 @@ pub struct Runner<'a> {
     /// The thread is not inside a turn, and makes its own.
     turns: bool,
     args: Vec<&'static [u8]>,
-    /// Where the commands come from, for messages.
-    from: &'static str,
+    /// Who we are for the other side, and who it is for us, for messages.
+    names: (&'static str, &'static str),
+    /// The history that the commands belong to, and how far they ran. They go to our stream as they are then.
+    pub past: Option<Past>,
+    /// Commands of a transaction that is not complete.
+    open: Vec<u8>,
+    inside: bool,
 }
 /// How a file ended.
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -34,8 +40,9 @@ pub enum End {
     Multi,
 }
 impl<'a> Runner<'a> {
-    pub fn new(t: &'a mut Thread, turns: bool, from: &'static str) -> Runner<'a> {
-        Runner { t, me: Client::inner(state::PRIMARY), turns, args: vec![], from }
+    pub fn new(t: &'a mut Thread, turns: bool, names: (&'static str, &'static str)) -> Runner<'a> {
+        let me = Client::inner(state::PRIMARY);
+        Runner { t, me, turns, args: vec![], names, past: None, open: vec![], inside: false }
     }
     /// Changes from elsewhere are in some stream already, so none of this goes to ours.
     fn turn<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -44,8 +51,8 @@ impl<'a> Runner<'a> {
         }
         let s = &srv().store;
         s.epochs.enter(self.t.id);
+        self.t.quiet = true;
         self.t.sync_clock();
-        self.t.feeding = false;
         let r = f(self);
         s.epochs.leave(self.t.id);
         s.collect(&mut self.t.l, self.t.now);
@@ -56,18 +63,73 @@ impl<'a> Runner<'a> {
         request(self.t, &mut self.me, None, a);
         let failed = self.me.out.b.first() == Some(&b'-');
         if failed {
-            let e = text::lossy(self.me.out.b[1..].trim_ascii_end());
-            let name = text::lossy(&a[0][..a[0].len().min(64)]);
-            log::warn(&format!(
-                "== CRITICAL == This server is sending an error to its {}: '{e}' after processing the command '{name}'",
-                self.from
-            ));
+            self.failed(a[0]);
         }
         self.me.out.b.clear();
         failed
     }
+    #[cold]
+    fn failed(&self, name: &[u8]) {
+        let e = text::lossy(self.me.out.b[1..].trim_ascii_end());
+        let name = text::lossy(&name[..name.len().min(64)]);
+        let (we, they) = self.names;
+        log::warn(&format!(
+            "== CRITICAL == This {we} is sending an error to its {they}: '{e}' after processing the command '{name}'"
+        ));
+        srv().repl.odd.fetch_add(1, Relaxed);
+        let all = config::ERRORS_END.get();
+        if all == config::PANIC || we == "replica" && all == config::PANIC_REPLICA && config::REPLICA_READ_ONLY.on() {
+            log::warn(&format!("This {we} panicked sending an error to its {they} after processing the command '{name}'"));
+            std::process::exit(1);
+        }
+    }
+    /// The commands in `b` ran. They go to our stream as they are, as soon as no transaction is open.
+    pub fn pass_on(&mut self, b: &[u8]) {
+        match self.me.multi.is_some() && self.past.is_some() {
+            true => self.open.extend_from_slice(b),
+            false => self.push(b),
+        }
+    }
+    /// Whether the last command began a transaction. What ran before it, `b`, counts also when the rest never comes.
+    pub fn begins(&mut self, b: &[u8]) -> bool {
+        let open = self.me.multi.is_some();
+        let new = !std::mem::replace(&mut self.inside, open) && open;
+        if new {
+            self.push(b);
+        }
+        new
+    }
+    fn push(&mut self, b: &[u8]) {
+        let Some(p) = &mut self.past else { return };
+        let (feed, id) = (&srv().feed, self.t.id);
+        let mut n = b.len();
+        if !self.open.is_empty() {
+            let mut all = std::mem::take(&mut self.open);
+            all.extend_from_slice(b);
+            n = all.len();
+            feed.push_raw(id, &all);
+        } else if n > 0 {
+            feed.push_raw(id, b);
+        }
+        (p.at, p.db) = (p.at + n as u64, self.me.db);
+    }
+    /// The commands that follow in a log belong to this place of this history. It is the start of the server.
+    fn go_on_with(&mut self, new: Past) {
+        let feed = &srv().feed;
+        if self.past.as_ref().is_none_or(|p| p.at != new.at) {
+            feed.keep(config::BACKLOG.size() as u64);
+            feed.restart(new.at);
+        }
+        self.past = Some(new);
+    }
+    /// Forgets what is not complete.
+    pub fn cut(&mut self) {
+        self.open = vec![];
+        self.inside = false;
+        self.me.end_multi();
+    }
     /// Runs the request at these places of `b`.
-    fn run_at(&mut self, b: &[u8], places: &[(u32, u32)]) -> bool {
+    pub fn run_at(&mut self, b: &[u8], places: &[(u32, u32)]) -> bool {
         let mut args = std::mem::take(&mut self.args);
         args.extend(places.iter().map(|p| {
             // SAFETY: the list is emptied below, before `b` goes away.
@@ -104,6 +166,9 @@ impl<'a> Runner<'a> {
                 Error::Sink(e) => e,
                 e => format!("Error reading the RDB base file {name}, AOF loading aborted: {e}"),
             })?;
+            if let Some(p) = Past::of_head(&l.aux).filter(|_| self.turns) {
+                self.go_on_with(p);
+            }
             if old {
                 log::note("Reading the remaining AOF tail...");
             }
@@ -112,7 +177,7 @@ impl<'a> Runner<'a> {
         if end == End::Multi {
             log::warn(&format!("Revert incomplete MULTI/EXEC transaction in AOF file {name}"));
         }
-        self.me.end_multi();
+        self.cut();
         Ok((good, end))
     }
     fn commands(&mut self, input: &mut impl Read, name: &str, start: u64) -> Result<(u64, End), String> {
@@ -142,8 +207,11 @@ impl<'a> Runner<'a> {
                 }
             }
             need = self.turn(|r| {
+                // Commands from here on ran and are not in our stream yet.
+                let mut from = at;
+                let mut need = 1;
                 for _ in 0..TURN {
-                    let Some(first) = b.get(at) else { return Ok(1) };
+                    let Some(first) = b.get(at) else { break };
                     match first {
                         b'*' => {
                             places.clear();
@@ -159,21 +227,41 @@ impl<'a> Runner<'a> {
                                     if r.run_at(&b, &places) && word.eq_ignore_ascii_case(b"select") {
                                         return Err(format!("The append only file {name} needs more databases"));
                                     }
+                                    if r.begins(&b[from..at]) {
+                                        from = at;
+                                    }
                                     at = end;
                                 }
-                                Parsed::More(n) => return Ok(n),
+                                Parsed::More(n) => {
+                                    need = n;
+                                    break;
+                                }
                                 _ => return Err(format()),
                             }
                         }
                         // A note, such as the time.
                         b'#' => match b[at..].iter().position(|c| *c == b'\n') {
-                            Some(n) => at += n + 1,
-                            None => return Ok(b.len() - at + 1),
+                            Some(n) => {
+                                let note = Past::of_line(&b[at..at + n]).filter(|_| r.turns);
+                                // A file may say first which database its changes are for. The stream did not.
+                                if !note.iter().zip(&r.past).any(|(n, p)| n.at == p.at) {
+                                    r.pass_on(&b[from..at]);
+                                }
+                                if let Some(p) = note {
+                                    r.go_on_with(Past { db: r.me.db, ..p });
+                                }
+                                at += n + 1;
+                                from = at;
+                            }
+                            None => {
+                                need = b.len() - at + 1;
+                                break;
+                            }
                         },
                         // Room for more, that a server left behind which could not clean up.
                         0 => {
                             empty = true;
-                            return Ok(usize::MAX);
+                            break;
                         }
                         _ => return Err(format()),
                     }
@@ -181,7 +269,8 @@ impl<'a> Runner<'a> {
                         good = base + at as u64;
                     }
                 }
-                Ok(1)
+                r.pass_on(&b[from..at]);
+                Ok(need)
             })?;
             if empty {
                 break;

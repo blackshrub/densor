@@ -856,7 +856,7 @@ impl Run {
             return Err("This Redis command is not allowed from script".into());
         }
         let replica = sv.has(gate::REPLICA);
-        if replica && !cmd.has(flag::STALE) && !config::REPLICA_STALE.on() && !repl::linked() {
+        if replica && !cmd.has(flag::STALE) && !config::REPLICA_STALE.on() && !crate::link::linked() {
             return Err("Can not execute the command on a stale replica".into());
         }
         if c.gate.0 & Gate::RULES != 0
@@ -973,7 +973,7 @@ fn read(vm: &mut Vm, n: &Names, b: &[u8], at: &mut usize) -> Value {
     let kind = b[*at];
     *at = end + 2;
     let len = || text::int(line).unwrap_or(-1);
-    let mut list = |vm: &mut Vm, at: &mut usize| {
+    let list = |vm: &mut Vm, at: &mut usize| {
         let len = len();
         if len < 0 {
             return Value::Bool(false);
@@ -1368,7 +1368,7 @@ fn prepare(c: &mut Ctx, s: u32, read_only: bool, names: Names) -> Res<Run> {
     let sv = c.sv;
     let obeyed = c.me.flags & state::PRIMARY != 0;
     let replica = sv.has(gate::REPLICA);
-    let stale = replica && !config::REPLICA_STALE.on() && !repl::linked();
+    let stale = replica && !config::REPLICA_STALE.on() && !crate::link::linked();
     let told = s & says::NOTHING == 0;
     let has = |f: u32| told && s & f != 0;
     if stale && !has(says::ALLOW_STALE) {

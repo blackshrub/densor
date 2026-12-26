@@ -9,7 +9,7 @@ use crate::manifest::{Manifest, Place};
 use crate::replay::{self, End, Runner};
 use crate::save::STOPPED;
 use crate::server::{Server, gate, helper, srv};
-use crate::{clock, config, latency, log, memory, rewrite, save, script, text};
+use crate::{clock, config, latency, log, memory, repl, rewrite, save, script, text};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::Error;
@@ -32,6 +32,8 @@ pub static FLUSH_SLEEP: AtomicU64 = AtomicU64::new(0);
 struct Out {
     file: Arc<File>,
     size: u64,
+    /// The database that the first changes are for. They do not say it when they come from another server.
+    db: Option<usize>,
 }
 #[derive(Default)]
 struct Files {
@@ -40,6 +42,8 @@ struct Files {
     out: Option<Out>,
     /// Files that take over at some place of the stream.
     next: VecDeque<(u64, Out)>,
+    /// Places of the stream from where on the history has this name. The file says so there.
+    notes: VecDeque<(u64, String)>,
     /// Files that are full and may not be on disk yet.
     old: Vec<Arc<File>>,
     reader: Option<Arc<Reader>>,
@@ -123,6 +127,7 @@ impl Files {
     fn close(&mut self) {
         (self.out, self.old) = (None, vec![]);
         self.next.clear();
+        self.notes.clear();
         if let Some(r) = self.reader.take() {
             srv().feed.end_reader(&r);
         }
@@ -130,7 +135,12 @@ impl Files {
 }
 fn create(p: &Place, name: &str) -> Result<Out, String> {
     let file = File::create(p.file(name)).map_err(|e| format!("Can't open the append-only file {name}: {}", text::os(&e)))?;
-    Ok(Out { file: Arc::new(file), size: 0 })
+    Ok(Out { file: Arc::new(file), size: 0, db: None })
+}
+/// The name of the history, when others may ask for it.
+fn history() -> Option<String> {
+    let sv = srv();
+    sv.feed.wanted(feed::COPY | feed::RAW).then(|| sv.repl.names.lock().unwrap().id.clone())
 }
 
 impl Log {
@@ -200,6 +210,31 @@ impl Log {
             self.call();
         }
     }
+    /// The history has another name from this place on. All other threads are stopped.
+    pub fn note(&self, at: u64, id: String) {
+        if self.on() {
+            let mut f = self.files.lock().unwrap();
+            if f.out.is_some() {
+                f.notes.push_back((at, id));
+            }
+        }
+    }
+    /// Changes came from another server. `rest`: no more of them are here. What that server hears to be here shall
+    /// survive the end of this process, so the file gets it first.
+    pub fn keep_up(&self, rest: bool) {
+        let at = srv().feed.position();
+        if self.strict() {
+            self.sync_soon(at);
+        } else if self.safe() < at && (rest || self.bytes() > FAR) {
+            let mut f = self.files.lock().unwrap();
+            self.write(&mut f, at);
+        }
+    }
+    /// Somebody waits until the disk has everything before a place, whatever the settings say about that.
+    pub fn sync_soon(&self, at: u64) {
+        self.asked.fetch_max(at, SeqCst);
+        self.bell.ring();
+    }
     /// Rewrites so far, for INFO.
     pub fn rewrites(&self) -> u64 {
         self.count.load(Relaxed)
@@ -221,7 +256,7 @@ impl Log {
             return;
         }
         let to = srv().feed.wait_for(at);
-        if to > self.written.0.load(Relaxed) {
+        if to > self.written.0.load(Relaxed) || f.notes.front().is_some_and(|n| n.0 <= to) {
             let start = clock::ticks();
             match self.put(f, to) {
                 Ok(()) if self.failing.load(Relaxed) && !self.broken.load(Relaxed) => {
@@ -247,9 +282,14 @@ impl Log {
         }
         let first = self.written.0.load(Relaxed);
         let mut from = first;
-        while from < to {
+        loop {
             f.turn(from);
+            self.head(f, from)?;
+            if from >= to {
+                break;
+            }
             let end = f.next.front().map_or(to, |n| n.0.min(to));
+            let end = f.notes.front().map_or(end, |n| n.0.min(end));
             let Some(out) = &mut f.out else { break };
             let (mut size, now) = (out.size, clock::now_ms() / 1000);
             if f.second != now && sv.config.on("aof-timestamp-enabled") {
@@ -274,6 +314,22 @@ impl Log {
         if first >> 20 != to >> 20 {
             sv.feed.trim();
         }
+        Ok(())
+    }
+    /// What the file has to say about the changes that follow: their database, and their place in the history.
+    fn head(&self, f: &mut Files, from: u64) -> Result<(), Error> {
+        let due = f.notes.iter().take_while(|n| n.0 <= from).count();
+        let Some(out) = f.out.as_mut().filter(|o| due > 0 || o.db.is_some()) else { return Ok(()) };
+        let mut b = out.db.map_or(vec![], |db| feed::select(db as u32));
+        // Notes about places that were never written tell nothing any more.
+        for (at, id) in f.notes.iter().take(due).filter(|n| n.0 == from) {
+            b.extend_from_slice(repl::Past::line(id, *at).as_bytes());
+        }
+        out.file.write_all_at(&b, out.size)?;
+        out.size += b.len() as u64;
+        self.size.fetch_add(b.len() as u64, Relaxed);
+        out.db = None;
+        f.notes.drain(..due);
         Ok(())
     }
     #[cold]
@@ -307,13 +363,18 @@ impl Log {
         };
         let strict = self.always.load(SeqCst);
         // What the disk has is not known while one of these holds.
-        let skip = (!strict && config::APPEND_SYNC.get() == config::NEVER)
+        let wanted = strict || config::APPEND_SYNC.get() != config::NEVER || self.asked.load(SeqCst) > self.synced();
+        let skip = !wanted
             || self.broken.load(Relaxed)
             || (config::FSYNC_REWRITE.on() && srv().save.busy());
         if to > self.synced() && !skip {
             let start = clock::ticks();
             match files.iter().try_for_each(|f| f.sync_data()) {
-                Ok(()) => drop(self.synced.fetch_max(to, SeqCst)),
+                Ok(()) => {
+                    self.synced.fetch_max(to, SeqCst);
+                    repl::serve_waiters();
+                    srv().link.synced(to);
+                }
                 Err(e) => {
                     self.broken.store(true, SeqCst);
                     self.fail("Can't persist AOF for fsync error", &e);
@@ -335,7 +396,7 @@ impl Log {
     /// The thread that cares for the disk.
     fn run(&self) {
         let mut next = 0;
-        let waits = || self.strict() && self.asked.load(SeqCst) > self.synced();
+        let waits = || self.asked.load(SeqCst) > self.synced();
         loop {
             if !self.on() {
                 self.bell.sleep(Duration::from_secs(1), || self.on());
@@ -346,7 +407,12 @@ impl Log {
                 if now >= next {
                     next = now + 1000;
                 }
+                let before = self.synced();
                 self.flush();
+                if waits() && self.synced() == before {
+                    // The disk takes nothing right now.
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             } else {
                 self.bell.sleep(Duration::from_millis(next - now), waits);
             }
@@ -442,11 +508,13 @@ impl Log {
             let mut f = self.files.lock().unwrap();
             if self.state() == state
                 && !self.stop.load(SeqCst)
-                && let Some(new) = new.take()
+                && let Some(mut new) = new.take()
             {
+                new.db = sv.feed.wanted(feed::RAW).then(|| sv.link.db());
+                f.notes.extend(history().map(|id| (at, id)));
                 if state == WAIT {
                     // The changes from here on are in the log. All others are in the base.
-                    sv.feed.want(feed::LOG, true);
+                    repl::want(feed::LOG);
                     f.reader = sv.feed.reader(Some(at));
                     f.out = Some(new);
                     f.second = 0;
@@ -457,16 +525,18 @@ impl Log {
                     f.next.push_back((at, new));
                 }
             }
-            (at, script::libraries())
+            let mut head = repl::file_head(at);
+            head.push(("aof-base", "1".into()));
+            (at, script::libraries(), head)
         };
         let start = clock::ticks();
-        let (snap, (at, libs)) = sv.store.snapshot(me, &mut moment).ok_or("another snapshot is running")?;
+        let (snap, (at, libs, head)) = sv.store.snapshot(me, &mut moment).ok_or("another snapshot is running")?;
         latency::since("fork", start);
         let pid = std::process::id();
         let part = PathBuf::from(format!("temp-rewriteaof-{pid}.aof"));
         let tmp = PathBuf::from(format!("temp-rewriteaof-bg-{pid}.aof"));
         let r = save::replace(&tmp, &part, |put| match rdb {
-            true => save::write_snapshot(&snap, &vec![("aof-base", "1".into())], &libs, &self.stop, put),
+            true => save::write_snapshot(&snap, &head, &libs, &self.stop, put),
             false => rewrite::write(&snap, &libs, &self.stop, put),
         });
         sv.store.end_snapshot(me, snap);
@@ -584,11 +654,10 @@ impl Log {
     }
     /// Nothing goes to the log any more. All other threads are stopped.
     fn end(&self, f: &mut Files) {
-        srv().feed.want(feed::LOG, false);
         f.close();
+        repl::no_more(feed::LOG);
         self.safe.0.store(u64::MAX, SeqCst);
         self.size.store(0, SeqCst);
-        srv().feed.trim();
     }
     /// Removes files that a newer base replaced.
     pub fn clean(&self) {
@@ -662,15 +731,15 @@ impl Log {
     /// CONFIG SET appendonly.
     pub fn switch(&'static self, c: &mut Ctx) -> Result<(), String> {
         match (config::APPEND_ONLY.on(), self.on()) {
-            (true, false) => self.turn_on(c),
+            (true, false) => self.turn_on(c.t),
             (false, true) => {
-                self.turn_off(c);
+                self.turn_off(c.t);
                 Ok(())
             }
             _ => Ok(()),
         }
     }
-    fn turn_on(&'static self, c: &mut Ctx) -> Result<(), String> {
+    pub fn turn_on(&'static self, t: &mut Thread) -> Result<(), String> {
         self.files.lock().unwrap().place.make().map_err(|e| {
             log::warn(&e);
             "Unable to turn on AOF. Check server logs.".to_string()
@@ -686,7 +755,7 @@ impl Log {
             );
             self.scheduled.store(true, SeqCst);
             self.stop.store(true, SeqCst);
-        } else if c.t.depth > 0 {
+        } else if t.depth > 0 {
             self.scheduled.store(true, SeqCst);
             log::note("AOF was enabled during a transaction. An AOF background was scheduled to start when possible.");
         } else if !self.rewrite_now() {
@@ -698,7 +767,7 @@ impl Log {
         }
         Ok(())
     }
-    fn turn_off(&self, c: &mut Ctx) {
+    pub fn turn_off(&self, t: &mut Thread) {
         // The saving thread may wait for this one, so nothing here waits for it.
         self.scheduled.store(false, SeqCst);
         if self.rewriting() {
@@ -706,7 +775,7 @@ impl Log {
             self.stop.store(true, SeqCst);
         }
         let files = {
-            let _alone = (!c.t.alone()).then(|| srv().store.epochs.stop_world(c.t.id));
+            let _alone = (!t.alone()).then(|| srv().store.epochs.stop_world(t.id));
             let mut f = self.files.lock().unwrap();
             self.write(&mut f, srv().feed.position());
             let mut l = std::mem::take(&mut f.old);
@@ -715,7 +784,7 @@ impl Log {
             self.end(&mut f);
             l
         };
-        c.t.feeding = srv().feed.on();
+        t.feeding = !t.quiet && srv().feed.on();
         for x in files {
             if let Err(e) = x.sync_data() {
                 log::warn(&format!("Fail to fsync the AOF file: {}", text::os(&e)));
@@ -744,32 +813,34 @@ impl Log {
 
     // ---- the start
 
-    /// Reads the log and goes on with it. False when the data has to come from the last save.
-    pub fn start(&'static self) -> Result<bool, String> {
+    /// Reads the log and goes on with it. Without one, everything comes from the last save.
+    pub fn start(&'static self) -> Result<(), String> {
         let sv = srv();
         let place = Place { dir: sv.config.text("appenddirname").into(), name: sv.config.text("appendfilename") };
         let mut list = Manifest::load(&place)?;
         let before = list.clone();
-        let mut f = self.files.lock().unwrap();
-        f.place = place.clone();
+        let mut t = Thread::new(sv.workers + helper::SAVE);
         if !config::APPEND_ONLY.on() {
-            f.list = list;
-            return Ok(false);
+            let mut f = self.files.lock().unwrap();
+            (f.place, f.list) = (place, list);
+            drop(f);
+            let last = save::load_last(&mut t)?;
+            repl::begin(&mut t, last.and_then(|l| l.past).as_ref());
+            return Ok(());
         }
         list.take_old(&place)?;
         place.make()?;
-        let mut t = Thread::new(sv.workers + helper::SAVE);
-        let size = if list.is_empty() {
-            self.first_base(&mut t, &place, &mut list)?;
-            0
+        let (size, past) = if list.is_empty() {
+            (0, self.first_base(&mut t, &place, &mut list)?)
         } else {
             let from = clock::mono_ms();
-            let size = load(&mut t, true, &place, &list)?;
+            let r = load(&mut t, true, &place, &list)?;
             let secs = (clock::mono_ms() - from) as f64 / 1000.0;
             log::note(&format!("DB loaded from append only file: {secs:.3} seconds"));
             replay::quiet(&t);
-            size
+            r
         };
+        repl::begin(&mut t, past.as_ref());
         let (word, name) = match list.incr.last() {
             Some(p) => ("Opening", p.name.clone()),
             None => ("Creating", list.new_incr(&place)),
@@ -791,23 +862,24 @@ impl Log {
         self.base_size.store(list.base.as_ref().map_or(0, len), SeqCst);
         {
             let _alone = sv.store.epochs.stop_world(t.id);
-            sv.feed.want(feed::LOG, true);
+            repl::want(feed::LOG);
             let at = sv.feed.position();
+            let mut f = self.files.lock().unwrap();
+            (f.place, f.list) = (place, list);
             f.reader = sv.feed.reader(Some(at));
-            f.out = Some(Out { file: Arc::new(file), size });
+            f.out = Some(Out { file: Arc::new(file), size, db: None });
+            f.notes.extend(history().map(|id| (at, id)));
             [&self.written.0, &self.synced, &self.safe.0].iter().for_each(|x| x.store(at, SeqCst));
             self.state.store(ON, SeqCst);
         }
-        f.list = list;
-        drop(f);
         self.begin_thread();
         self.clean();
-        Ok(true)
+        Ok(())
     }
     /// There is no log yet. It begins with the last save, or with nothing.
-    fn first_base(&self, t: &mut Thread, p: &Place, list: &mut Manifest) -> Result<(), String> {
+    fn first_base(&self, t: &mut Thread, p: &Place, list: &mut Manifest) -> Result<Option<repl::Past>, String> {
         let (dump, why) = (save::paths().0, |e: Error| text::os(&e));
-        if save::load_last(t)? {
+        if let Some(last) = save::load_last(t)? {
             let name = list.new_base(p, true);
             log::note(&format!("There is no log yet. {} becomes its base file {name}", dump.display()));
             // Later saves get a new file, so this one can have two names.
@@ -818,6 +890,7 @@ impl Log {
                     fs::copy(&dump, &to)?;
                     File::open(&to)?.sync_all()
                 })
+                .map(|()| last.past)
                 .map_err(|e| format!("Can't make the AOF base file {name}: {}", why(e)));
         }
         let rdb = srv().config.on("aof-use-rdb-preamble");
@@ -827,6 +900,7 @@ impl Log {
             true => save::write_empty(put),
             false => Ok(()),
         })
+        .map(|()| None)
     }
     /// DEBUG LOADAOF: everything again from the files. All other threads are stopped.
     pub fn reload(&'static self, c: &mut Ctx) -> Res {
@@ -842,9 +916,9 @@ impl Log {
             self.clean();
             // One more level, so that the end of a command does not let the others go.
             c.t.depth += 1;
-            c.t.feeding = false;
-            let r = load(c.t, false, &place, &l);
-            c.t.feeding = sv.feed.on();
+            (c.t.quiet, c.t.feeding) = (true, false);
+            let r = load(c.t, false, &place, &l).map(drop);
+            (c.t.quiet, c.t.feeding) = (false, sv.feed.on());
             c.t.depth -= 1;
             r
         });
@@ -890,8 +964,9 @@ impl Log {
         self.delayed.store(0, Relaxed);
     }
 }
-/// Runs all files. Returns up to where the last one makes sense.
-fn load(t: &mut Thread, turns: bool, p: &Place, list: &Manifest) -> Result<u64, String> {
+/// Runs all files. Returns up to where the last one makes sense, and whose history they hold. `turns`: at the start of
+/// the server, when nobody else works.
+fn load(t: &mut Thread, turns: bool, p: &Place, list: &Manifest) -> Result<(u64, Option<repl::Past>), String> {
     let sv: &Server = srv();
     let parts: Vec<_> = list.parts().collect();
     let mut sizes = vec![];
@@ -901,7 +976,7 @@ fn load(t: &mut Thread, turns: bool, p: &Place, list: &Manifest) -> Result<u64, 
         sizes.push(m.len());
     }
     sv.save.load.begin(sizes.iter().sum());
-    let mut r = Runner::new(t, turns, "AOF-loading-client");
+    let mut r = Runner::new(t, turns, ("server", "AOF-loading-client"));
     let mut good = 0;
     for (i, x) in parts.iter().enumerate() {
         let (name, path, from) = (&x.name, p.file(&x.name), clock::mono_ms());
@@ -931,5 +1006,5 @@ fn load(t: &mut Thread, turns: bool, p: &Place, list: &Manifest) -> Result<u64, 
         let what = if i == 0 && list.base.is_some() { "base" } else { "incr" };
         log::note(&format!("DB loaded from {what} file {name}: {:.3} seconds", (clock::mono_ms() - from) as f64 / 1000.0));
     }
-    Ok(if list.incr.is_empty() { 0 } else { good })
+    Ok((if list.incr.is_empty() { 0 } else { good }, r.past))
 }

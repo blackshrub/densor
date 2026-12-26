@@ -635,31 +635,40 @@ fn zrandmember(c: &mut Ctx, a: Args) -> Res {
     if with && !(-(i64::MAX / 2)..=i64::MAX / 2).contains(&count) {
         return Err("ERR value is out of range".into());
     }
+    let most = crate::net::most_output(c.me);
     c.zset(a[1], |o, z| {
         let Some(z) = z.filter(|_| count != 0) else { return o.array(0) };
         let (len, n) = (z.len(), count.unsigned_abs() as usize);
-        let places: Vec<usize> = if count < 0 {
-            (0..n).map(|_| rng.below(len as u64) as usize).collect()
-        } else if n >= len {
-            (0..len).collect()
-        } else {
-            pick(&mut rng, len, n)
+        // The same entry may come again when the count is negative.
+        let places = match count {
+            1.. if n < len => pick(&mut rng, len, n),
+            _ => vec![],
         };
-        o.array(if with && !o.v3 { places.len() * 2 } else { places.len() });
-        if places.len() > 64 && len < places.len() * 64 {
-            // One walk is cheaper than many searches.
-            let mut all = Vec::with_capacity(len);
+        let n = if count < 0 { n } else { n.min(len) };
+        o.array(if with && !o.v3 { n * 2 } else { n });
+        // One walk is cheaper than many searches.
+        let mut all = vec![];
+        if n > 64 && len / 64 < n {
             z.range(0, len, |m, s| {
                 all.push((m.to_vec(), s));
                 true
             });
-            places.iter().for_each(|p| show(o, Item::new(&all[*p].0), all[*p].1, with));
-        } else {
-            for p in places {
+        }
+        for i in 0..n {
+            let p = match count {
+                ..0 => rng.below(len as u64) as usize,
+                _ => places.get(i).copied().unwrap_or(i),
+            };
+            if let Some((m, s)) = all.get(p) {
+                show(o, Item::new(m), *s, with);
+            } else {
                 z.range(p, 1, |m, s| {
                     show(o, m, s, with);
                     false
                 });
+            }
+            if o.at() > most {
+                break;
             }
         }
     })

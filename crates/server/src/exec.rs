@@ -81,6 +81,10 @@ pub struct Thread {
     pub fx: Effects,
     /// Changes go to the log or to replicas.
     pub feeding: bool,
+    /// What this thread runs comes from a stream or a file already, so it never goes to ours.
+    pub quiet: bool,
+    /// Changes went to the stream in this turn.
+    pub pushed: bool,
     /// Commands inside EXEC or a script.
     pub depth: u32,
     /// All other threads are stopped, by this one.
@@ -127,6 +131,8 @@ impl Thread {
             st: &sv.stats[id],
             fx: Effects::default(),
             feeding: false,
+            quiet: false,
+            pushed: false,
             depth: 0,
             world: None,
             locks: vec![],
@@ -148,7 +154,12 @@ impl Thread {
     pub fn sync_clock(&mut self) {
         self.mark = (clock::now_us(), clock::ticks());
         (self.now, self.now_us) = (self.mark.0 / 1000, self.mark.0);
-        self.feeding = srv().feed.on();
+        self.look_at_feed();
+    }
+    /// Somebody may want changes since the last look. The answer holds as long as this thread does not wait for others.
+    #[inline(always)]
+    fn look_at_feed(&mut self) {
+        self.feeding = !self.quiet && srv().feed.on();
     }
     #[inline(always)]
     fn tick(&mut self, ticks: u64) {
@@ -189,8 +200,9 @@ pub enum Why {
     Read,
     /// Reads for a group: also ends when the stream or its group goes away.
     Group,
-    /// WAIT: replicas, log on this server, offset.
-    Copies(i64, i64, u64),
+    /// WAIT and WAITAOF: so many replicas have everything up to a place, the last number. With the second number they
+    /// have it on their disk, and so does this server if it is 1.
+    Copies(i64, Option<i64>, u64),
     /// SHUTDOWN: the end of the server.
     End,
 }
@@ -485,7 +497,11 @@ pub fn gone(db: &Db, g: Gone) {
 /// Serves the clients that waited for a key which `gone` told about. The thread is not in a turn.
 pub fn after_gone() {
     SIDE.with_borrow_mut(|side| {
-        if let Some(t) = side.as_mut().filter(|t| !t.ready.is_empty()) {
+        let Some(t) = side.as_mut() else { return };
+        if std::mem::take(&mut t.pushed) {
+            crate::repl::wake();
+        }
+        if !t.ready.is_empty() {
             let e = &srv().store.epochs;
             e.enter(t.id);
             t.sync_clock();
@@ -524,6 +540,7 @@ pub fn locked<R>(t: &mut Thread, n: usize, k: &Key, f: impl FnOnce(&mut Thread, 
     let s = &srv().store;
     let seg = [(n as u32, s.db(n).seg_of(k.h) as u32)];
     s.lock_all(t.id, &seg, true, false);
+    t.look_at_feed();
     let r = f(t, s.db(n));
     s.unlock_all(&seg, true, false);
     r
@@ -535,6 +552,7 @@ pub fn commit(t: &mut Thread) -> u64 {
     }
     let at = srv().feed.push(t.id, &t.fx);
     t.fx.clear();
+    t.pushed = true;
     at
 }
 
@@ -694,6 +712,10 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
             sv.store.lock_all(t.id, &t.locks, t.writes, hide);
         }
     }
+    if !nested {
+        // While this thread waited, a snapshot may have been taken that does not hold what comes now.
+        t.look_at_feed();
+    }
     let db = sv.store.db(me.db);
     let at = if me.flags & state::PRIMARY != 0 { 0 } else { t.now };
     let held = inside || matches!(need, Need::Shared | Need::Writer);
@@ -788,7 +810,7 @@ fn purge_all(t: &mut Thread, cmd: &'static Command, a: Args, db: &'static Db, no
 }
 
 /// Runs the commands of clients that wait for keys that changed.
-fn serve(t: &mut Thread) {
+pub fn serve(t: &mut Thread) {
     t.serving = true;
     while let Some((db, key)) = t.ready.pop_front() {
         for w in srv().interest.waiters(db, &key) {
