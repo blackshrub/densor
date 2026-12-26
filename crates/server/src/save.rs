@@ -603,6 +603,8 @@ pub struct Loader<'a> {
     pub now: u64,
     /// Keys may be there already.
     pub merge: bool,
+    /// What becomes of the functions that are there.
+    pub libs: script::Policy,
     /// The thread is not inside a turn, and starts one now and then.
     pub turns: bool,
     pub libraries: Vec<Vec<u8>>,
@@ -615,7 +617,8 @@ impl<'a> Loader<'a> {
     pub fn new(t: &'a mut Thread, turns: bool) -> Loader<'a> {
         let now = clock::now_ms();
         let delay = srv().config.num("key-load-delay");
-        Loader { t, db: 0, now, merge: false, turns, libraries: vec![], aux: vec![], keys: 0, expired: 0, delay }
+        let libs = script::Policy::Flush;
+        Loader { t, db: 0, now, merge: false, libs, turns, libraries: vec![], aux: vec![], keys: 0, expired: 0, delay }
     }
 }
 impl rdb::Sink for Loader<'_> {
@@ -685,5 +688,5 @@ pub fn load_file(l: &mut Loader, path: &std::path::Path) -> Result<(), Error> {
         srv().store.epochs.leave(l.t.id);
     }
     end?;
-    script::load_libraries(std::mem::take(&mut l.libraries)).map_err(Error::Sink)
+    script::load_libraries(&std::mem::take(&mut l.libraries), l.libs).map_err(Error::Sink)
 }

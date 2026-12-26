@@ -131,7 +131,7 @@ pub fn report() -> Report {
         *(if copy == crate::client::state::REPLICA { &mut replicas } else { &mut clients }) += i.memory();
     }
     let (backlog, log) = (sv.feed.backlog_bytes(), sv.feed.log_bytes());
-    let scripts = script::memory();
+    let scripts = script::memory().iter().sum::<u64>();
     let index: usize = (0..sv.store.dbs()).filter_map(|n| sv.store.db_if(n)).map(index).sum();
     let overhead = start + clients + replicas + backlog + log + scripts + index as u64;
     Report {

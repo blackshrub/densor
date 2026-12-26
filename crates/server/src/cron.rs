@@ -147,30 +147,46 @@ fn work() {
     save::cron();
     repl::cron();
 }
+/// Takes new connections. Waits for them, or for a call to look around, at most this long.
+fn look(ms: i32) {
+    let mut p: Vec<libc::pollfd> = net::LISTENERS
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|l| l.fd)
+        .chain([WAKE.load(Relaxed)])
+        .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
+        .collect();
+    // SAFETY: the list lives through the call.
+    unsafe { libc::poll(p.as_mut_ptr(), p.len() as u64, ms) };
+    let mut n = 0u64;
+    // SAFETY: empties a counter of ours.
+    unsafe { libc::read(WAKE.load(Relaxed), &mut n as *mut u64 as *mut _, 8) };
+    let l = net::LISTENERS.lock().unwrap();
+    l.iter().filter(|l| p.iter().any(|p| p.fd == l.fd && p.revents != 0)).for_each(net::take_new);
+}
+/// While this thread waits for others: who is new may bring the command that ends the wait.
+fn meanwhile() {
+    look(0);
+    if let Some(e) = *REQUEST.lock().unwrap()
+        && e.save == Some(false)
+        && srv().has(gate::BUSY)
+    {
+        leave();
+    }
+}
+/// The end while a script runs that cannot be stopped, and without a save.
+fn leave() -> ! {
+    remove_files();
+    log::warn("Densor is now ready to exit, bye bye...");
+    std::process::exit(0)
+}
 /// Runs until the server ends.
 pub fn run() -> ! {
     let mut next = clock::mono_ms();
+    densor_store::epoch::meanwhile(meanwhile);
     loop {
-        let mut p: Vec<libc::pollfd> = net::LISTENERS
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|l| l.fd)
-            .chain([WAKE.load(Relaxed)])
-            .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
-            .collect();
-        let wait = next.saturating_sub(clock::mono_ms()).min(100);
-        // SAFETY: the list lives through the call.
-        unsafe { libc::poll(p.as_mut_ptr(), p.len() as u64, wait as i32) };
-        let mut n = 0u64;
-        // SAFETY: empties a counter of ours.
-        unsafe { libc::read(WAKE.load(Relaxed), &mut n as *mut u64 as *mut _, 8) };
-        {
-            let l = net::LISTENERS.lock().unwrap();
-            for l in l.iter().filter(|l| p.iter().any(|p| p.fd == l.fd && p.revents != 0)) {
-                net::take_new(l);
-            }
-        }
+        look(next.saturating_sub(clock::mono_ms()).min(100) as i32);
         match SIGNAL.load(SeqCst) {
             0 | -1 => {}
             n => {
@@ -201,6 +217,14 @@ pub fn run() -> ! {
 }
 fn try_to_end(e: Ending) {
     let (sv, now) = (srv(), clock::now_ms());
+    if sv.has(gate::BUSY) {
+        if e.save == Some(false) {
+            leave();
+        }
+        // The script has to end first. One that changed something is not cut off in the middle.
+        sv.scripts.stop();
+        return;
+    }
     let me = sv.workers + helper::MAIN;
     if UNTIL.load(Relaxed) == 0 {
         // From here on no write is answered that the last save would not hold.
@@ -247,6 +271,11 @@ fn finish(e: Ending, me: usize) -> bool {
             }
         }
     }
+    remove_files();
+    true
+}
+fn remove_files() {
+    let sv = srv();
     let pid = sv.config.text("pidfile");
     if !pid.is_empty() {
         log::note("Removing the pid file.");
@@ -257,5 +286,4 @@ fn finish(e: Ending, me: usize) -> bool {
         log::note("Removing the unix socket file.");
         let _ = std::fs::remove_file(path);
     }
-    true
 }

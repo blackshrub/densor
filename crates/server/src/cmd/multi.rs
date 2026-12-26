@@ -2,6 +2,7 @@
 use super::List;
 use crate::client::{Multi, state};
 use crate::exec::{Args, Ctx, Res, call};
+use crate::server::gate;
 use crate::{acl, client::Gate};
 use std::sync::atomic::Ordering::*;
 
@@ -43,8 +44,9 @@ fn watch(c: &mut Ctx, a: Args) -> Res {
     let db = c.me.db as u32;
     for k in &a[1..] {
         if !c.me.watch.iter().any(|w| w.db == db && w.key == *k) {
-            let rec = c.db.head(c.s, &c.key(k), 0, c.held);
-            let stale = rec.is_some_and(|r| r.expired(c.now));
+            // While a script is slow its keys cannot be looked at. EXEC fails then if the key was over.
+            let look = !c.t.aside && !c.sv.has(gate::BUSY);
+            let stale = look && c.db.head(c.s, &c.key(k), 0, c.held).is_some_and(|r| r.expired(c.now));
             c.sv.interest.watch(c.me, db, k, stale);
         }
     }

@@ -189,6 +189,8 @@ pub struct Vm {
     budget: std::cell::Cell<i64>,
     depth: u32,
     scratch: Vec<u8>,
+    /// The chunk and line that raised the error on its way out.
+    pub(crate) fault_at: Option<(Vec<u8>, u32)>,
 }
 
 pub(crate) fn lua_mod(a: f64, b: f64) -> f64 {
@@ -224,6 +226,7 @@ impl Vm {
             budget: std::cell::Cell::new(i64::from(limits.hook_interval)),
             depth: 0,
             scratch: Vec::new(),
+            fault_at: None,
         };
         crate::base::open(&mut vm);
         crate::strlib::open(&mut vm);
@@ -265,6 +268,7 @@ impl Vm {
     pub fn call(&mut self, f: &Func, args: &[Value], host: &mut dyn Host) -> Res<Vec<Value>> {
         self.budget.set(i64::from(self.limits.hook_interval));
         self.st.top = 0;
+        self.fault_at = None;
         let r = self.call_value(host, self.pinned(f), args);
         self.temps.clear();
         r.map(|()| std::mem::take(&mut self.ret))
@@ -307,6 +311,14 @@ impl Vm {
     }
     pub fn table(&mut self) -> TabRef {
         self.heap.new_table(0, 0)
+    }
+    /// A table with room for `n` numbered entries.
+    pub fn list(&mut self, n: usize) -> TabRef {
+        self.heap.new_table(n, 0)
+    }
+    /// The chunk and the line that raised the error which the last [`Vm::call`] returned.
+    pub fn error_line(&self) -> Option<(&[u8], u32)> {
+        self.fault_at.as_ref().map(|(chunk, line)| (&chunk[..], *line))
     }
     /// Raw read.
     pub fn get(&mut self, t: TabRef, k: Value) -> Value {
@@ -622,6 +634,13 @@ impl Vm {
         self.depth -= 1;
         (self.st.top, self.from_lua, self.in_native) = saved;
         if r.is_err() {
+            if self.fault_at.is_none()
+                && let Some(f) = self.st.frames.last()
+            {
+                let p = &self.heap.protos.items[f.proto as usize];
+                let line = p.lines.get((f.pc as usize).saturating_sub(1)).copied().unwrap_or(0);
+                self.fault_at = Some((p.chunk.to_vec(), line as u32));
+            }
             self.st.frames.truncate(frames);
             self.close_upvals(slot);
             self.ret.clear();

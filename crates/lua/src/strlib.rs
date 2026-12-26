@@ -649,6 +649,12 @@ const STRING: &[(&str, NativeFn)] = &[
         let s = vm.arg_str(a, 0)?;
         vm.num(vm.heap.text(s).len() as f64)
     }),
+    // Compiled code cannot be loaded, for safety. This is enough for a program to find that out.
+    ("dump", |vm, _, a| match vm.arg(a, 0) {
+        Value::Func(_) => vm.ret_str(b"\x1bLua"),
+        Value::Native(_) => Err(vm.error("unable to dump given function")),
+        _ => Err(vm.type_arg(a, 0, "function")),
+    }),
     ("sub", |vm, _, a| {
         let s = vm.arg_str(a, 0)?;
         let len = vm.heap.text(s).len();

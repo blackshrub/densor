@@ -1,6 +1,6 @@
 //! Checks before a command runs, for clients or times that are not the usual ones. The order is the one of Valkey, so
 //! that a client gets the same error when several apply.
-use crate::client::{Client, Gate, Multi, state};
+use crate::client::{Client, Gate, state};
 use crate::command::{Command, category, flag};
 use crate::exec::{Args, NO_AUTH, Thread, queue, reject, wrong_arity};
 use crate::server::{gate, srv};
@@ -10,11 +10,15 @@ use std::sync::atomic::Ordering::*;
 pub const OOM: &str = "OOM command not allowed when used memory > 'maxmemory'.";
 pub const READ_ONLY: &str = "READONLY You can't write against a read only replica.";
 pub const LOADING: &str = "LOADING Valkey is loading the dataset in memory";
-const STALE: &str = "MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.";
-const FEW: &str = "NOREPLICAS Not enough good replicas to write.";
-const BUSY: &str = "BUSY Valkey is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.";
-const BUSY_FUNCTION: &str = "BUSY Valkey is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE.";
+pub const STALE: &str = "MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.";
+pub const FEW: &str = "NOREPLICAS Not enough good replicas to write.";
+pub const BUSY: &str = "BUSY Valkey is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.";
+pub const BUSY_FUNCTION: &str = "BUSY Valkey is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE.";
 
+/// The error for clients that would have to wait for a script.
+pub fn busy() -> &'static str {
+    if srv().scripts.busy_function() { BUSY_FUNCTION } else { BUSY }
+}
 /// DEBUG and MODULE work only where the settings allow them.
 pub fn protected(me: &Client, cmd: &Command) -> Option<String> {
     let debug = cmd.name == "debug";
@@ -33,6 +37,7 @@ pub fn protected(me: &Client, cmd: &Command) -> Option<String> {
 /// False: the command was answered, put aside or queued.
 pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> bool {
     let sv = srv();
+    let busy_now = t.aside || sv.has(gate::BUSY);
     let mut no = |me: &mut Client, e: &str| {
         reject(t, me, Some(cmd), e);
         false
@@ -46,18 +51,23 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
         return no(me, &e);
     }
     let gates = sv.gates.load(Relaxed);
-    let queued =
-        |f: u64| cmd.has(flag::EXEC) && me.multi.as_ref().is_some_and(|m| m.queue.iter().any(|q| q.cmd.has(f)));
-    let write = cmd.has(flag::WRITE) || queued(flag::WRITE);
-    let read = cmd.has(flag::READONLY) || queued(flag::READONLY);
-    let may_send = cmd.has(flag::MAY_REPLICATE) || queued(flag::MAY_REPLICATE);
-    let no_oom = cmd.has(flag::DENYOOM) || queued(flag::DENYOOM);
-    // Whether the command, and every one of the transaction it runs, has a flag.
-    let all = |f: u64| {
-        let odd = |m: &Multi| m.queue.iter().any(|q| !q.cmd.has(f));
-        cmd.has(f) && !(cmd.has(flag::EXEC) && me.multi.as_deref().is_some_and(odd))
-    };
-    let (stale_ok, loading_ok) = (all(flag::STALE), all(flag::LOADING));
+    // What the command does, and what any or all commands of the transaction do that it runs.
+    let of = |cmd: &Command, a: Args| if cmd.has(flag::SCRIPT) { crate::script::flags(cmd, a) } else { cmd.flags };
+    let (mut any, mut all) = (of(cmd, a), cmd.flags);
+    if cmd.has(flag::SCRIPT) {
+        all = any;
+    }
+    if cmd.has(flag::EXEC) {
+        for q in me.multi.iter().flat_map(|m| &m.queue) {
+            let a: Vec<&[u8]> = q.args.iter().map(|x| &x[..]).collect();
+            let f = of(q.cmd, &a);
+            any |= f;
+            all &= f;
+        }
+    }
+    let (write, read, may_send) = (any & flag::WRITE != 0, any & flag::READONLY != 0, any & flag::MAY_REPLICATE != 0);
+    let no_oom = any & flag::DENYOOM != 0;
+    let (stale_ok, loading_ok) = (all & flag::STALE != 0, all & flag::LOADING != 0);
     let obeyed = me.flags & state::PRIMARY != 0;
     if !me.authed && !cmd.has(flag::NO_AUTH) {
         return no(me, NO_AUTH);
@@ -125,8 +135,9 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     if gates & gate::LOADING != 0 && !loading_ok {
         return no(me, LOADING);
     }
-    if gates & gate::BUSY != 0 && !cmd.has(flag::ALLOW_BUSY) {
-        return no(me, if sv.scripts.busy_function() { BUSY_FUNCTION } else { BUSY });
+    if busy_now && !cmd.has(flag::ALLOW_BUSY) {
+        reject(t, me, Some(cmd), busy());
+        return false;
     }
     if me.flags & (state::REPLICA | state::MONITOR) != 0 && (write || read || may_send) {
         return no(me, "ERR Replica can't interact with the keyspace");

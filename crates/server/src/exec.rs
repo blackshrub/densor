@@ -101,6 +101,9 @@ pub struct Thread {
     over: Vec<(u32, Vec<u8>)>,
     /// Commands run so far.
     pub ran: u64,
+    /// This one only answers clients while another on the same thread is in the middle of something. It takes no
+    /// locks, and runs only what is allowed while a script is slow.
+    pub aside: bool,
 }
 thread_local! {
     static ID: Cell<usize> = const { Cell::new(usize::MAX) };
@@ -132,6 +135,7 @@ impl Thread {
             full: false,
             over: vec![],
             ran: 0,
+            aside: false,
         }
     }
     /// Start of a turn: reads the clock.
@@ -552,6 +556,9 @@ fn roams(cmd: &Command, a: Args) -> bool {
 }
 fn plan(t: &mut Thread, me: &Client, cmd: &'static Command, a: Args) -> Need {
     t.locks.clear();
+    if t.aside {
+        return Need::Nothing;
+    }
     let s = &srv().store;
     if cmd.has(flag::ALONE) {
         return Need::World;
@@ -579,7 +586,8 @@ fn plan(t: &mut Thread, me: &Client, cmd: &'static Command, a: Args) -> Need {
     note(t, me.db, cmd, a);
     t.locks.sort_unstable();
     t.locks.dedup();
-    if write || (cmd.has(flag::SCRIPT) && !cmd.has(flag::READONLY)) { Need::Writer } else { Need::Shared }
+    let writes = if cmd.has(flag::SCRIPT) { crate::script::writes(cmd, a) } else { write };
+    if writes { Need::Writer } else { Need::Shared }
 }
 /// EXEC locks what its commands need, and what the client watches.
 fn plan_exec(t: &mut Thread, me: &Client) -> Need {
@@ -641,9 +649,10 @@ fn claim(t: &mut Thread, me: &Client, cmd: &'static Command, a: Args) {
 pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> bool {
     let sv = srv();
     let start = clock::ticks();
-    t.tick(start);
     let nested = t.depth > 0;
+    // Time stands still inside a script and EXEC.
     if !nested {
+        t.tick(start);
         me.cmd = cmd.id as u32 + 1;
         t.ran += 1;
     }
@@ -659,8 +668,9 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     let several = cmd.has(flag::EXEC | flag::SCRIPT);
     let hide = several || t.locks.len() > 1;
     let token = cmd.has(flag::SCRIPT) && matches!(need, Need::Shared | Need::Writer);
-    if token {
-        sv.take_token(t.id);
+    if token && !sv.take_token(t.id, me.flags & state::PRIMARY != 0) {
+        reject(t, me, Some(cmd), crate::gate::busy());
+        return false;
     }
     match need {
         Need::Nothing => {}
@@ -821,7 +831,7 @@ pub fn request(t: &mut Thread, me: &mut Client, cmd: Option<&'static Command>, a
             }
         }
     }
-    if gated(me, sv) {
+    if gated(me, sv) || t.aside {
         if !crate::gate::pass(t, me, cmd, a) {
             return;
         }

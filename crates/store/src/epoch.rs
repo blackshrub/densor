@@ -2,7 +2,7 @@
 //! is used again only when every thread has started a newer turn. The same marks allow one thread to stop all others.
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*, fence};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 #[repr(align(128))]
 struct Mark(AtomicU64);
@@ -24,6 +24,11 @@ pub struct Epochs {
 thread_local! {
     /// The turn this thread is in.
     static TURN: Cell<(*const Epochs, usize)> = const { Cell::new((std::ptr::null(), 0)) };
+    static MEANWHILE: Cell<Option<fn()>> = const { Cell::new(None) };
+}
+/// Sets what this thread does about every millisecond while it waits for others. It may hold locks then.
+pub fn meanwhile(f: fn()) {
+    MEANWHILE.set(Some(f))
 }
 pub struct Stopped<'a> {
     e: &'a Epochs,
@@ -124,7 +129,14 @@ impl Epochs {
         }
         let mut n = 0;
         'again: loop {
-            let g = self.stopper.lock().unwrap_or_else(|e| e.into_inner());
+            let g = match self.stopper.try_lock() {
+                Ok(g) => g,
+                Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(TryLockError::WouldBlock) => {
+                    wait(&mut n);
+                    continue;
+                }
+            };
             let gives_way = || !urgent && self.urgent.load(SeqCst);
             if !gives_way() {
                 self.stop.store(true, SeqCst);
@@ -174,6 +186,11 @@ pub fn wait(n: &mut u32) {
     } else if *n < 200 {
         std::thread::yield_now();
     } else {
+        if *n % 16 == 0
+            && let Some(f) = MEANWHILE.get()
+        {
+            f();
+        }
         std::thread::sleep(std::time::Duration::from_micros(50));
     }
 }

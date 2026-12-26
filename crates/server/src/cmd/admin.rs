@@ -117,6 +117,9 @@ pub const LIST: List = &[
         if !e.now && !c.may_block() {
             return Err("ERR SHUTDOWN without NOW or ABORT isn't allowed for DENY BLOCKING client".into());
         }
+        if e.save != Some(false) && (c.t.aside || c.sv.has(gate::BUSY)) {
+            return Err(crate::gate::busy().into());
+        }
         log::warn("User requested shutdown...");
         c.block = Some(Block { keys: vec![], until: 0, nil: Nil::Bulk, why: Why::End, args: None });
         cron::end(e);
@@ -376,7 +379,13 @@ pub fn secret(cmd: &Command, a: Args, i: usize) -> bool {
 /// Shows a command to everybody who listens with MONITOR.
 #[cold]
 pub fn monitor(t: &mut Thread, me: &Client, cmd: &Command, a: Args) {
-    if cmd.has(flag::SKIP_MONITOR | flag::ADMIN) {
+    if !cmd.has(flag::SKIP_MONITOR | flag::ADMIN) {
+        show(t, me, cmd, a);
+    }
+}
+/// Shows a request to all clients that watch, if there are any.
+pub fn show(t: &mut Thread, me: &Client, cmd: &Command, a: Args) {
+    if !srv().has(gate::MONITOR) {
         return;
     }
     let us = t.now_us();

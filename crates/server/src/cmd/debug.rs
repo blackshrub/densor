@@ -3,6 +3,7 @@ use super::admin::help_lines;
 use super::keys::encoding;
 use super::{List, dump, is};
 use crate::exec::{Args, Ctx, NO_KEY, NOT_INT, Res};
+use crate::script::Policy;
 use crate::{config, log, save, text};
 use densor_store::bytes::hash;
 use densor_store::record::Rec;
@@ -245,6 +246,11 @@ fn reload(c: &mut Ctx, a: Args) -> Res {
     }
     let mut l = save::Loader::new(c.t, false);
     l.merge = merge;
+    l.libs = match flush {
+        true => Policy::Flush,
+        _ if merge => Policy::Replace,
+        _ => Policy::Append,
+    };
     if let Err(e) = save::load_file(&mut l, &save::paths().0) {
         log::warn(&format!("Error loading the DB: {e}"));
         return Err("ERR Error trying to load the RDB dump, check server logs.".into());

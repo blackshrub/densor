@@ -10,5 +10,6 @@ densor-store = { path = "../store" }
 densor-lua = { path = "../lua" }
 densor-rdb = { path = "../rdb" }
 libc = "0.2"
+ring = "0.17"
 tikv-jemallocator = { version = "0.6", features = ["stats"] }
 tikv-jemalloc-sys = { version = "0.6", features = ["stats"] }

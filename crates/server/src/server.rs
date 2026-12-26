@@ -463,12 +463,16 @@ impl Server {
         self.config.on("lazyfree-lazy-expire")
     }
     /// Only one script that may touch any key runs at a time. The caller holds no locks yet.
-    pub fn take_token(&self, me: usize) {
+    pub fn take_token(&self, me: usize, patient: bool) -> bool {
         let mut n = 0;
         while self.token.swap(true, Acquire) {
+            if !patient && self.has(gate::BUSY) {
+                return false;
+            }
             self.store.epochs.step_aside(me);
             densor_store::epoch::wait(&mut n);
         }
+        true
     }
     pub fn give_token(&self) {
         self.token.store(false, Release)

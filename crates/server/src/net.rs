@@ -7,7 +7,9 @@ use crate::resp::{Limits, Out, Parsed, parse};
 use crate::server::{gate, srv};
 use crate::{clock, config, text};
 use densor_store::index::{Segment, prefetch};
+use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex};
 
@@ -82,24 +84,53 @@ struct Slot {
     c: Option<Box<Client>>,
     age: u32,
 }
-pub struct Worker {
-    pub t: Thread,
-    poll: i32,
+/// The clients of a thread.
+#[derive(Default)]
+struct Conns {
     slots: Vec<Slot>,
     free: Vec<u32>,
     ids: HashMap<u64, u32>,
-    buf: Vec<u8>,
-    places: Vec<(u32, u32)>,
-    args: Vec<&'static [u8]>,
-    batch: Vec<(u32, u32, u32)>,
-    hot: Vec<(&'static Segment, u64)>,
     /// Clients with something to write that is not on its way.
     talk: Vec<u32>,
     /// When the wait of blocked clients ends.
     ends: BTreeSet<(u64, u64)>,
     paused: Vec<u64>,
+}
+impl Conns {
+    /// A client is not in its place while its requests run.
+    fn take(&mut self, s: u32) -> Option<Box<Client>> {
+        self.slots[s as usize].c.take()
+    }
+}
+pub struct Worker {
+    pub t: Thread,
+    poll: i32,
+    conns: Rc<RefCell<Conns>>,
+    buf: Vec<u8>,
+    places: Vec<(u32, u32)>,
+    args: Vec<&'static [u8]>,
+    batch: Vec<(u32, u32, u32)>,
+    hot: Vec<(&'static Segment, u64)>,
     checked: u64,
     pub stop: bool,
+}
+thread_local! {
+    /// A second worker for the same clients, for the time that a script or a long wait keeps the first one.
+    static SECOND: RefCell<Option<Box<Worker>>> = const { RefCell::new(None) };
+}
+/// Serves the other clients of this thread while a script runs for longer than it should.
+pub fn serve_others() {
+    if !srv().has(gate::BUSY) {
+        return;
+    }
+    SECOND.with(|w| {
+        // It is taken already when one of its clients has to wait itself.
+        if let Ok(mut w) = w.try_borrow_mut()
+            && let Some(w) = w.as_mut()
+        {
+            w.round(0);
+        }
+    })
 }
 fn ctl(poll: i32, op: i32, fd: i32, events: u32, data: u64) -> i32 {
     let mut e = libc::epoll_event { events, u64: data };
@@ -116,58 +147,62 @@ impl Worker {
         let poll = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
         assert!(poll >= 0, "epoll_create1 failed");
         ctl(poll, libc::EPOLL_CTL_ADD, srv().mail[id].bell, libc::EPOLLIN as u32, BELL);
+        Worker::with(id, poll, Default::default())
+    }
+    fn with(id: usize, poll: i32, conns: Rc<RefCell<Conns>>) -> Worker {
         Worker {
             t: Thread::new(id),
             poll,
-            slots: vec![],
-            free: vec![],
-            ids: HashMap::new(),
-            buf: vec![0; READ],
+            conns,
+            buf: vec![],
             places: vec![],
             args: vec![],
             batch: vec![],
             hot: vec![],
-            talk: vec![],
-            ends: BTreeSet::new(),
-            paused: vec![],
             checked: 0,
             stop: false,
         }
     }
     pub fn run(&mut self) {
-        let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; EVENTS];
+        let mut second = Box::new(Worker::with(self.t.id, self.poll, self.conns.clone()));
+        second.t.aside = true;
+        SECOND.set(Some(second));
+        densor_store::epoch::meanwhile(serve_others);
         while !self.stop {
-            let n = self.sleep(&mut events);
-            if self.mail_waits() {
-                self.turn(|w| w.read_mail());
-            }
-            for e in &events[..n] {
-                let (what, data) = (e.events, e.u64);
-                if data == BELL {
-                    let mut b = 0u64;
-                    // SAFETY: reads 8 bytes from a descriptor of ours.
-                    unsafe { libc::read(srv().mail[self.t.id].bell, &mut b as *mut u64 as *mut _, 8) };
-                    continue;
-                }
-                let (slot, age) = (data as u32, (data >> 32) as u32);
-                if self.slots[slot as usize].age == age && self.slots[slot as usize].c.is_some() {
-                    self.turn(|w| w.ready(slot, what));
-                }
-            }
-            if !self.ends.is_empty() || self.t.now >= self.checked + 1000 {
-                self.turn(|w| w.clock());
-            }
+            self.round(1000);
         }
     }
-    fn mail_waits(&self) -> bool {
-        srv().mail[self.t.id].full.load(SeqCst)
+    fn conns(&self) -> RefMut<'_, Conns> {
+        self.conns.borrow_mut()
     }
-    fn sleep(&mut self, events: &mut [libc::epoll_event]) -> usize {
+    /// Waits for something to do, at most this many milliseconds, and does it.
+    fn round(&mut self, most: u64) {
+        let mut events = [libc::epoll_event { events: 0, u64: 0 }; EVENTS];
+        let n = self.sleep(&mut events, most);
+        if srv().mail[self.t.id].full.load(SeqCst) {
+            self.turn(|w| w.read_mail());
+        }
+        for e in &events[..n] {
+            let (what, data) = (e.events, e.u64);
+            if data == BELL {
+                let mut b = 0u64;
+                // SAFETY: reads 8 bytes from a descriptor of ours.
+                unsafe { libc::read(srv().mail[self.t.id].bell, &mut b as *mut u64 as *mut _, 8) };
+                continue;
+            }
+            let (slot, age) = (data as u32, (data >> 32) as u32);
+            let fits = |s: &Slot| s.age == age && s.c.is_some();
+            if fits(&self.conns().slots[slot as usize]) {
+                self.turn(|w| w.ready(slot, what));
+            }
+        }
+        if !self.conns().ends.is_empty() || self.t.now >= self.checked + 1000 {
+            self.turn(|w| w.clock());
+        }
+    }
+    fn sleep(&mut self, events: &mut [libc::epoll_event], most: u64) -> usize {
         let mb = &srv().mail[self.t.id];
-        let most = match self.ends.first() {
-            Some(e) => e.0.saturating_sub(clock::now_ms()).min(1000) as i32,
-            None => 1000,
-        };
+        let most = self.conns().ends.first().map_or(most, |e| e.0.saturating_sub(clock::now_ms()).min(most)) as i32;
         mb.sleeps.store(true, SeqCst);
         let most = if mb.full.load(SeqCst) { 0 } else { most };
         // SAFETY: the buffer has room for this many events.
@@ -178,7 +213,9 @@ impl Worker {
     /// One turn: memory that `f` finds stays valid until the end, and nobody stops the world meanwhile.
     fn turn(&mut self, f: impl FnOnce(&mut Worker)) {
         let (sv, start, ran) = (srv(), clock::ticks(), self.t.ran);
-        sv.store.epochs.enter(self.t.id);
+        if !self.t.aside {
+            sv.store.epochs.enter(self.t.id);
+        }
         self.t.sync_clock();
         f(self);
         while !self.t.own.is_empty() {
@@ -186,12 +223,17 @@ impl Worker {
                 self.mail(m);
             }
         }
-        while let Some(s) = self.talk.pop() {
-            if let Some(mut c) = self.slots[s as usize].c.take() {
-                c.net.queued = false;
-                self.write(s, &mut c);
-                self.keep(s, c);
-            }
+        loop {
+            let mut l = self.conns();
+            let Some(s) = l.talk.pop() else { break };
+            let Some(mut c) = l.take(s) else { continue };
+            drop(l);
+            c.net.queued = false;
+            self.write(s, &mut c);
+            self.keep(s, c);
+        }
+        if self.t.aside {
+            return;
         }
         sv.store.epochs.leave(self.t.id);
         sv.store.collect(&mut self.t.l, self.t.now);
@@ -206,8 +248,22 @@ impl Worker {
 
     fn read_mail(&mut self) {
         let mb = &srv().mail[self.t.id];
-        mb.full.store(false, SeqCst);
-        let mails = std::mem::take(&mut *mb.mails.lock().unwrap());
+        let mut l = mb.mails.lock().unwrap();
+        let mails = if self.t.aside {
+            // New clients and the end of others cannot wait. The rest stays, in its order.
+            let conns = self.conns();
+            let here = |id: &u64| conns.ids.get(id).is_some_and(|s| conns.slots[*s as usize].c.is_some());
+            let urgent = |m: &mut Mail| match m {
+                Mail::Accept(_) => true,
+                Mail::Kill { id } => here(id),
+                _ => false,
+            };
+            l.extract_if(.., urgent).collect()
+        } else {
+            mb.full.store(false, SeqCst);
+            std::mem::take(&mut *l)
+        };
+        drop(l);
         for m in mails {
             self.mail(m);
         }
@@ -216,7 +272,7 @@ impl Worker {
         match m {
             Mail::Accept(i) => self.accept(*i),
             Mail::Woken { id, b, sent } => {
-                self.with(id, |w, s, c| {
+                self.client(id, |w, s, c| {
                     if c.waiter.is_some() {
                         w.wake(c);
                         let from = c.out.at();
@@ -229,7 +285,7 @@ impl Worker {
             }
             Mail::Push { ids, b } => {
                 for id in ids {
-                    self.with(id, |w, s, c| {
+                    self.client(id, |w, s, c| {
                         c.out.b.push(if c.out.v3 { b'>' } else { b'*' });
                         c.out.raw(&b[1..]);
                         w.say(s, c);
@@ -238,18 +294,19 @@ impl Worker {
             }
             Mail::Raw { ids, b } => {
                 for id in ids {
-                    self.with(id, |w, s, c| {
+                    self.client(id, |w, s, c| {
                         c.out.raw(&b);
                         w.say(s, c);
                     });
                 }
             }
             Mail::Kill { id } => {
-                self.with(id, |_, _, c| c.flags |= state::CLOSING);
+                self.client(id, |_, _, c| c.flags |= state::CLOSING);
             }
             Mail::Resume => {
-                for id in std::mem::take(&mut self.paused) {
-                    self.with(id, |w, s, c| {
+                let paused = std::mem::take(&mut self.conns().paused);
+                for id in paused {
+                    self.client(id, |w, s, c| {
                         c.flags &= !state::PAUSED;
                         srv().interest.blocked.fetch_sub(1, Relaxed);
                         w.go_on(s, c);
@@ -260,15 +317,18 @@ impl Worker {
         }
     }
     /// Runs `f` with a client of this worker, if it is still there.
-    pub fn with(&mut self, id: u64, f: impl FnOnce(&mut Worker, u32, &mut Client)) -> bool {
-        let Some(&s) = self.ids.get(&id) else { return false };
-        let Some(mut c) = self.slots[s as usize].c.take() else { return false };
+    pub fn client(&mut self, id: u64, f: impl FnOnce(&mut Worker, u32, &mut Client)) -> bool {
+        let found = {
+            let mut l = self.conns();
+            l.ids.get(&id).copied().and_then(|s| l.take(s).map(|c| (s, c)))
+        };
+        let Some((s, mut c)) = found else { return false };
         f(self, s, &mut c);
         self.keep(s, c);
         true
     }
     pub fn clients(&self) -> Vec<u64> {
-        self.ids.keys().copied().collect()
+        self.conns().ids.keys().copied().collect()
     }
     /// Puts a client back after work on it, or ends it.
     fn keep(&mut self, s: u32, mut c: Box<Client>) {
@@ -276,20 +336,20 @@ impl Worker {
             return self.close(s, c);
         }
         c.show();
-        self.slots[s as usize].c = Some(c);
+        self.conns().slots[s as usize].c = Some(c);
     }
     /// Notes that a client has something to write.
     pub fn say(&mut self, s: u32, c: &mut Client) {
         if !c.net.queued && !c.net.polls_write {
             c.net.queued = true;
-            self.talk.push(s);
+            self.conns().talk.push(s);
         }
         self.limit(c);
     }
     fn wake(&mut self, c: &mut Client) {
         if let Some(w) = c.waiter.take() {
             if w.until != 0 {
-                self.ends.remove(&(w.until, c.id));
+                self.conns().ends.remove(&(w.until, c.id));
             }
             c.info.waiter.lock().unwrap().take();
             srv().interest.blocked.fetch_sub(1, Relaxed);
@@ -301,18 +361,20 @@ impl Worker {
 
     fn accept(&mut self, info: Info) {
         let sv = srv();
-        let s = self.free.pop().unwrap_or_else(|| {
-            self.slots.push(Slot { c: None, age: 0 });
-            self.slots.len() as u32 - 1
-        });
         let mut c = Box::new(Client::new(info));
         if c.info.addr.starts_with('/') {
             c.flags |= state::UNIX;
         }
-        let slot = &mut self.slots[s as usize];
+        let mut l = self.conns();
+        let s = l.free.pop().unwrap_or(l.slots.len() as u32);
+        if s as usize == l.slots.len() {
+            l.slots.push(Slot { c: None, age: 0 });
+        }
+        let slot = &mut l.slots[s as usize];
         slot.age = slot.age.wrapping_add(1) & 0x7FFF_FFFF;
         ctl(self.poll, libc::EPOLL_CTL_ADD, c.net.fd, IN, (slot.age as u64) << 32 | s as u64);
-        self.ids.insert(c.id, s);
+        l.ids.insert(c.id, s);
+        drop(l);
         sv.clients[self.t.id].lock().unwrap().insert(c.id, c.info.clone());
         self.keep(s, c);
     }
@@ -323,7 +385,7 @@ impl Worker {
         }
         self.wake(&mut c);
         if c.flags & state::PAUSED != 0 {
-            self.paused.retain(|x| *x != c.id);
+            self.conns().paused.retain(|x| *x != c.id);
             sv.interest.blocked.fetch_sub(1, Relaxed);
         }
         c.unwatch();
@@ -333,16 +395,16 @@ impl Worker {
         if c.flags & state::MONITOR != 0 {
             crate::cmd::admin::end_monitor(c.id);
         }
-        self.ids.remove(&c.id);
+        self.conns().ids.remove(&c.id);
         c.info.dead.store(true, SeqCst);
         sv.clients[self.t.id].lock().unwrap().remove(&c.id);
         sv.client_count.fetch_sub(1, SeqCst);
         // SAFETY: the descriptor belongs to this client.
         unsafe { libc::close(c.net.fd) };
-        self.free.push(s);
+        self.conns().free.push(s);
     }
     fn ready(&mut self, s: u32, what: u32) {
-        let mut c = self.slots[s as usize].c.take().unwrap();
+        let Some(mut c) = self.conns().take(s) else { return };
         if what & OUT != 0 {
             self.write(s, &mut c);
         }
@@ -355,6 +417,9 @@ impl Worker {
         let rest = c.net.rest.len();
         // A long value goes to its place at once, without a detour through the shared buffer.
         let direct = c.net.need > rest + READ;
+        if self.buf.is_empty() {
+            self.buf = vec![0; READ];
+        }
         let (p, room) = if direct {
             c.net.rest.reserve(c.net.need - rest);
             let v = c.net.rest.spare_capacity_mut();
@@ -537,7 +602,7 @@ impl Worker {
     }
     /// The client goes on when a pause is over.
     fn put_aside(&mut self, c: &mut Client) {
-        self.paused.push(c.id);
+        self.conns().paused.push(c.id);
         srv().interest.blocked.fetch_add(1, Relaxed);
     }
     fn end_after_reply(&mut self, c: &mut Client) {
@@ -588,7 +653,7 @@ impl Worker {
         if let Some(w) = &c.waiter
             && w.until != 0
         {
-            self.ends.insert((w.until, c.id));
+            self.conns().ends.insert((w.until, c.id));
         }
         if !self.t.own_news.is_empty() {
             for b in std::mem::take(&mut self.t.own_news) {
@@ -656,7 +721,7 @@ impl Worker {
         }
         if left != c.net.polls_write {
             c.net.polls_write = left;
-            let data = (self.slots[s as usize].age as u64) << 32 | s as u64;
+            let data = (self.conns().slots[s as usize].age as u64) << 32 | s as u64;
             ctl(self.poll, libc::EPOLL_CTL_MOD, c.net.fd, if left { IN | OUT } else { IN }, data);
         }
         self.limit(c);
@@ -696,16 +761,16 @@ impl Worker {
 
     fn clock(&mut self) {
         let now = self.t.now;
-        while let Some(&(at, id)) = self.ends.first() {
-            if at > now {
-                break;
-            }
-            self.ends.remove(&(at, id));
-            self.with(id, |w, s, c| {
+        loop {
+            let mut l = self.conns();
+            let Some(&(at, id)) = l.ends.first().filter(|e| e.0 <= now) else { break };
+            l.ends.remove(&(at, id));
+            drop(l);
+            self.client(id, |w, s, c| {
                 let Some(x) = c.waiter.clone() else { return };
                 if !x.cancel() {
                     // Another thread serves it right now. Its answer comes by mail, or the wait goes on.
-                    w.ends.insert((now + 1, id));
+                    w.conns().ends.insert((now + 1, id));
                     return;
                 }
                 w.wake(c);
@@ -722,7 +787,7 @@ impl Worker {
         self.checked = now;
         let limit = config::TIMEOUT.get().max(0) as u64 * 1000;
         for id in self.clients() {
-            self.with(id, |w, _, c| {
+            self.client(id, |w, _, c| {
                 let special = state::REPLICA | state::PRIMARY | state::BLOCKED;
                 if limit != 0
                     && c.flags & special == 0

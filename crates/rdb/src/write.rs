@@ -46,7 +46,7 @@ pub enum Target {
 }
 
 impl Target {
-    fn version(self) -> u32 {
+    pub fn version(self) -> u32 {
         match self {
             Target::Common => 11,
             Target::Redis => 12,

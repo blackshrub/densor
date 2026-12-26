@@ -20,7 +20,7 @@ impl Vm {
         let n = name.map_or_else(|| b"?".to_vec(), |n| n.1);
         self.error([format!("bad argument #{i} to '").as_bytes(), &n, format!("' ({msg})").as_bytes()].concat())
     }
-    fn type_arg(&mut self, a: Args, i: usize, want: &str) -> LuaError {
+    pub(crate) fn type_arg(&mut self, a: Args, i: usize, want: &str) -> LuaError {
         let got = if i < a.len() { self.arg(a, i).type_name() } else { "no value" };
         self.arg_error(i + 1, &format!("{want} expected, got {got}"))
     }
@@ -103,7 +103,10 @@ fn protected(vm: &mut Vm, r: Res) -> Res {
     match r {
         Ok(()) => vm.ret.insert(0, Value::Bool(true)),
         Err(e) if e.fatal => return Err(e),
-        Err(e) => vm.ret.extend([Value::Bool(false), e.value]),
+        Err(e) => {
+            vm.fault_at = None;
+            vm.ret.extend([Value::Bool(false), e.value])
+        }
     }
     Ok(())
 }
@@ -299,7 +302,7 @@ const BASE: Lib = &[
         let from = i64::from(vm.opt_int(a, 1, 1)? as i32);
         let len = vm.heap.tab(t).len() as i64;
         let to = i64::from(vm.opt_int(a, 2, len)? as i32);
-        if to - from + 1 >= (MAX_RESULTS - a.len()) as i64 {
+        if to - from + 1 > (MAX_RESULTS - a.len()) as i64 {
             return Err(vm.error("too many results to unpack"));
         }
         for i in from..=to {
