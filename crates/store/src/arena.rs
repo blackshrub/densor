@@ -1,6 +1,6 @@
 //! Memory for records: blocks of 2 MB out of one large reserved range, so that 40 bits name any record.
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 
 pub const BLOCK: usize = 2 << 20;
 const RESERVE: usize = 1 << 41;
@@ -35,6 +35,8 @@ pub struct Arena {
     free: Mutex<Vec<(u32, bool)>>,
     seq: AtomicU64,
     pub in_use: AtomicU32,
+    /// For tests: released blocks are overwritten at once, so that a late reader notices.
+    pub poison: AtomicBool,
 }
 unsafe impl Send for Arena {}
 unsafe impl Sync for Arena {}
@@ -68,6 +70,7 @@ impl Arena {
             free: Mutex::new(vec![]),
             seq: AtomicU64::new(1),
             in_use: AtomicU32::new(0),
+            poison: AtomicBool::new(false),
         }
     }
     #[inline(always)]
@@ -111,6 +114,10 @@ impl Arena {
     pub fn release(&self, b: u32) {
         self.in_use.fetch_sub(1, Relaxed);
         self.meta(b).seq.store(0, Release);
+        if self.poison.load(Relaxed) {
+            // SAFETY: nobody can read the block.
+            unsafe { std::ptr::write_bytes(self.at(b as usize * BLOCK + 2), 0xDD, BLOCK - 2) };
+        }
         let mut free = self.free.lock().unwrap();
         let warm = free.iter().filter(|x| x.1).count() < 4 + self.in_use.load(Relaxed) as usize / 64;
         if !warm {

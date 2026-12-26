@@ -308,8 +308,9 @@ fn check(key: u64, v: &[u8]) -> u64 {
 }
 #[test]
 fn many_threads() {
-    const KEYS: u64 = 3000;
+    const KEYS: u64 = 120_000;
     let s = Store::new(8, 1, 1 << 30, false);
+    s.arena.poison.store(true, Relaxed);
     let last: Vec<AtomicU64> = (0..KEYS).map(|_| AtomicU64::new(0)).collect();
     let (stop, reads, writes, snaps) =
         (AtomicBool::new(false), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
@@ -329,7 +330,15 @@ fn many_threads() {
                         if r.below(50) == 0 {
                             db.remove(s, l, key);
                         }
-                        db.set(s, l, key, &proof(k, turn, long), 0)
+                        let v = proof(k, turn, long);
+                        if k % 5 == 0 && long < 1000 {
+                            // A small hash is read where it lies.
+                            let mut h = Hash::default();
+                            h.set(Item::new(b"proof"), Item::new(&v), 0);
+                            db.put(s, l, key, Value::Hash(h), 0)
+                        } else {
+                            db.set(s, l, key, &v, 0)
+                        }
                     });
                     last[k as usize].store(turn, Release);
                     if n % 64 == 0 {
@@ -347,8 +356,18 @@ fn many_threads() {
                     let k = r.below(KEYS);
                     let (name, least) = (name(k), last[k as usize].load(Acquire));
                     s.epochs.enter(id);
-                    let v = s.db(0).read(s, &s.key(&name), 0, false, |v| {
-                        if let Some((View::Str(b), _)) = v { Some(b.to_vec()) } else { None }
+                    let v = s.db(0).read(s, &s.key(&name), 0, false, |v| match v {
+                        Some((View::Str(b), _)) => Some(b.to_vec()),
+                        Some((View::Hash(h), _)) => h.get(Item::new(b"proof"), |e| {
+                            let first = e.val.to_vec();
+                            if n % 16 == 0 {
+                                // Slow readers: the memory must not be used again while they look at it.
+                                std::thread::sleep(Duration::from_micros(300));
+                                assert!(e.val.to_vec() == first, "memory was used again too early");
+                            }
+                            first
+                        }),
+                        _ => None,
                     });
                     s.epochs.leave(id);
                     // A finished write is seen by every later read. Only a key that is being removed may be missing.
@@ -376,19 +395,21 @@ fn many_threads() {
         x.spawn(move || {
             while !stop.load(Relaxed) {
                 let Some((x, _)) = s.snapshot(7, || ()) else { continue };
+                let t = Instant::now();
                 while x.next(s, |_, r, v| {
                     let mut k = vec![];
                     r.put_key(&mut k);
                     let k = std::str::from_utf8(&k).unwrap()[5..].parse().unwrap();
-                    if let View::Str(b) = v {
-                        check(k, b)
-                    } else {
-                        panic!()
+                    match v {
+                        View::Str(b) => check(k, b),
+                        View::Hash(h) => h.get(Item::new(b"proof"), |e| check(k, &e.val.to_vec())).unwrap(),
+                        _ => panic!(),
                     };
                 }) {}
                 s.end_snapshot(7, x);
                 snaps.fetch_add(1, Relaxed);
-                std::thread::sleep(Duration::from_millis(20));
+                // Cleaning waits while a snapshot runs, so leave it some time.
+                std::thread::sleep(t.elapsed() * 3);
             }
         });
         std::thread::sleep(Duration::from_secs(6));
@@ -401,8 +422,8 @@ fn many_threads() {
         snaps.load(Relaxed),
         s.arena.in_use.load(Relaxed)
     );
-    assert!(snaps.load(Relaxed) > 10);
-    assert!(s.arena.in_use.load(Relaxed) < 60, "dead records are not cleaned");
+    assert!(snaps.load(Relaxed) > 2);
+    assert!(s.arena.in_use.load(Relaxed) < 200, "dead records are not cleaned");
 }
 
 /// Money moves between accounts. Whoever looks at all of them at one moment must see the same total.
@@ -410,6 +431,7 @@ fn many_threads() {
 fn transfers() {
     const N: u64 = 200;
     let s = Store::new(8, 1, 1 << 30, false);
+    s.arena.poison.store(true, Relaxed);
     let name = |k: u64| format!("account:{k}").into_bytes();
     let amount = |v: Option<(View, u64)>| {
         if let Some((View::Hash(h), _)) = v {
