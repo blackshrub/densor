@@ -11,5 +11,5 @@ densor-lua = { path = "../lua" }
 densor-rdb = { path = "../rdb" }
 libc = "0.2"
 ring = "0.17"
-tikv-jemallocator = { version = "0.6", features = ["stats"] }
-tikv-jemalloc-sys = { version = "0.6", features = ["stats"] }
+tikv-jemallocator = { version = "0.6", features = ["stats", "unprefixed_malloc_on_supported_platforms"] }
+tikv-jemalloc-sys = { version = "0.6", features = ["stats", "unprefixed_malloc_on_supported_platforms"] }

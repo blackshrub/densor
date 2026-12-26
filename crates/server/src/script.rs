@@ -101,6 +101,8 @@ impl Libraries {
 }
 /// A script that runs for so long that others should know.
 pub struct Running {
+    /// The client that waits for it.
+    pub client: u64,
     pub name: Vec<u8>,
     pub args: Vec<Vec<u8>>,
     pub eval: bool,
@@ -126,6 +128,8 @@ pub struct Scripts {
     pub libs: RwLock<Libraries>,
     libs_flushed: AtomicU64,
     pub running: Mutex<Vec<Arc<Running>>>,
+    /// States with much garbage. The background thread frees them.
+    old: Mutex<Vec<State>>,
 }
 /// Bytes of all Lua states: those of EVAL, and those of functions.
 static MEMORY: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -247,6 +251,17 @@ fn renew() {
             l.count();
         }
     });
+}
+/// A quiet moment, about once a second.
+pub fn rest(t: &mut Thread) {
+    if let Some(l) = &mut t.lua {
+        l.rest();
+    }
+}
+/// Frees the states that nobody needs any more.
+pub fn free_old() {
+    let old = std::mem::take(&mut *srv().scripts.old.lock().unwrap());
+    drop(old);
 }
 /// Bytes that the states for EVAL and those for functions use.
 pub fn memory() -> [u64; 2] {
@@ -718,6 +733,8 @@ struct Loading {
 struct Run {
     t: *mut Thread,
     c: *mut Client,
+    /// Who sent the script.
+    client: u64,
     names: Names,
     name: Vec<u8>,
     /// The request, as long as the script runs.
@@ -742,6 +759,7 @@ impl Run {
         Run {
             t: std::ptr::null_mut(),
             c: std::ptr::null_mut(),
+            client: 0,
             names,
             name: vec![],
             call: vec![],
@@ -819,7 +837,7 @@ impl Run {
             Err(e) => {
                 srv().failed(if e.starts_with('-') { &e[1..] } else { "ERR" });
                 if let Some(cmd) = cmd {
-                    t.st.per[cmd.id].rejected.add(1);
+                    t.st.per()[cmd.id].rejected.add(1);
                 }
                 (fault(vm, &names, e.as_bytes(), true), true)
             }
@@ -911,6 +929,7 @@ impl Run {
         if let Some(k) = self.known.take() {
             let mut l = sv.scripts.running.lock().unwrap();
             l.retain(|x| !Arc::ptr_eq(x, &k));
+            crate::evict::look_at_clients();
             if self.busy && l.iter().all(|r| r.ms() < config::BUSY_TIME.get().max(0) as u64) {
                 sv.gate(gate::BUSY, false);
             }
@@ -930,6 +949,7 @@ impl Host for Run {
                 return Ok(());
             }
             let r = Arc::new(Running {
+                client: self.client,
                 name: self.name.clone(),
                 args: self.call.iter().map(|a| a.to_vec()).collect(),
                 eval: self.eval,
@@ -952,6 +972,10 @@ impl Host for Run {
         }
         if self.busy {
             net::serve_others();
+            // The clock that TIME shows goes on from here. Keys still expire as of the start of the script.
+            // SAFETY: the thread that runs the script is the one that is here.
+            let t = unsafe { &mut *self.t };
+            t.now_us = t.moment();
         }
         if self.known.as_ref().is_some_and(|k| k.state.load(SeqCst) == KILLED) {
             let e = format!("Script killed by user with {} KILL.", if self.eval { "SCRIPT" } else { "FUNCTION" });
@@ -1179,6 +1203,8 @@ pub struct Lua {
     functions: HashMap<String, Known>,
     flushed: (u64, u64),
     bytes: [u64; 2],
+    /// A script ran since the last `rest`.
+    ran: bool,
 }
 impl Drop for Lua {
     fn drop(&mut self) {
@@ -1212,6 +1238,34 @@ impl Lua {
             dead: AtomicBool::new(false),
         });
         Ok(Loaded { script, func })
+    }
+    /// Frees what the last scripts left, when none ran for a while.
+    fn rest(&mut self) {
+        /// More than this is not collected here, where clients wait.
+        const LARGE: usize = 2 << 20;
+        if std::mem::take(&mut self.ran) {
+            return;
+        }
+        let garbage = |s: &Option<State>| s.as_ref().map_or(0, |s| s.vm.garbage());
+        let mut old = vec![];
+        if garbage(&self.eval) > LARGE {
+            self.scripts.clear();
+            old.extend(self.eval.take());
+        }
+        if garbage(&self.fun) > LARGE {
+            self.functions.clear();
+            old.extend(self.fun.take());
+        }
+        for s in [&mut self.eval, &mut self.fun].into_iter().flatten() {
+            if s.vm.garbage() > 64 << 10 {
+                s.vm.rest();
+            }
+        }
+        if !old.is_empty() {
+            srv().scripts.old.lock().unwrap().append(&mut old);
+            srv().store.tidy.wake();
+        }
+        self.count();
     }
     /// Forgets what was compiled when it was flushed.
     fn refresh(&mut self) {
@@ -1423,6 +1477,7 @@ fn prepare(c: &mut Ctx, s: u32, read_only: bool, names: Names) -> Res<Run> {
 }
 fn run(c: &mut Ctx, a: Args, st: &mut State, sc: &mut Client, f: &Func, args: &[Value], mut r: Run) -> Res {
     (sc.id, sc.db) = (c.me.id, c.me.db);
+    r.client = c.me.id;
     if !Arc::ptr_eq(&sc.user, &c.me.user) {
         sc.user = c.me.user.clone();
     }
@@ -1434,6 +1489,7 @@ fn run(c: &mut Ctx, a: Args, st: &mut State, sc: &mut Client, f: &Func, args: &[
         | state::OPT_OUT
         | state::CACHING
         | state::READONLY
+        | state::NO_TOUCH
         | state::ASKING;
     sc.flags = state::SCRIPT | state::NO_BLOCK | c.me.flags & SAME;
     sc.gate.0 = c.me.gate.0 & Gate::RULES;
@@ -1492,6 +1548,7 @@ fn with_lua<R>(c: &mut Ctx, f: impl FnOnce(&mut Ctx, &mut Lua) -> Res<R>) -> Res
         return Err("ERR A script cannot run another script".into());
     }
     let mut l = c.t.lua.take().unwrap_or_default();
+    l.ran = true;
     let r = f(c, &mut l);
     c.t.lua = Some(l);
     r

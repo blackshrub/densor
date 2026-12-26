@@ -276,17 +276,21 @@ impl Value {
             Value::Stream(x) => x.footprint(),
         }
     }
+    /// Says how much work it is to free it, about the number of elements.
+    pub fn pieces(&self) -> usize {
+        match self {
+            Value::List(List::Large(x)) => x.len(),
+            Value::Set(Map::Large(x)) => x.len(),
+            Value::ZSet(ZSet::Large(x)) => x.seq.len(),
+            Value::Hash(Map::Large(x)) => x.len(),
+            Value::Stream(x) => (x.len() as usize).max(x.groups.len() * 100),
+            Value::Str(Text::Big(c)) => c.len() >> 11,
+            _ => 0,
+        }
+    }
     /// Freeing it takes long enough to leave it to a background thread.
     pub fn is_slow(&self) -> bool {
-        match self {
-            Value::List(List::Large(x)) => x.len() > 2000,
-            Value::Set(Map::Large(x)) => x.len() > 2000,
-            Value::ZSet(ZSet::Large(x)) => x.seq.len() > 2000,
-            Value::Hash(Map::Large(x)) => x.len() > 2000,
-            Value::Stream(x) => x.len() > 2000 || x.groups.len() > 20,
-            Value::Str(Text::Big(c)) => c.len() > 4 << 20,
-            _ => false,
-        }
+        self.pieces() > 2000
     }
 }
 

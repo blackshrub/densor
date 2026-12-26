@@ -132,7 +132,8 @@ fn info(o: &mut Out, x: &Command) {
     let classes: Vec<String> =
         category::NAMES.iter().filter(|k| x.acl & k.0 != 0).map(|k| format!("@{}", k.1)).collect();
     statuses(o, classes.iter().map(|k| &k[..]));
-    let tips = x.doc.get("t").list();
+    let doc = x.doc();
+    let tips = doc.get("t").list();
     o.set(tips.len());
     tips.iter().for_each(|t| o.text(t.text()));
     o.set(x.specs.len());
@@ -189,7 +190,7 @@ fn info(o: &mut Out, x: &Command) {
     x.subs.iter().for_each(|i| info(o, &srv().table.all[*i]));
 }
 fn docs(o: &mut Out, x: &Command) {
-    let d = &x.doc;
+    let d = &x.doc();
     // Name for clients, field of our table.
     let texts = [("summary", "s"), ("since", "v"), ("group", "g"), ("complexity", "o")];
     let more = [("deprecated_since", "d"), ("replaced_by", "r")];

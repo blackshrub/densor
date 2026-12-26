@@ -90,7 +90,10 @@ pub struct Command {
     pub span: (usize, i64, usize),
     pub subs: Vec<usize>,
     pub parent: Option<usize>,
-    pub doc: Json,
+    /// The name before `rename-command`.
+    real: String,
+    /// Its line in the list of commands.
+    line: &'static str,
 }
 impl Command {
     #[inline(always)]
@@ -107,10 +110,11 @@ impl Command {
     }
     /// The name before `rename-command`.
     pub fn real(&self) -> &str {
-        self.doc.get("n").text()
+        &self.real
     }
-    pub fn group(&self) -> &str {
-        self.doc.get("g").text()
+    /// What the list says about it. Read when somebody asks, because it takes more room than all the rest.
+    pub fn doc(&self) -> Json {
+        Json::read(self.line)
     }
     /// What two commands do with their key depends on the other arguments.
     pub fn exact_flags(&self, a: Args) -> Option<&'static [&'static str]> {
@@ -302,10 +306,11 @@ impl Table {
                 subs: vec![],
                 parent: None,
                 specs,
+                real: name.clone(),
                 name,
-                doc: d,
+                line: l,
             };
-            let odd = !c.doc.get("m").is_null() && !matches!(c.name.as_str(), "set" | "bitfield" | "exec");
+            let odd = !d.get("m").is_null() && !matches!(c.name.as_str(), "set" | "bitfield" | "exec");
             if let [s] = &c.specs[..]
                 && let (Begin::At(i), Find::Range(last, step, 0 | 1)) = (&s.begin, s.find)
                 && !odd

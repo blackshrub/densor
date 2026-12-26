@@ -1,15 +1,15 @@
 //! Databases: numbered, each with its own segments, over one log.
-use crate::arena::{Arena, BLOCK};
+use crate::arena::{Arena, BLOCK, Zeros};
 use crate::bytes::{Rng, hash, seed};
 use crate::chunk::Chunk;
 use crate::epoch::{Epochs, wait};
 use crate::index::{HEAPED, Hit, Segment, TAG_BITS, Table};
 use crate::pack;
-use crate::record::{EDITED, EXP, HEAP, KeyCode, Kind, PACKED, Rec, flags, racy_copy, room, write};
+use crate::record::{EDITED, EXP, HEAP, KeyCode, Kind, PACKED, Rec, SEEN, SEEN_ONE, flags, racy_copy, room, write};
 use crate::snap::Snapshots;
 use crate::value::{Form, Text, Typed, Value, View};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Mutex};
 
 /// Longest key.
 pub const KEY_MOST: usize = 1 << 20;
@@ -44,7 +44,9 @@ pub struct Db {
     /// The number clients know it by.
     pub number: AtomicU32,
     bits: u32,
-    segs: Box<[Segment]>,
+    segs: Zeros<Segment>,
+    /// One bit for every segment that holds something: small databases are walked quickly.
+    busy: Box<[AtomicU64]>,
     counts: Box<[Counts]>,
     /// Some key had an expiry once.
     ever_timed: AtomicBool,
@@ -64,13 +66,27 @@ pub struct Store {
     pub lazy_count: AtomicU64,
     /// Values that were freed this way so far.
     pub lazy_done: AtomicU64,
-    /// Databases that were emptied, with the epoch of that moment.
-    pub flushed: Mutex<Vec<(u64, Box<Db>)>>,
+    /// Databases that were emptied and still use memory, and how many there were so far.
+    pub(crate) flushed: Mutex<Vec<Arc<Dead>>>,
+    pub flushes: AtomicU64,
     pub tidy: crate::tidy::State,
+    pub evict: crate::evict::State,
 }
 
+/// A database that was emptied. Threads free it next to each other, a few segments at a time.
+pub(crate) struct Dead {
+    /// Counts them.
+    pub no: u64,
+    /// The epoch of that moment.
+    pub since: u64,
+    pub db: Box<Db>,
+    /// The next segment to clear, and how many are not cleared yet.
+    pub at: AtomicUsize,
+    pub left: AtomicUsize,
+}
 struct Open {
     db: u32,
+    kept: u32,
     block: u32,
     at: usize,
     end: usize,
@@ -84,6 +100,20 @@ pub struct Local {
     pub rng: Rng,
     /// Large values that changed, for the background pass.
     pub(crate) asked: Vec<(u32, u64)>,
+    /// The time in milliseconds, kept up to date by the owner.
+    pub now: u64,
+    /// Bytes of records this thread added, less those it removed.
+    pub grown: std::cell::Cell<i64>,
+    /// Keys this thread added.
+    pub born: u64,
+    /// The block whose records are being moved: whether an eviction has seen them, and their age.
+    pub(crate) moving: Option<(u32, u64)>,
+}
+/// Frees most of the room of a list that was long for once.
+pub fn give_back<T>(v: &mut Vec<T>) {
+    if v.capacity() * size_of::<T>() > 32 << 10 && v.len() < v.capacity() / 8 {
+        v.shrink_to(v.len() * 2);
+    }
 }
 
 /// CRC16 of the part of a key that decides its cluster slot.
@@ -130,13 +160,26 @@ impl Store {
             lazy_count: AtomicU64::new(0),
             lazy_done: AtomicU64::new(0),
             flushed: Mutex::new(vec![]),
+            flushes: AtomicU64::new(0),
             tidy: Default::default(),
+            evict: Default::default(),
         }
     }
     pub fn local(&self, id: usize) -> Local {
         assert!(id < self.epochs.threads());
         let rng = Rng::new(hash(seed(), &(id as u64).to_le_bytes()));
-        Local { id, open: vec![], tables: vec![], blocks: vec![], rng, asked: vec![] }
+        Local {
+            id,
+            open: vec![],
+            tables: vec![],
+            blocks: vec![],
+            rng,
+            asked: vec![],
+            now: 0,
+            grown: Default::default(),
+            born: 0,
+            moving: None,
+        }
     }
     #[inline(always)]
     pub fn key<'a>(&self, b: &'a [u8]) -> Key<'a> {
@@ -168,7 +211,8 @@ impl Store {
             id: 0,
             number: AtomicU32::new(number as u32),
             bits: self.bits,
-            segs: (0..1usize << self.bits).map(|_| Segment::default()).collect(),
+            segs: Zeros::new(1 << self.bits),
+            busy: (0..(1usize << self.bits) / 64).map(|_| AtomicU64::new(0)).collect(),
             counts: (0..self.epochs.threads()).map(|_| Counts::default()).collect(),
             ever_timed: AtomicBool::new(false),
         }));
@@ -232,10 +276,27 @@ impl Store {
         let old = unsafe { Box::from_raw(old) };
         // The background pass loses it at once, together with its blocks.
         self.owners[old.id as usize % OWNERS].store(std::ptr::null_mut(), Release);
-        self.flushed.lock().unwrap().push((self.epochs.retire(), old));
+        let mut f = self.flushed.lock().unwrap();
+        let no = self.flushes.fetch_add(1, Relaxed) + 1;
+        let (at, left) = (AtomicUsize::new(0), AtomicUsize::new(old.segs.len()));
+        f.push(Arc::new(Dead { no, since: self.epochs.retire(), db: old, at, left }));
+        drop(f);
         self.tidy.wake();
     }
-    /// Bytes of records in use, over all databases.
+    /// Whether the memory of the databases that were emptied first is free again, `n` of them. What a snapshot still
+    /// needs does not count.
+    pub fn is_free(&self, n: u64) -> bool {
+        let pinned = self.epochs.pinned();
+        !self.flushed.lock().unwrap().iter().any(|d| d.no <= n && d.since < pinned)
+    }
+    /// Some memory is about to be free.
+    pub fn is_freeing(&self) -> bool {
+        self.lazy_count.load(Relaxed) > 0 || !self.is_free(u64::MAX)
+    }
+    /// Bytes of the segments of all databases, which the allocator does not know.
+    pub fn touched(&self) -> u64 {
+        (0..self.dbs.len()).filter_map(|n| self.db_if(n)).map(|d| d.touched() as u64).sum()
+    }
     pub fn live(&self) -> u64 {
         self.owners.iter().filter_map(|o| unsafe { o.load(Acquire).as_ref() }).map(|d| d.live()).sum()
     }
@@ -282,23 +343,33 @@ impl Store {
         due: u64,
     ) -> u64 {
         let n = room(code, exp != 0, val.iter().map(|v| v.len()).sum());
-        let i = match l.open.iter().position(|o| o.db == db.id) {
+        let (kept, age) = l.moving.unwrap_or((0, l.now));
+        let i = match l.open.iter().position(|o| o.db == db.id && o.kept == kept) {
             Some(i) => i,
             None => {
                 l.open.retain(|o| self.owner(o.db).is_some());
-                l.open.push(Open { db: db.id, block: 0, at: 0, end: 0 });
+                l.open.push(Open { db: db.id, kept, block: 0, at: 0, end: 0 });
                 l.open.len() - 1
             }
         };
         let o = &mut l.open[i];
         if o.at + n > o.end || self.arena.meta(o.block).closed.load(Relaxed) != 0 {
-            self.next_block(o);
+            self.next_block(o, age);
         }
         let m = self.arena.meta(o.block);
         // SAFETY: the room behind `at` belongs to this thread alone.
         let w = unsafe { write(self.arena.at(o.at), flag, code, key, exp, val) };
         debug_assert_eq!(w, n);
         let loc = (o.at / 2) as u64;
+        let age = if l.moving.is_none() {
+            age
+        } else {
+            // What comes from several blocks has an age between theirs.
+            let (was, here) = (m.age.load(Relaxed) as i64, o.at - o.block as usize * BLOCK);
+            (was + (age as i64 - was) * n as i64 / (here + n) as i64) as u64
+        };
+        m.age.store(age, Relaxed);
+        l.grown.set(l.grown.get() + n as i64);
         o.at += n;
         m.live.fetch_add(n as u32, Relaxed);
         m.used.store((o.at - o.block as usize * BLOCK) as u32, Release);
@@ -312,12 +383,15 @@ impl Store {
         db.counts[l.id].live.fetch_add(n as i64, Relaxed);
         loc
     }
-    fn next_block(&self, o: &mut Open) {
+    fn next_block(&self, o: &mut Open, age: u64) {
         if o.end != 0 {
             self.arena.meta(o.block).closed.store(2, Release);
             self.tidy.wake();
         }
         o.block = self.arena.alloc(o.db);
+        let m = self.arena.meta(o.block);
+        m.kept.store(o.kept, Relaxed);
+        m.age.store(age, Relaxed);
         o.at = o.block as usize * BLOCK + 2;
         o.end = (o.block as usize + 1) * BLOCK;
     }
@@ -326,6 +400,7 @@ impl Store {
         let (n, b) = (r.size(), (self.arena.offset(r.p) / BLOCK) as u32);
         self.arena.meta(b).live.fetch_sub(n as u32, AcqRel);
         db.counts[l.id].live.fetch_sub(n as i64, Relaxed);
+        l.grown.set(l.grown.get() - n as i64);
     }
     fn drop_table(&self, l: &mut Local, t: Option<u64>) {
         if let Some(t) = t {
@@ -336,6 +411,7 @@ impl Store {
     pub fn collect(&self, l: &mut Local, now: u64) {
         if !l.asked.is_empty() {
             self.tidy.ask(now, &mut l.asked);
+            give_back(&mut l.asked);
         }
         if !l.tables.is_empty() {
             let safe = self.epochs.safe(l.id, false);
@@ -346,6 +422,7 @@ impl Store {
                 }
                 e >= safe
             });
+            give_back(&mut l.tables);
         }
         if !l.blocks.is_empty() {
             let safe = self.epochs.safe(l.id, true);
@@ -363,6 +440,35 @@ impl Store {
             self.lazy.lock().unwrap().push(v);
             self.tidy.wake();
         }
+    }
+}
+
+impl Db {
+    /// Bytes of the segments that hold something.
+    pub fn touched(&self) -> usize {
+        self.len().min(self.segs.len()) * size_of::<Segment>()
+    }
+    /// The first segment from `seg` on that holds something.
+    #[inline]
+    pub fn next_busy(&self, seg: usize) -> Option<usize> {
+        let mut w = seg / 64;
+        let mut bits = self.busy.get(w)?.load(Acquire) & !0 << (seg % 64);
+        while bits == 0 {
+            w += 1;
+            bits = self.busy.get(w)?.load(Acquire);
+        }
+        Some(w * 64 + bits.trailing_zeros() as usize)
+    }
+    /// The lock of the segment is held.
+    #[cold]
+    fn mark(&self, h: u64, busy: bool) {
+        let i = self.seg_of(h);
+        let bit = 1 << (i % 64);
+        if busy {
+            self.busy[i / 64].fetch_or(bit, AcqRel)
+        } else {
+            self.busy[i / 64].fetch_and(!bit, AcqRel)
+        };
     }
 }
 
@@ -585,7 +691,9 @@ impl Db {
         due: u64,
         free: bool,
     ) {
-        let loc = s.append(l, self, flag, &KeyCode::new(k.b), k.b, exp, &[val], due);
+        // A new value counts as one more use of the key.
+        let used = hit.as_ref().map_or(0, |h| (h.rec.reads() + 1).min(3) * SEEN_ONE);
+        let loc = s.append(l, self, flag | used, &KeyCode::new(k.b), k.b, exp, &[val], due);
         let c = &self.counts[l.id];
         match hit {
             Some(h) => {
@@ -600,8 +708,13 @@ impl Db {
                 s.drop_record(l, self, &r);
             }
             None => {
-                let t = self.seg(k.h).insert(k.h, loc, flag & HEAP != 0);
+                let g = self.seg(k.h);
+                let t = g.insert(k.h, loc, flag & HEAP != 0);
+                if g.len.load(Relaxed) == 1 {
+                    self.mark(k.h, true);
+                }
                 s.drop_table(l, t);
+                l.born += 1;
                 c.keys.fetch_add(1, Relaxed);
                 if exp != 0 {
                     c.timed.fetch_add(1, Relaxed);
@@ -649,7 +762,11 @@ impl Db {
         if free {
             self.free(s, h, &r, loc);
         }
-        let t = self.seg(h).remove(hit);
+        let g = self.seg(h);
+        let t = g.remove(hit);
+        if g.len.load(Relaxed) == 0 {
+            self.mark(h, false);
+        }
         s.drop_table(l, t);
         s.drop_record(l, self, &r);
         let c = &self.counts[l.id];
@@ -705,7 +822,7 @@ impl Db {
             let v = std::mem::ManuallyDrop::new(unsafe { Value::large(r.kind(), r.heap()) });
             drop(s.snaps.save(self.seg(k.h), loc, v.hold().unwrap()));
         }
-        self.replace(s, l, k, Some(h), r.flags & !(EXP | crate::record::SEEN), exp, r.val(), due, false);
+        self.replace(s, l, k, Some(h), r.flags & !(EXP | SEEN), exp, r.val(), due, false);
         true
     }
     /// Lets `f` change a value of a certain type, and writes back what changed. Without a value `f` starts with an
@@ -784,6 +901,7 @@ impl Db {
                 if due != u64::MAX {
                     self.due(s, &r, due);
                 }
+                r.seen();
             }
             (Form::Large(p), _) => {
                 self.replace(s, l, k, hit, flags(kind, true, false), exp, &p.to_le_bytes(), due, !large)
@@ -804,78 +922,101 @@ impl Db {
     /// One step through the keys. The cursor holds the segment and the place in it.
     pub fn scan(&self, s: &Store, cursor: u64, want: usize, mut f: impl FnMut(&Rec)) -> u64 {
         let (mut seg, mut from, mut seen) = ((cursor >> TAG_BITS) as usize, cursor as u32 & ((1 << TAG_BITS) - 1), 0);
-        while seg < self.segs.len() {
+        while let Some(next) = self.next_busy(seg) {
+            if next != seg {
+                (seg, from) = (next, 0);
+            }
+            if seen >= want {
+                return (seg as u64) << TAG_BITS | from as u64;
+            }
             let g = &self.segs[seg];
-            if g.len.load(Relaxed) > 0 {
-                g.lock_shared();
-                let next = g.walk(from, want.saturating_sub(seen).max(1), |v| {
-                    seen += 1;
-                    // SAFETY: the entry is in the index and the lock is held.
-                    f(&unsafe { Rec::read(s.arena.at((v >> 24) as usize * 2)) });
-                });
-                g.unlock_shared();
-                if let Some(n) = next {
-                    if seen >= want {
-                        return (seg as u64) << TAG_BITS | n as u64;
-                    }
-                    from = n;
-                    continue;
-                }
-            }
-            (seg, from) = (seg + 1, 0);
-            if seen >= want && seg < self.segs.len() {
-                return (seg as u64) << TAG_BITS;
-            }
+            g.lock_shared();
+            let next = g.walk(from, (want - seen).max(1), |v| {
+                seen += 1;
+                // SAFETY: the entry is in the index and the lock is held.
+                f(&unsafe { Rec::read(s.arena.at((v >> 24) as usize * 2)) });
+            });
+            g.unlock_shared();
+            (seg, from) = next.map_or((seg + 1, 0), |n| (seg, n));
         }
         0
     }
     /// All records of some segments. Each segment is locked while it is walked.
     pub fn each(&self, s: &Store, segs: std::ops::Range<usize>, mut f: impl FnMut(&Rec)) {
-        for g in &self.segs[segs] {
-            if g.len.load(Relaxed) > 0 {
-                g.lock_shared();
-                // SAFETY: as in `scan`.
-                g.each(|v| f(&unsafe { Rec::read(s.arena.at((v >> 24) as usize * 2)) }));
-                g.unlock_shared();
-            }
+        let mut at = segs.start;
+        while let Some(i) = self.next_busy(at).filter(|i| *i < segs.end) {
+            let g = &self.segs[i];
+            g.lock_shared();
+            // SAFETY: as in `scan`.
+            g.each(|v| f(&unsafe { Rec::read(s.arena.at((v >> 24) as usize * 2)) }));
+            g.unlock_shared();
+            at = i + 1;
         }
     }
     /// Some record, by chance.
     pub fn random<R>(&self, s: &Store, r: &mut Rng, f: impl FnOnce(&Rec) -> R) -> Option<R> {
-        if self.is_empty() {
-            return None;
-        }
-        let most = self.segs.iter().map(|g| g.len.load(Relaxed)).max().unwrap_or(0).max(1) as u64;
-        for i in 0.. {
-            let g = &self.segs[if i < 2000 { r.below(self.segs.len() as u64) as usize } else { i % self.segs.len() }];
-            let n = g.len.load(Relaxed) as u64;
-            if n == 0 || (i < 1000 && r.below(most) >= n) {
-                if i > 2000 + 2 * self.segs.len() {
-                    return None;
-                }
-                continue;
-            }
+        let (n, segs) = (self.len() as u64, self.segs.len() as u64);
+        let mut f = Some(f);
+        let mut one = |i: usize, r: &mut Rng| {
+            let g = &self.segs[i];
             g.lock_shared();
             // SAFETY: as in `scan`.
-            let x = g.random(r).map(|v| f(&unsafe { Rec::read(s.arena.at((v >> 24) as usize * 2)) }));
+            let x = g.random(r).map(|v| f.take().unwrap()(&unsafe { Rec::read(s.arena.at((v >> 24) as usize * 2)) }));
             g.unlock_shared();
-            return x;
+            x
+        };
+        // Every key is as likely as any other when a segment is taken as often as it has keys.
+        let mut most = n / segs * 3 / 2 + 3;
+        for _ in 0..if n > 200 { 20_000 } else { 0 } {
+            let i = r.below(segs) as usize;
+            if self.busy[i / 64].load(Relaxed) >> (i % 64) & 1 == 0 {
+                continue;
+            }
+            let has = self.segs[i].len.load(Relaxed) as u64;
+            most = most.max(has);
+            if r.below(most) < has
+                && let Some(x) = one(i, r)
+            {
+                return Some(x);
+            }
+        }
+        // Few keys, or nearly all of them in a few segments: count up to one.
+        let (mut left, mut at, mut last) = (if n > 0 { r.below(n) } else { 0 }, 0, None);
+        while let Some(i) = self.next_busy(at) {
+            let has = self.segs[i].len.load(Relaxed) as u64;
+            if left < has {
+                last = Some(i);
+                break;
+            }
+            (left, at) = (left - has, i + 1);
+        }
+        // Keys may go meanwhile: any other will do then.
+        let mut at = last.or_else(|| self.next_busy(0));
+        while let Some(i) = at {
+            let x = one(i, r);
+            if x.is_some() {
+                return x;
+            }
+            at = self.next_busy(i + 1);
         }
         None
     }
     /// Bytes a key takes with everything that belongs to it.
     pub fn footprint(&self, s: &Store, k: &Key) -> Option<usize> {
         let r = self.find(s, k)?.rec;
-        let mut n = r.size() + 11;
-        if r.has(HEAP) {
-            // SAFETY: only borrowed, under the lock.
-            n += std::mem::ManuallyDrop::new(unsafe { Value::large(r.kind(), r.heap()) }).footprint();
-        }
-        Some(n)
+        Some(r.size() + 11 + if r.has(HEAP) { self.footprint_of(&r) } else { 0 })
     }
-    /// Drops all entries and their objects. Nobody else can reach the database any more.
-    pub(crate) fn clear(&self, s: &Store) {
-        for g in &self.segs {
+    /// Bytes of a value outside of its record. The lock is held.
+    pub(crate) fn footprint_of(&self, r: &Rec) -> usize {
+        // SAFETY: only borrowed, under the lock.
+        std::mem::ManuallyDrop::new(unsafe { Value::large(r.kind(), r.heap()) }).footprint()
+    }
+    /// Drops the entries of some segments with their objects. Nobody else can reach the database any more.
+    pub(crate) fn clear(&self, s: &Store, part: std::ops::Range<usize>) {
+        let mut from = part.start;
+        while let Some(i) = self.next_busy(from).filter(|i| *i < part.end) {
+            let g = &self.segs[i];
+            from = i + 1;
             g.each(|v| {
                 if v & HEAPED != 0 {
                     // SAFETY: the blocks are still there, and each object is freed once.

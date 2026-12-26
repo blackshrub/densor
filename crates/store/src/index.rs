@@ -1,7 +1,7 @@
 //! The index: segments with one lock each, tables of cache-line buckets with 7 entries, two possible buckets for a key.
 //! An entry names a record and carries 22 bits of the hash. These bits alone decide the buckets, so a table grows
 //! without a look at the records, and a walk in the order of these bits survives any growth.
-use crate::arena::Arena;
+use crate::arena::{Arena, Zero};
 use crate::epoch::{wait, wait_aside};
 use crate::record::Rec;
 use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
@@ -214,18 +214,8 @@ pub struct Segment {
     pub keep: AtomicPtr<crate::snap::Kept>,
     over: AtomicPtr<BTreeMap<u32, Vec<AtomicU64>>>,
 }
-impl Default for Segment {
-    fn default() -> Self {
-        Segment {
-            word: AtomicU64::new(0),
-            table: AtomicU64::new(0),
-            len: AtomicU32::new(0),
-            kept: AtomicU32::new(0),
-            keep: AtomicPtr::default(),
-            over: AtomicPtr::default(),
-        }
-    }
-}
+// SAFETY: zeros are an empty segment.
+unsafe impl Zero for Segment {}
 
 /// An entry of the index that was found under the lock.
 #[derive(Clone, Copy)]
@@ -628,7 +618,8 @@ mod tests {
 
     #[test]
     fn grows_and_walks() {
-        let (s, mut r) = (Segment::default(), Rng::new(9));
+        let (all, mut r) = (crate::arena::Zeros::<Segment>::new(1), Rng::new(9));
+        let s = &all[0];
         let mut all = vec![];
         for i in 1..60_000u64 {
             let tag = r.next() & TAG;

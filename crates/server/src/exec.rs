@@ -65,6 +65,9 @@ impl Effects {
     pub fn clear(&mut self) {
         self.buf.clear();
         self.parts.clear();
+        if self.buf.capacity() > 1 << 20 {
+            *self = Effects::default();
+        }
     }
 }
 
@@ -89,8 +92,9 @@ pub struct Thread {
     pub depth: u32,
     /// All other threads are stopped, by this one.
     world: Option<Stopped<'static>>,
-    /// Database number and segment of every lock, sorted.
+    /// Database number and segment of every lock. Sorted until a script asks for more.
     locks: Vec<(u32, u32)>,
+    held: Held,
     writes: bool,
     pub places: Vec<Place>,
     /// Keys that changed and that a client waits for.
@@ -103,6 +107,9 @@ pub struct Thread {
     pub own: Vec<crate::net::Mail>,
     /// The limit for memory was reached when the command started.
     pub full: bool,
+    /// What this thread used when it last looked at the limit, see `evict::make_room`.
+    pub looked: i64,
+    pub picks: densor_store::evict::Picks,
     /// Keys that a command found expired and could not remove at once.
     over: Vec<(u32, Vec<u8>)>,
     /// The reply has to wait until no other thread works with the rules that were true before.
@@ -136,6 +143,7 @@ impl Thread {
             depth: 0,
             world: None,
             locks: vec![],
+            held: Held::default(),
             writes: false,
             places: vec![],
             ready: VecDeque::new(),
@@ -144,6 +152,8 @@ impl Thread {
             own_news: vec![],
             own: vec![],
             full: false,
+            looked: 0,
+            picks: Default::default(),
             over: vec![],
             settle: false,
             ran: 0,
@@ -154,6 +164,7 @@ impl Thread {
     pub fn sync_clock(&mut self) {
         self.mark = (clock::now_us(), clock::ticks());
         (self.now, self.now_us) = (self.mark.0 / 1000, self.mark.0);
+        self.l.now = self.now;
         self.look_at_feed();
     }
     /// Somebody may want changes since the last look. The answer holds as long as this thread does not wait for others.
@@ -165,6 +176,7 @@ impl Thread {
     fn tick(&mut self, ticks: u64) {
         self.now_us = self.mark.0 + (ticks.wrapping_sub(self.mark.1) as f64 * srv().us_per_tick) as u64;
         self.now = self.now_us / 1000;
+        self.l.now = self.now;
     }
     /// The memory is over its limit.
     pub fn full(&self) -> bool {
@@ -207,6 +219,8 @@ pub enum Why {
     /// WAIT and WAITAOF: so many replicas have everything up to a place, the last number. With the second number they
     /// have it on their disk, and so does this server if it is 1.
     Copies(i64, Option<i64>, u64),
+    /// FLUSHALL and FLUSHDB: the memory of so many emptied databases.
+    Free(u64),
     /// SHUTDOWN: the end of the server.
     End,
     /// MIGRATE: another thread hands keys over.
@@ -342,16 +356,30 @@ impl Ctx<'_> {
     #[inline]
     pub fn edit<T: Typed, R>(&mut self, key: &[u8], f: impl FnOnce(&mut Out, &mut T, &mut Edit) -> R) -> Res<R> {
         debug_assert!(self.held || self.t.alone(), "a change needs a lock");
-        let out = &mut self.out;
-        self.db
+        let (out, before) = (&mut self.out, self.t.l.born);
+        let r = self
+            .db
             .update::<T, R>(self.s, &mut self.t.l, &self.s.key(key), self.at, |v, e| f(out, v, e))
-            .or(Err(WRONG_TYPE))
+            .or(Err(WRONG_TYPE));
+        self.born(key, before);
+        r
     }
     pub fn set(&mut self, key: &[u8], val: &[u8], exp: u64) {
-        self.db.set(self.s, &mut self.t.l, &self.s.key(key), val, exp)
+        let before = self.t.l.born;
+        self.db.set(self.s, &mut self.t.l, &self.s.key(key), val, exp);
+        self.born(key, before);
     }
     pub fn put(&mut self, key: &[u8], v: densor_store::value::Value, exp: u64) {
-        self.db.put(self.s, &mut self.t.l, &self.s.key(key), v, exp)
+        let before = self.t.l.born;
+        self.db.put(self.s, &mut self.t.l, &self.s.key(key), v, exp);
+        self.born(key, before);
+    }
+    /// Sends the event for a key that was not there before.
+    #[inline(always)]
+    fn born(&mut self, key: &[u8], before: u64) {
+        if self.t.l.born != before && config::NOTIFY.get() & notify::NEW != 0 {
+            notify::event(self.t, self.db.number.load(Relaxed) as usize, notify::NEW, "new", key);
+        }
     }
     pub fn remove(&mut self, key: &[u8]) -> bool {
         self.db.remove(self.s, &mut self.t.l, &self.s.key(key))
@@ -469,7 +497,7 @@ pub fn purge(t: &mut Thread, db: &Db, k: &Key, now: u64) -> bool {
     true
 }
 /// Tells others that the server removed a key by itself: its time was over, or its room was needed.
-fn key_gone(t: &mut Thread, n: usize, key: &[u8], over: bool) {
+pub fn key_gone(t: &mut Thread, n: usize, key: &[u8], over: bool) {
     let sv = srv();
     if t.feeding {
         let lazy = if over { sv.lazy_expire() } else { sv.config.on("lazyfree-lazy-eviction") };
@@ -550,6 +578,19 @@ pub fn locked<R>(t: &mut Thread, n: usize, k: &Key, f: impl FnOnce(&mut Thread, 
     let r = f(t, s.db(n));
     s.unlock_all(&seg, true, false);
     r
+}
+/// The same without waiting. None when another thread has the lock.
+pub fn try_locked<R>(t: &mut Thread, n: usize, k: &Key, f: impl FnOnce(&mut Thread, &Db) -> R) -> Option<R> {
+    let s = &srv().store;
+    let db = s.db(n);
+    let seg = db.seg_of(k.h);
+    if !db.try_lock(s, seg, false, false) {
+        return None;
+    }
+    t.look_at_feed();
+    let r = f(t, db);
+    db.segments()[seg].unlock(false);
+    Some(r)
 }
 /// Hands the collected changes to the log and to replicas. The locks of the keys are still held.
 pub fn commit(t: &mut Thread) -> u64 {
@@ -668,20 +709,51 @@ fn plan_exec(t: &mut Thread, me: &Client, cmd: &'static Command, a: Args) -> Nee
     t.locks.dedup();
     if writes { Need::Writer } else { Need::Shared }
 }
+/// Which locks a thread holds, for scripts that touch many keys they did not name: a bit per segment.
+#[derive(Default)]
+struct Held {
+    maps: Vec<(u32, Vec<u64>)>,
+    /// So many of the thread's locks are noted here.
+    noted: usize,
+}
+impl Held {
+    fn word(&mut self, (db, seg): (u32, u32)) -> &mut u64 {
+        let i = self.maps.iter().position(|m| m.0 == db).unwrap_or_else(|| {
+            self.maps.push((db, vec![0; srv().store.db(db as usize).segments().len().div_ceil(64)]));
+            self.maps.len() - 1
+        });
+        &mut self.maps[i].1[seg as usize / 64]
+    }
+    fn has(&mut self, locks: &[(u32, u32)], x: (u32, u32)) -> bool {
+        for &x in &locks[self.noted..] {
+            *self.word(x) |= 1 << (x.1 % 64);
+        }
+        self.noted = locks.len();
+        *self.word(x) >> (x.1 % 64) & 1 != 0
+    }
+    /// The locks are given back.
+    fn clear(&mut self, locks: &mut Vec<(u32, u32)>) {
+        for &x in &locks[..std::mem::take(&mut self.noted)] {
+            *self.word(x) = 0;
+        }
+        locks.clear();
+        densor_store::db::give_back(locks);
+    }
+}
 /// Inside a script: gets the locks of the keys of this command as well, or stops all other threads.
 fn claim(t: &mut Thread, me: &Client, cmd: &'static Command, a: Args) {
     if cmd.specs.is_empty() && !roams(cmd, a) {
         return;
     }
     let s = &srv().store;
-    let have = std::mem::take(&mut t.locks);
+    let mut n = t.locks.len();
     let mut ok = !roams(cmd, a);
     if ok {
         note(t, me.db, cmd, a);
     }
-    let want = std::mem::replace(&mut t.locks, have);
-    for x in want {
-        if let Err(i) = t.locks.binary_search(&x) {
+    for i in n..t.locks.len() {
+        let x = t.locks[i];
+        if !t.held.has(&t.locks[..n], x) {
             let db = s.db(x.0 as usize);
             ok = if t.writes {
                 db.try_lock(s, x.1 as usize, true, false)
@@ -691,14 +763,16 @@ fn claim(t: &mut Thread, me: &Client, cmd: &'static Command, a: Args) {
             if !ok {
                 break;
             }
-            t.locks.insert(i, x);
+            t.locks[n] = x;
+            n += 1;
         }
     }
+    t.locks.truncate(n);
     if !ok {
         // Nobody else runs from here on. Commands take their own locks again, so all of ours can go.
         t.world = Some(s.epochs.stop_world_holding(t.id));
         s.unlock_all(&t.locks, t.writes, true);
-        t.locks.clear();
+        t.held.clear(&mut t.locks);
     }
 }
 
@@ -752,9 +826,14 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     let out = std::mem::replace(&mut me.out, Out { v3, ..Out::default() });
     let mark = out.at();
     let now = t.now;
+    let quiet = me.flags & state::NO_TOUCH != 0 && cmd.has(flag::READONLY) && cmd.name != "touch";
+    let reads = if quiet { reads(t, cmd, a, db, held) } else { vec![] };
     let mut c = Ctx { t, me, cmd, out, sv, s: &sv.store, db, now, at, held, dirty: 0, custom: false, block: None };
     let r = (cmd.run)(&mut c, a);
     let Ctx { dirty, custom, block, mut out, .. } = c;
+    for (i, n) in reads {
+        db.head(&sv.store, &sv.store.key(a[i]), 0, held).inspect(|r| r.set_reads(n));
+    }
     if let Err(e) = &r {
         out.b.truncate(mark);
         out.error(&e.0);
@@ -784,12 +863,15 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
         }
     } else if matches!(need, Need::Shared | Need::Writer) && !t.locks.is_empty() {
         sv.store.unlock_all(&t.locks, need == Need::Writer, hide);
+        if t.held.noted > 0 {
+            t.held.clear(&mut t.locks);
+        }
     }
     if token {
         sv.give_token();
     }
     let took = clock::ticks().wrapping_sub(start);
-    let st = &t.st.per[cmd.id];
+    let st = &t.st.per()[cmd.id];
     // A command that waits counts when it is served, with the time it took so far.
     if let Some(w) = &waits {
         w.ticks.fetch_add(took, Relaxed);
@@ -819,6 +901,17 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
         serve(t);
     }
     r.is_ok()
+}
+/// How often each key of a command was read so far, for a client whose reads do not count.
+fn reads(t: &mut Thread, cmd: &'static Command, a: Args, db: &'static Db, held: bool) -> Vec<(usize, u8)> {
+    let s = &srv().store;
+    let mut places = std::mem::take(&mut t.places);
+    let mut l = vec![];
+    if cmd.keys(a, &mut places).is_ok() {
+        l.extend(places.iter().filter_map(|p| Some((p.at, db.head(s, &s.key(a[p.at]), 0, held)?.reads()))));
+    }
+    t.places = places;
+    l
 }
 /// Removes the expired keys among those a command is about to change.
 fn purge_all(t: &mut Thread, cmd: &'static Command, a: Args, db: &'static Db, now: u64) {
@@ -883,7 +976,7 @@ fn serve_one(t: &mut Thread, w: &Arc<Waiter>) -> bool {
     } else {
         call(t, &mut me, w.cmd, &a);
         if me.flags & state::BLOCKED == 0 {
-            t.st.per[w.cmd.id].ticks.add(w.ticks.load(Relaxed));
+            t.st.per()[w.cmd.id].ticks.add(w.ticks.load(Relaxed));
         }
     }
     if me.flags & state::BLOCKED != 0 {
@@ -937,7 +1030,7 @@ pub fn reject(t: &mut Thread, me: &mut Client, cmd: Option<&Command>, e: &str) {
         m.broken = true;
     }
     if let Some(c) = cmd {
-        t.st.per[c.id].rejected.add(1);
+        t.st.per()[c.id].rejected.add(1);
         if c.has(flag::EXEC) {
             // An EXEC that cannot run ends its transaction.
             me.end_multi();

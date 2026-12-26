@@ -284,3 +284,102 @@ fn keys_that_change_move_whole() {
         assert_eq!(c.ask(&["get", &format!("count:{i}")]), told.to_string());
     }
 }
+/// Memory stays below the limit while many threads write, also after the limit was lowered. What goes is sent to a
+/// replica, which ends up with the same keys.
+#[test]
+fn memory_stays_below_the_limit() {
+    const MB: u64 = 1 << 20;
+    // Between two looks at the sum every thread may add a little, see `step` in evict.rs.
+    const SLACK: u64 = 512 << 10;
+    let s =
+        Server::start(&["--maxmemory", "48mb", "--maxmemory-policy", "allkeys-lru", "--repl-diskless-sync-delay", "0"]);
+    let r = Server::start(&[]);
+    assert_eq!(r.client().ask(&["replicaof", "127.0.0.1", &s.port.to_string()]), "OK");
+    until("the replica has a copy", || r.info("master_link_status") == "up");
+    let stop = AtomicBool::new(false);
+    // The changes that wait for the replica do not count.
+    let used = |c: &mut Client| {
+        let all = c.ask(&["info", "memory"]);
+        let field = |n: &str| all.lines().find_map(|l| l.strip_prefix(n)).unwrap().trim().parse::<u64>().unwrap();
+        field("used_memory:") - field("mem_not_counted_for_evict:")
+    };
+    scope(|t| {
+        for i in 0..8usize {
+            let (mut c, stop) = (s.client(), &stop);
+            t.spawn(move || {
+                let mut n = i;
+                while !stop.load(Relaxed) {
+                    n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407 + i);
+                    let k = format!("k:{}", (n >> 33) % 200_000);
+                    // Hexadecimal digits: packing makes half of them.
+                    let v: String = (0..[10, 60, 60, 400, 3000][(n >> 40) % 5] / 10)
+                        .map(|x| format!("{:010x}", (n ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 24))
+                        .collect();
+                    let a = match n >> 50 & 7 {
+                        0 => c.ask(&["rpush", &format!("list:{}", (n >> 33) % 100), &v, &v, &v]),
+                        1 | 2 => c.ask(&["get", &k]),
+                        _ => c.ask(&["set", &k, &v]),
+                    };
+                    assert!(!a.starts_with("OOM"), "{a}");
+                }
+            });
+        }
+        let looks = catch_unwind(AssertUnwindSafe(|| {
+            let mut c = s.client();
+            until("memory is full", || s.info("evicted_keys").parse::<u64>().unwrap() > 1000);
+            let mut top = 0;
+            for _ in 0..300 {
+                top = top.max(used(&mut c));
+            }
+            assert!(top <= 48 * MB + SLACK && top > 46 * MB, "{top} bytes with a limit of 48 MB");
+            assert_eq!(c.ask(&["config", "set", "maxmemory", "32mb"]), "OK");
+            until("memory is below the new limit", || used(&mut c) <= 32 * MB + SLACK);
+            let top = (0..300).map(|_| used(&mut c)).max().unwrap();
+            assert!(top <= 32 * MB + SLACK, "{top} bytes with a limit of 32 MB");
+        }));
+        stop.store(true, Relaxed);
+        looks.unwrap_or_else(|e| resume_unwind(e));
+    });
+    same(&s, &r);
+    assert_eq!(r.info("evicted_keys"), "0");
+}
+/// FLUSHALL SYNC answers when the memory is free, and other clients are served all the time.
+#[test]
+fn an_emptied_server_has_its_memory_back() {
+    let s = Server::start(&[]);
+    let mut c = s.client();
+    let empty: u64 = s.info("used_memory").parse().unwrap();
+    let fill = "for i = 1, 200000 do redis.call('set', KEYS[1] .. i, i) end \
+                for i = 1, 300 do for f = 1, 200 do redis.call('hset', 'h' .. i, f, KEYS[1] .. f) end end";
+    for i in 0..4 {
+        c.ask(&["eval", fill, "1", &format!("a long name for a key {i} ")]);
+    }
+    let number = |name: &str| s.info(name).parse::<u64>().unwrap();
+    let full = number("used_memory");
+    let done = AtomicBool::new(false);
+    let slowest = scope(|t| {
+        let (mut other, done) = (s.client(), &done);
+        let others = t.spawn(move || {
+            let mut slowest = Duration::ZERO;
+            while !done.load(SeqCst) {
+                let begin = Instant::now();
+                assert_eq!(other.ask(&["incr", "n"]).parse::<u64>().map(|n| n > 0), Ok(true));
+                slowest = slowest.max(begin.elapsed());
+            }
+            slowest
+        });
+        sleep(Duration::from_millis(20));
+        assert_eq!(c.ask(&["flushall", "sync"]), "OK");
+        // Garbage of the script goes a moment later.
+        let left = number("used_memory") - number("used_memory_vm_total");
+        done.store(true, SeqCst);
+        assert!(left < empty + (1 << 20), "{full} bytes, then {left}, and {empty} at the start");
+        others.join().unwrap()
+    });
+    assert!(slowest < Duration::from_millis(200), "somebody waited {slowest:?}");
+    let begin = Instant::now();
+    while number("used_memory") > empty + (1 << 20) {
+        assert!(begin.elapsed() < Duration::from_secs(5), "{} bytes stay, {empty} at the start", number("used_memory"));
+        sleep(Duration::from_millis(100));
+    }
+}

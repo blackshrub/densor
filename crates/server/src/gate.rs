@@ -93,12 +93,12 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
             me.end_multi();
         }
         // Clients look at the first word of this error, also after EXEC.
-        t.st.per[cmd.id].rejected.add(1);
+        t.st.per()[cmd.id].rejected.add(1);
         reject(t, me, None, &e);
         return false;
     }
     if gates & gate::MEMORY != 0 && !obeyed {
-        let full = !crate::memory::make_room(t);
+        let full = !crate::evict::make_room(t);
         t.full = full;
         if full && no_oom {
             reject(t, me, Some(cmd), OOM);

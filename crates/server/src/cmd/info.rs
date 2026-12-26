@@ -322,7 +322,7 @@ fn section(c: &Ctx, name: &str, p: &mut Page) {
 fn totals(id: usize) -> [u64; 4] {
     let mut n = [0; 4];
     for s in &srv().stats {
-        let x = &s.per[id];
+        let Some(x) = s.known().get(id) else { continue };
         for (n, c) in n.iter_mut().zip([&x.calls, &x.ticks, &x.failed, &x.rejected]) {
             *n += c.get();
         }
@@ -332,7 +332,7 @@ fn totals(id: usize) -> [u64; 4] {
 /// How often a command took how long. None when it never ran.
 fn times(id: usize) -> Option<Vec<u64>> {
     let mut h = vec![0; BUCKETS];
-    srv().stats.iter().for_each(|s| s.per[id].times(&mut h));
+    srv().stats.iter().filter_map(|s| s.known().get(id)).for_each(|x| x.times(&mut h));
     h.iter().any(|n| *n > 0).then_some(h)
 }
 fn percentile(h: &[u64], q: f64) -> u64 {
@@ -463,8 +463,10 @@ fn about_memory(p: &mut Page) {
     p.put("rss_overhead_bytes", less(r.resident, r.held));
     p.put("mem_fragmentation_ratio", format_args!("{:.2}", ratio(r.resident, r.used)));
     p.put("mem_fragmentation_bytes", less(r.resident, r.used));
-    p.put("mem_not_counted_for_evict", r.replicas + r.log);
-    let (stream, keeps) = (sv.feed.held(), sv.config.num("repl-backlog-size") as u64);
+    p.put("mem_not_counted_for_evict", r.backlog + r.log + r.work);
+    // Without a replica everything that is kept is for those that come back.
+    let stream = sv.feed.held();
+    let keeps = if crate::repl::copied() { sv.config.num("repl-backlog-size") as u64 } else { u64::MAX };
     p.put("mem_replication_backlog", stream.min(keeps));
     p.put("mem_total_replication_buffers", stream);
     p.put("mem_clients_slaves", stream.saturating_sub(keeps) + r.replicas);
@@ -520,10 +522,10 @@ fn about_disk(p: &mut Page) {
 fn about_work(p: &mut Page) {
     let sv = srv();
     let r = sv.rates.now();
-    let calls: u64 = sv.stats.iter().map(|s| s.per.iter().map(|x| x.calls.get()).sum::<u64>()).sum();
+    let calls: u64 = sv.stats.iter().map(|s| s.known().iter().map(|x| x.calls.get()).sum::<u64>()).sum();
     let (copied_in, copied_out) = crate::repl::bytes();
     let (turns, busy) = (sv.sum(|s| &s.turns), clock::to_us(sv.sum(|s| &s.busy)));
-    let ticks: u64 = sv.stats.iter().map(|s| s.per.iter().map(|x| x.ticks.get()).sum::<u64>()).sum();
+    let ticks: u64 = sv.stats.iter().map(|s| s.known().iter().map(|x| x.ticks.get()).sum::<u64>()).sum();
     p.put("total_connections_received", sv.connections.load(Relaxed));
     p.put("total_commands_processed", calls);
     p.put("instantaneous_ops_per_sec", r[0] as u64);
@@ -547,8 +549,9 @@ fn about_work(p: &mut Page) {
     p.put("evicted_keys", sv.sum(|s| &s.evicted));
     p.put("evicted_clients", crate::net::EVICTED.load(Relaxed));
     p.put("evicted_scripts", sv.scripts.evicted.load(Relaxed));
-    p.put("total_eviction_exceeded_time", 0);
-    p.put("current_eviction_exceeded_time", 0);
+    let (total, current) = crate::evict::over_for();
+    p.put("total_eviction_exceeded_time", total);
+    p.put("current_eviction_exceeded_time", current);
     p.put("keyspace_hits", sv.sum(|s| &s.hits));
     p.put("keyspace_misses", sv.sum(|s| &s.misses));
     p.put("pubsub_channels", sv.channels.list(false, None).len());
@@ -580,7 +583,7 @@ fn about_work(p: &mut Page) {
     p.put("eventloop_cycles", turns);
     p.put("eventloop_duration_sum", busy);
     p.put("eventloop_duration_cmd_sum", clock::to_us(ticks));
-    p.put("instantaneous_eventloop_cycles_per_sec", r[5] as u64);
+    p.put("instantaneous_eventloop_cycles_per_sec", r[5].ceil() as u64);
     p.put("instantaneous_eventloop_duration_usec", busy / turns.max(1));
     for (k, n) in ["auth", "cmd", "key", "channel", "db"].iter().zip(&sv.denied) {
         p.put(&format!("acl_access_denied_{k}"), n.load(Relaxed));

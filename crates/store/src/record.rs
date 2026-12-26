@@ -382,9 +382,16 @@ impl Rec {
     pub fn reads(&self) -> u8 {
         self.flags >> 6
     }
-    pub fn forget_reads(&self) {
-        // SAFETY: as above.
-        unsafe { AtomicU8::from_ptr(self.p as *mut u8) }.fetch_and(!SEEN, Relaxed);
+    /// Changes the count of reads.
+    pub fn set_reads(&self, n: u8) {
+        if self.reads() != n {
+            // SAFETY: as above.
+            unsafe { AtomicU8::from_ptr(self.p as *mut u8) }.store(self.flags & !SEEN | n << 6, Relaxed);
+        }
+    }
+    /// Lowers it by one.
+    pub fn less(&self) {
+        self.set_reads(self.reads().saturating_sub(1));
     }
     /// Changes the expiry in place. Needs the lock of the key, and a record that has one.
     pub fn write_exp(&self, exp: u64) {

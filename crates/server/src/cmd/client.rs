@@ -174,7 +174,10 @@ fn plain(b: &[u8]) -> bool {
 fn switch(c: &mut Ctx, w: &[u8], bit: u32) -> Res {
     match () {
         _ if is(w, "on") => c.me.flags |= bit,
-        _ if is(w, "off") => c.me.flags &= !bit,
+        _ if is(w, "off") => {
+            c.me.flags &= !bit;
+            crate::evict::look_at_clients();
+        }
         _ => return Err(SYNTAX),
     }
     c.out.ok();
@@ -343,7 +346,7 @@ pub fn line(i: &Info, now: u64) -> String {
     let room = g(&i.out_room);
     format!(
         "id={} addr={} laddr={} fd={} name={} age={} idle={} flags={} db={} sub={} psub={} ssub={} multi={} watch={} \
-         qbuf={} qbuf-free={} argv-mem=0 multi-mem={} rbs={room} rbp={room} obl={direct} oll={} omem={} tot-mem={} \
+         qbuf={} qbuf-free={} argv-mem={} multi-mem={} rbs={room} rbp={room} obl={direct} oll={} omem={} tot-mem={} \
          events={} cmd={cmd} user={} redir={} resp={} lib-name={} lib-ver={} tot-net-in={} tot-net-out={} tot-cmds={}",
         i.id,
         i.addr,
@@ -361,6 +364,7 @@ pub fn line(i: &Info, now: u64) -> String {
         i.watched.load(Relaxed),
         g(&i.unread),
         g(&i.unread_room),
+        g(&i.args),
         g(&i.multi_bytes),
         (waiting - direct).div_ceil(16 << 10),
         waiting - direct,
@@ -517,12 +521,15 @@ fn kill(c: &mut Ctx, a: Args) -> Res {
         f.read(a)?;
     }
     c.me.show();
-    let mut n = 0;
+    let (mut n, mut replicas) = (0, vec![]);
     for i in c.sv.all_clients() {
         if !f.fits(&i, c.now) {
             continue;
         }
         n += 1;
+        if i.flags.load(Relaxed) & state::REPLICA != 0 {
+            replicas.push(i.id);
+        }
         if i.id == c.me.id {
             end_after_reply(c.me);
         } else {
@@ -531,6 +538,9 @@ fn kill(c: &mut Ctx, a: Args) -> Res {
         if old {
             break;
         }
+    }
+    if !replicas.is_empty() {
+        crate::repl::wait_until_gone(&replicas);
     }
     match (old, n) {
         (true, 0) => return Err("ERR No such client".into()),

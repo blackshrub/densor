@@ -97,6 +97,10 @@ pub fn bucket_top(i: usize) -> u64 {
 /// Counters of one thread.
 #[derive(Default)]
 pub struct Stats {
+    /// What the clients of the thread cost, while there is a limit for that, and the sum at which somebody has to look
+    /// at the clients of all threads.
+    pub clients: AtomicI64,
+    pub clients_due: AtomicI64,
     pub hits: Count,
     pub misses: Count,
     pub expired: Count,
@@ -113,9 +117,19 @@ pub struct Stats {
     /// Ticks of the longest turn, and most commands in one.
     pub longest: Count,
     pub fullest: Count,
-    pub per: Box<[PerCommand]>,
+    /// Made with the first command of the thread.
+    per: OnceLock<Box<[PerCommand]>>,
 }
 impl Stats {
+    /// The counters of each command.
+    #[inline(always)]
+    pub fn per(&self) -> &[PerCommand] {
+        self.per.get_or_init(|| srv().table.all.iter().map(|_| PerCommand::default()).collect())
+    }
+    /// The same for a look from outside. Empty when the thread did not run any command.
+    pub fn known(&self) -> &[PerCommand] {
+        self.per.get().map_or(&[], |p| p)
+    }
     /// The number of changes stays, because saves count from there.
     pub fn clear(&self) {
         for c in [
@@ -135,7 +149,7 @@ impl Stats {
         ] {
             c.clear();
         }
-        self.per.iter().for_each(|p| p.clear());
+        self.known().iter().for_each(|p| p.clear());
     }
 }
 
@@ -366,7 +380,7 @@ impl Server {
         let table = Table::new(&crate::cmd::handlers(), &renamed)?;
         let limit = config.num("maxmemory");
         let memory = if limit > 0 { limit as u64 } else { machine_memory() };
-        let stats = |_| Stats { per: table.all.iter().map(|_| PerCommand::default()).collect(), ..Default::default() };
+        let stats = |_| Stats { ..Default::default() };
         let now = clock::now_ms();
         let s = Server {
             store: Store::new(threads, config.num("databases") as usize, memory, config.on("cluster-enabled")),

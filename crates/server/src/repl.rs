@@ -571,6 +571,18 @@ pub fn keep_alive(c: &mut Client) -> bool {
     }
     waits && quiet
 }
+/// Some server copies from this one.
+pub fn copied() -> bool {
+    !srv().repl.list.lock().unwrap().is_empty()
+}
+/// Waits a moment for replicas whose connections were ended, so that the memory they needed is free.
+pub fn wait_until_gone(ids: &[u64]) {
+    let (begin, mut n) = (clock::mono_ms(), 0);
+    while srv().repl.list.lock().unwrap().iter().any(|r| ids.contains(&r.info.id)) && clock::mono_ms() - begin < 10 {
+        densor_store::epoch::wait(&mut n);
+    }
+    srv().feed.trim();
+}
 /// The connection of a client is closed.
 pub fn gone(c: &mut Client) {
     let Some(r) = c.copy.take().and_then(|x| x.copy) else { return };
@@ -1008,6 +1020,7 @@ pub fn cron() {
     if sv.repl.second.swap(now / 1000, SeqCst) == now / 1000 {
         return;
     }
+    sv.feed.rest();
     let list = all();
     let every = config::REPL_PING.get().max(1) as u64;
     let alive = LOOPS.fetch_add(1, Relaxed) % every == 0 && !list.is_empty();

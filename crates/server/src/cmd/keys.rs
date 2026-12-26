@@ -2,19 +2,20 @@
 use super::{List, is};
 use crate::command::Command;
 use crate::config;
-use crate::exec::{Args, Ctx, Fail, NO_KEY, NOT_INT, Res, SYNTAX, Thread};
+use crate::exec::{Args, Ctx, Fail, NO_KEY, NOT_INT, Nil, Res, SYNTAX, Thread, Why};
 use crate::notify::GENERIC;
 use crate::server::srv;
 use crate::text;
 use densor_store::bytes::IntText;
-use densor_store::record::Kind;
+use densor_store::record::{Kind, Rec};
 use densor_store::value::{Value, View};
+use std::sync::atomic::Ordering::Relaxed;
 
 pub const LIST: List = &[
     ("del", |c, a| del(c, a)),
     ("unlink", |c, a| del(c, a)),
-    ("exists", count_present),
-    ("touch", count_present),
+    ("exists", |c, a| count_present(c, a, false)),
+    ("touch", |c, a| count_present(c, a, true)),
     ("type", |c, a| {
         let k = c.kind(a[1]);
         c.seen(&c.key(a[1]), k.is_some());
@@ -116,10 +117,13 @@ pub const LIST: List = &[
     }),
     ("object|refcount", |c, a| {
         // Small numbers are one shared object in the servers clients know, and count as used by all.
+        // Not while memory is limited and every key needs a use count of its own.
+        let own =
+            config::MAX_MEMORY.on() && ["lru", "lfu"].iter().any(|x| c.sv.config.text("maxmemory-policy").ends_with(x));
         let shared = c.look(a[2], |_, v| {
             v.map(|v| matches!(v, View::Str(b) if text::int(b).is_some_and(|n| (0..10_000).contains(&n))))
         });
-        c.out.int(if shared.ok_or(NO_KEY)? { i32::MAX as i64 } else { 1 });
+        c.out.int(if shared.ok_or(NO_KEY)? && !own { i32::MAX as i64 } else { 1 });
         Ok(())
     }),
     ("object|idletime", |c, a| {
@@ -129,7 +133,7 @@ pub const LIST: List = &[
                         switching between policies at runtime LRU and LFU data will take some time to adjust."
                 .into());
         }
-        c.out.int(0);
+        c.out.int(((c.now - used_at(c, a[2])) / 1000) as i64);
         Ok(())
     }),
     ("object|freq", |c, a| {
@@ -139,7 +143,8 @@ pub const LIST: List = &[
                         when switching between policies at runtime LRU and LFU data will take some time to adjust."
                 .into());
         }
-        let n = c.db.head(c.s, &c.key(a[2]), c.at, c.held).map_or(0, |r| r.reads());
+        // Clients know a count that starts at 5 and grows with the logarithm of the reads.
+        let n = c.db.head(c.s, &c.key(a[2]), c.at, c.held).map_or(5, |r| [5, 6, 8, 12][r.reads() as usize]);
         c.out.int(n as i64);
         Ok(())
     }),
@@ -184,15 +189,13 @@ fn del(c: &mut Ctx, a: Args) -> Res {
     c.out.int(n);
     Ok(())
 }
-fn count_present(c: &mut Ctx, a: Args) -> Res {
+fn count_present(c: &mut Ctx, a: Args, use_them: bool) -> Res {
     let mut n = 0;
     for k in &a[1..] {
         let key = c.key(k);
         let hit = c.db.head(c.s, &key, c.at, c.held);
-        if let Some(r) = &hit
-            && c.me.flags & crate::client::state::NO_TOUCH == 0
-        {
-            r.seen();
+        if use_them {
+            hit.as_ref().inspect(|r| r.seen());
         }
         c.seen(&key, hit.is_some());
         n += hit.is_some() as i64;
@@ -471,11 +474,11 @@ fn emptied(t: &mut Thread, n: usize) {
     }
 }
 fn flush(c: &mut Ctx, a: Args, one: Option<usize>) -> Res {
-    match a.len() {
-        1 => {}
-        2 if is(a[1], "async") || is(a[1], "sync") => {}
+    let wait = match a.len() {
+        1 => !c.sv.config.on("lazyfree-lazy-user-flush"),
+        2 if is(a[1], "async") || is(a[1], "sync") => is(a[1], "sync"),
         _ => return Err(SYNTAX),
-    }
+    };
     empty(c, one);
     // It counts as a change before the save, which starts to count anew.
     c.t.st.dirty.add(1);
@@ -483,7 +486,13 @@ fn flush(c: &mut Ctx, a: Args, one: Option<usize>) -> Res {
     if one.is_none() {
         crate::save::emptied();
     }
-    c.out.ok();
+    let n = c.s.flushes.load(Relaxed);
+    if wait && c.may_block() && !c.s.is_free(n) {
+        // Only this client waits until the memory is free.
+        c.wait_for(&[], 0, Nil::Bulk, Why::Free(n));
+    } else {
+        c.out.ok();
+    }
     Ok(())
 }
 /// Empties one database or all. All other threads are stopped.
@@ -544,6 +553,12 @@ pub fn show_hidden(t: &mut Thread) {
     }
     s.discard();
     sv.tracking.flushed(t, 0);
+}
+/// When a key was used. The time is kept for a block of keys, reads for every key: one that was read counts as used just
+/// now.
+pub fn used_at(c: &Ctx, key: &[u8]) -> u64 {
+    let at = |r: &Rec| if r.reads() > 0 { c.now } else { c.s.age(r).min(c.now) };
+    c.db.head(c.s, &c.key(key), c.at, c.held).as_ref().map_or(c.now, at)
 }
 /// Kinds by the names clients use.
 pub fn kind_of(b: &[u8]) -> Option<Kind> {

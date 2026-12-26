@@ -54,7 +54,7 @@ pub fn letters(f: i64) -> String {
     } else {
         s.extend(LETTERS.iter().filter(|l| f & l.1 != 0).map(|l| l.0));
     }
-    for (c, x) in [('K', KEYSPACE), ('E', KEYEVENT), ('m', MISS), ('n', NEW)] {
+    for (c, x) in [('n', NEW), ('K', KEYSPACE), ('E', KEYEVENT), ('m', MISS)] {
         if f & x != 0 {
             s.push(c);
         }

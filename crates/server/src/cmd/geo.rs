@@ -536,7 +536,7 @@ mod tests {
     #[test]
     fn a_search_finds_what_a_look_at_every_place_finds() {
         let mut r = Rng::new(8);
-        let mut unit = |r: &mut Rng| (r.below(1 << 40) as f64) / (1u64 << 40) as f64;
+        let unit = |r: &mut Rng| (r.below(1 << 40) as f64) / (1u64 << 40) as f64;
         for round in 0..400 {
             let near = [0.01, 1.0, 20.0, 180.0][round % 4];
             let mid = ((unit(&mut r) * 2.0 - 1.0) * LON, (unit(&mut r) * 2.0 - 1.0) * 84.0);

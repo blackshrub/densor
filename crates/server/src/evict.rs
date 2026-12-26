@@ -1,0 +1,344 @@
+//! Keeps memory below the limit by removing keys that the policy lets go.
+//!
+//! Every thread pays for what it writes: before it uses more room it removes as much, so there is no thread that all
+//! others wait for, and memory stays below the limit instead of being brought back after it was passed.
+//!
+//! Clients can have a limit of their own, `maxmemory-clients`. Above it those that cost the most are ended.
+use crate::client::{Info, state};
+use crate::cmd::client;
+use crate::exec::{self, Thread, Why};
+use crate::interest::Waiter;
+use crate::server::{gate, srv};
+use crate::{clock, config, latency, log, memory, net};
+use densor_store::epoch::wait_aside;
+use densor_store::evict::Rule;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::*};
+use std::sync::{Arc, Mutex};
+
+/// Milliseconds after which a command goes on although memory is still over the limit, if something was removed.
+const SLICE: u64 = 1;
+/// Memory is over the limit by more than one command wants to make good.
+static BEHIND: AtomicBool = AtomicBool::new(false);
+/// Since when memory has been over the limit, and for how long before that.
+static OVER_SINCE: AtomicU64 = AtomicU64::new(0);
+static OVER_FOR: AtomicU64 = AtomicU64::new(0);
+
+/// How keys are chosen, and whether only keys with an expiry may go. None: nothing is removed.
+fn rule() -> Option<(Rule, bool)> {
+    // The order of the names in config.tsv.
+    Some(match config::MAX_POLICY.get() {
+        0 | 1 => (Rule::Reads, true),
+        2 => (Rule::Random, true),
+        3 => (Rule::Soonest, true),
+        4 | 5 => (Rule::Reads, false),
+        6 => (Rule::Random, false),
+        _ => return None,
+    })
+}
+/// After a change of the limit or the policy.
+pub fn adjust() {
+    let s = &srv().store;
+    s.evict.on.store(config::MAX_MEMORY.on() && rule().is_some(), Relaxed);
+    s.evict.forget();
+    ROOM.store(0, SeqCst);
+    if config::MAX_MEMORY.on() {
+        BEHIND.store(true, Relaxed);
+        s.tidy.wake();
+    }
+}
+/// What every thread may take or give back before it looks at the sum of all again. The last look decides for all: a
+/// thread that was quiet must not go on with what it was told when there was more room. With 0 all look at once.
+static ROOM: AtomicU64 = AtomicU64::new(0);
+/// More than there is.
+const NO_LIMIT: u64 = 1 << 62;
+/// The least of it, also when memory is full.
+fn step(limit: u64) -> u64 {
+    (limit / 512 / srv().workers as u64).clamp(2 << 10, 1 << 20)
+}
+/// Makes sure that a command has room. False when memory is over the limit and nothing may go.
+#[inline(always)]
+pub fn make_room(t: &mut Thread) -> bool {
+    let room = ROOM.load(Relaxed);
+    let moved = memory::own(&t.l).wrapping_sub(t.looked);
+    (moved.wrapping_add(room as i64) as u64) < 2 * room || look(t)
+}
+#[cold]
+fn look(t: &mut Thread) -> bool {
+    let limit = config::MAX_MEMORY.size() as u64;
+    let (ok, room) = look_for(t, limit);
+    t.looked = memory::own(&t.l);
+    if room == 0 {
+        // This thread looks again before its next command.
+        t.looked = t.looked.wrapping_add(i64::MAX);
+    } else if room != ROOM.load(Relaxed) {
+        ROOM.store(room, SeqCst);
+        if config::MAX_MEMORY.size() as u64 != limit {
+            ROOM.store(0, SeqCst);
+        }
+    }
+    ok
+}
+/// Makes room if it has to. Tells whether there is some, and how much each thread may take before it looks again.
+fn look_for(t: &mut Thread, limit: u64) -> (bool, u64) {
+    let sv = srv();
+    if limit == 0 {
+        return (true, NO_LIMIT);
+    }
+    // A script that this thread runs may hold the locks of any key.
+    if t.aside || sv.has(gate::PAUSED) || sv.has(gate::REPLICA) && sv.config.on("replica-ignore-maxmemory") {
+        return (true, 0);
+    }
+    let (rule, step) = (rule(), step(limit));
+    let want = if rule.is_some() { step } else { 0 };
+    let mut used = memory::counted();
+    if used + want > limit && sv.store.is_freeing() {
+        used = help(t, limit - want);
+        if used + want > limit && sv.store.is_freeing() {
+            // The rest will be free soon. No key has to go for it.
+            sv.store.tidy.wake();
+            return (true, 0);
+        }
+    }
+    if used + want > limit && config::CLIENT_MEMORY.on() {
+        // Clients that have to go come first. What they take is no longer counted then.
+        end_clients(t);
+        used = memory::counted();
+    }
+    if used + want <= limit {
+        settled();
+        // In steps of two, so that the number does not change all the time for all threads.
+        let most = (limit - used) / sv.workers as u64 / 2;
+        return (true, (step << (most / step).max(1).ilog2()).min(1 << 20));
+    }
+    let ok = rule.is_some_and(|(rule, timed)| free(t, rule, timed, used + want - limit, used)) || used <= limit;
+    if ok && !BEHIND.load(Relaxed) {
+        return (true, step);
+    }
+    if used > limit {
+        let _ = OVER_SINCE.compare_exchange(0, clock::mono_ms().max(1), Relaxed, Relaxed);
+    }
+    // Another look with the next command.
+    (ok, 0)
+}
+/// Frees what is dead already, until no more than `most` is in use or for as long as one command may take. Gives what is
+/// in use then.
+fn help(t: &mut Thread, most: u64) -> u64 {
+    /// Elements of a value that is freed in a moment.
+    const QUICK: usize = 20_000;
+    let s = &srv().store;
+    let (begin, mut n) = (clock::mono_ms(), 0);
+    loop {
+        if !s.free_some(&t.l, QUICK) {
+            // Another thread is at it, or was in the middle of its work when the memory became free.
+            wait_aside(&mut n);
+        }
+        let used = memory::counted();
+        if used <= most || !s.is_freeing() || clock::mono_ms() - begin > SLICE {
+            return used;
+        }
+    }
+}
+/// Memory is below the limit.
+fn settled() {
+    if OVER_SINCE.load(Relaxed) != 0 {
+        let since = OVER_SINCE.swap(0, Relaxed);
+        OVER_FOR.fetch_add(if since == 0 { 0 } else { clock::mono_ms().saturating_sub(since) }, Relaxed);
+    }
+    if BEHIND.load(Relaxed) {
+        BEHIND.store(false, Relaxed);
+    }
+}
+/// For how long memory has been over the limit in all, and this time.
+pub fn over_for() -> (u64, u64) {
+    let since = OVER_SINCE.load(Relaxed);
+    let now = if since == 0 { 0 } else { clock::mono_ms().saturating_sub(since) };
+    (OVER_FOR.load(Relaxed) + now, now)
+}
+/// Removes keys until `want` bytes are free. True when that worked, or when it is well under way: a background thread
+/// does the rest then. The thread is inside a turn and holds no lock.
+fn free(t: &mut Thread, rule: Rule, timed: bool, want: u64, used: u64) -> bool {
+    let sv = srv();
+    let s = &sv.store;
+    let all =
+        |f: &dyn Fn(&densor_store::db::Db) -> usize| (0..s.dbs()).filter_map(|n| s.db_if(n)).map(f).sum::<usize>();
+    let (keys, may_go) = (all(&|d| d.len()), if timed { all(&|d| d.timed()) } else { 1 });
+    if keys == 0 || may_go == 0 {
+        return false;
+    }
+    let mut p = std::mem::take(&mut t.picks);
+    p.average = (used.saturating_sub(memory::at_start()) / keys as u64).max(16);
+    let begin = clock::mono_ms();
+    let (mut freed, mut n) = (0u64, 0);
+    let done = loop {
+        if freed >= want {
+            break true;
+        }
+        let ms = clock::mono_ms() - begin;
+        if ms >= SLICE && freed > 0 || ms >= 1000 {
+            break false;
+        }
+        let most = ((want - freed) / p.average + 1).min(64) as usize;
+        if !s.pick(&mut t.l, rule, timed, most, &mut p) {
+            break false;
+        }
+        for i in 0..p.len() {
+            let (db, k) = p.key(i);
+            let Some(number) = s.owner(db).map(|d| d.number.load(Relaxed) as usize) else { continue };
+            // A key that somebody is busy with stays.
+            let gone = exec::try_locked(t, number, &k, |t, db| {
+                let Some(bytes) = db.let_go(s, &mut t.l, &p, i) else { return 0 };
+                t.st.evicted.add(1);
+                exec::key_gone(t, number, k.b, false);
+                exec::commit(t);
+                bytes as u64
+            });
+            freed += gone.unwrap_or(0);
+        }
+        if p.is_empty() {
+            wait_aside(&mut n);
+        }
+    };
+    t.picks = p;
+    if !t.ready.is_empty() {
+        exec::serve(t);
+    }
+    latency::add("eviction-cycle", clock::mono_ms() - begin);
+    if !done {
+        BEHIND.store(true, Relaxed);
+        s.tidy.wake();
+    }
+    freed > 0
+}
+/// Goes on with what the commands left over. For the background thread, between two turns. True when there is more.
+pub fn behind(t: &mut Thread) -> bool {
+    if !BEHIND.load(Relaxed) || srv().has(gate::LOADING) {
+        return false;
+    }
+    let s = &srv().store;
+    s.epochs.enter(t.id);
+    t.sync_clock();
+    let limit = config::MAX_MEMORY.size() as u64;
+    let more = look(t) && BEHIND.load(Relaxed) && limit != 0;
+    s.epochs.leave(t.id);
+    if !more {
+        BEHIND.store(false, Relaxed);
+    }
+    more
+}
+
+// ---- clients that wait until the memory of an emptied database is free
+
+static WAITERS: Mutex<Vec<Arc<Waiter>>> = Mutex::new(vec![]);
+/// A client waits now.
+pub fn waits(w: &Arc<Waiter>) {
+    WAITERS.lock().unwrap().push(w.clone());
+    serve_waiters();
+}
+pub fn serve_waiters() {
+    let sv = srv();
+    WAITERS.lock().unwrap().retain(|w| {
+        let Why::Free(n) = w.why else { return false };
+        if w.over() {
+            return false;
+        }
+        if !sv.store.is_free(n) || !w.cancel() {
+            return true;
+        }
+        sv.mail[w.info.thread()].put(net::Mail::Woken { id: w.info.id, b: w.answer(None), sent: 0 });
+        false
+    });
+}
+
+// ---- clients
+
+/// Bytes of clients that have to go and are not closed yet. No key goes for them.
+static LEAVING: AtomicI64 = AtomicI64::new(0);
+pub fn leaving() -> u64 {
+    LEAVING.load(Relaxed).max(0) as u64
+}
+/// The memory of a client is free.
+pub fn has_left(i: &Info) {
+    LEAVING.fetch_sub(i.leaving.swap(0, Relaxed), Relaxed);
+}
+/// What all clients together may cost, or 0 for no limit.
+fn client_limit() -> i64 {
+    let v = config::CLIENT_MEMORY.get();
+    let v = if v < 0 { (config::MAX_MEMORY.size() as i128 * -v as i128 / 100) as i64 } else { v };
+    // With less than this nobody could repair the setting.
+    if v == 0 { 0 } else { v.max(128 << 10) }
+}
+fn cost(i: &Info) -> i64 {
+    let f = i.flags.load(Relaxed);
+    let copy = f & (state::REPLICA | state::MONITOR) == state::REPLICA;
+    if copy || f & state::PRIMARY != 0 || i.dead.load(Relaxed) { 0 } else { i.memory() as i64 }
+}
+/// Counts what a client costs now. When all of them cost too much, those that cost the most are ended. False when
+/// this client was one of them.
+pub fn client_fits(t: &mut Thread, i: &Info) -> bool {
+    i.count(cost(i));
+    if t.st.clients.load(Relaxed) >= t.st.clients_due.load(Relaxed) {
+        end_clients(t);
+    }
+    !i.dead.load(Relaxed)
+}
+/// The next client that is counted anywhere has somebody look at all of them.
+pub fn look_at_clients() {
+    srv().stats.iter().for_each(|s| s.clients_due.store(i64::MIN, Relaxed));
+}
+/// After a change of the limit.
+pub fn limit_clients(t: &mut Thread) {
+    if client_limit() != 0 {
+        srv().all_clients().iter().for_each(|i| i.count(cost(i)));
+        look_at_clients();
+        end_clients(t);
+    }
+}
+fn end_clients(t: &mut Thread) {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap();
+    let limit = client_limit();
+    let mut sum: i64 = srv().stats.iter().map(|s| s.clients.load(Relaxed)).sum();
+    if limit != 0 && sum > limit {
+        let mut all = srv().all_clients();
+        // The client of a script that takes long can only be ended when the script is over. No other goes for it.
+        let busy: Vec<u64> = srv().scripts.running.lock().unwrap().iter().map(|r| r.client).collect();
+        all.retain(|i| i.flags.load(Relaxed) & state::NO_EVICT == 0 && i.counted.load(Relaxed) > 0);
+        all.sort_by_key(|i| std::cmp::Reverse(i.counted.load(Relaxed)));
+        for i in all {
+            if sum <= limit {
+                break;
+            }
+            sum -= i.counted.load(Relaxed);
+            if busy.contains(&i.id) {
+                continue;
+            }
+            log::note(&format!("Evicting client: {}", client::line(&i, t.now)));
+            net::EVICTED.fetch_add(1, Relaxed);
+            if !*i.given_back.lock().unwrap() {
+                let n = i.counted.load(Relaxed);
+                i.leaving.store(n, Relaxed);
+                LEAVING.fetch_add(n, Relaxed);
+            }
+            client::end(t, &i);
+            i.count(0);
+        }
+    }
+    if limit != 0 && sum > limit {
+        // Nobody else can go now.
+        return look_at_clients();
+    }
+    let due = if limit == 0 { i64::MAX } else { t.st.clients.load(Relaxed) + limit / 4096 };
+    t.st.clients_due.store(due, Relaxed);
+}
+
+/// Tells the log about a limit that is below what is in use.
+pub fn warn_about(limit: u64) {
+    let used = memory::used();
+    if limit != 0 && limit < used {
+        log::warn(&format!(
+            "WARNING: the new maxmemory value set via CONFIG SET ({limit}) is smaller than the current memory usage \
+             ({used}). This will result in key eviction and/or the inability to accept new write commands depending \
+             on the maxmemory-policy."
+        ));
+    }
+}

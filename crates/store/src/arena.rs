@@ -1,6 +1,6 @@
 //! Memory for records: blocks of 2 MB out of one large reserved range, so that 40 bits name any record.
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::*};
 
 pub const BLOCK: usize = 2 << 20;
 const RESERVE: usize = 1 << 41;
@@ -26,6 +26,12 @@ pub struct Meta {
     pub looked: AtomicU32,
     /// When the pass first saw it closed.
     pub since: AtomicU64,
+    /// Time of the last write, in milliseconds. Records that are moved keep the time of the block they come from.
+    pub age: AtomicU64,
+    /// How far an eviction has looked through the block.
+    pub passed: AtomicU32,
+    /// 1: an eviction has looked through what is in it before.
+    pub kept: AtomicU32,
 }
 
 pub struct Arena {
@@ -41,7 +47,7 @@ pub struct Arena {
 unsafe impl Send for Arena {}
 unsafe impl Sync for Arena {}
 
-fn map(bytes: usize) -> *mut u8 {
+pub(crate) fn map(bytes: usize) -> *mut u8 {
     // SAFETY: a fresh private mapping, nothing else refers to it. NORESERVE: only touched pages count.
     let p = unsafe {
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
@@ -49,6 +55,47 @@ fn map(bytes: usize) -> *mut u8 {
     };
     assert!(p != libc::MAP_FAILED, "cannot reserve address space: {}", std::io::Error::last_os_error());
     p as *mut u8
+}
+
+/// Types for which zero bytes are a valid value, so that fresh memory of the system can be used as it is.
+///
+/// # Safety
+/// Zero bytes make a valid value that needs no drop.
+pub unsafe trait Zero {}
+// SAFETY: numbers and an empty pointer.
+unsafe impl Zero for AtomicU32 {}
+unsafe impl Zero for AtomicU64 {}
+unsafe impl<T> Zero for AtomicPtr<T> {}
+/// A long list that starts with zeros. Parts that nobody ever writes to use no memory.
+pub struct Zeros<T: Zero> {
+    p: *mut T,
+    n: usize,
+}
+// SAFETY: it owns what it points to, like a box.
+unsafe impl<T: Zero + Send> Send for Zeros<T> {}
+unsafe impl<T: Zero + Sync> Sync for Zeros<T> {}
+impl<T: Zero> Zeros<T> {
+    pub fn new(n: usize) -> Zeros<T> {
+        let bytes = n * size_of::<T>();
+        let p = map(bytes);
+        // SAFETY: advice for our own mapping. With large pages one entry would take 2 MB.
+        unsafe { libc::madvise(p as *mut _, bytes, libc::MADV_NOHUGEPAGE) };
+        Zeros { p: p as *mut T, n }
+    }
+}
+impl<T: Zero> std::ops::Deref for Zeros<T> {
+    type Target = [T];
+    #[inline(always)]
+    fn deref(&self) -> &[T] {
+        // SAFETY: `n` entries are mapped, and any bytes that were written came from an entry.
+        unsafe { std::slice::from_raw_parts(self.p, self.n) }
+    }
+}
+impl<T: Zero> Drop for Zeros<T> {
+    fn drop(&mut self) {
+        // SAFETY: the mapping of `new`, which nobody else uses.
+        unsafe { libc::munmap(self.p as *mut _, self.n * size_of::<T>()) };
+    }
 }
 
 impl Arena {
@@ -105,6 +152,9 @@ impl Arena {
         m.closed.store(0, Relaxed);
         m.looked.store(0, Relaxed);
         m.since.store(0, Relaxed);
+        m.age.store(0, Relaxed);
+        m.passed.store(0, Relaxed);
+        m.kept.store(0, Relaxed);
         m.claim.store(0, Relaxed);
         m.seq.store(self.seq.fetch_add(1, Relaxed), Release);
         self.in_use.fetch_add(1, Relaxed);

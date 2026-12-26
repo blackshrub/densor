@@ -116,9 +116,15 @@ pub struct Info {
     pub watched: AtomicU32,
     pub unread: AtomicU64,
     pub unread_room: AtomicU64,
+    /// Bytes of a request that is not complete, before its last long argument.
+    pub args: AtomicU64,
     pub waiting: AtomicU64,
     pub multi_bytes: AtomicU64,
     pub out_room: AtomicU64,
+    /// What the sum of its thread has for it.
+    pub counted: AtomicI64,
+    /// Bytes that are free as soon as it is closed, for a client that has to go.
+    pub leaving: AtomicI64,
     pub commands: Count,
     /// The connection is closed.
     pub dead: AtomicBool,
@@ -146,8 +152,15 @@ impl Info {
     pub fn memory(&self) -> u64 {
         let own = size_of::<Client>() + size_of::<Info>() + self.watched.load(Relaxed) as usize * 120;
         let topics = self.channels.load(Relaxed) + self.patterns.load(Relaxed) + self.shards.load(Relaxed);
-        let queue = self.unread.load(Relaxed) + self.unread_room.load(Relaxed) + self.multi_bytes.load(Relaxed);
-        own as u64 + topics as u64 * 100 + queue + self.out_room.load(Relaxed)
+        let read = self.unread.load(Relaxed) + self.unread_room.load(Relaxed) + self.args.load(Relaxed);
+        own as u64 + topics as u64 * 100 + read + self.multi_bytes.load(Relaxed) + self.out_room.load(Relaxed)
+    }
+    /// Changes what the sum of its thread has for it.
+    pub fn count(&self, bytes: i64) {
+        let before = self.counted.swap(bytes, Relaxed);
+        if before != bytes {
+            crate::server::srv().stats[self.thread()].clients.fetch_add(bytes - before, Relaxed);
+        }
     }
 }
 pub struct Client {
@@ -190,6 +203,8 @@ pub struct Net {
     pub fresh: usize,
     /// Bytes `rest` needs before it is worth another look.
     pub need: usize,
+    /// What comes in `rest` before a long argument that is not complete.
+    pub head: usize,
     /// Bytes of `out` that are on their way already.
     pub written: usize,
     pub polls_write: bool,
@@ -353,12 +368,17 @@ impl Client {
         i.shards.store(self.shards.len() as u32, Relaxed);
         i.queued.store(self.multi.as_ref().map_or(-1, |m| m.queue.len() as i64), Relaxed);
         i.watched.store(self.watch.len() as u32, Relaxed);
-        i.unread.store((self.net.rest.len() + self.net.fresh) as u64, Relaxed);
-        i.out_room.store(self.out.b.capacity() as u64, Relaxed);
+        let (all, head) = (self.net.rest.len() + self.net.fresh, self.net.head);
+        i.unread.store(all.saturating_sub(head) as u64, Relaxed);
+        i.args.store(all.min(head) as u64, Relaxed);
         i.unread_room.store((self.net.rest.capacity() - self.net.rest.len()) as u64, Relaxed);
-        i.waiting.store((self.out.b.len() - self.net.written) as u64, Relaxed);
         let queued =
             |m: &Multi| m.queue.iter().map(|q| q.args.iter().map(|a| a.len() + 24).sum::<usize>()).sum::<usize>();
         i.multi_bytes.store(self.multi.as_ref().map_or(0, |m| queued(m)) as u64, Relaxed);
+    }
+    /// The same for its output, which a command that runs has in its hands.
+    pub fn show_output(&self) {
+        self.info.out_room.store(self.out.b.capacity() as u64, Relaxed);
+        self.info.waiting.store((self.out.b.len() - self.net.written) as u64, Relaxed);
     }
 }

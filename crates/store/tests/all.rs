@@ -1,6 +1,6 @@
 //! The whole store: against a model, with many threads at once, and with the background pass and snapshots running.
 use densor_store::bytes::{Item, Rng};
-use densor_store::db::{Db, Key, Local, Store};
+use densor_store::db::{Local, Store};
 use densor_store::list::List;
 use densor_store::map::{Hash, Set};
 use densor_store::record::{Kind, Rec};
@@ -10,22 +10,10 @@ use densor_store::zset::ZSet;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
-}
-/// Runs `f` with the writer lock of a key, inside a turn.
-fn locked<R>(s: &Store, l: &mut Local, n: usize, key: &[u8], f: impl FnOnce(&Db, &mut Local, &Key) -> R) -> R {
-    s.epochs.enter(l.id);
-    let (db, k) = (s.db(n), s.key(key));
-    let seg = db.seg_of(k.h);
-    db.lock(s, seg, false);
-    let r = f(db, l, &k);
-    db.unlock(seg, false);
-    s.epochs.leave(l.id);
-    r
-}
+mod common;
+use common::{locked, now};
 
 #[derive(Clone, Debug, PartialEq)]
 enum Model {

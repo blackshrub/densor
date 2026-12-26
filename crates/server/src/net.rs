@@ -5,7 +5,7 @@ use crate::command::Command;
 use crate::exec::{Nil, Thread, request};
 use crate::resp::{Limits, Out, Parsed, parse};
 use crate::server::{gate, helper, srv};
-use crate::{clock, config, feed, repl, text};
+use crate::{clock, config, feed, memory, repl, text};
 use densor_store::index::{Segment, prefetch};
 use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeSet, HashMap};
@@ -124,6 +124,8 @@ const BATCH: usize = 64;
 const HELD: usize = 32;
 /// Bytes read at once.
 const READ: usize = 128 << 10;
+/// The buffer has this size until a read fills it, and again after a quiet time.
+const READ_FIRST: usize = 4 << 10;
 
 struct Slot {
     c: Option<Box<Client>>,
@@ -166,6 +168,8 @@ pub struct Worker {
     batch: Vec<(u32, u32, u32)>,
     hot: Vec<(&'static Segment, u64)>,
     checked: u64,
+    /// When a read last filled `buf`.
+    filled: u64,
     /// This one serves the replicas.
     copies: bool,
     /// Some of them did not get everything yet that is there for them.
@@ -220,6 +224,7 @@ impl Worker {
             batch: vec![],
             hot: vec![],
             checked: 0,
+            filled: 0,
             copies: id == srv().workers + helper::COPY,
             more: false,
             passed: 0,
@@ -231,7 +236,7 @@ impl Worker {
         second.t.aside = true;
         SECOND.set(Some(second));
         densor_store::epoch::meanwhile(serve_others);
-        self.buf = vec![0; READ];
+        self.buf = vec![0; READ_FIRST];
         while !self.stop {
             self.round(1000);
         }
@@ -385,6 +390,8 @@ impl Worker {
         if self.t.aside {
             return;
         }
+        // Buffers count as well, also those of clients whose request is not complete.
+        crate::evict::make_room(&mut self.t);
         sv.store.epochs.leave(self.t.id);
         sv.store.collect(&mut self.t.l, self.t.now);
         if std::mem::take(&mut self.t.pushed) {
@@ -442,7 +449,8 @@ impl Worker {
                     self.client(id, |w, s, c| {
                         c.out.b.push(if c.out.v3 { b'>' } else { b'*' });
                         c.out.raw(&b[1..]);
-                        w.say(s, c);
+                        // Large messages go out at once, so that there are never many copies of them.
+                        if b.len() > 16 << 10 { w.write(s, c) } else { w.say(s, c) }
                     });
                 }
             }
@@ -490,10 +498,21 @@ impl Worker {
     }
     /// Puts a client back after work on it, or ends it.
     fn keep(&mut self, s: u32, c: Box<Client>) {
+        self.keep_or_close(s, c);
+        if config::CLIENT_MEMORY.on() {
+            memory::settle();
+        }
+    }
+    fn keep_or_close(&mut self, s: u32, mut c: Box<Client>) {
         if c.flags & state::CLOSING != 0 && !(c.net.closing && c.out.b.len() > c.net.written) {
             return self.close(s, c);
         }
         c.show();
+        c.show_output();
+        if config::CLIENT_MEMORY.on() && !crate::evict::client_fits(&mut self.t, &c.info) {
+            c.flags |= state::CLOSING;
+            return self.close(s, c);
+        }
         if c.flags & state::REPLICA != 0 && !self.copies {
             return self.hand_over(s, c);
         }
@@ -510,6 +529,7 @@ impl Worker {
         (c.net.polls_write, c.net.queued) = (false, false);
         c.net.hold = Default::default();
         sv.clients[to].lock().unwrap().insert(c.id, c.info.clone());
+        c.info.count(0);
         c.info.thread.store(to, SeqCst);
         sv.clients[self.t.id].lock().unwrap().remove(&c.id);
         repl::start_worker();
@@ -589,12 +609,16 @@ impl Worker {
         }
         self.conns().ids.remove(&c.id);
         c.info.dead.store(true, SeqCst);
+        c.info.count(0);
         sv.clients[self.t.id].lock().unwrap().remove(&c.id);
         sv.client_count.fetch_sub(1, SeqCst);
         *c.info.given_back.lock().unwrap() = true;
         // SAFETY: the descriptor belongs to this client.
         unsafe { libc::close(c.net.fd) };
         self.conns().free.push(s);
+        let i = c.info.clone();
+        drop(c);
+        crate::evict::has_left(&i);
     }
     fn ready(&mut self, s: u32, what: u32) {
         let Some(mut c) = self.conns().take(s) else { return };
@@ -606,14 +630,30 @@ impl Worker {
         }
         self.keep(s, c);
     }
+    /// Makes the shared buffer larger after a read of `n` bytes that filled it.
+    fn fit(&mut self, n: usize) {
+        if n == self.buf.len() {
+            self.filled = self.t.now;
+            if n < READ {
+                self.buf = vec![0; self.most().min(n * 8)];
+            }
+        }
+    }
+    /// These buffers of all threads together stay below a 64th of the memory limit.
+    fn most(&self) -> usize {
+        match config::MAX_MEMORY.size() {
+            0 => READ,
+            n => (n / 64 / srv().workers).clamp(READ_FIRST, READ),
+        }
+    }
     fn read(&mut self, s: u32, c: &mut Client) {
         let rest = c.net.rest.len();
         // A long value goes to its place at once, without a detour through the shared buffer.
-        let direct = c.net.need > rest + READ;
         if self.buf.is_empty() {
             // Only the second worker gets here, and only when a script takes long.
-            self.buf = vec![0; READ];
+            self.buf = vec![0; READ_FIRST];
         }
+        let direct = c.net.need > rest + self.buf.len();
         let (p, room) = if direct {
             c.net.rest.reserve(c.net.need - rest);
             let v = c.net.rest.spare_capacity_mut();
@@ -653,6 +693,14 @@ impl Worker {
             c.flags |= state::CLOSING;
             return;
         }
+        if full > READ && config::CLIENT_MEMORY.on() {
+            // Before the request runs, which may need as much again.
+            c.show();
+            if !crate::evict::client_fits(&mut self.t, &c.info) {
+                c.flags |= state::CLOSING;
+                return;
+            }
+        }
         if rest == 0 && !direct && c.flags & state::STOPPED == 0 {
             // The usual case: whole requests, nothing to copy.
             let buf = std::mem::take(&mut self.buf);
@@ -661,9 +709,11 @@ impl Worker {
             c.net.fresh = 0;
             c.net.rest.extend_from_slice(&buf[done..n]);
             self.buf = buf;
+            self.fit(n);
         } else {
             if !direct {
                 c.net.rest.extend_from_slice(&self.buf[..n]);
+                self.fit(n);
             }
             self.rest(c);
         }
@@ -697,7 +747,7 @@ impl Worker {
         let mut at = 0;
         let mut places = std::mem::take(&mut self.places);
         let mut batch = std::mem::take(&mut self.batch);
-        c.net.need = 0;
+        (c.net.need, c.net.head) = (0, 0);
         while at < data.len() && c.flags & state::STOPPED == 0 {
             if crate::acl::outdated(c) && !crate::acl::renew(c) {
                 c.flags |= state::CLOSING;
@@ -757,6 +807,11 @@ impl Worker {
                 None => break,
                 Some(Parsed::More(need)) => {
                     c.net.need = need;
+                    if need > 32 << 10 {
+                        let line = |i: usize| i + data[i..].iter().position(|b| *b == b'\n').map_or(0, |n| n + 1);
+                        let known = places.get(batch.last().map_or(0, |b| b.1 as usize)..).and_then(|p| p.last());
+                        c.net.head = line(known.map_or_else(|| line(at), |p| p.1 as usize + 2)) - at;
+                    }
                     break;
                 }
                 Some(Parsed::Line(end, after)) => {
@@ -1020,6 +1075,10 @@ impl Worker {
             return;
         }
         self.checked = now;
+        crate::script::rest(&mut self.t);
+        if self.buf.len() > READ_FIRST && (now > self.filled + 10_000 || self.most() == READ_FIRST) {
+            self.buf = vec![0; READ_FIRST];
+        }
         let limit = config::TIMEOUT.get().max(0) as u64 * 1000;
         for id in self.clients() {
             self.client(id, |w, s, c| {
@@ -1036,6 +1095,15 @@ impl Worker {
                     w.say(s, c);
                 }
                 w.limit(c);
+                // Buffers of a client that is quiet for a while are given back.
+                let quiet = now.saturating_sub(c.info.last.load(Relaxed)) > 2000;
+                if quiet
+                    && c.out.b.is_empty()
+                    && c.out.b.capacity() > 0
+                    && !crate::cmd::debug::KEEP_BUFFERS.load(Relaxed)
+                {
+                    c.out.b = vec![];
+                }
             });
         }
     }

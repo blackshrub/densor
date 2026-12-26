@@ -2,7 +2,7 @@
 //! dictionaries that were learned from the data itself. A thread calls `Store::tidy` in a loop, each call is one job.
 use crate::arena::BLOCK;
 use crate::chunk::{COOL, Chunk, DENSE, PACKED as PACKED_PIECE};
-use crate::db::{Db, Key, Local, Store};
+use crate::db::{Db, Dead, Key, Local, Store};
 use crate::dict::{Dict, Shape};
 use crate::epoch::wait;
 use crate::index::prefetch;
@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+/// A block that holds only few keys to expire waits at most this many milliseconds.
+pub(crate) const LATE: u64 = 60_000;
 const BATCH: usize = 64;
 /// Values shorter than this stay as they are.
 const SHORT: usize = 32;
@@ -43,15 +45,31 @@ pub type Hook = Box<dyn Fn(&Db, Gone) + Send + Sync>;
 
 /// Values of one type under keys with one prefix: they look alike and share a dictionary.
 struct Class {
+    /// Bytes seen since the last dictionary, and how many of them make the next one.
     fresh: u64,
     goal: u64,
-    every: u64,
+    /// Its values are collected now. Only a few classes at a time have room for that.
+    chosen: bool,
     samples: Vec<u8>,
     sizes: Vec<usize>,
 }
 impl Default for Class {
     fn default() -> Self {
-        Class { fresh: 0, goal: FIRST, every: 1, samples: vec![], sizes: vec![] }
+        Class { fresh: 0, goal: FIRST, chosen: true, samples: vec![], sizes: vec![] }
+    }
+}
+impl Class {
+    /// Bytes of samples for the next dictionary.
+    fn want(&self) -> usize {
+        (self.goal as usize / 64).clamp(512 << 10, 4 << 20)
+    }
+    /// One value in so many is a sample, so that they come from as many places as possible. None when it is 0.
+    fn every(&self) -> u64 {
+        let left = self.want().saturating_sub(self.samples.len()) as u64;
+        if !self.chosen || left == 0 { 0 } else { (self.goal.saturating_sub(self.fresh) / left).max(4) }
+    }
+    fn is_ready(&self) -> bool {
+        self.fresh >= self.goal && self.samples.len() >= self.want() / 2 && self.sizes.len() > 20
     }
 }
 #[derive(Default)]
@@ -59,6 +77,30 @@ struct Learn {
     cuts: HashMap<Box<[u8]>, u32>,
     keys: u32,
     classes: HashMap<u16, Class>,
+    work: pack::Work,
+}
+impl Learn {
+    /// Chooses the classes that profit most from a dictionary, as many as there is room for.
+    fn choose(&mut self, mut room: usize) {
+        let gain = |x: &Class| {
+            // The first dictionary of a class saves most. What was begun is finished first.
+            x.fresh / (x.goal / FIRST) * if x.samples.is_empty() { 1 } else { 2 }
+        };
+        let mut all: Vec<(u64, u16)> = self.classes.iter().map(|(&c, x)| (gain(x), c)).collect();
+        all.sort_unstable_by(|a, b| b.cmp(a));
+        let mut held = 0;
+        for (i, (_, c)) in all.into_iter().enumerate() {
+            let Some(x) = self.classes.get_mut(&c) else { continue };
+            x.chosen = i == 0 || x.want() <= room;
+            if x.chosen {
+                room = room.saturating_sub(x.want());
+            } else {
+                (x.samples, x.sizes) = (vec![], vec![]);
+            }
+            held += x.samples.capacity() + x.sizes.capacity() * 8;
+        }
+        self.work.set(held);
+    }
 }
 enum Job {
     Look(u32),
@@ -79,6 +121,8 @@ pub struct State {
     ring: Condvar,
     /// A replica: its primary tells it what expired.
     pub passive: AtomicBool,
+    /// Values are written as they came. Those that are packed already stay so.
+    pub plain: AtomicBool,
     pub hook: OnceLock<Hook>,
     /// Bytes in blocks, and those of them that no key refers to any more, when all blocks were last looked at.
     pub used: AtomicU64,
@@ -101,6 +145,7 @@ impl Default for State {
             bell: Mutex::new(false),
             ring: Condvar::new(),
             passive: AtomicBool::new(false),
+            plain: AtomicBool::new(false),
             hook: OnceLock::new(),
             used: AtomicU64::new(0),
             dead: AtomicU64::new(0),
@@ -121,15 +166,26 @@ impl State {
         *self.ring.wait_timeout_while(g, most, |b| !*b).unwrap().0 = false;
     }
     pub(crate) fn ask(&self, due: u64, asked: &mut Vec<(u32, u64)>) {
+        if self.plain.load(Relaxed) {
+            return asked.clear();
+        }
         let mut q = self.objects.lock().unwrap();
         q.extend(asked.drain(..).map(|(db, h)| (due + COOLING_LARGE, db, h, 0)));
     }
     fn dict(&self, class: u16) -> usize {
         self.dicts[class as usize].load(Acquire) as usize
     }
+    /// The dictionary to pack a value with, if any.
+    fn dict_for(&self, class: u16) -> usize {
+        if self.plain.load(Relaxed) { 0 } else { self.dict(class) }
+    }
 }
 fn class_of(key: &[u8], kind: Kind) -> u16 {
     (KeyCode::new(key).prefix as u16) << 3 | kind as u16
+}
+/// The class that a record had when it was written. There may be a longer prefix now.
+fn old_class(r: &Rec) -> u16 {
+    (r.prefix as u16) << 3 | r.kind() as u16
 }
 
 /// A record found by a walk through a block.
@@ -154,15 +210,9 @@ struct Seen {
 impl Store {
     /// Does some background work. False when there is nothing to do right now. Not to be called inside a turn.
     pub fn tidy(&self, l: &mut Local, now: u64) -> bool {
+        l.now = now;
         self.collect(l, now);
-        let value = self.lazy.lock().unwrap().pop();
-        let mut did = value.is_some();
-        if did {
-            drop(value);
-            self.lazy_count.fetch_sub(1, Relaxed);
-            self.lazy_done.fetch_add(1, Relaxed);
-        }
-        did |= self.sweep(l);
+        let mut did = self.free_some(l, usize::MAX);
         self.plan(now);
         let job = self.tidy.jobs.lock().unwrap().pop();
         did |= job.is_some();
@@ -174,15 +224,55 @@ impl Store {
         }
         did | self.next_object(l, now)
     }
-    /// Frees databases that were flushed, when nobody can look at them any more.
+    /// Frees some of what is dead: a value that was put aside or a part of a database that was emptied. False when
+    /// nothing can go right now. Any thread that holds no reference may help. `most`: the pieces a value may have.
+    pub fn free_some(&self, l: &Local, most: usize) -> bool {
+        if self.lazy_count.load(Relaxed) > 0 {
+            let value = {
+                let mut v = self.lazy.lock().unwrap();
+                v.iter().rposition(|v| v.pieces() <= most).map(|i| v.swap_remove(i))
+            };
+            if value.is_some() {
+                drop(value);
+                self.lazy_count.fetch_sub(1, Relaxed);
+                self.lazy_done.fetch_add(1, Relaxed);
+                return true;
+            }
+        }
+        self.sweep(l)
+    }
+    /// Frees a part of a database that was emptied, when nobody can look at it any more.
     fn sweep(&self, l: &Local) -> bool {
-        let safe = self.epochs.safe(l.id, true);
-        let db = {
-            let mut f = self.flushed.lock().unwrap();
-            let Some(i) = f.iter().position(|x| x.0 < safe) else { return false };
-            f.swap_remove(i).1
+        /// Segments that one thread clears at a time.
+        const PART: usize = 64;
+        let dead = {
+            let f = self.flushed.lock().unwrap();
+            if f.is_empty() {
+                return false;
+            }
+            let safe = self.epochs.safe(l.id, true);
+            let open = |d: &&Arc<Dead>| d.since < safe && d.at.load(Relaxed) < d.db.segments().len();
+            let Some(d) = f.iter().find(open) else { return false };
+            d.clone()
         };
-        db.clear(self);
+        let db = &dead.db;
+        let from = dead.at.fetch_add(PART, Relaxed);
+        let part = from..(from + PART).min(db.segments().len());
+        if part.is_empty() {
+            return true;
+        }
+        let n = part.len();
+        db.clear(self, part);
+        if dead.left.fetch_sub(n, AcqRel) != n {
+            return true;
+        }
+        // That was the last part.
+        self.release_all(db);
+        self.flushed.lock().unwrap().retain(|d| d.no != dead.no);
+        true
+    }
+    /// Gives back the blocks of a database that is gone.
+    fn release_all(&self, db: &Db) {
         for b in 0..self.arena.top() {
             let m = self.arena.meta(b);
             let mine = || m.seq.load(Acquire) != 0 && m.store.load(Acquire) == db.id;
@@ -197,12 +287,11 @@ impl Store {
                 self.arena.release(b);
             }
         }
-        true
     }
-    fn claim(&self, b: u32) -> bool {
+    pub(crate) fn claim(&self, b: u32) -> bool {
         self.arena.meta(b).claim.compare_exchange(0, 1, AcqRel, Relaxed).is_ok()
     }
-    fn unclaim(&self, b: u32) {
+    pub(crate) fn unclaim(&self, b: u32) {
         self.arena.meta(b).claim.store(0, Release);
     }
     /// Looks at the counters of all blocks and decides what to do next.
@@ -214,7 +303,8 @@ impl Store {
         }
         let (mut looks, mut cleans, mut due) = (vec![], vec![], vec![]);
         let (mut used, mut dead) = (0, 0);
-        let (version, still, passive) = (t.version.load(Acquire), self.snaps.active(), t.passive.load(Relaxed));
+        let (version, still) = (t.version.load(Acquire), self.snaps.active());
+        let (passive, plain) = (t.passive.load(Relaxed), t.plain.load(Relaxed));
         for b in 0..self.arena.top() {
             let m = self.arena.meta(b);
             if m.seq.load(Acquire) == 0 {
@@ -237,7 +327,7 @@ impl Store {
             let since = m.since.load(Relaxed);
             if since == 0 {
                 m.since.store(now, Relaxed);
-            } else if m.looked.load(Relaxed) < version && now >= since + COOLING {
+            } else if !plain && m.looked.load(Relaxed) < version && now >= since + COOLING {
                 looks.push((m.seq.load(Relaxed), b));
             }
         }
@@ -359,7 +449,7 @@ impl Store {
                 }
             });
             some.sort_unstable();
-            next = next.max(some.get(some.len() / 20).copied().unwrap_or(next).min(now + 60_000));
+            next = next.max(some.get(some.len() / 20).copied().unwrap_or(next).min(now + LATE));
         }
         m.min_exp.fetch_min(next, SeqCst);
         self.unclaim(b);
@@ -410,9 +500,20 @@ impl Store {
             return false;
         }
         let (mut tmp, mut out) = (vec![], vec![]);
-        let hot = if m.live.load(Acquire) == 0 { 0 } else { self.hot(b) };
-        let all = m.live.load(Acquire) == 0
-            || self.walk(l, b, |_| true, |l, db, s, key| self.renew(l, db, s, key, now, hot, &mut tmp, &mut out));
+        let none = m.live.load(Acquire) == 0;
+        let (hot, classes) = if none { (0, vec![]) } else { self.weigh(b) };
+        l.moving = Some((m.kept.load(Relaxed), m.age.load(Relaxed)));
+        let mut go = |want: &dyn Fn(&Rec) -> bool| {
+            self.walk(l, b, want, |l, db, s, key| self.renew(l, db, s, key, now, hot, &mut tmp, &mut out))
+        };
+        let all = none
+            || if classes.len() <= pack::READY {
+                go(&|_| true)
+            } else {
+                // Class by class, so that each dictionary is made ready only once.
+                classes.iter().all(|&c| go(&|r| old_class(r) == c)) && go(&|r| !classes.contains(&old_class(r)))
+            };
+        l.moving = None;
         if all {
             debug_assert_eq!(m.live.load(Acquire), 0);
             m.store.store(u32::MAX, Release);
@@ -420,23 +521,29 @@ impl Store {
         }
         all
     }
-    /// Values with at least this many reads stay unpacked: the busiest ones, as long as they are few.
-    fn hot(&self, b: u32) -> u8 {
+    /// Values with at least this many reads stay unpacked: the busiest ones, as long as they are few. With the classes
+    /// that have a dictionary.
+    fn weigh(&self, b: u32) -> (u8, Vec<u16>) {
         let (mut at, end) = (2, self.arena.meta(b).used.load(Acquire) as usize);
         let mut n = [0usize; 4];
+        let mut seen = vec![0u64; CLASSES / 64];
         while at < end {
             // SAFETY: the block is claimed.
             let r = unsafe { Rec::read(self.arena.at(b as usize * BLOCK + at)) };
             n[r.reads() as usize] += r.size();
+            let c = old_class(&r) as usize;
+            seen[c / 64] |= 1 << (c % 64);
             at += r.size();
         }
-        if (n[2] + n[3]) * 10 < end {
+        let hot = if (n[2] + n[3]) * 10 < end {
             2
         } else if n[3] * 10 < end {
             3
         } else {
             4
-        }
+        };
+        let is_seen = |c: &u16| seen[*c as usize / 64] >> (c % 64) & 1 != 0;
+        (hot, (0..CLASSES as u16).filter(is_seen).filter(|&c| self.tidy.dict_for(c) != 0).collect())
     }
     #[allow(clippy::too_many_arguments)]
     fn renew(
@@ -469,11 +576,12 @@ impl Store {
                         _ => View::small(Kind::Hash, r.val()).min_exp(),
                     };
                 }
-                let fewer = (r.flags & SEEN).saturating_sub(SEEN_ONE);
-                let mut flag = r.flags & !(SEEN | EXP) | fewer;
+                // Evictions count the reads down themselves.
+                let less = if self.evict.on.load(Relaxed) { 0 } else { SEEN_ONE };
+                let mut flag = r.flags & !(SEEN | EXP) | (r.flags & SEEN).saturating_sub(less);
                 let mut val = r.val();
                 if due == u64::MAX && (r.reads() < hot || r.has(PACKED)) {
-                    let d = self.tidy.dict(class_of(key, r.kind()));
+                    let d = self.tidy.dict_for(class_of(key, r.kind()));
                     if better(&r, val, d, tmp, out) {
                         flag |= PACKED;
                         val = out;
@@ -496,9 +604,11 @@ impl Store {
         }
         let m = self.arena.meta(b);
         let version = self.tidy.version.load(Acquire);
+        // Samples, and what it takes to learn from them. Dropped after all of that.
+        let _brief = pack::Brief::new();
         let mut x = Seen::default();
-        x.every = self.tidy.learn.lock().unwrap().classes.iter().map(|(c, x)| (*c, x.every)).collect();
-        let (mut n, mut at, mut buf, mut tmp, mut out) = (0u32, 0, vec![], vec![], vec![]);
+        x.every = self.tidy.learn.lock().unwrap().classes.iter().map(|(c, x)| (*c, x.every())).collect();
+        let (mut n, mut at, mut judged) = (0u32, 0, vec![]);
         let counting = prefixes() < 255;
         let ok = m.closed.load(Acquire) == 2
             && m.seq.load(Acquire) != 0
@@ -521,38 +631,36 @@ impl Store {
                     let raw = !r.has(PACKED) && r.vlen >= SHORT;
                     let sample = raw && {
                         *x.volume.entry(class).or_default() += r.vlen as u64;
-                        let every = x.every.get(&class).copied().unwrap_or(1);
-                        every == 1 || l.rng.below(every) == 0
+                        let every = x.every.get(&class).copied().unwrap_or(4);
+                        every != 0 && l.rng.below(every) == 0
                     };
-                    let judge = s.loc >= at;
-                    if sample || judge {
-                        buf.clear();
-                        buf.reserve(r.vlen);
-                        // SAFETY: the room is there. A command may write the string right now, a mix of both is no harm.
-                        unsafe {
-                            racy_copy(r.val_ptr(), buf.as_mut_ptr(), r.vlen);
-                            buf.set_len(r.vlen);
-                        }
-                    }
-                    if judge {
-                        at = s.loc + BLOCK as u64 / 128;
-                        let better = r.vlen >= SHORT
-                            && !r.has(PACKED)
-                            && better(&r, &buf, self.tidy.dict(class), &mut tmp, &mut out)
-                            || r.has(PACKED)
-                                && pack::dict_of(&buf) != self.tidy.dict(class)
-                                && better(&r, &buf, self.tidy.dict(class), &mut tmp, &mut out);
-                        x.was += r.size();
-                        x.could += room(&KeyCode::new(key), r.exp != 0, if better { out.len() } else { r.vlen });
-                    }
                     if sample {
-                        x.samples.push((class, std::mem::take(&mut buf)));
+                        let mut v = vec![];
+                        copy(&r, &mut v);
+                        x.samples.push((class, v));
+                    }
+                    if s.loc >= at {
+                        at = s.loc + BLOCK as u64 / 128;
+                        judged.push((class, s.loc, KeyCode::new(key)));
                     }
                 },
             );
         if !ok {
             return self.unclaim(b);
         }
+        // Class by class, so that each dictionary is made ready only once.
+        judged.sort_unstable_by_key(|x| x.0);
+        let (mut buf, mut tmp, mut out) = (vec![], vec![], vec![]);
+        self.epochs.enter(l.id);
+        for (class, loc, code) in judged {
+            let (r, d) = (self.rec(loc), self.tidy.dict_for(class));
+            copy(&r, &mut buf);
+            let new = if r.has(PACKED) { pack::dict_of(&buf) != d } else { r.vlen >= SHORT };
+            let better = new && better(&r, &buf, d, &mut tmp, &mut out);
+            x.was += r.size();
+            x.could += room(&code, r.exp != 0, if better { out.len() } else { r.vlen });
+        }
+        self.epochs.leave(l.id);
         l.asked.append(&mut x.objects);
         if self.learn_prefixes(&mut x) {
             // The classes are others now: look again.
@@ -601,37 +709,43 @@ impl Store {
         new
     }
     fn learn_classes(&self, x: &mut Seen) {
+        if x.volume.is_empty() {
+            return;
+        }
         let mut ready = vec![];
         {
             let mut learn = self.tidy.learn.lock().unwrap();
             for (class, v) in x.samples.drain(..) {
                 let c = learn.classes.entry(class).or_default();
-                c.sizes.push(v.len());
-                c.samples.extend_from_slice(&v);
+                if c.chosen && c.samples.len() + v.len() <= c.want() {
+                    if c.samples.capacity() == 0 {
+                        c.samples.reserve_exact(c.want());
+                    }
+                    c.sizes.push(v.len());
+                    c.samples.extend_from_slice(&v);
+                }
             }
             for (&class, &v) in &x.volume {
                 let c = learn.classes.entry(class).or_default();
                 c.fresh += v;
-                if c.fresh >= c.goal && c.sizes.len() > 20 {
+                if c.is_ready() {
                     ready.push((class, std::mem::take(&mut c.samples), std::mem::take(&mut c.sizes), c.goal));
                     c.goal *= 8;
                     c.fresh = 0;
-                    c.every = (c.goal / (6 << 20)).max(1);
                 }
             }
+            learn.choose((self.tidy.used.load(Relaxed) as usize / 64).clamp(1 << 20, 32 << 20));
         }
         for (class, all, sizes, volume) in ready {
             self.teach(class, &all, &sizes, volume);
         }
     }
-    /// Makes a dictionary for a class, and uses it if it beats the one in use on samples that it has not seen.
+    /// Makes dictionaries for a class, and uses the best if it beats the one in use on samples that it has not seen.
     fn teach(&self, class: u16, all: &[u8], sizes: &[usize], volume: u64) {
         let known = sizes.len() - sizes.len() / 10;
         let split = sizes[..known].iter().sum();
-        let size = (volume as usize / 100).clamp(4 << 10, 112 << 10);
-        let Some(raw) = pack::train(&all[..split], &sizes[..known], size) else { return };
-        let Some(d) = pack::add_dict(raw) else { return };
-        let (mut out, mut tmp) = (vec![], vec![]);
+        let size = (volume as usize / 100).min(split / 8).clamp(4 << 10, 112 << 10);
+        let mut out = vec![];
         let mut total = |id: usize| {
             let (mut at, mut sum) = (split, 0);
             for n in &sizes[known..] {
@@ -641,14 +755,18 @@ impl Store {
             }
             sum
         };
-        let (new, old) = (total(d.id), total(self.tidy.dict(class)));
-        // The context of this thread lets go of the dictionary.
-        pack::pack(0, &[0; 64], &mut tmp);
-        if new * 100 < old * 97 {
-            self.tidy.dicts[class as usize].store(d.id as u32, Release);
+        let mut best = (total(self.tidy.dict(class)) * 97 / 100, None);
+        for k in [300, 1000, 100, 2000].into_iter().take(if all.len() > 1 << 20 { 4 } else { 2 }) {
+            let Some(id) = pack::train(&all[..split], &sizes[..known], size, k).and_then(pack::add_dict) else {
+                continue;
+            };
+            let n = total(id);
+            let worse = if n < best.0 { std::mem::replace(&mut best, (n, Some(id))).1 } else { Some(id) };
+            worse.into_iter().for_each(pack::drop_dict);
+        }
+        if let Some(id) = best.1 {
+            self.tidy.dicts[class as usize].store(id as u32, Release);
             self.tidy.version.fetch_add(1, AcqRel);
-        } else {
-            pack::drop_dict(d.id);
         }
     }
 
@@ -658,11 +776,15 @@ impl Store {
     fn next_object(&self, l: &mut Local, now: u64) -> bool {
         let (id, h, from) = {
             let mut q = self.tidy.objects.lock().unwrap();
+            if self.tidy.plain.load(Relaxed) {
+                q.clear();
+            }
             match q.front() {
                 Some(x) if x.0 <= now => q.pop_front().map(|x| (x.1, x.2, x.3)).unwrap(),
                 _ => return false,
             }
         };
+        let _brief = pack::Brief::new();
         let mut v = Visit { dict: 0, from, left: 48 << 10, next: None, again: false, x: Seen::default() };
         self.epochs.enter(l.id);
         if let Some(db) = self.owner(id) {
@@ -682,6 +804,8 @@ impl Store {
                     r.put_key(&mut key);
                     let class = class_of(&key, r.kind());
                     v.dict = self.tidy.dict(class);
+                    let every = self.tidy.learn.lock().unwrap().classes.get(&class).map(|c| c.every());
+                    v.x.every.extend(every.map(|n| (class, n)));
                     // SAFETY: only borrowed. The record keeps its hold, and gets the pointer back if it changed.
                     let mut x = ManuallyDrop::new(unsafe { Value::large(r.kind(), r.heap()) });
                     v.value(&mut x, class);
@@ -705,6 +829,16 @@ impl Store {
         }
         self.learn_classes(&mut v.x);
         true
+    }
+}
+/// Copies the value of a record that a command may write right now. A mix of both does no harm to the caller.
+fn copy(r: &Rec, o: &mut Vec<u8>) {
+    o.clear();
+    o.reserve(r.vlen);
+    // SAFETY: the room is there.
+    unsafe {
+        racy_copy(r.val_ptr(), o.as_mut_ptr(), r.vlen);
+        o.set_len(r.vlen);
     }
 }
 /// Packs `val`, or packs it again with a newer dictionary, into `out`. False when it is not worth it.
@@ -767,7 +901,7 @@ impl Visit {
             self.again = true;
             let v = self.x.volume.entry(class).or_default();
             *v += c.len() as u64;
-            if self.x.samples.len() < 64 {
+            if self.x.samples.len() < 64 && self.x.every.get(&class) != Some(&0) {
                 self.x.samples.push((class, c.raw()[..c.len().min(16 << 10)].to_vec()));
             }
             return None;

@@ -155,7 +155,7 @@ pub fn help(c: &mut Ctx, _: Args) -> Res {
         let s = &c.sv.table.all[*i];
         if s.short() != "help" {
             l.push(s.short().to_uppercase());
-            l.push(format!("    {}", s.doc.get("s").text()));
+            l.push(format!("    {}", s.doc().get("s").text()));
         }
     }
     help_lines(c, &l)
@@ -251,6 +251,23 @@ fn apply(c: &mut Ctx, name: &str) -> Result<(), String> {
         "oom-score-adj" | "oom-score-adj-values" => cron::oom_score(),
         "requirepass" => {
             sv.acl.set_password(&sv.config.text("requirepass"));
+            Ok(())
+        }
+        "maxmemory" | "maxmemory-policy" => {
+            crate::evict::adjust();
+            if name == "maxmemory" {
+                crate::evict::warn_about(config::MAX_MEMORY.size() as u64);
+                // Its limit may be a part of this one.
+                crate::evict::limit_clients(c.t);
+            }
+            Ok(())
+        }
+        "maxmemory-clients" => {
+            crate::evict::limit_clients(c.t);
+            Ok(())
+        }
+        "value-compression" => {
+            sv.store.tidy.plain.store(!config::PACK_VALUES.on(), Relaxed);
             Ok(())
         }
         "appendonly" => sv.log.switch(c),

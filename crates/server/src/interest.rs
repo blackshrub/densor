@@ -7,6 +7,7 @@ use crate::exec::{Args, Block, Nil, Thread, Why};
 use crate::net::Mail;
 use crate::resp::Out;
 use crate::server::srv;
+use densor_store::arena::Zeros;
 use densor_store::bytes::{hash, seed};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
@@ -29,7 +30,7 @@ struct Entry {
 type Shard = Mutex<HashMap<Box<[u8]>, Entry>>;
 pub struct Interest {
     entries: AtomicU32,
-    filter: Box<[AtomicU32]>,
+    filter: Zeros<AtomicU32>,
     shards: Box<[Shard]>,
     pub blocked: AtomicU32,
 }
@@ -37,7 +38,7 @@ impl Default for Interest {
     fn default() -> Self {
         Interest {
             entries: AtomicU32::new(0),
-            filter: (0..FILTER).map(|_| AtomicU32::new(0)).collect(),
+            filter: Zeros::new(FILTER),
             shards: (0..SHARDS).map(|_| Shard::default()).collect(),
             blocked: AtomicU32::new(0),
         }
@@ -231,7 +232,7 @@ impl Waiter {
     }
     /// Counts the command of a wait that nobody served.
     pub fn count(&self, t: &Thread, error: Option<&str>) {
-        let st = &t.st.per[self.cmd.id];
+        let st = &t.st.per()[self.cmd.id];
         st.calls.add(1);
         st.ticks.add(self.ticks.load(Relaxed));
         if let Some(e) = error {
@@ -308,6 +309,7 @@ pub fn settle(me: &mut Client, w: Arc<Waiter>) {
         match w.why {
             Why::Copies(..) => crate::repl::waits(&w),
             Why::Move => crate::migrate::begin(&w),
+            Why::Free(_) => crate::evict::waits(&w),
             _ => {}
         }
         me.waiter = Some(w);
@@ -317,6 +319,7 @@ pub fn settle(me: &mut Client, w: Arc<Waiter>) {
 pub fn time_is_over(o: &mut Out, w: &Waiter) {
     match w.why {
         Why::Copies(..) => crate::repl::count_copies(o, &w.why),
+        Why::Free(_) => o.ok(),
         _ => crate::net::empty_reply(o, w.nil),
     }
 }

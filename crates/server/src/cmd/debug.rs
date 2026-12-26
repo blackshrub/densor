@@ -16,6 +16,8 @@ pub static NO_CRON: AtomicBool = AtomicBool::new(false);
 pub static PAUSE_BEFORE_PSYNC: AtomicBool = AtomicBool::new(false);
 /// For tests: every reply counts as one that fills a buffer.
 pub static FULL_BUFFERS: AtomicBool = AtomicBool::new(false);
+/// Output buffers of quiet clients stay as they are.
+pub static KEEP_BUFFERS: AtomicBool = AtomicBool::new(false);
 /// DEBUG SET-DISABLE-DENY-SCRIPTS.
 pub static ANY_COMMAND_IN_SCRIPTS: AtomicBool = AtomicBool::new(false);
 
@@ -241,7 +243,11 @@ fn debug(c: &mut Ctx, a: Args) -> Res {
             | "cluster-publish-message-limit",
             _,
         )
-        | ("replybuffer", 4) => {}
+        | ("replybuffer", 4) => {
+            if is(a[1], "replybuffer") && is(a[2], "resizing") {
+                KEEP_BUFFERS.store(number(3)? == 0, SeqCst);
+            }
+        }
         ("client-enforce-reply-list", 3) => FULL_BUFFERS.store(number(2)? != 0, SeqCst),
         ("protect-client", 3) => {
             // Nothing here points to a client that is gone.
@@ -330,8 +336,10 @@ fn object(c: &mut Ctx, key: &[u8]) -> Res {
     let hit = c.db.find(c.s, &c.key(key));
     let e = if hit.as_ref().is_some_and(|h| h.rec.edited()) { "raw" } else { e };
     let at = hit.map_or(0, |h| h.rec.val().as_ptr() as usize);
+    let used = super::keys::used_at(c, key);
+    let (used, idle) = (used / 1000 % (1 << 24), (c.now - used) / 1000);
     c.out.status(&format!(
-        "Value at:{at:#x} refcount:1 encoding:{e} serializedlength:{n} lru:0 lru_seconds_idle:0{more}"
+        "Value at:{at:#x} refcount:1 encoding:{e} serializedlength:{n} lru:{used} lru_seconds_idle:{idle}{more}"
     ));
     Ok(())
 }

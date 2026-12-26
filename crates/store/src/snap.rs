@@ -102,21 +102,43 @@ impl Store {
             let _w = self.epochs.stop_world(me);
             self.snaps.now.store(0, Relaxed);
         }
-        self.snaps.touched.lock().unwrap().clear();
         // Databases that were flushed meanwhile still exist until `unpin`.
-        for (_, db) in s.dbs {
+        for (id, seg) in std::mem::take(&mut *self.snaps.touched.lock().unwrap()) {
             // SAFETY: see above. After the stop nobody else uses the copies.
-            for g in unsafe { &*db }.segments() {
-                let p = g.keep.swap(null_mut(), AcqRel);
-                if !p.is_null() {
-                    drop(unsafe { Box::from_raw(p) });
-                }
+            let Some(&(_, db)) = s.dbs.iter().find(|x| unsafe { &*x.1 }.id == id) else { continue };
+            let p = unsafe { &*db }.segments()[seg as usize].keep.swap(null_mut(), AcqRel);
+            if !p.is_null() {
+                drop(unsafe { Box::from_raw(p) });
             }
         }
         self.epochs.unpin();
     }
 }
 impl Snapshot {
+    /// The next segment that holds something, with its database.
+    fn busy(&self) -> Option<(usize, &Db, usize)> {
+        let mut at = self.at.load(Relaxed);
+        loop {
+            let (mut from, mut found) = (0, None);
+            for &(n, db) in &self.dbs {
+                // SAFETY: the databases exist until `end_snapshot`.
+                let db = unsafe { &*db };
+                let all = db.segments().len();
+                if at < from + all
+                    && let Some(i) = db.next_busy(at.saturating_sub(from))
+                {
+                    found = Some((n, db, i, from + i + 1));
+                    break;
+                }
+                from += all;
+            }
+            let (n, db, i, next) = found?;
+            match self.at.compare_exchange(at, next, Relaxed, Relaxed) {
+                Ok(_) => return Some((n, db, i)),
+                Err(x) => at = x,
+            }
+        }
+    }
     /// Number of keys in each database at the start, for a file header. Not exact when read later.
     pub fn sizes(&self) -> Vec<(usize, usize, usize)> {
         // SAFETY: the databases exist until `end_snapshot`.
@@ -124,28 +146,16 @@ impl Snapshot {
     }
     /// Hands the records of one more segment to `f`, with the number of their database. False when none is left.
     pub fn next(&self, s: &Store, mut f: impl FnMut(usize, &Rec, View)) -> bool {
-        let first = s.snaps.touched.lock().unwrap().pop();
-        let (number, db, seg) = match first {
-            Some((id, seg)) => {
+        let first = || s.snaps.touched.lock().unwrap().pop();
+        // A segment that a command emptied is no longer busy, but was copied before that.
+        let (number, db, seg) = match first().map(Ok).or_else(|| self.busy().map(Err)).or_else(|| first().map(Ok)) {
+            Some(Ok((id, seg))) => {
                 // SAFETY: as above.
                 let Some(&(n, db)) = self.dbs.iter().find(|x| unsafe { &*x.1 }.id == id) else { return true };
                 (n, unsafe { &*db }, seg as usize)
             }
-            None => {
-                let mut i = self.at.fetch_add(1, Relaxed);
-                let mut found = None;
-                for &(n, db) in &self.dbs {
-                    // SAFETY: as above.
-                    let db = unsafe { &*db };
-                    if i < db.segments().len() {
-                        found = Some((n, db, i));
-                        break;
-                    }
-                    i -= db.segments().len();
-                }
-                let Some(x) = found else { return false };
-                x
-            }
+            Some(Err(x)) => x,
+            None => return false,
         };
         let g = &db.segments()[seg];
         g.lock(false);

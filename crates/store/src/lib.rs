@@ -5,6 +5,7 @@ pub mod chunk;
 pub mod db;
 pub mod dict;
 pub mod epoch;
+pub mod evict;
 pub mod index;
 pub mod list;
 pub mod map;

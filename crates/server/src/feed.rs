@@ -4,6 +4,7 @@
 //! It takes its place with one atomic step and copies its bytes, next to others that do the same. A place is a number
 //! of bytes since the beginning, which is also the offset that the replication protocol counts.
 use crate::exec::Effects;
+use densor_store::arena::Zeros;
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering::*, fence};
@@ -45,13 +46,15 @@ pub struct Feed {
     head: Alone<AtomicU64>,
     /// For each thread: nothing from here on is complete, because it copies right now.
     marks: Box<[Alone<AtomicU64>]>,
-    blocks: Box<[AtomicPtr<u8>]>,
+    blocks: Zeros<AtomicPtr<u8>>,
     spare: Mutex<Vec<Ptr>>,
     readers: Mutex<Vec<Arc<Reader>>>,
     /// Everything before this place is gone.
     tail: AtomicU64,
     /// Bytes to keep for replicas that come back.
     keep: AtomicU64,
+    /// The block that was written a second ago.
+    rested: AtomicU64,
     /// Who wants changes. Threads look at the start of each turn.
     on: AtomicU8,
 }
@@ -81,11 +84,12 @@ impl Feed {
         Feed {
             head: Alone(AtomicU64::new(NO_DB)),
             marks: (0..threads).map(|_| Alone(AtomicU64::new(u64::MAX))).collect(),
-            blocks: (0..SLOTS).map(|_| AtomicPtr::new(null_mut())).collect(),
+            blocks: Zeros::new(SLOTS),
             spare: Default::default(),
             readers: Default::default(),
             tail: AtomicU64::new(0),
             keep: AtomicU64::new(0),
+            rested: AtomicU64::new(0),
             on: AtomicU8::new(0),
         }
     }
@@ -117,7 +121,7 @@ impl Feed {
     }
     /// Starts at another place, with nothing in memory. All other threads are stopped and nobody reads.
     pub fn restart(&self, at: u64) {
-        for b in &self.blocks {
+        for b in self.blocks.iter().filter(|b| !b.load(Relaxed).is_null()) {
             self.give(b.swap(null_mut(), AcqRel));
         }
         self.head.0.store(at << 8 | NO_DB, SeqCst);
@@ -310,6 +314,17 @@ impl Feed {
         for k in from >> BLOCK.trailing_zeros()..to >> BLOCK.trailing_zeros() {
             self.give(self.blocks[k as usize % SLOTS].swap(null_mut(), AcqRel));
         }
+    }
+    /// Gives back memory that was kept for the next blocks and is not needed at this pace. Comes once in a second.
+    pub fn rest(&self) {
+        let at = self.position() >> BLOCK.trailing_zeros();
+        let needed = at - self.rested.swap(at, Relaxed).min(at);
+        let mut l = self.spare.lock().unwrap();
+        let n = l.len().saturating_sub(needed as usize).div_ceil(2);
+        let gone: Vec<Ptr> = l.drain(..n).collect();
+        drop(l);
+        // SAFETY: it came from `alloc` with this layout, and nobody uses it any more.
+        gone.into_iter().for_each(|p| unsafe { dealloc(p.0, LAYOUT) });
     }
     /// The oldest place that is still here.
     pub fn tail(&self) -> u64 {

@@ -120,6 +120,10 @@ impl Epochs {
     pub fn pin(&self) {
         self.pin.store(self.now.load(SeqCst), SeqCst);
     }
+    /// What was filed under this number or later waits for a snapshot.
+    pub fn pinned(&self) -> u64 {
+        self.pin.load(Acquire)
+    }
     pub fn unpin(&self) {
         self.pin.store(AWAY, SeqCst);
     }

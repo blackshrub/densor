@@ -9,6 +9,7 @@ mod command;
 mod config;
 mod cron;
 mod digits;
+mod evict;
 mod exec;
 mod failover;
 mod feed;
@@ -270,17 +271,27 @@ fn run(c: config::Config) {
     }
     let _ = cron::oom_score();
     memory::started();
+    evict::adjust();
+    sv.store.tidy.plain.store(!config::PACK_VALUES.on(), std::sync::atomic::Ordering::Relaxed);
     for id in 0..sv.workers {
         memory::thread(&format!("work-{id}"), move || net::Worker::new(id).run());
     }
     let _ = sv.store.tidy.hook.set(Box::new(exec::gone));
     memory::thread("tidy", move || {
         let mut t = exec::Thread::new(sv.workers + server::helper::TIDY);
+        let mut quiet = 0;
+        memory::enter_background();
         loop {
-            let more = sv.store.tidy(&mut t.l, clock::now_ms());
+            let more = evict::behind(&mut t) | sv.store.tidy(&mut t.l, clock::now_ms());
             sv.link.expire_own(&mut t);
             sv.failover.look(&mut t);
             exec::after_gone();
+            evict::serve_waiters();
+            script::free_old();
+            quiet = if more { 0 } else { quiet + 1 };
+            if quiet == 20 {
+                densor_store::pack::rest();
+            }
             if !more {
                 sv.store.tidy.rest(std::time::Duration::from_millis(50));
             }

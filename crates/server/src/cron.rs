@@ -145,7 +145,7 @@ fn work() {
     if cmd::debug::NO_CRON.load(Relaxed) {
         return;
     }
-    let calls = sv.stats.iter().map(|s| s.per.iter().map(|x| x.calls.get()).sum::<u64>()).sum();
+    let calls = sv.stats.iter().map(|s| s.known().iter().map(|x| x.calls.get()).sum::<u64>()).sum();
     let (copied_in, copied_out) = repl::bytes();
     // Of one worker, on average.
     let turns = sv.sum(|s| &s.turns) / sv.workers as u64;
