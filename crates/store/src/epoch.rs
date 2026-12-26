@@ -1,10 +1,14 @@
 //! Who may still look at what. Threads announce the moment they start a turn. Memory that was taken out of the index
 //! is used again only when every thread has started a newer turn. The same marks allow one thread to stop all others.
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*, fence};
 use std::sync::{Mutex, MutexGuard};
 
 #[repr(align(128))]
 struct Mark(AtomicU64);
+/// Set while a thread waits for a lock inside a turn. Others may stop the world then.
+const PARKED: u64 = 1 << 63;
+/// Between two turns.
 const AWAY: u64 = u64::MAX;
 
 pub struct Epochs {
@@ -13,7 +17,13 @@ pub struct Epochs {
     /// Oldest epoch a snapshot still reads.
     pin: AtomicU64,
     stop: AtomicBool,
+    /// A thread that holds locks wants to stop the world. It goes first.
+    urgent: AtomicBool,
     stopper: Mutex<()>,
+}
+thread_local! {
+    /// The turn this thread is in.
+    static TURN: Cell<(*const Epochs, usize)> = const { Cell::new((std::ptr::null(), 0)) };
 }
 pub struct Stopped<'a> {
     e: &'a Epochs,
@@ -28,6 +38,7 @@ impl Epochs {
             marks,
             pin: AtomicU64::new(AWAY),
             stop: AtomicBool::new(false),
+            urgent: AtomicBool::new(false),
             stopper: Mutex::new(()),
         }
     }
@@ -37,6 +48,7 @@ impl Epochs {
     /// Start of a turn. Waits while another thread has stopped the world.
     #[inline]
     pub fn enter(&self, id: usize) {
+        TURN.set((self, id));
         loop {
             // The exchange is a full fence: every later load sees what was unlinked before this mark was visible.
             self.marks[id].0.store(self.now.load(Relaxed), SeqCst);
@@ -53,6 +65,24 @@ impl Epochs {
     #[inline]
     pub fn leave(&self, id: usize) {
         self.marks[id].0.store(AWAY, Release);
+        TURN.set((std::ptr::null(), 0));
+    }
+    #[inline(always)]
+    pub fn stopping(&self) -> bool {
+        self.stop.load(SeqCst)
+    }
+    /// For a thread that waits inside a turn and holds no lock: lets another thread stop the world meanwhile. What
+    /// the caller read before stays valid memory, but may be out of date.
+    pub fn step_aside(&self, id: usize) {
+        let mine = self.marks[id].0.load(Relaxed);
+        while self.stopping() {
+            self.marks[id].0.store(mine | PARKED, SeqCst);
+            let mut n = 0;
+            while self.stop.load(Acquire) {
+                wait(&mut n);
+            }
+            self.marks[id].0.store(mine, SeqCst);
+        }
     }
     /// The number to file garbage under. Call it after the garbage was unlinked.
     #[inline]
@@ -63,7 +93,8 @@ impl Epochs {
     /// running snapshot (`pinned`), index tables do not.
     pub fn safe(&self, me: usize, pinned: bool) -> u64 {
         fence(SeqCst);
-        let m = self.marks.iter().enumerate().filter(|(i, _)| *i != me).map(|(_, m)| m.0.load(Acquire)).min();
+        let epoch = |m: u64| if m == AWAY { AWAY } else { m & !PARKED };
+        let m = self.marks.iter().enumerate().filter(|(i, _)| *i != me).map(|(_, m)| epoch(m.0.load(Acquire))).min();
         let m = m.unwrap_or(AWAY).min(self.now.load(Acquire));
         if pinned { m.min(self.pin.load(Acquire)) } else { m }
     }
@@ -73,24 +104,49 @@ impl Epochs {
     pub fn unpin(&self) {
         self.pin.store(AWAY, SeqCst);
     }
-    /// Waits until every other thread is between two turns, and keeps them there until the guard is dropped.
-    /// The caller may be inside a turn. It must not hold a segment lock that a running thread waits for, except
-    /// through `Segment::lock`, which steps aside while it waits.
+    /// Waits until every other thread is between two turns or waits for a lock, and keeps them there until the guard
+    /// is dropped. The caller may be inside a turn, but holds no lock.
     pub fn stop_world(&self, me: usize) -> Stopped<'_> {
+        self.stop_all(me, false)
+    }
+    /// The same for a thread that holds locks of segments, in the middle of its work. No other thread that is about
+    /// to stop the world goes first. Only one thread may do this at a time.
+    pub fn stop_world_holding(&self, me: usize) -> Stopped<'_> {
+        self.stop_all(me, true)
+    }
+    fn stop_all(&self, me: usize, urgent: bool) -> Stopped<'_> {
         let mine = self.marks[me].0.load(Relaxed);
-        self.marks[me].0.store(AWAY, SeqCst); // two threads that both want to stop must not wait for each other
-        let g = self.stopper.lock().unwrap_or_else(|e| e.into_inner());
-        self.stop.store(true, SeqCst);
-        for (i, m) in self.marks.iter().enumerate() {
-            let mut n = 0;
-            while i != me && m.0.load(SeqCst) != AWAY {
-                wait(&mut n);
+        if urgent {
+            self.urgent.store(true, SeqCst);
+        } else {
+            // Two threads that both want to stop must not wait for each other.
+            self.marks[me].0.store(mine | PARKED, SeqCst);
+        }
+        let mut n = 0;
+        'again: loop {
+            let g = self.stopper.lock().unwrap_or_else(|e| e.into_inner());
+            let gives_way = || !urgent && self.urgent.load(SeqCst);
+            if !gives_way() {
+                self.stop.store(true, SeqCst);
+                for (_, m) in self.marks.iter().enumerate().filter(|(i, _)| *i != me) {
+                    let mut n = 0;
+                    while m.0.load(SeqCst) & PARKED == 0 {
+                        if gives_way() {
+                            self.stop.store(false, SeqCst);
+                            continue 'again;
+                        }
+                        wait(&mut n);
+                    }
+                }
+                self.marks[me].0.store(mine, SeqCst);
+                if urgent {
+                    self.urgent.store(false, SeqCst);
+                }
+                return Stopped { e: self, _g: g };
             }
+            drop(g);
+            wait(&mut n);
         }
-        if mine != AWAY {
-            self.marks[me].0.store(self.now.load(Relaxed), SeqCst);
-        }
-        Stopped { e: self, _g: g }
     }
 }
 impl Drop for Stopped<'_> {
@@ -99,6 +155,16 @@ impl Drop for Stopped<'_> {
     }
 }
 
+/// To be called again and again while waiting for a lock without holding one.
+#[inline]
+pub fn wait_aside(n: &mut u32) {
+    let (e, id) = TURN.get();
+    if !e.is_null() {
+        // SAFETY: the turn has not ended, so the store is still there.
+        unsafe { &*e }.step_aside(id);
+    }
+    wait(n)
+}
 /// Spins first, then gives the core away: the holder may itself wait for a core.
 #[inline]
 pub fn wait(n: &mut u32) {

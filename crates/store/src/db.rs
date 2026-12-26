@@ -2,14 +2,14 @@
 use crate::arena::{Arena, BLOCK};
 use crate::bytes::{Rng, hash, seed};
 use crate::chunk::Chunk;
-use crate::epoch::Epochs;
+use crate::epoch::{Epochs, wait};
 use crate::index::{HEAPED, Hit, Segment, TAG_BITS, Table};
 use crate::pack;
 use crate::record::{EXP, HEAP, KeyCode, Kind, PACKED, Rec, flags, racy_copy, room, write};
 use crate::snap::Snapshots;
 use crate::value::{Form, Text, Typed, Value, View};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering::*};
 
 /// Longest key.
 pub const KEY_MOST: usize = 1 << 20;
@@ -44,6 +44,8 @@ pub struct Db {
     bits: u32,
     segs: Box<[Segment]>,
     counts: Box<[Counts]>,
+    /// Some key had an expiry once.
+    ever_timed: AtomicBool,
 }
 
 pub struct Store {
@@ -158,6 +160,7 @@ impl Store {
             bits: self.bits,
             segs: (0..1usize << self.bits).map(|_| Segment::default()).collect(),
             counts: (0..self.epochs.threads()).map(|_| Counts::default()).collect(),
+            ever_timed: AtomicBool::new(false),
         }));
         loop {
             let id = self.next_id.fetch_add(1, Relaxed);
@@ -216,6 +219,34 @@ impl Store {
         self.owners.iter().filter_map(|o| unsafe { o.load(Acquire).as_ref() }).map(|d| d.live()).sum()
     }
 
+    // ---- locks
+
+    /// Takes the locks of some segments, named by database and segment, in order and without repeats. While it waits
+    /// it holds none of them, so another thread may stop the world: then it starts again with the databases of then.
+    pub fn lock_all(&self, me: usize, locks: &[(u32, u32)], write: bool, hide: bool) {
+        let mut n = 0;
+        'again: loop {
+            for (i, &(db, seg)) in locks.iter().enumerate() {
+                let (db, seg) = (self.db(db as usize), seg as usize);
+                while !if write { db.try_lock(self, seg, hide, true) } else { db.segs[seg].try_lock_shared() } {
+                    if self.epochs.stopping() {
+                        self.unlock_all(&locks[..i], write, hide);
+                        self.epochs.step_aside(me);
+                        continue 'again;
+                    }
+                    wait(&mut n);
+                }
+            }
+            return;
+        }
+    }
+    pub fn unlock_all(&self, locks: &[(u32, u32)], write: bool, hidden: bool) {
+        for &(db, seg) in locks {
+            let g = &self.db(db as usize).segs[seg as usize];
+            if write { g.unlock(hidden) } else { g.unlock_shared() }
+        }
+    }
+
     // ---- log
 
     fn append(
@@ -251,6 +282,9 @@ impl Store {
         m.live.fetch_add(n as u32, Relaxed);
         m.used.store((o.at - o.block as usize * BLOCK) as u32, Release);
         let due = if exp != 0 { due.min(exp) } else { due };
+        if exp != 0 && !db.timed_ever() {
+            db.ever_timed.store(true, Relaxed);
+        }
         if due < m.min_exp.load(Relaxed) {
             m.min_exp.fetch_min(due, Relaxed);
         }
@@ -321,6 +355,11 @@ impl Db {
     /// Keys with an expiry.
     pub fn timed(&self) -> usize {
         self.counts.iter().map(|c| c.timed.load(Relaxed)).sum::<i64>().max(0) as usize
+    }
+    /// False as long as no key of this database ever had an expiry.
+    #[inline(always)]
+    pub fn timed_ever(&self) -> bool {
+        self.ever_timed.load(Relaxed)
     }
     pub fn live(&self) -> u64 {
         self.counts.iter().map(|c| c.live.load(Relaxed)).sum::<i64>().max(0) as u64
@@ -425,11 +464,22 @@ impl Db {
     pub fn find(&self, s: &Store, k: &Key) -> Option<Hit<'_>> {
         self.seg(k.h).find(&s.arena, k.h, k.b)
     }
+    /// Whoever needs more than one lock takes `Store::lock_all`. Another thread may stop the world while this waits.
     #[inline(always)]
     pub fn lock(&self, s: &Store, seg: usize, hide: bool) {
         let g = &self.segs[seg];
         g.lock(hide);
         s.snaps.keep(self, g);
+    }
+    /// As `lock`, but gives up instead of waiting. See `Segment::try_lock`.
+    #[inline(always)]
+    pub fn try_lock(&self, s: &Store, seg: usize, hide: bool, again: bool) -> bool {
+        let g = &self.segs[seg];
+        let ok = g.try_lock(hide, again);
+        if ok {
+            s.snaps.keep(self, g);
+        }
+        ok
     }
     #[inline(always)]
     pub fn unlock(&self, seg: usize, hidden: bool) {

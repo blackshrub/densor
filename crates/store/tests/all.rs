@@ -469,10 +469,10 @@ fn transfers() {
                     let db = s.db(0);
                     let (na, nb) = (name(a), name(b));
                     let (ka, kb) = (s.key(&na), s.key(&nb));
-                    let mut segs = vec![db.seg_of(ka.h), db.seg_of(kb.h)];
+                    let mut segs = vec![(0, db.seg_of(ka.h) as u32), (0, db.seg_of(kb.h) as u32)];
                     segs.sort_unstable();
                     segs.dedup();
-                    segs.iter().for_each(|&g| db.lock(s, g, true));
+                    s.lock_all(id, &segs, true, true);
                     for (k, m) in [(&ka, -m), (&kb, m)] {
                         let v = db.read(s, k, 0, true, amount) + m;
                         db.update::<Hash, _>(s, &mut l, k, 0, |h, _| {
@@ -480,7 +480,7 @@ fn transfers() {
                         })
                         .unwrap();
                     }
-                    segs.iter().for_each(|&g| db.unlock(g, true));
+                    s.unlock_all(&segs, true, true);
                     s.epochs.leave(id);
                     n += 1;
                     if n % 32 == 0 {

@@ -2,7 +2,7 @@
 //! An entry names a record and carries 22 bits of the hash. These bits alone decide the buckets, so a table grows
 //! without a look at the records, and a walk in the order of these bits survives any growth.
 use crate::arena::Arena;
-use crate::epoch::wait;
+use crate::epoch::{wait, wait_aside};
 use crate::record::Rec;
 use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
 use std::collections::BTreeMap;
@@ -281,8 +281,27 @@ impl Segment {
             } else if w & WAITING == 0 {
                 self.word.fetch_or(WAITING, Relaxed);
             }
-            wait(&mut n);
+            wait_aside(&mut n);
         }
+    }
+    /// For threads that hold other locks already, and must not wait for this one without a plan. With `again` the
+    /// caller will come back until it has the lock, and new readers wait.
+    #[inline(always)]
+    pub fn try_lock(&self, hide: bool, again: bool) -> bool {
+        let w = self.word.load(Relaxed);
+        if w & (READERS | WRITER) != 0 {
+            if again && w & WAITING == 0 {
+                self.word.fetch_or(WAITING, Relaxed);
+            }
+            return false;
+        }
+        let add = WRITER + if hide { HIDDEN } else { 0 };
+        self.word.compare_exchange(w, (w & !WAITING) + add, SeqCst, Relaxed).is_ok()
+    }
+    #[inline(always)]
+    pub fn try_lock_shared(&self) -> bool {
+        let w = self.word.load(Relaxed);
+        w & (WRITER | WAITING) == 0 && self.word.compare_exchange(w, w + READER, Acquire, Relaxed).is_ok()
     }
     #[inline(always)]
     pub fn unlock(&self, hidden: bool) {
@@ -300,7 +319,7 @@ impl Segment {
             if w & (WRITER | WAITING) == 0 && self.word.compare_exchange_weak(w, w + READER, Acquire, Relaxed).is_ok() {
                 return;
             }
-            wait(&mut n);
+            wait_aside(&mut n);
         }
     }
     #[inline(always)]
@@ -350,7 +369,7 @@ impl Segment {
         loop {
             let w = self.word.load(Acquire);
             if w & HIDDEN != 0 {
-                wait(&mut n);
+                wait_aside(&mut n);
                 continue;
             }
             let t = self.table();

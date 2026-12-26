@@ -386,8 +386,11 @@ impl Store {
         self.tell(db, Gone::Fields(k.b, &gone, whole));
         if whole { u64::MAX } else { next }
     }
+    /// Nobody hears about a database that was emptied while this thread waited for a lock.
     pub fn tell(&self, db: &Db, g: Gone) {
-        if let Some(h) = self.tidy.hook.get() {
+        if let Some(h) = self.tidy.hook.get()
+            && self.owner(db.id).is_some()
+        {
             h(db, g);
         }
     }
@@ -667,7 +670,12 @@ impl Store {
             } else {
                 let (seg, mut key) = (db.seg_of(h), vec![]);
                 db.lock(self, seg, false);
+                // A snapshot may have started while this thread waited.
+                v.again = self.snaps.active();
                 db.segments()[seg].heaped(h, |loc| {
+                    if v.again {
+                        return;
+                    }
                     let r = self.rec(loc);
                     key.clear();
                     r.put_key(&mut key);
