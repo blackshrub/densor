@@ -127,7 +127,7 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     if gates & gate::BUSY != 0 && !cmd.has(flag::ALLOW_BUSY) {
         return no(me, if sv.scripts.busy_function() { BUSY_FUNCTION } else { BUSY });
     }
-    if me.flags & state::REPLICA != 0 && (write || read || may_send) {
+    if me.flags & (state::REPLICA | state::MONITOR) != 0 && (write || read || may_send) {
         return no(me, "ERR Replica can't interact with the keyspace");
     }
     if gates & gate::PAUSED != 0

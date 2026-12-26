@@ -163,6 +163,8 @@ pub enum Why {
     Read,
     /// WAIT: replicas, log on this server, offset.
     Copies(i64, i64, u64),
+    /// SHUTDOWN: the end of the server.
+    End,
 }
 
 /// A value that may be looked at next to others, while the locks of the command are held.
@@ -577,8 +579,8 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     let start = clock::ticks();
     t.tick(start);
     let nested = t.depth > 0;
-    if sv.gates.load(Relaxed) & gate::MONITOR != 0 {
-        crate::cmd::admin::monitor(t, me, cmd, a);
+    if !nested {
+        me.cmd = cmd.id as u32 + 1;
     }
     if nested && !t.alone() {
         claim(t, me, cmd, a);
@@ -644,16 +646,22 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     }
     let took = clock::ticks().wrapping_sub(start);
     let st = &t.st.per[cmd.id];
-    st.calls.add(1);
     st.ticks.add(took);
-    if r.is_err() {
-        st.failed.add(1);
+    // A command that waits counts when it is served.
+    if waits.is_none() {
+        st.calls.add(1);
+        if r.is_err() {
+            st.failed.add(1);
+        }
+        if took >= sv.slow_ticks.load(Relaxed) {
+            crate::server::slow(t, me, cmd, a, took);
+        }
+        if config::LATENCY_TRACKING.on() {
+            st.note(took);
+        }
     }
-    if took >= sv.slow_ticks.load(Relaxed) && !cmd.has(flag::SKIP_SLOWLOG) {
-        sv.slow.note(t, me, a, took);
-    }
-    if config::LATENCY_TRACKING.on() {
-        st.note(took);
+    if sv.gates.load(Relaxed) & gate::MONITOR != 0 && me.flags & state::STAND_IN == 0 {
+        crate::cmd::admin::monitor(t, me, cmd, a);
     }
     if let Some(w) = waits {
         crate::interest::settle(me, w);

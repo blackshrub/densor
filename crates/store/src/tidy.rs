@@ -160,6 +160,7 @@ impl Store {
         if did {
             drop(value);
             self.lazy_count.fetch_sub(1, Relaxed);
+            self.lazy_done.fetch_add(1, Relaxed);
         }
         did |= self.sweep(l);
         self.plan(now);

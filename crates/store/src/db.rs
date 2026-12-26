@@ -60,6 +60,8 @@ pub struct Store {
     /// Values that a background thread frees.
     pub lazy: Mutex<Vec<Value>>,
     pub lazy_count: AtomicU64,
+    /// Values that were freed this way so far.
+    pub lazy_done: AtomicU64,
     /// Databases that were emptied, with the epoch of that moment.
     pub flushed: Mutex<Vec<(u64, Box<Db>)>>,
     pub tidy: crate::tidy::State,
@@ -124,6 +126,7 @@ impl Store {
             next_id: AtomicU32::new(0),
             lazy: Mutex::new(vec![]),
             lazy_count: AtomicU64::new(0),
+            lazy_done: AtomicU64::new(0),
             flushed: Mutex::new(vec![]),
             tidy: Default::default(),
         }

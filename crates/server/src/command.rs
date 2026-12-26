@@ -101,6 +101,10 @@ impl Command {
     pub fn short(&self) -> &str {
         self.name.rsplit('|').next().unwrap()
     }
+    /// The name before `rename-command`.
+    pub fn real(&self) -> &str {
+        self.doc.get("n").text()
+    }
     pub fn group(&self) -> &str {
         self.doc.get("g").text()
     }
@@ -305,11 +309,10 @@ impl Table {
 }
 fn special(name: &str) -> u32 {
     match name {
-        "flushall" | "flushdb" | "swapdb" => flag::ALONE,
+        "flushall" | "flushdb" | "swapdb" | "debug" | "config|resetstat" => flag::ALONE,
         "keys"
         | "scan"
         | "randomkey"
-        | "debug"
         | "clusterscan"
         | "cluster|getkeysinslot"
         | "cluster|countkeysinslot"

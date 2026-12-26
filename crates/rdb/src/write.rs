@@ -591,6 +591,11 @@ impl Writer {
         &self.out
     }
 
+    /// Takes the bytes of a fragment, to hand them to another writer. It keeps no checksum.
+    pub fn take(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.out)
+    }
+
     /// Forgets the bytes, which the caller has written out, and keeps the checksum over them.
     pub fn clear(&mut self) {
         self.crc = crc64(self.crc, &self.out);

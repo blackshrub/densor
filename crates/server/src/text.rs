@@ -292,6 +292,11 @@ pub fn quoted(b: &[u8]) -> String {
     o.push('"');
     o
 }
+/// What the system says went wrong, without its number.
+pub fn os(e: &std::io::Error) -> String {
+    let t = e.to_string();
+    t.split(" (os error").next().unwrap_or_default().into()
+}
 pub fn lossy(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }

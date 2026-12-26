@@ -1,4 +1,689 @@
-//! Saves to disk.
+//! Saves to disk and loads what was saved, in the file format that Redis and Valkey share.
+//!
+//! A save reads a snapshot while all commands go on. Several threads turn records into file form, one writes them.
+use crate::exec::Thread;
+use crate::server::{gate, helper, srv};
+use crate::{clock, cmd, config, latency, log, memory, script, text};
+use densor_rdb::{self as rdb, Access, Error, Options, StreamId, StreamRef, Target, ValueRef, Writer};
+use densor_store::bytes::Item;
+use densor_store::db::Store;
+use densor_store::map::Set;
+use densor_store::record::{HEAP, Rec};
+use densor_store::snap::Snapshot;
+use densor_store::stream::{Consumer, Group, Id, Pending, Stream};
+use densor_store::value::{Text, Value, View};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::*};
+use std::sync::{Arc, Mutex, mpsc};
+
+/// What INFO tells about saves and loads.
+pub struct State {
+    /// A save runs, by a thread of its own or by a command.
+    pub running: AtomicBool,
+    /// The one that runs shall end.
+    stop: AtomicBool,
+    pub scheduled: AtomicBool,
+    pub failed: AtomicBool,
+    pub took: AtomicI64,
+    pub since: AtomicU64,
+    /// When the last one was tried, in seconds since 1970.
+    pub tried: AtomicU64,
+    pub count: AtomicU64,
+    pub done: AtomicU64,
+    pub total: AtomicU64,
+    /// The last load.
+    pub load: Load,
+}
+#[derive(Default)]
+pub struct Load {
+    pub since: AtomicU64,
+    pub size: AtomicU64,
+    pub read: AtomicU64,
+    pub keys: AtomicU64,
+    pub expired: AtomicU64,
+}
+impl Default for State {
+    fn default() -> Self {
+        State {
+            running: Default::default(),
+            stop: Default::default(),
+            scheduled: Default::default(),
+            failed: Default::default(),
+            took: AtomicI64::new(-1),
+            since: Default::default(),
+            tried: Default::default(),
+            count: Default::default(),
+            done: Default::default(),
+            total: Default::default(),
+            load: Default::default(),
+        }
+    }
+}
+/// A field of some hash got an expiry once. Older servers cannot read such hashes, so files are marked for new ones.
+pub static FIELD_EXPIRY: AtomicBool = AtomicBool::new(false);
+
+/// Why commands that change data are refused, if they are.
 pub fn disk_error() -> Option<String> {
-    None
+    let sv = srv();
+    if config::STOP_ON_ERROR.on() && sv.save.failed.load(Relaxed) && !points().is_empty() {
+        return Some(
+            "MISCONF Valkey is configured to save RDB snapshots, but it's currently unable to persist to disk. \
+             Commands that may modify the data set are disabled, because this instance is configured to report errors \
+             during writes if RDB snapshotting fails (stop-writes-on-bgsave-error option). Please check the Valkey \
+             logs for details about the RDB error."
+                .into(),
+        );
+    }
+    sv.feed.disk_error().map(|e| format!("MISCONF Errors writing to the AOF file: {e}"))
+}
+/// Seconds and changes after which a save starts.
+pub fn points() -> Vec<(u64, u64)> {
+    let t = srv().config.text("save");
+    let n: Vec<u64> = t.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+    n.chunks(2).filter(|c| c.len() == 2).map(|c| (c[0], c[1])).collect()
+}
+pub fn changes() -> u64 {
+    let sv = srv();
+    sv.sum(|s| &s.dirty).saturating_sub(sv.unsaved_from.load(Relaxed))
+}
+
+// ---- values, from the store to the file
+
+fn each_text(b: &mut Vec<u8>, i: Item, f: &mut dyn FnMut(&[u8])) {
+    b.clear();
+    i.with(|t| f(t))
+}
+fn id(i: Id) -> StreamId {
+    StreamId { ms: i.ms, seq: i.seq }
+}
+fn from_id(i: StreamId) -> Id {
+    Id { ms: i.ms, seq: i.seq }
+}
+/// Lends a value to a writer of files.
+pub fn lend<R>(v: &View, f: impl FnOnce(ValueRef) -> R) -> R {
+    match v {
+        View::Str(b) => f(ValueRef::Str(b)),
+        View::List(l) => f(ValueRef::List(l.len(), &|g| {
+            l.range(0, l.len(), |i| {
+                each_text(&mut vec![], i, g);
+                true
+            })
+        })),
+        View::Set(s) => f(ValueRef::Set(s.len(), &|g| {
+            s.each(|e| {
+                e.key.with(|k| g(k));
+                true
+            })
+        })),
+        View::ZSet(z) => f(ValueRef::ZSet(z.len(), &|g| {
+            z.range(0, z.len(), |i, score| {
+                i.with(|m| g(m, score));
+                true
+            })
+        })),
+        View::Hash(h) => f(ValueRef::Hash(h.len(), &|g| {
+            h.each(|e| {
+                e.key.with(|k| e.val.with(|v| g(k, v, (e.exp != 0).then_some(e.exp))));
+                true
+            })
+        })),
+        View::Stream(s) => {
+            let groups: Vec<_> = s.groups.iter().map(|(n, g)| group(n, g)).collect();
+            f(ValueRef::Stream(StreamRef {
+                len: s.len(),
+                entries: &|g| {
+                    s.range(Id::ZERO, Id::MAX, |at, fields| {
+                        let t: Vec<_> = fields.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+                        let r: Vec<_> = t.iter().map(|(k, v)| (&k[..], &v[..])).collect();
+                        g(id(at), &r);
+                        true
+                    })
+                },
+                last_id: id(s.last),
+                first_id: id(s.first()),
+                max_deleted_id: id(s.max_deleted),
+                entries_added: s.added,
+                groups: &groups,
+            }))
+        }
+    }
+}
+fn group(name: &[u8], g: &Group) -> rdb::Group {
+    let names: BTreeMap<&[u8], u32> = g.consumers.keys().enumerate().map(|(i, k)| (&k[..], i as u32)).collect();
+    rdb::Group {
+        name: name.to_vec(),
+        last_id: id(g.last),
+        entries_read: g.read,
+        pending: g
+            .pending
+            .iter()
+            .map(|(i, p)| rdb::Pending {
+                id: id(*i),
+                delivery_ms: p.time,
+                count: p.count,
+                consumer: names.get(&p.consumer[..]).copied(),
+            })
+            .collect(),
+        consumers: g
+            .consumers
+            .iter()
+            .map(|(k, c)| rdb::Consumer {
+                name: k.to_vec(),
+                seen_ms: c.seen,
+                active_ms: (c.active != 0).then_some(c.active),
+            })
+            .collect(),
+    }
+}
+/// The other way. None when nothing is left of the value, because all its fields are over.
+pub fn accept(v: rdb::Value, now: u64) -> Option<Value> {
+    Some(match v {
+        rdb::Value::Str(b) => Value::Str(Text::new(&b)),
+        rdb::Value::List(v) => {
+            let mut l = densor_store::list::List::default();
+            v.iter().for_each(|x| l.push(Item::new(x), false));
+            cmd::list::fit(&mut l);
+            Value::List(l)
+        }
+        rdb::Value::Set(v) => {
+            let mut s = Set::default();
+            v.iter().for_each(|m| {
+                cmd::set::add(&mut s, m, v.len());
+            });
+            Value::Set(s)
+        }
+        rdb::Value::ZSet(v) => {
+            let mut z = densor_store::zset::ZSet::default();
+            v.iter().for_each(|(m, s)| {
+                cmd::zset::add(&mut z, m, *s);
+            });
+            Value::ZSet(z)
+        }
+        rdb::Value::Hash(v) => {
+            let mut h = densor_store::map::Hash::default();
+            for (f, v, exp) in &v {
+                let exp = exp.unwrap_or(0);
+                if exp == 0 || now == 0 || exp > now {
+                    cmd::hash::put(&mut h, f, v, exp);
+                }
+            }
+            if h.view().len() == 0 {
+                return None;
+            }
+            Value::Hash(h)
+        }
+        rdb::Value::Stream(x) => Value::Stream(Arc::new(stream(&x))),
+    })
+}
+fn stream(x: &rdb::Stream) -> Stream {
+    let mut s = Stream::default();
+    let (most, bytes) = (config::STREAM_ENTRIES.size(), config::STREAM_BYTES.size());
+    for (at, fields) in &x.entries {
+        let f: Vec<_> = fields.iter().map(|(k, v)| (Item::new(k), Item::new(v))).collect();
+        s.append(from_id(*at), &f, most, bytes);
+    }
+    s.last = from_id(x.last_id);
+    s.max_deleted = from_id(x.max_deleted_id);
+    s.added = x.entries_added;
+    for g in &x.groups {
+        let names: Vec<Arc<[u8]>> = g.consumers.iter().map(|c| c.name.clone().into()).collect();
+        let mut to = Group { last: from_id(g.last_id), read: g.entries_read, ..Default::default() };
+        for (n, c) in names.iter().zip(&g.consumers) {
+            let c = Consumer { seen: c.seen_ms, active: c.active_ms.unwrap_or(0), pending: Default::default() };
+            to.consumers.insert(n.clone(), c);
+        }
+        for p in &g.pending {
+            let Some(n) = p.consumer.and_then(|i| names.get(i as usize)) else { continue };
+            let at = from_id(p.id);
+            to.pending.insert(at, Pending { consumer: n.clone(), time: p.delivery_ms, count: p.count });
+            to.consumers.get_mut(n).unwrap().pending.insert(at);
+        }
+        s.groups.insert(g.name.clone(), Arc::new(to));
+    }
+    s
+}
+
+// ---- writing
+
+pub fn options() -> Options {
+    let target = if FIELD_EXPIRY.load(Relaxed) { Target::Valkey } else { Target::Common };
+    Options { target, compress: srv().config.text("rdbcompression") != "no" }
+}
+/// Turns records into the form of the file.
+struct Packer {
+    w: Writer,
+    db: Option<usize>,
+    key: Vec<u8>,
+}
+impl Packer {
+    fn new(w: Writer) -> Packer {
+        Packer { w, db: None, key: vec![] }
+    }
+    fn add(&mut self, db: usize, r: &Rec, v: View) -> Result<(), String> {
+        if self.db != Some(db) {
+            self.w.select(db as u32);
+            self.db = Some(db);
+        }
+        self.key.clear();
+        r.put_key(&mut self.key);
+        let exp = (r.exp != 0).then_some(r.exp);
+        lend(&v, |x| self.w.key(&self.key, x, exp, Access::Unknown)).map_err(|e| e.to_string())
+    }
+    fn take(&mut self) -> Vec<u8> {
+        self.db = None;
+        self.w.take()
+    }
+}
+/// Extra words at the start of a file.
+pub type Head = Vec<(&'static str, String)>;
+fn head(w: &mut Writer, extra: &Head) {
+    w.aux(b"redis-ver", b"7.2.4");
+    w.aux(b"redis-bits", b"64");
+    w.aux(b"ctime", (clock::now_ms() / 1000).to_string().as_bytes());
+    w.aux(b"used-mem", memory::used().to_string().as_bytes());
+    extra.iter().for_each(|(k, v)| w.aux(k.as_bytes(), v.as_bytes()));
+    script::libraries().iter().for_each(|c| w.function(c));
+}
+pub type Put<'a> = &'a mut dyn FnMut(&[u8]) -> std::io::Result<()>;
+const STOPPED: &str = "it was stopped";
+/// Writes a snapshot in file form. `put` gets the bytes.
+pub fn write_snapshot(snap: &Snapshot, extra: &Head, put: Put) -> Result<(), String> {
+    let (sv, opt) = (srv(), options());
+    let state = &sv.save;
+    let mut w = Writer::new(opt);
+    head(&mut w, extra);
+    let sizes = snap.sizes();
+    state.done.store(0, Relaxed);
+    state.total.store(sizes.iter().map(|s| s.1 as u64).sum(), Relaxed);
+    for (n, keys, timed) in sizes.into_iter().filter(|s| s.1 > 0) {
+        w.select(n as u32);
+        w.resize(keys as u64, timed as u64);
+    }
+    let delay = sv.config.num("rdb-key-save-delay");
+    let threads = if delay != 0 { 1 } else { (sv.workers / 4).clamp(1, 8) };
+    let failed: Mutex<Option<String>> = Mutex::new(None);
+    let fail = |e: String| {
+        failed.lock().unwrap().get_or_insert(e);
+    };
+    let ends = || state.stop.load(Relaxed) || failed.lock().unwrap().is_some();
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(threads * 2);
+    std::thread::scope(|x| {
+        for _ in 0..threads {
+            let (tx, fail, ends) = (tx.clone(), &fail, &ends);
+            x.spawn(move || {
+                let _count = memory::Counted::new();
+                let mut p = Packer::new(Writer::fragment(opt));
+                let mut go = true;
+                while go && !ends() {
+                    let mut n = 0;
+                    go = snap.next(&sv.store, |db, r, v| {
+                        if let Err(e) = p.add(db, r, v) {
+                            fail(e);
+                        }
+                        n += 1;
+                        if delay != 0 {
+                            pause(delay, &|| ends());
+                        }
+                    });
+                    state.done.fetch_add(n, Relaxed);
+                    if p.w.bytes().len() > 512 << 10 || (!go && !p.w.bytes().is_empty()) || delay != 0 {
+                        let _ = tx.send(p.take());
+                    }
+                }
+            });
+        }
+        drop(tx);
+        let mut flush = |w: &mut Writer| {
+            if let Err(e) = put(w.bytes()) {
+                fail(e.to_string());
+            }
+            w.clear();
+        };
+        for b in rx {
+            w.append(&b);
+            if w.bytes().len() > 1 << 20 || delay != 0 {
+                flush(&mut w);
+            }
+        }
+        w.end();
+        flush(&mut w);
+    });
+    if state.stop.load(Relaxed) {
+        return Err(STOPPED.into());
+    }
+    failed.into_inner().unwrap().map_or(Ok(()), Err)
+}
+/// Waits some microseconds, or a microsecond now and then when the number is negative. For tests.
+fn pause(us: i64, ends: &dyn Fn() -> bool) {
+    if us < 0 {
+        if clock::ticks().is_multiple_of(us.unsigned_abs()) {
+            std::thread::sleep(std::time::Duration::from_micros(1));
+        }
+        return;
+    }
+    let mut left = us as u64;
+    while left > 0 && !ends() {
+        let step = left.min(10_000);
+        std::thread::sleep(std::time::Duration::from_micros(step));
+        left -= step;
+    }
+}
+/// Hands all records to `f`. All other threads are stopped.
+pub fn walk(s: &Store, n: usize, mut f: impl FnMut(&Rec, View)) {
+    let Some(db) = s.db_if(n) else { return };
+    let mut tmp = vec![];
+    db.each(s, 0..db.segments().len(), |r| {
+        if r.has(HEAP) {
+            // SAFETY: nobody changes the value while the world is stopped.
+            f(r, unsafe { View::large(r.kind(), r.heap(), &mut tmp) })
+        } else {
+            f(r, r.small(&mut tmp))
+        }
+    });
+}
+/// The path of the file, and of the one that becomes it.
+pub fn paths() -> (PathBuf, PathBuf) {
+    let to = PathBuf::from(srv().config.text("dbfilename"));
+    (to, PathBuf::from(format!("temp-{}.rdb", std::process::id())))
+}
+/// Held while a save puts its file in place.
+static LAST_STEP: Mutex<()> = Mutex::new(());
+/// Writes a file through a second name, so that the old one stays whole until the new one is.
+pub fn replace<R>(
+    to: &PathBuf,
+    tmp: &PathBuf,
+    f: impl FnOnce(&mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> Result<R, String>,
+) -> Result<R, String> {
+    use std::os::fd::AsRawFd;
+    let why = |e: std::io::Error| text::os(&e);
+    let mut file = std::fs::File::create(tmp).map_err(|e| {
+        let dir = std::env::current_dir().map_or(String::new(), |d| d.display().to_string());
+        format!("Failed opening the temp RDB file {} (in server root dir {dir}) for saving: {}", tmp.display(), text::os(&e))
+    })?;
+    let fd = file.as_raw_fd();
+    let (mut at, mut sent) = (0i64, 0i64);
+    let r = f(&mut |b| {
+        file.write_all(b)?;
+        at += b.len() as i64;
+        if at - sent > 4 << 20 {
+            // SAFETY: starts to write back a part of our file. Without this the end takes long.
+            unsafe { libc::sync_file_range(fd, sent, at - sent, libc::SYNC_FILE_RANGE_WRITE) };
+            sent = at;
+        }
+        Ok(())
+    });
+    let r = r.and_then(|r| {
+        file.sync_all().map_err(why)?;
+        rename(tmp, to)?;
+        Ok(r)
+    });
+    if r.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    r
+}
+/// Gives a file its name, for good.
+fn rename(from: &PathBuf, to: &PathBuf) -> Result<(), String> {
+    let dir = to.parent().filter(|p| !p.as_os_str().is_empty()).map_or(PathBuf::from("."), |p| p.into());
+    std::fs::rename(from, to)
+        .and_then(|()| std::fs::File::open(dir)?.sync_all())
+        .map_err(|e| text::os(&e))
+}
+/// Saves with a snapshot. The caller set `running` and is thread `me`, which holds no locks.
+fn save(me: usize) -> Result<(), String> {
+    let sv = srv();
+    sv.save.stop.store(false, SeqCst);
+    let (to, tmp) = paths();
+    let start = clock::ticks();
+    let moment = || (sv.sum(|s| &s.dirty), sv.feed.position());
+    let Some((snap, (dirty, at))) = sv.store.snapshot(me, moment) else {
+        return Err("another snapshot is running".into());
+    };
+    latency::since("fork", start);
+    let extra = crate::repl::file_head(at);
+    let mut part = tmp.clone();
+    part.set_extension("part");
+    // Only a save that nobody stopped may take the place of the last one.
+    let r = replace(&tmp, &part, |put| write_snapshot(&snap, &extra, put)).and_then(|()| {
+        let _one = LAST_STEP.lock().unwrap();
+        let r = if sv.save.stop.load(SeqCst) { Err(STOPPED.into()) } else { rename(&tmp, &to) };
+        if r.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        r
+    });
+    sv.store.end_snapshot(me, snap);
+    r?;
+    sv.unsaved_from.store(dirty, Relaxed);
+    sv.last_save.store(clock::now_ms() as i64 / 1000, Relaxed);
+    Ok(())
+}
+/// Saves while all other threads are stopped by this one, for commands that empty and fill the store.
+pub fn save_alone() -> Result<(), String> {
+    let sv = srv();
+    let (to, mut tmp) = paths();
+    tmp.set_extension("alone");
+    sv.save.stop.store(true, SeqCst);
+    let _one = LAST_STEP.lock().unwrap();
+    replace(&to, &tmp, |put| {
+        let mut w = Writer::new(options());
+        head(&mut w, &vec![]);
+        let mut p = Packer::new(w);
+        let mut r = Ok(());
+        for n in 0..sv.store.dbs() {
+            walk(&sv.store, n, |rec, v| {
+                if r.is_ok() {
+                    r = p.add(n, rec, v);
+                }
+                if p.w.bytes().len() > 1 << 20 {
+                    r = r.clone().and(put(p.w.bytes()).map_err(|e| e.to_string()));
+                    p.w.clear();
+                }
+            });
+        }
+        r?;
+        p.w.end();
+        put(p.w.bytes()).map_err(|e| e.to_string())
+    })?;
+    sv.unsaved_from.store(sv.sum(|s| &s.dirty), Relaxed);
+    Ok(())
+}
+/// SAVE, and the save before the end. False when another one runs.
+pub fn now(me: usize) -> Option<Result<(), String>> {
+    let st = &srv().save;
+    if st.running.swap(true, SeqCst) {
+        return None;
+    }
+    let r = save(me);
+    st.count.fetch_add(1, Relaxed);
+    st.running.store(false, SeqCst);
+    ended(&r);
+    Some(r)
+}
+fn ended(r: &Result<(), String>) {
+    let sv = srv();
+    match r {
+        Ok(()) => {
+            log::note("DB saved on disk");
+            sv.save.failed.store(false, Relaxed);
+        }
+        Err(e) => {
+            log::warn(&format!("Error saving DB on disk: {e}"));
+            sv.save.failed.store(e != STOPPED, Relaxed);
+        }
+    }
+    sv.look_at_disk();
+}
+/// BGSAVE. False when one runs already.
+pub fn background() -> bool {
+    let sv = srv();
+    let st = &sv.save;
+    if st.running.swap(true, SeqCst) {
+        return false;
+    }
+    st.scheduled.store(false, Relaxed);
+    st.since.store(clock::now_ms(), Relaxed);
+    st.tried.store(clock::now_ms() / 1000, Relaxed);
+    log::note("Background saving started");
+    memory::thread("save", move || {
+        let t = clock::mono_ms();
+        let r = save(sv.workers + helper::SAVE);
+        st.took.store(((clock::mono_ms() - t) / 1000) as i64, Relaxed);
+        st.count.fetch_add(1, Relaxed);
+        ended(&r);
+        match &r {
+            Ok(()) => log::note("Background saving terminated with success"),
+            Err(e) if e == STOPPED => log::warn("Background saving terminated by signal 10"),
+            Err(_) => log::warn("Background saving error"),
+        }
+        st.running.store(false, SeqCst);
+        crate::repl::saved(r.is_ok());
+    });
+    true
+}
+/// Tells the save that runs, or shall run, to end.
+pub fn cancel() {
+    let st = &srv().save;
+    st.scheduled.store(false, SeqCst);
+    st.stop.store(true, SeqCst);
+}
+/// Ends the save that runs, and waits for that.
+pub fn stop() {
+    while srv().save.running.load(SeqCst) {
+        cancel();
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+}
+/// All databases were emptied. What the disk holds shall not come back. All other threads are stopped.
+pub fn emptied() {
+    cancel();
+    if !points().is_empty() && !srv().has(gate::LOADING) {
+        ended(&save_alone());
+    }
+}
+/// Starts a save when the settings say so. Called ten times in a second.
+pub fn cron() {
+    let sv = srv();
+    let st = &sv.save;
+    if st.running.load(Relaxed) || sv.has(gate::LOADING) {
+        return;
+    }
+    if st.scheduled.load(Relaxed) {
+        background();
+        return;
+    }
+    let now = clock::now_ms() / 1000;
+    let (n, age) = (changes(), now.saturating_sub(sv.last_save.load(Relaxed) as u64));
+    if n == 0 || (st.failed.load(Relaxed) && now <= st.tried.load(Relaxed) + 5) {
+        return;
+    }
+    if let Some((secs, least)) = points().into_iter().find(|p| n >= p.1 && age > p.0) {
+        log::note(&format!("{least} changes in {secs} seconds. Saving..."));
+        background();
+    }
+}
+
+// ---- loading
+
+struct Counting<R>(R);
+impl<R: Read> Read for Counting<R> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(b)?;
+        srv().save.load.read.fetch_add(n as u64, Relaxed);
+        Ok(n)
+    }
+}
+/// Puts what a file holds into the store.
+pub struct Loader<'a> {
+    pub t: &'a mut Thread,
+    pub db: usize,
+    /// Keys that end before this moment are left out. 0: none are.
+    pub now: u64,
+    /// Keys may be there already.
+    pub merge: bool,
+    /// The thread is not inside a turn, and starts one now and then.
+    pub turns: bool,
+    pub libraries: Vec<Vec<u8>>,
+    pub aux: Vec<(Vec<u8>, Vec<u8>)>,
+    pub keys: u64,
+    pub expired: u64,
+    pub delay: i64,
+}
+impl<'a> Loader<'a> {
+    pub fn new(t: &'a mut Thread, turns: bool) -> Loader<'a> {
+        let now = clock::now_ms();
+        let delay = srv().config.num("key-load-delay");
+        Loader { t, db: 0, now, merge: false, turns, libraries: vec![], aux: vec![], keys: 0, expired: 0, delay }
+    }
+}
+impl rdb::Sink for Loader<'_> {
+    fn key(&mut self, key: Vec<u8>, value: rdb::Value, exp: Option<u64>, _: Access) -> Result<(), Error> {
+        let (sv, s) = (srv(), &srv().store);
+        if self.now != 0 && exp.is_some_and(|e| e <= self.now) {
+            self.expired += 1;
+            sv.save.load.expired.fetch_add(1, Relaxed);
+            return Ok(());
+        }
+        let Some(v) = accept(value, self.now) else { return Ok(()) };
+        if self.turns && self.keys % 64 == 0 {
+            s.epochs.leave(self.t.id);
+            s.collect(&mut self.t.l, self.now);
+            s.epochs.enter(self.t.id);
+        }
+        if self.delay != 0 {
+            pause(self.delay, &|| false);
+        }
+        self.keys += 1;
+        sv.save.load.keys.fetch_add(1, Relaxed);
+        let (k, db) = (s.key(&key), s.db(self.db));
+        let seg = [(self.db as u32, db.seg_of(k.h) as u32)];
+        s.lock_all(self.t.id, &seg, true, false);
+        let there = db.find(s, &k).is_some();
+        if there && self.merge {
+            db.remove(s, &mut self.t.l, &k);
+        }
+        if !there || self.merge {
+            db.put(s, &mut self.t.l, &k, v, exp.unwrap_or(0));
+        }
+        s.unlock_all(&seg, true, false);
+        if there && !self.merge {
+            return Err(Error::Sink(format!("a key is there twice: {}", text::lossy(&key))));
+        }
+        Ok(())
+    }
+    fn select(&mut self, db: u32) -> Result<(), Error> {
+        if db as usize >= srv().store.dbs() {
+            return Err(Error::Sink(format!("FATAL: Data file was created with a server configured to handle more than {} databases. Exiting", srv().store.dbs())));
+        }
+        self.db = db as usize;
+        Ok(())
+    }
+    fn function(&mut self, code: &[u8]) -> Result<(), Error> {
+        self.libraries.push(code.to_vec());
+        Ok(())
+    }
+    fn aux(&mut self, k: &[u8], v: &[u8]) -> Result<(), Error> {
+        self.aux.push((k.to_vec(), v.to_vec()));
+        Ok(())
+    }
+}
+/// Reads a file into the store. The numbers of the load are ready for INFO meanwhile.
+pub fn load_file(l: &mut Loader, path: &std::path::Path) -> Result<(), Error> {
+    let f = std::fs::File::open(path)?;
+    let n = &srv().save.load;
+    n.since.store(clock::now_ms() / 1000, Relaxed);
+    n.size.store(f.metadata()?.len(), Relaxed);
+    [&n.read, &n.keys, &n.expired].iter().for_each(|c| c.store(0, Relaxed));
+    let mut r = std::io::BufReader::with_capacity(1 << 20, Counting(f));
+    if l.turns {
+        srv().store.epochs.enter(l.t.id);
+    }
+    let end = rdb::read(&mut r, l, config::RDB_CHECKSUM.on());
+    if l.turns {
+        srv().store.epochs.leave(l.t.id);
+    }
+    end?;
+    script::load_libraries(std::mem::take(&mut l.libraries)).map_err(Error::Sink)
 }

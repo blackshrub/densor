@@ -434,6 +434,9 @@ fn flush(c: &mut Ctx, a: Args, one: Option<usize>) -> Res {
         _ => return Err(SYNTAX),
     }
     empty(c, one);
+    if one.is_none() {
+        crate::save::emptied();
+    }
     c.dirty += 1;
     c.out.ok();
     Ok(())

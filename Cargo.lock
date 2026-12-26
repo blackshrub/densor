@@ -36,6 +36,7 @@ dependencies = [
  "densor-rdb",
  "densor-store",
  "libc",
+ "tikv-jemalloc-sys",
  "tikv-jemallocator",
 ]
 

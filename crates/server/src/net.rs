@@ -8,7 +8,7 @@ use crate::server::{gate, srv};
 use crate::{clock, config, text};
 use densor_store::index::{Segment, prefetch};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex};
 
 pub type Job = Box<dyn FnOnce(&mut Worker) + Send>;
@@ -23,6 +23,11 @@ pub enum Mail {
     },
     /// A message for some clients. Its first byte is the one of protocol 2.
     Push {
+        ids: Vec<u64>,
+        b: Arc<[u8]>,
+    },
+    /// The same as it stands.
+    Raw {
         ids: Vec<u64>,
         b: Arc<[u8]>,
     },
@@ -172,7 +177,7 @@ impl Worker {
     }
     /// One turn: memory that `f` finds stays valid until the end, and nobody stops the world meanwhile.
     fn turn(&mut self, f: impl FnOnce(&mut Worker)) {
-        let sv = srv();
+        let (sv, start) = (srv(), clock::ticks());
         sv.store.epochs.enter(self.t.id);
         self.t.sync_clock();
         f(self);
@@ -190,6 +195,8 @@ impl Worker {
         }
         sv.store.epochs.leave(self.t.id);
         sv.store.collect(&mut self.t.l, self.t.now);
+        self.t.st.turns.add(1);
+        self.t.st.busy.add(clock::ticks().wrapping_sub(start));
     }
 
     // ---- mail
@@ -209,9 +216,10 @@ impl Worker {
                 self.with(id, |w, s, c| {
                     if c.waiter.is_some() {
                         w.wake(c);
+                        let from = c.out.at();
                         c.out.raw(&b);
                         c.sent = c.sent.max(sent);
-                        w.after(c, 0);
+                        w.after(c, from);
                         w.go_on(s, c);
                     }
                 });
@@ -225,6 +233,14 @@ impl Worker {
                     });
                 }
             }
+            Mail::Raw { ids, b } => {
+                for id in ids {
+                    self.with(id, |w, s, c| {
+                        c.out.raw(&b);
+                        w.say(s, c);
+                    });
+                }
+            }
             Mail::Kill { id } => {
                 self.with(id, |_, _, c| c.flags |= state::CLOSING);
             }
@@ -232,6 +248,7 @@ impl Worker {
                 for id in std::mem::take(&mut self.paused) {
                     self.with(id, |w, s, c| {
                         c.flags &= !state::PAUSED;
+                        srv().interest.blocked.fetch_sub(1, Relaxed);
                         w.go_on(s, c);
                     });
                 }
@@ -255,7 +272,7 @@ impl Worker {
         if c.flags & state::CLOSING != 0 && !(c.net.closing && c.out.b.len() > c.net.written) {
             return self.close(s, c);
         }
-        c.show(self.t.now);
+        c.show();
         self.slots[s as usize].c = Some(c);
     }
     /// Notes that a client has something to write.
@@ -302,6 +319,10 @@ impl Worker {
             w.cancel();
         }
         self.wake(&mut c);
+        if c.flags & state::PAUSED != 0 {
+            self.paused.retain(|x| *x != c.id);
+            sv.interest.blocked.fetch_sub(1, Relaxed);
+        }
         c.unwatch();
         crate::cmd::pubsub::leave_all(&mut c);
         sv.tracking.forget(&mut c);
@@ -355,7 +376,7 @@ impl Worker {
         let n = n as usize;
         self.t.st.net_in.add(n as u64);
         self.t.st.reads.add(1);
-        c.info.net_in.fetch_add(n as u64, Relaxed);
+        c.info.net_in.add(n as u64);
         c.info.last.store(self.t.now, Relaxed);
         if direct {
             // SAFETY: the system filled this many bytes.
@@ -370,7 +391,9 @@ impl Worker {
         if rest == 0 && !direct && c.flags & state::STOPPED == 0 {
             // The usual case: whole requests, nothing to copy.
             let buf = std::mem::take(&mut self.buf);
+            c.net.fresh = n;
             let done = self.requests(c, &buf[..n]);
+            c.net.fresh = 0;
             c.net.rest.extend_from_slice(&buf[done..n]);
             self.buf = buf;
         } else {
@@ -387,7 +410,9 @@ impl Worker {
             return;
         }
         let mut b = std::mem::take(&mut c.net.rest);
+        c.net.fresh = b.len();
         let done = self.requests(c, &b);
+        c.net.fresh = 0;
         b.drain(..done);
         if b.capacity() > 4 * b.len() + 4096 {
             b.shrink_to(b.len());
@@ -450,7 +475,7 @@ impl Worker {
                         } else {
                             batch[i - 1].2 as usize
                         };
-                        self.paused.push(c.id);
+                        self.put_aside(c);
                     }
                     break;
                 }
@@ -484,7 +509,7 @@ impl Worker {
                             }
                             self.one(c, None, &a);
                             if c.flags & state::PAUSED != 0 {
-                                self.paused.push(c.id);
+                                self.put_aside(c);
                                 break;
                             }
                         }
@@ -502,6 +527,11 @@ impl Worker {
         self.places = places;
         self.batch = batch;
         at
+    }
+    /// The client goes on when a pause is over.
+    fn put_aside(&mut self, c: &mut Client) {
+        self.paused.push(c.id);
+        srv().interest.blocked.fetch_add(1, Relaxed);
     }
     fn end_after_reply(&mut self, c: &mut Client) {
         c.flags |= state::CLOSING;
@@ -561,7 +591,7 @@ impl Worker {
     }
     /// CLIENT REPLY OFF and SKIP: takes back the reply that was just written.
     fn after(&mut self, c: &mut Client, from: usize) {
-        c.info.commands.fetch_add(1, Relaxed);
+        c.info.commands.add(1);
         if c.flags & (state::REPLY_OFF | state::REPLY_SKIP | state::REPLY_SKIP_NEXT) != 0 {
             if c.flags & (state::REPLY_OFF | state::REPLY_SKIP) != 0 {
                 c.out.b.truncate(from);
@@ -605,7 +635,7 @@ impl Worker {
             }
             self.t.st.writes.add(1);
             self.t.st.net_out.add(n as u64);
-            c.info.net_out.fetch_add(n as u64, Relaxed);
+            c.info.net_out.add(n as u64);
             c.net.written += n as usize;
         }
         let left = c.net.written < c.out.b.len() || c.net.tls.as_ref().is_some_and(|t| t.waits_to_write());
@@ -672,8 +702,9 @@ impl Worker {
                     return;
                 }
                 w.wake(c);
-                crate::interest::time_is_over(c, &x);
-                w.after(c, 0);
+                let from = c.out.at();
+                crate::interest::time_is_over(&mut c.out, &x);
+                w.after(c, from);
                 w.go_on(s, c);
             });
         }
@@ -731,7 +762,77 @@ pub fn empty_reply(o: &mut Out, nil: Nil) {
 
 // ---- listening
 
+/// The sockets for new connections.
+pub static LISTENERS: Mutex<Vec<Listener>> = Mutex::new(vec![]);
+/// Connections that were ended because all of them together used too much memory.
+pub static EVICTED: AtomicU64 = AtomicU64::new(0);
+/// Opens the sockets that `bind`, `port` and `tls-port` ask for, keeps those that are open and closes the others.
+pub fn relisten() -> Result<(), String> {
+    let c = &srv().config;
+    let mut want = vec![];
+    for (item, tls) in [("port", false), ("tls-port", true)] {
+        let port = c.num(item) as u16;
+        for a in c.text("bind").split_whitespace().filter(|_| port != 0) {
+            let (a, optional) = a.strip_prefix('-').map_or((a, false), |a| (a, true));
+            let ip = match a {
+                "*" => "0.0.0.0",
+                "::*" => "::",
+                a => a,
+            };
+            want.push((format!("{ip} {port}"), tls, optional));
+        }
+    }
+    let mut l = LISTENERS.lock().unwrap();
+    let stays = |x: &Listener| x.unix || want.iter().any(|w| w.0 == x.name && w.1 == x.tls);
+    let (mut now, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut *l).into_iter().partition(stays);
+    // SAFETY: the sockets are ours, and the main thread uses them only with the lock.
+    let close = |l: &[Listener]| l.iter().for_each(|x| drop(unsafe { libc::close(x.fd) }));
+    close(&gone);
+    let open = |name: &str, tls: bool| {
+        let (ip, port) = name.split_once(' ').unwrap();
+        let addr = resolve(ip, port.parse().unwrap())?;
+        let fd = listen(addr, c.num("tcp-backlog") as i32)?;
+        Ok::<_, std::io::Error>(Listener { fd, tls, unix: false, name: name.into() })
+    };
+    let mut new = vec![];
+    for (name, tls, optional) in &want {
+        if now.iter().chain(&new).any(|x: &Listener| x.name == *name && x.tls == *tls) {
+            continue;
+        }
+        match open(name, *tls) {
+            Ok(x) => new.push(x),
+            Err(e) => {
+                let text = text::os(&e);
+                let none = [libc::EADDRNOTAVAIL, libc::EAFNOSUPPORT, libc::EPROTONOSUPPORT, libc::ENOPROTOOPT];
+                if *optional && e.raw_os_error().is_some_and(|n| none.contains(&n)) {
+                    continue;
+                }
+                let at = name.replace(' ', ":");
+                crate::log::warn(&format!("Warning: Could not create server TCP listening socket {at}: {text}"));
+                close(&new);
+                now.extend(gone.iter().filter_map(|x| open(&x.name, x.tls).ok()));
+                *l = now;
+                crate::cron::wake();
+                return Err(text);
+            }
+        }
+    }
+    now.extend(new);
+    *l = now;
+    drop(l);
+    crate::cron::wake();
+    Ok(())
+}
+fn resolve(host: &str, port: u16) -> std::io::Result<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs;
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        return Ok((ip, port).into());
+    }
+    (host, port).to_socket_addrs()?.next().ok_or(std::io::ErrorKind::AddrNotAvailable.into())
+}
 pub struct Listener {
+    /// Address and port.
+    pub name: String,
     pub fd: i32,
     pub tls: bool,
     pub unix: bool,
@@ -871,6 +972,7 @@ pub fn take_new(l: &Listener) {
             since: clock::now_ms(),
             last: clock::now_ms().into(),
             queued: (-1).into(),
+            redir: (-1).into(),
             tls: l.tls,
             ..Default::default()
         };

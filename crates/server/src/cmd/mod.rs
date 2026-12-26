@@ -4,7 +4,11 @@ use densor_store::bytes::Rng;
 use std::collections::HashMap;
 
 pub mod admin;
+pub mod client;
+pub mod debug;
+pub mod dump;
 pub mod hash;
+pub mod info;
 pub mod keys;
 pub mod list;
 pub mod multi;
@@ -12,13 +16,18 @@ pub mod pubsub;
 pub mod set;
 pub mod sort;
 pub mod strings;
+pub mod table;
 pub mod zset;
 
 pub type List = &'static [(&'static str, Handler)];
 pub fn handlers() -> HashMap<&'static str, Handler> {
     let all: &[List] = &[
         admin::LIST,
+        client::LIST,
+        debug::LIST,
+        dump::LIST,
         hash::LIST,
+        info::LIST,
         keys::LIST,
         list::LIST,
         multi::LIST,
@@ -26,6 +35,7 @@ pub fn handlers() -> HashMap<&'static str, Handler> {
         set::LIST,
         sort::LIST,
         strings::LIST,
+        table::LIST,
         zset::LIST,
     ];
     let mut m = HashMap::new();

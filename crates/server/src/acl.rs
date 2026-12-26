@@ -22,8 +22,20 @@ impl Acl {
     pub fn new(_: &Config) -> Acl {
         Acl { default: Arc::new(User { name: "default".into() }) }
     }
+    pub fn login(&self, _: &[u8], _: &[u8]) -> Option<Arc<User>> {
+        Some(self.default.clone())
+    }
+    pub fn knows(&self, name: &[u8]) -> bool {
+        name == b"default"
+    }
     pub fn default_user(&self) -> Arc<User> {
         self.default.clone()
+    }
+    /// The setting `requirepass` is the password of the default user.
+    pub fn set_password(&self, _: &str) {}
+    /// The users as lines of a file of settings.
+    pub fn lines(&self) -> Vec<String> {
+        vec!["user default on nopass sanitize-payload ~* &* +@all".into()]
     }
 }
 pub enum Denied {
@@ -35,3 +47,5 @@ pub fn check(_: &Client, _: &Command, _: Args) -> Result<(), Denied> {
 pub fn denied(_: u64, _: &Client, _: &Command, _: Args, _: Denied, _: &str) -> String {
     "NOPERM".into()
 }
+/// A login failed.
+pub fn refused(_: u64, _: &Client, _: &[u8]) {}

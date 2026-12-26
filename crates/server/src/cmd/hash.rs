@@ -9,6 +9,7 @@ use densor_store::bytes::{IntText, Item};
 use densor_store::db::Edit;
 use densor_store::map::{Entry, Hash, HashRef};
 use densor_store::value::View;
+use std::sync::atomic::Ordering::Relaxed;
 
 pub const LIST: List = &[
     ("hset", |c, a| {
@@ -99,6 +100,9 @@ pub fn live(e: &Entry, now: u64) -> bool {
 /// Sets a field and keeps track of the form the hash is reported in.
 pub fn put(h: &mut Hash, f: &[u8], v: &[u8], exp: u64) -> bool {
     let new = h.set(Item::new(f), Item::new(v), exp);
+    if exp != 0 {
+        crate::save::FIELD_EXPIRY.store(true, Relaxed);
+    }
     if h.view().enc() == 0 {
         let most = config::HASH_VALUE.size();
         if h.len() > config::HASH_ENTRIES.size() || f.len() > most || v.len() > most {
@@ -324,6 +328,7 @@ fn hexpire(c: &mut Ctx, a: Args, unit: i64, from_now: bool) -> Res {
             } else {
                 let v = h.view().get(k, |e| e.val.to_vec()).unwrap();
                 h.set(k, Item::new(&v), when);
+                crate::save::FIELD_EXPIRY.store(true, Relaxed);
                 o.int(1);
             }
             hit.push(*f);
@@ -445,6 +450,7 @@ fn hgetex(c: &mut Ctx, a: Args) -> Res {
                 && let Some(v) = h.view().get(k, |e| e.val.to_vec())
             {
                 h.set(k, Item::new(&v), w);
+                crate::save::FIELD_EXPIRY.store(true, Relaxed);
                 hit.push(*f);
             }
         }

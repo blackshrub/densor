@@ -3,7 +3,7 @@ use crate::acl::User;
 use crate::command::Command;
 use crate::interest::Waiter;
 use crate::resp::Out;
-use crate::server::srv;
+use crate::server::{Count, srv};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex};
@@ -42,6 +42,12 @@ pub mod state {
     pub const PAUSED: u32 = 1 << 25;
     pub const REPLY_SKIP_NEXT: u32 = 1 << 26;
     pub const REPLIED: u32 = 1 << 27;
+    /// Only told to others: a watched key changed, a transaction is open, the client listens to channels, output
+    /// waits for the other side.
+    pub const DIRTY: u32 = 1 << 28;
+    pub const MULTI: u32 = 1 << 29;
+    pub const PUBSUB: u32 = 1 << 30;
+    pub const WRITES: u32 = 1 << 31;
     /// Requests of the client do not run for now.
     pub const STOPPED: u32 = BLOCKED | PAUSED | CLOSING;
 }
@@ -106,21 +112,33 @@ pub struct Info {
     pub unread_room: AtomicU64,
     pub waiting: AtomicU64,
     pub multi_bytes: AtomicU64,
-    pub commands: AtomicU64,
+    pub out_room: AtomicU64,
+    pub commands: Count,
     /// The connection is closed.
     pub dead: AtomicBool,
-    pub net_in: AtomicU64,
-    pub net_out: AtomicU64,
+    pub net_in: Count,
+    pub net_out: Count,
     /// What the client waits for, so that others can end it.
     pub waiter: Mutex<Option<Arc<Waiter>>>,
 }
 
+impl Info {
+    /// Bytes this client costs.
+    pub fn memory(&self) -> u64 {
+        let own = size_of::<Client>() + size_of::<Info>() + self.watched.load(Relaxed) as usize * 120;
+        let topics = self.channels.load(Relaxed) + self.patterns.load(Relaxed) + self.shards.load(Relaxed);
+        let queue = self.unread.load(Relaxed) + self.unread_room.load(Relaxed) + self.multi_bytes.load(Relaxed);
+        own as u64 + topics as u64 * 100 + queue + self.out_room.load(Relaxed)
+    }
+}
 pub struct Client {
     pub id: u64,
     pub thread: usize,
     pub db: usize,
     pub out: Out,
     pub flags: u32,
+    /// Number of the last command, plus one.
+    pub cmd: u32,
     pub gate: Gate,
     pub user: Arc<User>,
     pub authed: bool,
@@ -144,6 +162,8 @@ pub struct Net {
     pub fd: i32,
     /// Bytes that are not a whole request yet, or that wait because the client is blocked.
     pub rest: Vec<u8>,
+    /// Size of what was read last, while its requests run.
+    pub fresh: usize,
     /// Bytes `rest` needs before it is worth another look.
     pub need: usize,
     /// Bytes of `out` that are on their way already.
@@ -169,6 +189,7 @@ impl Client {
             db: 0,
             out: Out::new(crate::config::DEFAULT_RESP.get() == 3),
             flags: 0,
+            cmd: 0,
             gate: Gate::default(),
             net: Net { fd: info.fd, ..Default::default() },
             user,
@@ -206,7 +227,7 @@ impl Client {
         g.set(Gate::RULES, rules);
         g.set(Gate::MULTI, self.multi.is_some());
         g.set(Gate::PUBSUB, subscribed);
-        g.set(Gate::OTHER, self.flags & (state::REPLICA | state::REDIRECT | state::ASKING) != 0);
+        g.set(Gate::OTHER, self.flags & (state::REPLICA | state::MONITOR | state::REDIRECT | state::ASKING) != 0);
     }
     pub fn subscriptions(&self) -> usize {
         self.channels.len() + self.patterns.len() + self.shards.len()
@@ -231,18 +252,25 @@ impl Client {
         self.spoiled.store(false, Relaxed);
     }
     /// Writes what others may see about this client.
-    pub fn show(&self, now: u64) {
+    pub fn show(&self) {
         let i = &self.info;
-        i.last.store(now, Relaxed);
         i.db.store(self.db as u32, Relaxed);
-        i.flags.store(self.flags, Relaxed);
+        i.cmd.store(self.cmd, Relaxed);
+        let more = [
+            (state::DIRTY, !self.watch.is_empty() && self.spoiled.load(Relaxed)),
+            (state::MULTI, self.multi.is_some()),
+            (state::PUBSUB, self.subscriptions() > 0),
+            (state::WRITES, self.net.polls_write),
+        ];
+        i.flags.store(more.iter().fold(self.flags, |f, m| if m.1 { f | m.0 } else { f }), Relaxed);
         i.resp.store(2 + self.out.v3 as u32, Relaxed);
         i.channels.store(self.channels.len() as u32, Relaxed);
         i.patterns.store(self.patterns.len() as u32, Relaxed);
         i.shards.store(self.shards.len() as u32, Relaxed);
         i.queued.store(self.multi.as_ref().map_or(-1, |m| m.queue.len() as i64), Relaxed);
         i.watched.store(self.watch.len() as u32, Relaxed);
-        i.unread.store(self.net.rest.len() as u64, Relaxed);
+        i.unread.store((self.net.rest.len() + self.net.fresh) as u64, Relaxed);
+        i.out_room.store(self.out.b.capacity() as u64, Relaxed);
         i.unread_room.store((self.net.rest.capacity() - self.net.rest.len()) as u64, Relaxed);
         i.waiting.store((self.out.b.len() - self.net.written) as u64, Relaxed);
         let queued =

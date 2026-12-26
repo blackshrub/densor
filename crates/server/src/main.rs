@@ -6,11 +6,13 @@ mod cluster;
 mod cmd;
 mod command;
 mod config;
+mod cron;
 mod exec;
 mod feed;
 mod gate;
 mod interest;
 mod json;
+mod latency;
 mod log;
 mod memory;
 mod net;
@@ -32,105 +34,271 @@ static MEMORY: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 pub static malloc_conf: &[u8] = b"thp:always,metadata_thp:always\0";
 
 fn main() {
-    let c = config::Config::default();
+    memory::enter();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(|a| &a[..]) {
+        Some("-v" | "--version") => {
+            let v = env!("CARGO_PKG_VERSION");
+            println!("Densor server v={v} speaks={} bits=64", cmd::info::VERSION);
+            return;
+        }
+        Some("-h" | "--help") => {
+            println!(
+                "Usage: densor-server [FILE] [--SETTING VALUE ...]\n\n\
+                 FILE holds one setting on each line, in the form Redis and Valkey use. \"-\" reads it from standard \
+                 input.\n\nExamples:\n  densor-server\n  densor-server /etc/densor.conf\n  \
+                 densor-server --port 7000 --maxmemory 4gb --save 300 100"
+            );
+            return;
+        }
+        _ => {}
+    }
+    let c = config::Config::default();
     if let Err(e) = read_args(&c, &args) {
-        eprintln!("\n*** FATAL CONFIG FILE ERROR ***\n{e}");
-        std::process::exit(1);
+        stop(&format!("\n*** FATAL CONFIG FILE ERROR ***\n{e}"));
     }
     run(c)
 }
+/// The server cannot start.
+fn stop(e: &str) -> ! {
+    eprintln!("{e}");
+    std::process::exit(1)
+}
 fn read_args(c: &config::Config, args: &[String]) -> Result<(), String> {
     let mut rest = args;
-    if let Some(f) = args.first().filter(|a| !a.starts_with("--")) {
-        let t = std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?;
-        *c.file.write().unwrap() = std::fs::canonicalize(f).ok().map(|p| p.to_string_lossy().into_owned());
-        for (n, l) in t.lines().enumerate() {
-            let l = l.trim();
-            if l.is_empty() || l.starts_with('#') {
-                continue;
-            }
-            let w = text::words(l.as_bytes()).ok_or(format!("line {}: unbalanced quotes", n + 1))?;
-            let w: Vec<String> = w.iter().map(|x| text::lossy(x)).collect();
-            c.line(&w).map_err(|e| format!("Reading the configuration file, at line {}\n>>> '{l}'\n{e}", n + 1))?;
-        }
+    if let Some(f) = args.first().filter(|a| !a.starts_with('-')) {
+        let t = std::fs::read(f).map_err(|e| format!("Fatal error, can't open config file '{f}': {}", text::os(&e)))?;
+        let full = std::fs::canonicalize(f).unwrap_or(f.into());
+        *c.file.write().unwrap() = Some(full.to_string_lossy().into_owned());
+        read_lines(c, &t, 0)?;
         rest = &args[1..];
     }
+    let mut from_input = vec![];
+    for i in [0, rest.len().saturating_sub(1)] {
+        if rest.get(i).is_some_and(|a| a == "-") {
+            use std::io::Read;
+            std::io::stdin().read_to_end(&mut from_input).map_err(|e| text::os(&e))?;
+            rest = if i == 0 { &rest[1..] } else { &rest[..i] };
+            break;
+        }
+    }
+    read_lines(c, &from_input, 0)?;
     let mut i = 0;
     while i < rest.len() {
         let mut w = vec![rest[i].trim_start_matches("--").to_string()];
+        let several = c.find(&w[0]).is_some_and(|x| x.has('A') || x.name == "save");
         i += 1;
-        while i < rest.len() && !rest[i].starts_with("--") {
+        // The first word after a setting is its value, whatever it looks like. More of them end at the next setting.
+        while i < rest.len() && (!rest[i].starts_with("--") || (w.len() == 1 && !c.names(&rest[i][2..]))) {
             w.push(rest[i].clone());
             i += 1;
         }
-        c.line(&w).map_err(|e| format!("--{}: {e}", w.join(" ")))?;
+        // Several values may come as one word.
+        if several && w.len() == 2 {
+            let v = w.pop().unwrap();
+            let parts = text::words(v.as_bytes()).ok_or("unbalanced quotes")?;
+            w.extend(parts.iter().map(|x| text::lossy(x)));
+            if w.len() == 1 {
+                w.push(String::new());
+            }
+        }
+        if w.len() == 1 && w[0] == "save" {
+            w.push(String::new());
+        }
+        c.line(&w).map_err(|e| format!("Reading the command line\n>>> '{}'\n{e}", w.join(" ")))?;
     }
     Ok(())
 }
+fn read_lines(c: &config::Config, t: &[u8], depth: usize) -> Result<(), String> {
+    for (n, l) in t.split(|b| *b == b'\n').enumerate() {
+        let l = l.trim_ascii();
+        if l.is_empty() || l[0] == b'#' {
+            continue;
+        }
+        let why = |e: String| {
+            format!("Reading the configuration file, at line {}\n>>> '{}'\n{e}", n + 1, text::lossy(l))
+        };
+        let w = text::words(l).ok_or_else(|| why("Unbalanced quotes in configuration line".into()))?;
+        let w: Vec<String> = w.iter().map(|x| text::lossy(x)).collect();
+        if !w[0].eq_ignore_ascii_case("include") {
+            c.line(&w).map_err(why)?;
+            continue;
+        }
+        if w.len() != 2 || depth > 16 {
+            return Err(why("wrong number of arguments".into()));
+        }
+        for f in files(&w[1]) {
+            let t = std::fs::read(&f)
+                .map_err(|e| why(format!("Fatal error, can't open config file '{f}': {}", text::os(&e))))?;
+            read_lines(c, &t, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+/// The files a pattern names. Only the last part of a path may be a pattern.
+fn files(p: &str) -> Vec<String> {
+    if !p.contains(['*', '?', '[']) {
+        return vec![p.into()];
+    }
+    let (dir, name) = p.rsplit_once('/').unwrap_or((".", p));
+    let mut l: Vec<String> = std::fs::read_dir(if dir.is_empty() { "/" } else { dir })
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| text::glob(name.as_bytes(), e.file_name().as_encoded_bytes(), false))
+        .map(|e| e.path().to_string_lossy().into_owned())
+        .collect();
+    l.sort();
+    l
+}
+/// Goes on in the background. Must happen before the first thread starts.
+fn leave_terminal() {
+    // SAFETY: there is one thread, and only plain calls are made.
+    unsafe {
+        match libc::fork() {
+            0 => {}
+            -1 => stop("The system gives no new process."),
+            _ => libc::_exit(0),
+        }
+        libc::setsid();
+        let fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+        if fd >= 0 {
+            (0..3).for_each(|i| drop(libc::dup2(fd, i)));
+            if fd > 2 {
+                libc::close(fd);
+            }
+        }
+    }
+}
+/// Tells systemd, when it is there, that the server is ready.
+fn tell_supervisor(c: &config::Config) {
+    if !matches!(c.text("supervised").as_str(), "systemd" | "auto") {
+        return;
+    }
+    let Ok(path) = std::env::var("NOTIFY_SOCKET") else { return };
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    let addr = match path.strip_prefix('@') {
+        Some(name) => SocketAddr::from_abstract_name(name),
+        None => SocketAddr::from_pathname(&path),
+    };
+    let sent = addr
+        .and_then(|a| UnixDatagram::unbound()?.send_to_addr(b"STATUS=Ready to accept connections\nREADY=1\n", &a));
+    if let Err(e) = sent {
+        log::warn(&format!("systemd supervision error: {}", text::os(&e)));
+    }
+}
 fn run(c: config::Config) {
+    let supervised = c.text("supervised") != "no" && std::env::var_os("NOTIFY_SOCKET").is_some();
+    let background = c.on("daemonize") && !supervised;
+    if background {
+        leave_terminal();
+    }
     let sv = server::Server::start(c);
-    if let Err(e) = log::to_file(&sv.config.text("logfile")) {
-        eprintln!("Can't open the log file: {e}");
-        std::process::exit(1);
+    let c = &sv.config;
+    if let Err(e) = log::to_file(&c.text("logfile")) {
+        stop(&format!("Can't open the log file: {}", text::os(&e)));
+    }
+    let end = |e: String| -> ! {
+        log::warn(&e);
+        std::process::exit(1)
+    };
+    log::warn(&format!("Densor {} is starting, PID: {}", env!("CARGO_PKG_VERSION"), std::process::id()));
+    if c.extra.read().unwrap().iter().any(|l| l[0].eq_ignore_ascii_case("loadmodule")) {
+        end("Modules cannot be loaded. Remove the loadmodule lines from the settings.".into());
+    }
+    if let Err(e) = cmd::admin::enter_dir() {
+        end(format!("Can't chdir to '{}': {e}", c.text("dir")));
+    }
+    cron::catch_signals();
+    let most = cron::allow_files();
+    if most < config::MAX_CLIENTS.get() {
+        if most < 1 {
+            end("The limit for open files leaves no room for clients.".into());
+        }
+        log::warn(&format!("The limit for open files is too low for {} clients. maxclients is {most} now.", {
+            config::MAX_CLIENTS.get()
+        }));
+        c.find("maxclients").unwrap().put(&most.to_string());
+        sv.adjust();
     }
     net::read_output_limits();
-    let port = sv.config.num("port") as u16;
-    let mut listeners = vec![];
-    for a in sv.config.text("bind").split_whitespace() {
-        let (a, optional) = a.strip_prefix('-').map_or((a, false), |a| (a, true));
-        let ip = match a {
-            "*" => "0.0.0.0",
-            "::*" => "::",
-            a => a,
-        };
-        let r = ip.parse::<std::net::IpAddr>().map_err(|e| e.to_string());
-        match r.and_then(|ip| net::listen((ip, port).into(), 511).map_err(|e| e.to_string())) {
-            Ok(fd) => listeners.push(net::Listener { fd, tls: false, unix: false }),
-            Err(e) if optional => log::note(&format!("Skipping optional address {a}: {e}")),
-            Err(e) => {
-                log::warn(&format!("Failed listening on port {port} (tcp), aborting. {e}"));
-                std::process::exit(1);
-            }
-        }
+    if let Err(e) = net::relisten() {
+        end(format!("Failed listening on port {} (tcp), aborting. {e}", c.num("port")));
     }
-    let path = sv.config.text("unixsocket");
+    let path = c.text("unixsocket");
     if !path.is_empty() {
-        match net::listen_unix(&path, 0, 511) {
-            Ok(fd) => listeners.push(net::Listener { fd, tls: false, unix: true }),
-            Err(e) => {
-                log::warn(&format!("Failed opening Unix socket: {e}"));
-                std::process::exit(1);
+        let mode = u32::from_str_radix(&c.text("unixsocketperm"), 8).unwrap_or(0);
+        match net::listen_unix(&path, mode, c.num("tcp-backlog") as i32) {
+            Ok(fd) => {
+                net::LISTENERS.lock().unwrap().push(net::Listener { name: path, fd, tls: false, unix: true })
             }
+            Err(e) => end(format!("Failed opening Unix socket: bind: {}", text::os(&e))),
         }
     }
-    for id in 0..sv.workers {
-        std::thread::Builder::new().name(format!("work-{id}")).spawn(move || net::Worker::new(id).run()).unwrap();
+    if net::LISTENERS.lock().unwrap().is_empty() {
+        end("Configured to not listen anywhere, exiting.".into());
     }
-    std::thread::Builder::new()
-        .name("tidy".into())
-        .spawn(move || {
-            let mut l = sv.store.local(sv.workers);
-            loop {
-                if !sv.store.tidy(&mut l, clock::now_ms()) {
-                    sv.store.tidy.rest(std::time::Duration::from_millis(50));
-                }
+    let pid = c.text("pidfile");
+    if background || !pid.is_empty() {
+        let pid = if pid.is_empty() { "/var/run/densor.pid".into() } else { pid };
+        if let Err(e) = std::fs::write(&pid, format!("{}\n", std::process::id())) {
+            log::note(&format!("Failed to write PID file: {}", text::os(&e)));
+        }
+    }
+    let _ = cron::oom_score();
+    memory::started();
+    for id in 0..sv.workers {
+        memory::thread(&format!("work-{id}"), move || net::Worker::new(id).run());
+    }
+    memory::thread("tidy", move || {
+        let mut l = sv.store.local(sv.workers + server::helper::TIDY);
+        loop {
+            if !sv.store.tidy(&mut l, clock::now_ms()) {
+                sv.store.tidy.rest(std::time::Duration::from_millis(50));
             }
-        })
-        .unwrap();
-    log::warn(&format!("Configuration loaded, PID: {}", std::process::id()));
+        }
+    });
+    log::warn("Configuration loaded");
     log::note("Server initialized");
-    sv.gate(server::gate::LOADING, false);
-    log::note("Ready to accept connections tcp");
-    loop {
-        let mut p: Vec<_> =
-            listeners.iter().map(|l| libc::pollfd { fd: l.fd, events: libc::POLLIN, revents: 0 }).collect();
-        // SAFETY: the list lives through the call.
-        unsafe { libc::poll(p.as_mut_ptr(), p.len() as u64, 1000) };
-        for (p, l) in p.iter().zip(&listeners) {
-            if p.revents != 0 {
-                net::take_new(l);
+    memory::thread("load", move || {
+        load(sv);
+        sv.gate(server::gate::LOADING, false);
+        for l in net::LISTENERS.lock().unwrap().iter() {
+            match (l.unix, l.tls) {
+                (true, _) => log::note(&format!("The server is now ready to accept connections at {}", l.name)),
+                (_, true) => log::note("Ready to accept connections tls"),
+                _ => log::note("Ready to accept connections tcp"),
             }
+        }
+        tell_supervisor(&sv.config);
+    });
+    cron::run()
+}
+/// Reads what the disk holds.
+fn load(sv: &'static server::Server) {
+    let from = clock::mono_ms();
+    match feed::load() {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => {
+            log::warn(&e);
+            std::process::exit(1);
+        }
+    }
+    let path = save::paths().0;
+    let mut t = exec::Thread::new(sv.workers + server::helper::SAVE);
+    let mut l = save::Loader::new(&mut t, true);
+    match save::load_file(&mut l, &path) {
+        Ok(()) => {
+            let (keys, expired) = (l.keys, l.expired);
+            log::note(&format!("Done loading RDB, keys loaded: {keys}, keys expired: {expired}."));
+            log::note(&format!("DB loaded from disk: {:.3} seconds", (clock::mono_ms() - from) as f64 / 1000.0));
+        }
+        Err(densor_rdb::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            log::warn(&format!("Fatal error loading the DB, check server logs. {}: {e}. Exiting.", path.display()));
+            std::process::exit(1);
         }
     }
 }

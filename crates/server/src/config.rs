@@ -118,8 +118,15 @@ impl Item {
             Kind::Text => 0,
         }
     }
+    pub fn is_default(&self, v: &str) -> bool {
+        let d = if self.has('O') { format!("{:o}", self.default.parse::<i64>().unwrap_or(0)) } else { self.default.into() };
+        d == v
+    }
     /// The value in its usual form, or why it cannot be used.
     pub fn check(&self, v: &str) -> Result<String, String> {
+        rules(self.name, &self.text(), self.check_kind(v)?)
+    }
+    fn check_kind(&self, v: &str) -> Result<String, String> {
         let (low, high) = self.range;
         let within = |n: i64| {
             if n < low || n > high {
@@ -193,6 +200,8 @@ pub struct Config {
     pub file: RwLock<Option<String>>,
     /// Lines of the file that are not settings of this table: users and renamed commands.
     pub extra: RwLock<Vec<Vec<String>>>,
+    /// A line with a save point was there.
+    saves: std::sync::atomic::AtomicBool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -218,7 +227,7 @@ impl Default for Config {
                 range: limits.unwrap_or((0, i64::MAX)),
                 choices: if kind == Kind::Choice { range.split(',').collect() } else { vec![] },
                 flags,
-                fast: FAST.iter().find(|f| f.0 == name).copied(),
+                fast: FAST.iter().find(|f| f.0 == name || f.0 == alias).copied(),
                 text: RwLock::default(),
             };
             let default = if kind == Kind::Int && x.has('O') {
@@ -237,7 +246,7 @@ impl Default for Config {
             }
         }
         assert!(FAST.iter().all(|f| names.contains_key(f.0)), "a setting is missing in the table");
-        Config { items, names, file: Default::default(), extra: Default::default() }
+        Config { items, names, file: Default::default(), extra: Default::default(), saves: Default::default() }
     }
 }
 impl Config {
@@ -255,9 +264,13 @@ impl Config {
         self.num(name) != 0
     }
     /// Reads one line of a file or of the command line.
+    /// Whether a word is the name of a setting or of a line of the file.
+    pub fn names(&self, w: &str) -> bool {
+        self.find(w).is_some() || LINES.iter().any(|l| l.eq_ignore_ascii_case(w))
+    }
     pub fn line(&self, words: &[String]) -> Result<(), String> {
         let name = words[0].to_ascii_lowercase();
-        if matches!(name.as_str(), "user" | "rename-command" | "loadmodule" | "include") {
+        if LINES.contains(&&name[..]) {
             self.extra.write().unwrap().push(words.to_vec());
             return Ok(());
         }
@@ -266,15 +279,56 @@ impl Config {
         if words.len() == 1 || (words.len() > 2 && !(x.kind == Kind::Text || x.has('A'))) {
             return Err("wrong number of arguments".into());
         }
-        let value = match x.name {
-            // Several lines add up. An empty one clears.
-            "save" if value.is_empty() || x.text() == x.default => value,
-            "save" => format!("{} {value}", x.text()),
-            "client-output-buffer-limit" => limits(&x.text(), &value)?,
-            _ => x.check(&value)?,
-        };
-        x.put(&value);
+        let mut new = x.check(&value)?;
+        if x.name == "save" && !value.is_empty() && self.saves.swap(true, Relaxed) {
+            // Several lines add up. The first one takes the place of the default.
+            new = format!("{} {new}", x.text()).trim().to_string();
+        }
+        x.put(&new);
         Ok(())
+    }
+}
+/// Lines of a file that are not settings.
+const LINES: [&str; 4] = ["user", "rename-command", "loadmodule", "include"];
+/// Rules that only some settings have.
+fn rules(name: &str, old: &str, v: String) -> Result<String, String> {
+    let w: Vec<&str> = v.split_whitespace().collect();
+    match name {
+        "save" => {
+            let fits = |(i, x): (usize, &&str)| x.parse::<i64>().is_ok_and(|n| n >= (i % 2 == 0) as i64);
+            if w.len() % 2 != 0 || !w.iter().enumerate().all(fits) {
+                return Err("Invalid save parameters".into());
+            }
+            Ok(w.join(" "))
+        }
+        "client-output-buffer-limit" => limits(old, &v),
+        "hz" => Ok(v.parse::<i64>().unwrap_or(10).clamp(1, 500).to_string()),
+        "dbfilename" | "appendfilename" if v.contains('/') => {
+            Err(format!("{name} can't be a path, just a filename"))
+        }
+        "appenddirname" if v.contains('/') => Err("appenddirname can't be a path, just a dirname".into()),
+        "latency-tracking-info-percentiles" => {
+            let Ok(n) = w.iter().map(|x| x.parse::<f64>()).collect::<Result<Vec<_>, _>>() else {
+                return Err("Invalid latency-tracking-info-percentiles parameters".into());
+            };
+            if n.iter().any(|x| !(0.0..=100.0).contains(x)) {
+                return Err(
+                    "latency-tracking-info-percentiles parameters should sit between [0.0,100.0]".into()
+                );
+            }
+            let l: Vec<String> = n.iter().map(|x| text::lossy(&text::show_text(*x))).collect();
+            Ok(l.join(" "))
+        }
+        "oom-score-adj-values" => {
+            if w.len() != 3 {
+                return Err("wrong number of arguments".into());
+            }
+            if !w.iter().all(|x| x.parse::<i64>().is_ok_and(|n| (-2000..=2000).contains(&n))) {
+                return Err("Invalid oom-score-adj-values, elements must be between -2000 and 2000.".into());
+            }
+            Ok(w.join(" "))
+        }
+        _ => Ok(v),
     }
 }
 /// Puts new limits of some client classes into the list of all.

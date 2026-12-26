@@ -1,9 +1,10 @@
 //! State that all threads share.
-use crate::client::Info;
-use crate::command::Table;
+use crate::client::{Client, Info};
+use crate::command::{Command, Table, flag};
 use crate::config::Config;
+use crate::exec::{Args, Thread};
 use crate::interest::Interest;
-use crate::{acl, clock, config, feed, net, script, tracking};
+use crate::{acl, clock, config, feed, latency, net, repl, save, script, tracking};
 use densor_store::db::Store;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*};
@@ -98,6 +99,9 @@ pub struct Stats {
     pub net_out: Count,
     pub reads: Count,
     pub writes: Count,
+    pub turns: Count,
+    /// Ticks spent in turns.
+    pub busy: Count,
     pub per: Box<[PerCommand]>,
 }
 
@@ -109,27 +113,31 @@ pub struct Slow {
     pub addr: String,
     pub name: Vec<u8>,
 }
+/// Commands that took long, or came with or caused a lot of data.
 #[derive(Default)]
 pub struct SlowLog {
     pub list: Mutex<VecDeque<Slow>>,
     pub next: AtomicU64,
 }
 impl SlowLog {
+    /// `us` is the time, or the number of bytes.
     #[cold]
-    pub fn note(&self, t: &crate::exec::Thread, me: &crate::client::Client, a: crate::exec::Args, ticks: u64) {
-        let us = clock::to_us(ticks);
-        let limit = config::SLOW_TIME.get();
-        if limit < 0 || us < limit as u64 {
+    pub fn note(&self, t: &Thread, me: &Client, cmd: &Command, a: Args, us: u64, most: usize) {
+        if most == 0 {
             return;
         }
-        let cut = |b: &&[u8]| {
+        let cut = |(i, b): (usize, &&[u8])| {
+            if crate::cmd::admin::secret(cmd, a, i) {
+                return b"(redacted)".to_vec();
+            }
             let mut v = b[..b.len().min(128)].to_vec();
             if b.len() > 128 {
                 v.extend_from_slice(format!("... ({} more bytes)", b.len() - 128).as_bytes());
             }
             v
         };
-        let mut args: Vec<Vec<u8>> = a.iter().take(if a.len() > 32 { 31 } else { 32 }).map(cut).collect();
+        let shown = if a.len() > 32 { 31 } else { 32 };
+        let mut args: Vec<Vec<u8>> = a.iter().enumerate().take(shown).map(cut).collect();
         if a.len() > 32 {
             args.push(format!("... ({} more arguments)", a.len() - 31).into_bytes());
         }
@@ -142,15 +150,91 @@ impl SlowLog {
             addr: me.info.addr.clone(),
             name: me.info.names.lock().unwrap().name.clone(),
         });
-        l.truncate(config::SLOW_LEN.size());
+        l.truncate(most);
     }
 }
+/// A command ran for longer than one of the limits.
+#[cold]
+pub fn slow(t: &Thread, me: &Client, cmd: &Command, a: Args, ticks: u64) {
+    let (sv, us, limit) = (srv(), clock::to_us(ticks), config::SLOW_TIME.get());
+    if limit >= 0 && us >= limit as u64 && !cmd.has(flag::SKIP_SLOWLOG) {
+        sv.slow[0].note(t, me, cmd, a, us, config::SLOW_LEN.size());
+    }
+    latency::add(if cmd.has(flag::FAST) { "fast-command" } else { "command" }, us / 1000);
+}
 
-/// CLIENT PAUSE and the pause of a failover.
+/// Times in which commands wait: CLIENT PAUSE, and a planned change of the primary.
 #[derive(Default)]
 pub struct Pause {
-    pub until: AtomicU64,
+    /// End in milliseconds since 1970 (0: none), and whether reads wait as well.
+    parts: Mutex<[(u64, bool); 3]>,
     pub all: AtomicBool,
+}
+impl Pause {
+    pub const CLIENT: usize = 0;
+    pub const FAILOVER: usize = 1;
+    /// The server is about to end.
+    pub const END: usize = 2;
+    /// Starts one, or makes it longer or stricter. When this returns no command that shall wait still runs.
+    pub fn start(&self, who: usize, until: u64, all: bool, me: usize) {
+        let mut p = self.parts.lock().unwrap();
+        p[who] = (p[who].0.max(until), p[who].1 || all);
+        self.all.store(p.iter().any(|x| x.1), SeqCst);
+        srv().gate(gate::PAUSED, true);
+        drop(p);
+        drop(srv().store.epochs.stop_world(me));
+    }
+    /// Ends those that are over, or one of them now.
+    pub fn end(&self, now: u64, who: Option<usize>) {
+        let mut p = self.parts.lock().unwrap();
+        if p.iter().all(|x| x.0 == 0) {
+            return;
+        }
+        for (i, x) in p.iter_mut().enumerate() {
+            if x.0 <= now || who == Some(i) {
+                *x = (0, false);
+            }
+        }
+        self.all.store(p.iter().any(|x| x.1), SeqCst);
+        if p.iter().all(|x| x.0 == 0) {
+            net::resume();
+        }
+    }
+    /// Milliseconds that are left, and why.
+    pub fn left(&self, now: u64) -> Option<(usize, u64, bool)> {
+        let p = self.parts.lock().unwrap();
+        (0..3).filter(|i| p[*i].0 > now).max_by_key(|i| p[*i].0).map(|i| (i, p[i].0 - now, p[i].1))
+    }
+}
+/// What happened in the last second and a half, sampled ten times in a second.
+#[derive(Default)]
+pub struct Rates {
+    last: Mutex<Option<(u64, [u64; 6], VecDeque<[f64; 6]>)>>,
+}
+impl Rates {
+    /// Takes the sums of now: commands, bytes in, bytes out, bytes of replication in and out, turns.
+    pub fn sample(&self, now: u64, v: [u64; 6]) {
+        let mut l = self.last.lock().unwrap();
+        let Some((at, old, list)) = &mut *l else {
+            *l = Some((now, v, VecDeque::new()));
+            return;
+        };
+        let ms = now.saturating_sub(*at).max(1) as f64;
+        list.push_back(std::array::from_fn(|i| v[i].saturating_sub(old[i]) as f64 * 1000.0 / ms));
+        if list.len() > 16 {
+            list.pop_front();
+        }
+        (*at, *old) = (now, v);
+    }
+    /// Per second.
+    pub fn now(&self) -> [f64; 6] {
+        let l = self.last.lock().unwrap();
+        let Some((_, _, list)) = &*l else { return [0.0; 6] };
+        std::array::from_fn(|i| list.iter().map(|x| x[i]).sum::<f64>() / list.len().max(1) as f64)
+    }
+    pub fn clear(&self) {
+        *self.last.lock().unwrap() = None;
+    }
 }
 
 pub struct Server {
@@ -166,8 +250,15 @@ pub struct Server {
     pub feed: feed::Feed,
     pub acl: acl::Acl,
     pub scripts: script::Scripts,
-    pub slow: SlowLog,
+    /// Slow commands, large requests, large replies.
+    pub slow: [SlowLog; 3],
     pub slow_ticks: AtomicU64,
+    pub monitors: Mutex<Vec<(u64, usize)>>,
+    pub rates: Rates,
+    pub save: save::State,
+    pub repl: repl::Repl,
+    /// Refused by the access rules: logins, commands, keys, channels.
+    pub denied: [AtomicU64; 4],
     pub errors: Mutex<BTreeMap<String, u64>>,
     pub error_count: AtomicU64,
     pub us_per_tick: f64,
@@ -203,8 +294,18 @@ pub fn random_name(n: usize) -> String {
     assert!(got == b.len() as isize, "the system gave no random bytes");
     crate::text::hex(&b)[..n].into()
 }
-/// Threads besides the workers: background work, snapshots, the main thread, replication.
-pub const HELPERS: usize = 6;
+/// Threads besides the workers. Their numbers follow those of the workers.
+pub mod helper {
+    /// Expiry, cleaning, packing.
+    pub const TIDY: usize = 0;
+    pub const MAIN: usize = 1;
+    /// Writes and reads files.
+    pub const SAVE: usize = 2;
+    pub const REPLICA: usize = 3;
+    pub const COPY: usize = 4;
+    pub const SPARE: usize = 5;
+    pub const ALL: usize = 6;
+}
 impl Server {
     /// Makes the one server of this process.
     pub fn start(config: Config) -> &'static Server {
@@ -212,7 +313,7 @@ impl Server {
             0 => std::thread::available_parallelism().map_or(1, |n| n.get()).min(256),
             n => n as usize,
         };
-        let threads = workers + HELPERS;
+        let threads = workers + helper::ALL;
         let renamed: Vec<_> = config
             .extra
             .read()
@@ -240,6 +341,11 @@ impl Server {
             scripts: Default::default(),
             slow: Default::default(),
             slow_ticks: AtomicU64::new(u64::MAX),
+            monitors: Default::default(),
+            rates: Default::default(),
+            save: Default::default(),
+            repl: Default::default(),
+            denied: Default::default(),
             errors: Default::default(),
             error_count: Default::default(),
             us_per_tick: 1.0 / clock::rate(),
@@ -265,10 +371,18 @@ impl Server {
     }
     /// Brings what follows from settings up to date.
     pub fn adjust(&self) {
-        let t = config::SLOW_TIME.get();
-        self.slow_ticks.store(if t < 0 { u64::MAX } else { (t as f64 / self.us_per_tick) as u64 }, Relaxed);
+        let ticks = |us: i64| if us < 0 { u64::MAX } else { (us as f64 / self.us_per_tick) as u64 };
+        let spike = config::LATENCY.get();
+        let spike = if spike > 0 { ticks(spike.saturating_mul(1000)) } else { u64::MAX };
+        self.slow_ticks.store(ticks(config::SLOW_TIME.get()).min(spike), Relaxed);
+        self.look_at_disk();
+        crate::log::LEVEL.store(config::LOG_LEVEL.get(), Relaxed);
         self.gate(gate::MEMORY, config::MAX_MEMORY.on());
         self.gate(gate::CLUSTER, config::CLUSTER.on());
+    }
+    /// Commands look at the reason only when there may be one.
+    pub fn look_at_disk(&self) {
+        self.gate(gate::DISK, save::disk_error().is_some());
     }
     pub fn gate(&self, bit: u32, on: bool) {
         if on {
@@ -280,6 +394,42 @@ impl Server {
     #[inline(always)]
     pub fn has(&self, bit: u32) -> bool {
         self.gates.load(Relaxed) & bit != 0
+    }
+    /// Sets the counters back, for CONFIG RESETSTAT. All other threads are stopped.
+    pub fn forget(&self) {
+        for s in &self.stats {
+            for c in [
+                &s.hits,
+                &s.misses,
+                &s.expired,
+                &s.expired_fields,
+                &s.evicted,
+                &s.net_in,
+                &s.net_out,
+                &s.reads,
+                &s.writes,
+                &s.turns,
+                &s.busy,
+            ] {
+                c.clear();
+            }
+            s.per.iter().for_each(|p| p.clear());
+        }
+        for c in [&self.connections, &self.refused, &self.error_count, &self.save.count, &net::EVICTED] {
+            c.store(0, Relaxed);
+        }
+        self.denied.iter().for_each(|c| c.store(0, Relaxed));
+        self.store.tidy.expired.store(0, Relaxed);
+        self.store.tidy.expired_fields.store(0, Relaxed);
+        self.errors.lock().unwrap().clear();
+        self.rates.clear();
+        repl::forget();
+    }
+    pub fn expired(&self) -> u64 {
+        self.sum(|s| &s.expired) + self.store.tidy.expired.load(Relaxed)
+    }
+    pub fn expired_fields(&self) -> u64 {
+        self.sum(|s| &s.expired_fields) + self.store.tidy.expired_fields.load(Relaxed)
     }
     /// Counts an error reply by its first word.
     #[cold]

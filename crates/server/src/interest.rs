@@ -5,6 +5,7 @@ use crate::client::{Client, Info, Watch, state};
 use crate::command::Command;
 use crate::exec::{Args, Block, Nil, Thread, Why};
 use crate::net::Mail;
+use crate::resp::Out;
 use crate::server::srv;
 use densor_store::bytes::{hash, seed};
 use std::collections::{HashMap, VecDeque};
@@ -25,7 +26,6 @@ pub struct Interest {
     filter: Box<[AtomicU32]>,
     shards: Box<[Shard]>,
     pub blocked: AtomicU32,
-    pub blocked_keys: AtomicU32,
 }
 impl Default for Interest {
     fn default() -> Self {
@@ -34,7 +34,6 @@ impl Default for Interest {
             filter: (0..FILTER).map(|_| AtomicU32::new(0)).collect(),
             shards: (0..SHARDS).map(|_| Shard::default()).collect(),
             blocked: AtomicU32::new(0),
-            blocked_keys: AtomicU32::new(0),
         }
     }
 }
@@ -110,9 +109,16 @@ impl Interest {
     pub fn waiters(&self, db: u32, key: &[u8]) -> Vec<Arc<Waiter>> {
         self.look(db, key, |e| e.wait.clone()).unwrap_or_default()
     }
-    /// Clients that wait for a key, over all keys.
-    pub fn waiting_keys(&self) -> u32 {
-        self.blocked_keys.load(Relaxed)
+    /// Keys that clients wait for, and those of them where the end of the key is an answer as well.
+    pub fn waiting_keys(&self) -> (usize, usize) {
+        let mut n = (0, 0);
+        for s in &self.shards {
+            for e in s.lock().unwrap().values().filter(|e| !e.wait.is_empty()) {
+                n.0 += 1;
+                n.1 += e.wait.iter().any(|w| w.cmd.name == "xreadgroup") as usize;
+            }
+        }
+        n
     }
 }
 
@@ -177,8 +183,16 @@ impl Waiter {
         let i = &srv().interest;
         for k in &self.keys {
             i.change(self.db as u32, k, -1, |e| e.wait.retain(|w| !std::ptr::eq(&**w, self)));
-            i.blocked_keys.fetch_sub(1, Relaxed);
         }
+    }
+    /// What the client hears when its wait ends early, with the usual empty reply or an error.
+    pub fn answer(&self, error: Option<&str>) -> Vec<u8> {
+        let mut o = Out::new(self.v3);
+        match error {
+            Some(e) => o.error(e),
+            None => time_is_over(&mut o, self),
+        }
+        o.b
     }
     /// A client that runs the command in place of the one that waits.
     pub fn stand_in(&self) -> Client {
@@ -221,7 +235,6 @@ pub fn wait(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args, b: 
     });
     for k in &w.keys {
         sv.interest.change(me.db as u32, k, 1, |e| e.wait.push(w.clone()));
-        sv.interest.blocked_keys.fetch_add(1, Relaxed);
     }
     let _ = t;
     w
@@ -235,9 +248,9 @@ pub fn settle(me: &mut Client, w: Arc<Waiter>) {
     }
 }
 /// What a client hears when nothing came in time.
-pub fn time_is_over(c: &mut Client, w: &Waiter) {
+pub fn time_is_over(o: &mut Out, w: &Waiter) {
     match w.why {
-        Why::Copies(..) => crate::repl::count_copies(c, w),
-        _ => crate::net::empty_reply(&mut c.out, w.nil),
+        Why::Copies(..) => crate::repl::count_copies(o, w),
+        _ => crate::net::empty_reply(o, w.nil),
     }
 }
