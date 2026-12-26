@@ -3,7 +3,7 @@
 use crate::bytes::{get_var, put_var};
 use std::cell::RefCell;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, AtomicPtr, Ordering::*};
+use std::sync::atomic::{AtomicPtr, Ordering::*};
 use zstd_safe::{CCtx, CDict, CParameter, DCtx, DDict, DParameter, FrameFormat};
 
 const MOST: usize = 4096;
@@ -14,8 +14,6 @@ pub struct Dictionary {
     pub raw: Vec<u8>,
     c: CDict<'static>,
     d: DDict<'static>,
-    /// Records and chunks that need it for reading.
-    pub users: AtomicI64,
 }
 static DICTS: [AtomicPtr<Dictionary>; MOST] = [const { AtomicPtr::new(std::ptr::null_mut()) }; MOST];
 static ADDING: Mutex<()> = Mutex::new(());
@@ -30,9 +28,15 @@ pub fn add_dict(raw: Vec<u8>) -> Option<&'static Dictionary> {
     let _g = ADDING.lock().unwrap();
     let id = (1..MOST).find(|&i| DICTS[i].load(Relaxed).is_null())?;
     let (c, d) = (CDict::create(&raw, LEVEL), DDict::create(&raw));
-    let p = Box::into_raw(Box::new(Dictionary { id, raw, c, d, users: AtomicI64::new(0) }));
+    let p = Box::into_raw(Box::new(Dictionary { id, raw, c, d }));
     DICTS[id].store(p, Release);
     dict(id)
+}
+/// Removes a dictionary that no value was ever stored with.
+pub fn drop_dict(id: usize) {
+    let p = DICTS[id].swap(std::ptr::null_mut(), AcqRel);
+    // SAFETY: made by `add_dict`. Only the thread that tried it had it, and its context uses another one now.
+    drop(unsafe { Box::from_raw(p) });
 }
 /// Learns a dictionary from samples that lie one after the other in `all`.
 pub fn train(all: &[u8], sizes: &[usize], size: usize) -> Option<Vec<u8>> {

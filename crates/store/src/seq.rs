@@ -70,7 +70,7 @@ pub struct Seq<R: Row> {
     pages: Vec<Page<R>>,
     len: usize,
     pub enc: u8,
-    pub kept: u32,
+    pub asked: bool,
 }
 impl<R: Row> Clone for Seq<R> {
     fn clone(&self) -> Self {
@@ -79,7 +79,7 @@ impl<R: Row> Clone for Seq<R> {
 }
 impl<R: Row> Default for Seq<R> {
     fn default() -> Self {
-        Seq { pages: vec![], len: 0, enc: 0, kept: 0 }
+        Seq { pages: vec![], len: 0, enc: 0, asked: false }
     }
 }
 /// A piece: page, place in the page.
@@ -94,7 +94,8 @@ impl<R: Row> Seq<R> {
         self.len == 0
     }
     pub fn footprint(&self) -> usize {
-        let rows: usize = self.pages.iter().flat_map(|p| p.slots.iter()).map(|s| s.c.footprint() + size_of::<Slot<R>>()).sum();
+        let rows: usize =
+            self.pages.iter().flat_map(|p| p.slots.iter()).map(|s| s.c.footprint() + size_of::<Slot<R>>()).sum();
         rows + self.pages.len() * (size_of::<Page<R>>() + 40) + size_of::<Self>()
     }
     #[inline]
@@ -205,7 +206,13 @@ impl<R: Row> Seq<R> {
         // A piece at the very end is most likely filled from the end: keep it full.
         let last = self.last() == Some(at);
         let first = at == At(0, 0);
-        let goal = if last { b.len() - b.len() / 10 } else if first { b.len() / 10 } else { b.len() / 2 };
+        let goal = if last {
+            b.len() - b.len() / 10
+        } else if first {
+            b.len() / 10
+        } else {
+            b.len() / 2
+        };
         let (mut i, mut p) = (0, 0);
         while i < n - 1 {
             let q = R::next(b, p);
@@ -226,7 +233,13 @@ impl<R: Row> Seq<R> {
         let page = &mut self.pages[p];
         if page.slots.len() > PIECES {
             let slots = Arc::make_mut(&mut page.slots);
-            let cut = if last { PIECES * 9 / 10 } else if p == 0 { PIECES / 10 } else { PIECES / 2 };
+            let cut = if last {
+                PIECES * 9 / 10
+            } else if p == 0 {
+                PIECES / 10
+            } else {
+                PIECES / 2
+            };
             let high = slots.split_off(cut);
             slots.shrink_to(PIECES / 2);
             let n: usize = high.iter().map(|s| s.n as usize).sum();
@@ -252,7 +265,14 @@ impl<R: Row> Seq<R> {
     }
     /// Puts a new piece in front of the one at `at`, or at the end.
     pub fn insert_piece(&mut self, at: Option<At>, c: Chunk) {
-        let slot = Slot { n: c.count() as u32, first: { let mut t = vec![]; R::key(c.open(&mut t)) }, c };
+        let slot = Slot {
+            n: c.count() as u32,
+            first: {
+                let mut t = vec![];
+                R::key(c.open(&mut t))
+            },
+            c,
+        };
         self.len += slot.n as usize;
         if self.pages.is_empty() {
             return self.pages.push(Page { n: slot.n as usize, first: slot.first, slots: Arc::new(vec![slot]) });
@@ -299,7 +319,16 @@ impl<R: Row> Seq<R> {
         let n = self.pages[a.0].slots.len();
         cut(self, a.0, a.1, n);
     }
-    /// Pieces for the background pass.
+    /// The piece number `i` of a walk through all of them, for the background pass.
+    pub fn nth_piece(&self, mut i: usize) -> Option<At> {
+        for (p, page) in self.pages.iter().enumerate() {
+            if i < page.slots.len() {
+                return Some(At(p, i));
+            }
+            i -= page.slots.len();
+        }
+        None
+    }
     pub fn swap_piece(&mut self, at: At, old: &Chunk, new: Chunk) {
         let here = self.pages.get(at.0).and_then(|p| p.slots.get(at.1)).is_some_and(|s| s.c.same(old));
         if here {

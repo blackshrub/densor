@@ -73,7 +73,7 @@ pub struct Stream {
     pub max_deleted: Id,
     pub added: u64,
     pub groups: BTreeMap<Vec<u8>, Arc<Group>>,
-    pub kept: u32,
+    pub asked: bool,
 }
 
 /// Head of a piece: first id, field names, where the entries start.
@@ -106,7 +106,8 @@ impl Stream {
         self.seq.is_empty()
     }
     pub fn footprint(&self) -> usize {
-        let groups: usize = self.groups.iter().map(|(k, g)| k.len() + 200 + g.pending.len() * 120 + g.consumers.len() * 120).sum();
+        let groups: usize =
+            self.groups.iter().map(|(k, g)| k.len() + 200 + g.pending.len() * 120 + g.consumers.len() * 120).sum();
         self.seq.footprint() + groups + size_of::<Self>()
     }
     /// Adds an entry. The id must be larger than `last`. `most` is the number of entries for one piece.
@@ -311,8 +312,15 @@ mod tests {
         let (mut r, mut s, mut m) = (Rng::new(5), Stream::default(), vec![]);
         let mut id = Id { ms: 1, seq: u64::MAX - 3 };
         for i in 0..6000u64 {
-            id = if r.below(3) == 0 { Id { ms: id.ms + r.below(1 << 30) + 1, seq: r.below(1 << 40) } } else { id.next().unwrap() };
-            let mut f = vec![(b"name".to_vec(), i.to_string().into_bytes()), (b"text".to_vec(), vec![b'x'; r.below(50) as usize])];
+            id = if r.below(3) == 0 {
+                Id { ms: id.ms + r.below(1 << 30) + 1, seq: r.below(1 << 40) }
+            } else {
+                id.next().unwrap()
+            };
+            let mut f = vec![
+                (b"name".to_vec(), i.to_string().into_bytes()),
+                (b"text".to_vec(), vec![b'x'; r.below(50) as usize]),
+            ];
             if r.below(10) == 0 {
                 f.push((b"more".to_vec(), vec![]));
             }

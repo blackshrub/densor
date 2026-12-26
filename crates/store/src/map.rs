@@ -361,7 +361,8 @@ mod tests {
             let (mut r, mut a, mut b) = (Rng::new(keys), Hash::default(), HashMap::<Vec<u8>, (Vec<u8>, u64)>::new());
             let mut kept: Vec<(Arc<Dict<Pairs>>, usize)> = vec![];
             for i in 0..keys * 6 {
-                let k = if i % 3 == 0 { r.below(keys).to_string() } else { format!("field:{}", r.below(keys)) }.into_bytes();
+                let k = if i % 3 == 0 { r.below(keys).to_string() } else { format!("field:{}", r.below(keys)) }
+                    .into_bytes();
                 let down = (i / keys) % 3 == 2;
                 if r.below(10) < if down { 9 } else { 2 } {
                     assert_eq!(a.take(Item::new(&k), |e| (e.val.to_vec(), e.exp)), b.remove(&k));
@@ -405,7 +406,11 @@ mod tests {
                 }
                 for _ in 0..40 {
                     let k = 5000 + r.below(100_000);
-                    if grow { s.add(Item::Int(k)) } else { s.remove(Item::Int(k)) };
+                    if grow {
+                        s.add(Item::Int(k))
+                    } else {
+                        s.remove(Item::Int(k))
+                    };
                 }
             }
             assert!((0..5000u64).all(|i| seen.contains(i.to_string().as_bytes())));
@@ -415,7 +420,11 @@ mod tests {
         (0..1000u64).for_each(|i| assert!(t.add(Item::Int(i))));
         t.enlarge();
         for _ in 0..100_000 {
-            t.view().random(&mut r, |e| if let Item::Int(n) = e.key { *hits.entry(n).or_default() += 1 });
+            t.view().random(&mut r, |e| {
+                if let Item::Int(n) = e.key {
+                    *hits.entry(n).or_default() += 1
+                }
+            });
         }
         assert!(hits.len() == 1000 && hits.values().all(|&n| (40..190).contains(&n)));
     }

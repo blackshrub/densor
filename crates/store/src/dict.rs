@@ -98,8 +98,8 @@ pub struct Dict<S: Shape> {
     pub enc: u8,
     /// No field expires before this moment.
     pub min_exp: u64,
-    /// The snapshot this copy was last kept for.
-    pub kept: u32,
+    /// The background pass was asked to look at it.
+    pub asked: bool,
     shape: PhantomData<S>,
 }
 impl<S: Shape> Clone for Dict<S> {
@@ -117,7 +117,7 @@ impl<S: Shape> Default for Dict<S> {
 impl<S: Shape> Dict<S> {
     pub fn new() -> Self {
         let (pages, most) = (vec![Arc::new(vec![None])], AtomicU32::new(1));
-        Dict { pages, buckets: 1, len: 0, bytes: 0, most, enc: 0, min_exp: u64::MAX, kept: 0, shape: PhantomData }
+        Dict { pages, buckets: 1, len: 0, bytes: 0, most, enc: 0, min_exp: u64::MAX, asked: false, shape: PhantomData }
     }
     pub fn len(&self) -> usize {
         self.len as usize
@@ -163,11 +163,16 @@ impl<S: Shape> Dict<S> {
         self.bytes = self.bytes + new.1 - old.1;
         self.most.fetch_max(new.0 as u32, Relaxed);
         if new.0 > old.0 {
-            while self.len > self.buckets as u64 && (self.bytes > self.buckets as u64 * BYTES || self.len > self.buckets as u64 * ENTRIES) {
+            while self.len > self.buckets as u64
+                && (self.bytes > self.buckets as u64 * BYTES || self.len > self.buckets as u64 * ENTRIES)
+            {
                 self.split();
             }
         } else if new.0 < old.0 {
-            while self.buckets > 1 && self.bytes < self.buckets as u64 * BYTES / 3 && self.len < self.buckets as u64 * ENTRIES / 3 {
+            while self.buckets > 1
+                && self.bytes < self.buckets as u64 * BYTES / 3
+                && self.len < self.buckets as u64 * ENTRIES / 3
+            {
                 self.merge();
             }
         }
@@ -194,7 +199,7 @@ impl<S: Shape> Dict<S> {
             at = end;
         }
         let make = |b: &[u8], n: usize| {
-            let mut c = Chunk::new(b, n);
+            let c = Chunk::new(b, n);
             c.mark(TIMED, timed);
             Some(c).filter(|_| n > 0)
         };

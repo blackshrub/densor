@@ -2,6 +2,7 @@
 pub mod arena;
 pub mod bytes;
 pub mod chunk;
+pub mod db;
 pub mod dict;
 pub mod epoch;
 pub mod index;
@@ -12,4 +13,6 @@ pub mod record;
 pub mod seq;
 pub mod snap;
 pub mod stream;
+pub mod tidy;
+pub mod value;
 pub mod zset;

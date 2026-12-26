@@ -20,6 +20,12 @@ pub struct Meta {
     /// Which store the block belongs to, and whether its owner has closed it.
     pub store: AtomicU32,
     pub closed: AtomicU32,
+    /// A background thread works on the block.
+    pub claim: AtomicU32,
+    /// What the background pass knew when it last looked at the block. 0: never.
+    pub looked: AtomicU32,
+    /// When the pass first saw it closed.
+    pub since: AtomicU64,
 }
 
 pub struct Arena {
@@ -94,6 +100,9 @@ impl Arena {
         m.min_exp.store(u64::MAX, Relaxed);
         m.store.store(store, Relaxed);
         m.closed.store(0, Relaxed);
+        m.looked.store(0, Relaxed);
+        m.since.store(0, Relaxed);
+        m.claim.store(0, Relaxed);
         m.seq.store(self.seq.fetch_add(1, Relaxed), Release);
         self.in_use.fetch_add(1, Relaxed);
         b
@@ -101,6 +110,7 @@ impl Arena {
     /// Only for blocks nobody can still read. A few stay ready, the rest goes back to the system.
     pub fn release(&self, b: u32) {
         self.in_use.fetch_sub(1, Relaxed);
+        self.meta(b).seq.store(0, Release);
         let mut free = self.free.lock().unwrap();
         let warm = free.iter().filter(|x| x.1).count() < 4 + self.in_use.load(Relaxed) as usize / 64;
         if !warm {

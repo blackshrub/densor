@@ -59,11 +59,13 @@ impl Epochs {
     pub fn retire(&self) -> u64 {
         self.now.fetch_add(1, AcqRel)
     }
-    /// Garbage filed under a smaller number can go. `me` holds no reference of its own.
-    pub fn safe(&self, me: usize) -> u64 {
+    /// Garbage filed under a smaller number can go. `me` holds no reference of its own. Records also wait for a
+    /// running snapshot (`pinned`), index tables do not.
+    pub fn safe(&self, me: usize, pinned: bool) -> u64 {
         fence(SeqCst);
         let m = self.marks.iter().enumerate().filter(|(i, _)| *i != me).map(|(_, m)| m.0.load(Acquire)).min();
-        m.unwrap_or(AWAY).min(self.pin.load(Acquire))
+        let m = m.unwrap_or(AWAY).min(self.now.load(Acquire));
+        if pinned { m.min(self.pin.load(Acquire)) } else { m }
     }
     pub fn pin(&self) {
         self.pin.store(self.now.load(SeqCst), SeqCst);

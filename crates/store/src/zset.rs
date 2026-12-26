@@ -10,9 +10,9 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct Sorted {
     pub seq: Seq<Ranked>,
-    index: Dict<Scores>,
+    pub(crate) index: Dict<Scores>,
     pub enc: u8,
-    pub kept: u32,
+    pub asked: bool,
 }
 pub enum ZSet {
     Small(Vec<u8>),
@@ -333,7 +333,7 @@ impl ZSet {
     pub fn enlarge(&mut self) {
         let ZSet::Small(b) = self else { return };
         let (_, enc, _, mut at) = head(b);
-        let mut z = Sorted { seq: Seq::default(), index: Dict::new(), enc, kept: 0 };
+        let mut z = Sorted { seq: Seq::default(), index: Dict::new(), enc, asked: false };
         while at < b.len() {
             let (s, m) = entry(b, &mut at);
             z.insert(s, m);
@@ -469,7 +469,8 @@ mod tests {
                     z.view().range(0, usize::MAX, |m, s| (all.push((s as u64, m.to_vec())), true).1);
                     assert!(order.iter().eq(all.iter()));
                     let mut back = vec![];
-                    z.view().range_back(m.len().max(1) - 1, m.len(), |m, s| (back.push((s as u64, m.to_vec())), true).1);
+                    z.view()
+                        .range_back(m.len().max(1) - 1, m.len(), |m, s| (back.push((s as u64, m.to_vec())), true).1);
                     assert!(order.iter().rev().eq(back.iter()));
                     let (mut cur, mut seen) = (0, vec![]);
                     loop {

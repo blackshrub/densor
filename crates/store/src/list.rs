@@ -313,13 +313,21 @@ impl List {
             i += 1;
             places.len() < most
         };
-        if back { self.view().range_back(n.max(1) - 1, n, &mut look) } else { self.view().range(0, n, &mut look) }
+        if back {
+            self.view().range_back(n.max(1) - 1, n, &mut look)
+        } else {
+            self.view().range(0, n, &mut look)
+        }
         if places.len() > 64 && places.len() * 8 > n {
             // Many: write the rest anew.
             places.sort_unstable();
             let (mut keep, mut i, mut p) = (List::default(), 0, 0);
             self.view().range(0, n, |e| {
-                if places.get(p) == Some(&i) { p += 1 } else { keep.push(e, false) }
+                if places.get(p) == Some(&i) {
+                    p += 1
+                } else {
+                    keep.push(e, false)
+                }
                 i += 1;
                 true
             });
@@ -345,7 +353,8 @@ mod tests {
             let (mut r, mut a, mut b) = (Rng::new(most as u64), List::default(), VecDeque::<Vec<u8>>::new());
             let mut kept: Vec<(Arc<Seq<Items>>, Vec<Vec<u8>>)> = vec![];
             for i in 0..most * 8 {
-                let v = if i % 3 == 0 { r.below(50).to_string().into_bytes() } else { vec![b'x'; r.below(long) as usize] };
+                let v =
+                    if i % 3 == 0 { r.below(50).to_string().into_bytes() } else { vec![b'x'; r.below(long) as usize] };
                 let (x, n, at) = (Item::new(&v), b.len(), r.below(b.len() as u64 + 1) as usize);
                 let grow = b.len() < most && (i / most) % 2 == 0;
                 match r.below(if grow { 6 } else { 14 }) {
@@ -353,7 +362,10 @@ mod tests {
                     3 => (a.put(at, x, false), b.insert(at, v)).0,
                     4 if at < n => (a.put(at, x, true), b[at] = v).0,
                     5 if at < n => assert_eq!(a.take(at, |x| x.to_vec()), b.remove(at)),
-                    6..=12 => assert_eq!(a.pop(i % 3 == 0, |x| x.to_vec()), if i % 3 == 0 { b.pop_front() } else { b.pop_back() }),
+                    6..=12 => assert_eq!(
+                        a.pop(i % 3 == 0, |x| x.to_vec()),
+                        if i % 3 == 0 { b.pop_front() } else { b.pop_back() }
+                    ),
                     13 if r.below(20) == 0 => {
                         let c = r.below((n - at) as u64 + 5) as usize;
                         a.trim(at, c);

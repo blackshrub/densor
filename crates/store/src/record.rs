@@ -13,7 +13,7 @@ const KIND: u8 = 0b1_1100;
 pub const HEAP: u8 = 32;
 /// Reads since the background pass came by, up to 3.
 pub const SEEN: u8 = 0b1100_0000;
-const SEEN_ONE: u8 = 0b0100_0000;
+pub const SEEN_ONE: u8 = 0b0100_0000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -135,7 +135,10 @@ impl KeyCode {
             }
         }
         let s = &k[from..];
-        let (enc, stored) = if s.len() == 36 && DASHES.iter().all(|&i| s[i] == b'-') && s.iter().enumerate().all(|(i, &c)| nibble(c) < 16 || DASHES.contains(&i)) {
+        let (enc, stored) = if s.len() == 36
+            && DASHES.iter().all(|&i| s[i] == b'-')
+            && s.iter().enumerate().all(|(i, &c)| nibble(c) < 16 || DASHES.contains(&i))
+        {
             (UUID, 16)
         } else if s.len() > 1 && s.iter().all(|&c| nibble(c) < 16) {
             (if s.len() % 2 == 0 { EVEN } else { ODD }, s.len().div_ceil(2))
@@ -358,10 +361,6 @@ impl Rec {
             o.pop();
         }
     }
-    /// How this record stores its key, to write it again without looking the prefix up.
-    pub fn same_code(&self) -> bool {
-        self.prefix != 0 || PREFIX_COUNT.load(Relaxed) == 0
-    }
     /// Counts a read. Writes to the record at most three times between two background passes.
     #[inline(always)]
     pub fn seen(&self) {
@@ -434,9 +433,24 @@ mod tests {
         let long = "x".repeat(300);
         let hex = "0f".repeat(400);
         let keys = [
-            "", "a", "7", "12", "123", "user:1", "user:12345", "user:000000012345", "key:00000001234", "user12345", "USER:AB",
-            "session:550e8400-e29b-41d4-a716-446655440000", "550e8400-e29b-41d4-a716-446655440000",
-            "550e8400-e29b-41d4-a716-44665544000G", "cart:da39a3ee5e6b4b0d3255bfef95601890afd80709", "a:b:c:d:e:f:g:h", &long, &hex,
+            "",
+            "a",
+            "7",
+            "12",
+            "123",
+            "user:1",
+            "user:12345",
+            "user:000000012345",
+            "key:00000001234",
+            "user12345",
+            "USER:AB",
+            "session:550e8400-e29b-41d4-a716-446655440000",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "550e8400-e29b-41d4-a716-44665544000G",
+            "cart:da39a3ee5e6b4b0d3255bfef95601890afd80709",
+            "a:b:c:d:e:f:g:h",
+            &long,
+            &hex,
         ];
         let check = || {
             let mut b = vec![0u8; 4096];
@@ -444,10 +458,19 @@ mod tests {
                 let k = k.as_bytes();
                 for (exp, v) in [(0, &b"value"[..]), (EPOCH_MS + 77_777, &[7u8; 200][..])] {
                     let c = KeyCode::new(k);
-                    let n = unsafe { write(b.as_mut_ptr(), flags(Kind::Hash, false, true), &c, k, exp, &[&v[..2], &v[2..]]) };
+                    let n = unsafe {
+                        write(b.as_mut_ptr(), flags(Kind::Hash, false, true), &c, k, exp, &[&v[..2], &v[2..]])
+                    };
                     assert_eq!(n, room(&c, exp != 0, v.len()));
                     let r = unsafe { Rec::read(b.as_ptr()) };
-                    assert!(r.size() == n && r.kind() == Kind::Hash && r.has(PACKED) && !r.has(HEAP) && r.exp == exp && r.val() == v);
+                    assert!(
+                        r.size() == n
+                            && r.kind() == Kind::Hash
+                            && r.has(PACKED)
+                            && !r.has(HEAP)
+                            && r.exp == exp
+                            && r.val() == v
+                    );
                     for o in keys {
                         assert_eq!(r.is(o.as_bytes()), o.as_bytes() == k, "{o}");
                     }

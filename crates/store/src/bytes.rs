@@ -259,7 +259,12 @@ fn new_seed() -> u64 {
     let mut b = [0u8; 8];
     // SAFETY: the buffer has the length that is passed.
     unsafe { libc::getrandom(b.as_mut_ptr() as *mut _, 8, 0) };
-    let _ = SEED.compare_exchange(0, u64::from_le_bytes(b) | 1, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed);
+    let _ = SEED.compare_exchange(
+        0,
+        u64::from_le_bytes(b) | 1,
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     SEED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -295,7 +300,8 @@ mod tests {
         });
         let mut at = 0;
         ns.iter().for_each(|&n| assert_eq!(get_var(&o, &mut at), n));
-        let ss = [0.0, -0.0, 1.0, 239.0, 240.0, -1.0, -255.0, 1e15, -3e14, 1e300, 0.1, f64::INFINITY, f64::NEG_INFINITY];
+        let ss =
+            [0.0, -0.0, 1.0, 239.0, 240.0, -1.0, -255.0, 1e15, -3e14, 1e300, 0.1, f64::INFINITY, f64::NEG_INFINITY];
         let mut o = vec![];
         ss.iter().for_each(|&s| put_score(&mut o, s));
         let mut at = 0;
@@ -303,7 +309,19 @@ mod tests {
         for v in [0, 7, -7, i64::MAX, i64::MIN, 1234567890123] {
             assert_eq!(parse_i64(&IntText::new(v)), Some(v));
         }
-        for t in ["", "0", "7", "63", "64", "123456789012", "007", "-5", "hello", "4611686018427387904", "99999999999999999999"] {
+        for t in [
+            "",
+            "0",
+            "7",
+            "63",
+            "64",
+            "123456789012",
+            "007",
+            "-5",
+            "hello",
+            "4611686018427387904",
+            "99999999999999999999",
+        ] {
             let mut o = vec![];
             Item::new(t.as_bytes()).put(&mut o);
             assert_eq!(o.len(), Item::new(t.as_bytes()).size());

@@ -11,7 +11,7 @@ struct Head {
     len: u32,
     cap: u32,
     /// Number of entries in the low 24 bits, flags above.
-    meta: u32,
+    meta: AtomicU32,
 }
 const HEAD: usize = size_of::<Head>();
 const COUNT: u32 = (1 << 24) - 1;
@@ -23,6 +23,8 @@ pub const TIMED: u32 = 1 << 25;
 pub const COOL: u32 = 1 << 26;
 /// Packing was tried and does not pay.
 pub const DENSE: u32 = 1 << 27;
+/// The background pass was asked to look at this string.
+pub const ASKED: u32 = 1 << 28;
 
 pub struct Chunk(NonNull<Head>);
 unsafe impl Send for Chunk {}
@@ -47,7 +49,7 @@ impl Chunk {
         unsafe {
             let p = alloc(layout(cap)) as *mut Head;
             let Some(p) = NonNull::new(p) else { handle_alloc_error(layout(cap)) };
-            p.write(Head { refs: AtomicU32::new(1), len: 0, cap: cap as u32, meta: 0 });
+            p.write(Head { refs: AtomicU32::new(1), len: 0, cap: cap as u32, meta: AtomicU32::new(0) });
             Chunk(p)
         }
     }
@@ -89,11 +91,15 @@ impl Chunk {
     }
     #[inline(always)]
     pub fn count(&self) -> usize {
-        (self.head().meta & COUNT) as usize
+        (self.meta() & COUNT) as usize
     }
     #[inline(always)]
     pub fn has(&self, flag: u32) -> bool {
-        self.head().meta & flag != 0
+        self.meta() & flag != 0
+    }
+    #[inline(always)]
+    fn meta(&self) -> u32 {
+        self.head().meta.load(Relaxed)
     }
     /// The content, unpacked into `tmp` when needed.
     #[inline(always)]
@@ -130,12 +136,12 @@ impl Chunk {
     fn own(&mut self, room: usize) -> &mut Head {
         if self.has(PACKED) || self.is_shared() {
             let mut tmp = vec![];
-            let meta = self.head().meta & !(PACKED | COOL | DENSE);
+            let meta = self.meta() & !(PACKED | COOL | DENSE);
             let b = self.open(&mut tmp);
             let mut c = Chunk::with_room(room.max(b.len()));
             c.push(b);
             // SAFETY: `c` was just made, nobody else has it.
-            unsafe { c.0.as_mut().meta = meta };
+            unsafe { *c.0.as_mut().meta.get_mut() = meta };
             *self = c;
         } else if room > self.room() {
             // A growing piece gets a little more than it needs, large ones an eighth.
@@ -151,7 +157,7 @@ impl Chunk {
         }
         // SAFETY: the count is 1 and we hold `&mut`.
         let h = unsafe { self.0.as_mut() };
-        h.meta &= !(COOL | DENSE);
+        *h.meta.get_mut() &= !(COOL | DENSE);
         h
     }
     pub fn unpack(&mut self) {
@@ -162,13 +168,17 @@ impl Chunk {
     pub fn set_count(&mut self, n: usize) {
         debug_assert!(n <= COUNT as usize);
         let h = self.own(0);
-        h.meta = h.meta & !COUNT | n as u32;
+        let m = h.meta.get_mut();
+        *m = *m & !COUNT | n as u32;
     }
     /// Flags that do not change the content. The caller holds the lock of the key.
-    pub fn mark(&mut self, flag: u32, on: bool) {
-        // SAFETY: `meta` is only touched through `&mut self`; other handles read the count, which stays the same.
-        let m = unsafe { AtomicU32::from_ptr(&raw mut (*self.0.as_ptr()).meta) };
-        if on { m.fetch_or(flag, Relaxed) } else { m.fetch_and(!flag, Relaxed) };
+    pub fn mark(&self, flag: u32, on: bool) {
+        let m = &self.head().meta;
+        if on {
+            m.fetch_or(flag, Relaxed)
+        } else {
+            m.fetch_and(!flag, Relaxed)
+        };
     }
     pub fn push(&mut self, b: &[u8]) {
         let n = if self.has(PACKED) { self.full_len() } else { self.len() };
@@ -224,7 +234,7 @@ impl Chunk {
             let mut c = Chunk::with_room(self.len());
             c.push(self.raw());
             // SAFETY: `c` was just made.
-            unsafe { c.0.as_mut().meta = self.head().meta };
+            unsafe { *c.0.as_mut().meta.get_mut() = self.meta() };
             *self = c;
         }
     }
@@ -236,7 +246,7 @@ impl Chunk {
         }
         let mut c = Chunk::new(&out, 0);
         // SAFETY: `c` was just made.
-        unsafe { c.0.as_mut().meta = self.head().meta & !COOL | PACKED };
+        unsafe { *c.0.as_mut().meta.get_mut() = self.meta() & !COOL | PACKED };
         if c.footprint() * 8 > self.footprint() * 7 { None } else { Some(c) }
     }
 }
