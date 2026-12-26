@@ -89,6 +89,20 @@ impl Epochs {
             self.marks[id].0.store(mine, SeqCst);
         }
     }
+    /// Waits until every other thread has ended the turn it is in, so that nobody works with something that has
+    /// changed before this call. The caller is inside a turn, holds no lock, and keeps no reference into the store.
+    pub fn settle(&self, id: usize) {
+        let n = self.retire();
+        // As if this thread had started a new turn: two of them must not wait for each other.
+        let mine = self.now.load(SeqCst);
+        self.marks[id].0.store(mine | PARKED, SeqCst);
+        let mut i = 0;
+        while self.safe(id, false) <= n {
+            wait(&mut i);
+        }
+        self.marks[id].0.store(mine, SeqCst);
+        self.step_aside(id);
+    }
     /// The number to file garbage under. Call it after the garbage was unlinked.
     #[inline]
     pub fn retire(&self) -> u64 {

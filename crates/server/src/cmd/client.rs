@@ -38,13 +38,13 @@ pub const LIST: List = &[
         if a.len() > 3 {
             return Err(SYNTAX);
         }
-        if a.len() == 2 && c.sv.acl.default_user().logs_in_alone() {
+        if a.len() == 2 && c.sv.acl.default_user().no_pass() {
             return Err("ERR AUTH <password> called without any password configured for the default user. Are you \
                         sure your configuration is correct?"
                 .into());
         }
         let (user, pass) = if a.len() == 2 { (&b"default"[..], a[1]) } else { (a[1], a[2]) };
-        login(c, user, pass)?;
+        login(c, a[0], user, pass)?;
         c.out.ok();
         Ok(())
     }),
@@ -160,7 +160,7 @@ pub const LIST: List = &[
         Ok(())
     }),
 ];
-fn end_after_reply(me: &mut Client) {
+pub fn end_after_reply(me: &mut Client) {
     me.flags |= state::CLOSING;
     me.net.closing = true;
 }
@@ -187,7 +187,7 @@ fn set_name(c: &mut Ctx, b: &[u8]) -> Res {
     c.me.info.names.lock().unwrap().name = b.to_vec();
     Ok(())
 }
-fn login(c: &mut Ctx, user: &[u8], pass: &[u8]) -> Res {
+fn login(c: &mut Ctx, word: &[u8], user: &[u8], pass: &[u8]) -> Res {
     match c.sv.acl.login(user, pass) {
         Some(u) => {
             c.me.out.v3 = c.out.v3;
@@ -195,7 +195,7 @@ fn login(c: &mut Ctx, user: &[u8], pass: &[u8]) -> Res {
             Ok(())
         }
         None => {
-            crate::acl::refused(c.t.now, c.me, user);
+            crate::acl::refused(c.t.now, c.me, word, user);
             Err("WRONGPASS invalid username-password pair or user is disabled.".into())
         }
     }
@@ -224,7 +224,7 @@ fn hello(c: &mut Ctx, a: Args) -> Res {
         }
     }
     if let Some((u, p)) = user {
-        login(c, u, p)?;
+        login(c, a[0], u, p)?;
     }
     if !c.me.authed {
         return Err("NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO <proto> \
@@ -285,10 +285,8 @@ fn reset(c: &mut Ctx, _: Args) -> Res {
     c.out.v3 = config::DEFAULT_RESP.get() == 3;
     c.me.out.v3 = c.out.v3;
     let u = c.sv.acl.default_user();
-    c.me.authed = u.logs_in_alone();
-    c.me.info.names.lock().unwrap().user = u.name.clone();
-    c.me.user = u;
-    c.me.regate();
+    let authed = u.logs_in_alone();
+    c.me.set_user(u, authed);
     c.out.status("RESET");
     Ok(())
 }

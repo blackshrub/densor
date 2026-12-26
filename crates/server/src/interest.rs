@@ -169,9 +169,12 @@ pub struct Waiter {
     pub why: Why,
     pub info: Arc<Info>,
     user: Arc<crate::acl::User>,
+    rules: u64,
     flags: u32,
     /// Offset of the last change its command made, for WAIT.
     pub sent: AtomicU64,
+    /// Time its command took before it had to wait.
+    pub ticks: AtomicU64,
 }
 impl Waiter {
     /// Claims the right to run the command.
@@ -217,6 +220,7 @@ impl Waiter {
     pub fn count(&self, t: &Thread, error: Option<&str>) {
         let st = &t.st.per[self.cmd.id];
         st.calls.add(1);
+        st.ticks.add(self.ticks.load(Relaxed));
         if let Some(e) = error {
             st.failed.add(1);
             srv().failed(e);
@@ -239,7 +243,12 @@ impl Waiter {
         c.db = self.db;
         c.out.v3 = self.v3;
         c.info = self.info.clone();
-        c.user = self.user.clone();
+        (c.user, c.rules) = (self.user.clone(), self.rules);
+        c.regate();
+        // The rules may have changed while the client waited. Without a user nothing is allowed.
+        if crate::acl::outdated(&c) && !crate::acl::renew(&mut c) {
+            c.flags |= state::CLOSING;
+        }
         c
     }
     pub fn reply(&self, t: &mut Thread, b: Vec<u8>, sent: u64) {
@@ -267,8 +276,10 @@ pub fn wait(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args, b: 
         why: b.why,
         info: me.info.clone(),
         user: me.user.clone(),
+        rules: me.rules,
         flags: me.flags,
         sent: AtomicU64::new(0),
+        ticks: AtomicU64::new(0),
     });
     for k in &w.keys {
         sv.interest.change(me.db as u32, k, 1, |e| e.wait.push(w.clone()));

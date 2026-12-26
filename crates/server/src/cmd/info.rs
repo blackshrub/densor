@@ -20,7 +20,7 @@ pub const LIST: List = &[
         Ok(())
     }),
     ("time", |c, _| {
-        let us = clock::now_us();
+        let us = c.t.now_us;
         c.out.texts(&[(us / 1_000_000).to_string(), (us % 1_000_000).to_string()]);
         Ok(())
     }),
@@ -130,7 +130,11 @@ pub const LIST: List = &[
         c.out.array(0);
         Ok(())
     }),
+    ("module|load", |_, _| Err(NO_MODULES.into())),
+    ("module|loadex", |_, _| Err(NO_MODULES.into())),
+    ("module|unload", |_, _| Err("ERR Error unloading module: no such module with that name".into())),
 ];
+const NO_MODULES: &str = "ERR Error loading the extension. This server cannot load modules.";
 fn log_kind(b: &[u8]) -> Res<usize> {
     let kinds = ["slow", "large-request", "large-reply"];
     kinds
@@ -575,7 +579,7 @@ fn about_work(p: &mut Page) {
     p.put("eventloop_duration_cmd_sum", clock::to_us(ticks));
     p.put("instantaneous_eventloop_cycles_per_sec", r[5] as u64);
     p.put("instantaneous_eventloop_duration_usec", busy / turns.max(1));
-    for (k, n) in ["auth", "cmd", "key", "channel"].iter().zip(&sv.denied) {
+    for (k, n) in ["auth", "cmd", "key", "channel", "db"].iter().zip(&sv.denied) {
         p.put(&format!("acl_access_denied_{k}"), n.load(Relaxed));
     }
 }

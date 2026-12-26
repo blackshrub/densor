@@ -194,8 +194,12 @@ fn run(c: config::Config) {
     if background {
         leave_terminal();
     }
-    let sv = server::Server::start(c);
+    let sv = server::Server::start(c).unwrap_or_else(|e| stop(&e));
     let c = &sv.config;
+    // Relative names in the settings start in this folder, wherever they stand.
+    if let Err(e) = cmd::admin::enter_dir() {
+        stop(&format!("Can't chdir to '{}': {e}", c.text("dir")));
+    }
     if let Err(e) = log::to_file(&c.text("logfile")) {
         stop(&format!("Can't open the log file: {}", text::os(&e)));
     }
@@ -204,11 +208,15 @@ fn run(c: config::Config) {
         std::process::exit(1)
     };
     log::warn(&format!("Densor {} is starting, PID: {}", env!("CARGO_PKG_VERSION"), std::process::id()));
+    sv.acl.set_password(&c.text("requirepass"));
+    if let Err(e) = sv.acl.start(&c.extra.read().unwrap(), &c.text("aclfile"), &sv.table) {
+        if background {
+            end(e);
+        }
+        stop(&format!("\n*** FATAL CONFIG FILE ERROR ***\n{e}"));
+    }
     if c.extra.read().unwrap().iter().any(|l| l[0].eq_ignore_ascii_case("loadmodule")) {
         end("Modules cannot be loaded. Remove the loadmodule lines from the settings.".into());
-    }
-    if let Err(e) = cmd::admin::enter_dir() {
-        end(format!("Can't chdir to '{}': {e}", c.text("dir")));
     }
     cron::catch_signals();
     let most = cron::allow_files();

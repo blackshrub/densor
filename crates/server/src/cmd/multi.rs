@@ -1,6 +1,7 @@
 //! Transactions.
-use super::List;
+use super::{List, is};
 use crate::client::{Multi, state};
+use crate::command::conditions;
 use crate::exec::{Args, Ctx, Res, call};
 use crate::server::gate;
 use crate::{acl, client::Gate};
@@ -53,7 +54,27 @@ fn watch(c: &mut Ctx, a: Args) -> Res {
     c.out.ok();
     Ok(())
 }
-fn exec(c: &mut Ctx, _: Args) -> Res {
+/// Whether the keys are as the arguments of EXEC want them.
+fn as_wanted(c: &mut Ctx, a: Args) -> Res<bool> {
+    let keys = conditions(a).ok_or("ERR invalid check condition syntax")?;
+    for i in keys {
+        let (how, key) = (a[i - 1], a[i]);
+        let ok = if is(how, "ifeq") || is(how, "ifne") {
+            c.text(key, |_, v| (v == Some(a[i + 1])) == is(how, "ifeq"))?
+        } else {
+            let there = c.exists(key);
+            if !there {
+                c.over(key);
+            }
+            there == is(how, "xx")
+        };
+        if !ok {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+fn exec(c: &mut Ctx, a: Args) -> Res {
     let Some(m) = c.me.multi.take() else { return Err("ERR EXEC without MULTI".into()) };
     // A watched key whose time ran out counts as changed, even when nobody removed it yet.
     let gone = c.me.watch.iter().any(|w| {
@@ -69,6 +90,19 @@ fn exec(c: &mut Ctx, _: Args) -> Res {
         c.out.nil_array();
         return Ok(());
     }
+    if a.len() > 1 {
+        match as_wanted(c, a) {
+            Ok(true) => {}
+            Ok(false) => {
+                c.out.nil_array();
+                return Ok(());
+            }
+            Err(e) => {
+                let e = e.0.strip_prefix("ERR ").unwrap_or(&e.0).to_string();
+                return Err(format!("EXECABORT Transaction discarded because of: {e}").into());
+            }
+        }
+    }
     c.out.array(m.queue.len());
     let flags = c.me.flags;
     c.me.flags |= state::NO_BLOCK;
@@ -80,7 +114,18 @@ fn exec(c: &mut Ctx, _: Args) -> Res {
             && let Err(e) = acl::check(c.me, q.cmd, &a)
         {
             // The rules may have changed since the command was queued.
-            let e = acl::denied(c.t.now, c.me, q.cmd, &a, e, "multi");
+            acl::denied(c.t.now, c.me, q.cmd, &a, e, "multi");
+            let e = format!(
+                "NOPERM ACLs rules changed between the moment the transaction was accumulated and the EXEC call. \
+                 This command is no longer allowed for the following reason: {}",
+                match e {
+                    acl::Denied::Command => "no permission to execute the command or subcommand",
+                    acl::Denied::Key(_) => "no permission to touch the specified keys",
+                    acl::Denied::Channel(_) => "no permission to access one of the channels used as arguments",
+                    acl::Denied::Db(_) => "no permission to access the database",
+                }
+            );
+            c.sv.failed(&e);
             c.me.out.error(&e);
             continue;
         }

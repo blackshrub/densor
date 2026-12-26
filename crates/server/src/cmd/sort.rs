@@ -1,5 +1,6 @@
 //! SORT.
 use super::{List, is};
+use crate::client::Gate;
 use crate::exec::{Args, Ctx, NOT_INT, Res, SYNTAX, WRONG_TYPE};
 use crate::notify::{GENERIC, LIST as LIST_CLASS};
 use crate::text;
@@ -59,14 +60,14 @@ fn sort(c: &mut Ctx, a: Args, may_store: bool) -> Res {
             }
             _ if is(w, "by") && left >= 1 => {
                 if a[i + 1].contains(&b'*') {
-                    elsewhere(c, "BY")?;
+                    elsewhere(c, a, "BY")?;
                 }
                 by = Some(a[i + 1]);
                 i += 1;
             }
             _ if is(w, "get") && left >= 1 => {
                 if a[i + 1] != b"#" {
-                    elsewhere(c, "GET")?;
+                    elsewhere(c, a, "GET")?;
                 }
                 get.push(a[i + 1]);
                 i += 1;
@@ -186,11 +187,11 @@ fn sort(c: &mut Ctx, a: Args, may_store: bool) -> Res {
     Ok(())
 }
 /// BY and GET read keys that no rule can check beforehand.
-fn elsewhere(c: &Ctx, option: &str) -> Res {
+fn elsewhere(c: &Ctx, a: Args, option: &str) -> Res {
     if crate::config::CLUSTER.on() {
         return Err(format!("ERR {option} option of SORT denied in Cluster mode.").into());
     }
-    if !c.me.user.reads_all_keys(c.cmd) {
+    if c.me.gate.0 & Gate::RULES != 0 && !c.me.user.reads_all_keys(c.cmd, a, c.me.db) {
         return Err(format!("ERR {option} option of SORT denied due to insufficient ACL permissions.").into());
     }
     Ok(())

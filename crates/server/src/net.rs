@@ -502,6 +502,10 @@ impl Worker {
         let mut batch = std::mem::take(&mut self.batch);
         c.net.need = 0;
         while at < data.len() && c.flags & state::STOPPED == 0 {
+            if crate::acl::outdated(c) && !crate::acl::renew(c) {
+                c.flags |= state::CLOSING;
+                break;
+            }
             places.clear();
             batch.clear();
             let lim = Limits { bulk: config::MAX_BULK.size(), line: 64 << 10, trusted: c.authed };
@@ -665,7 +669,11 @@ impl Worker {
     fn after(&mut self, c: &mut Client, from: usize) {
         c.info.commands.add(1);
         if c.flags & (state::REPLY_OFF | state::REPLY_SKIP | state::REPLY_SKIP_NEXT) != 0 {
-            if c.flags & (state::REPLY_OFF | state::REPLY_SKIP) != 0 {
+            // What tells about subscriptions is news, not a reply.
+            let news = c.cmd > 0
+                && srv().table.all[c.cmd as usize - 1].real().ends_with("subscribe")
+                && c.out.b.get(from) != Some(&b'-');
+            if c.flags & (state::REPLY_OFF | state::REPLY_SKIP) != 0 && !news {
                 c.out.b.truncate(from);
             }
             c.flags &= !state::REPLY_SKIP;
@@ -729,6 +737,13 @@ impl Worker {
     /// Ends clients that do not read what they asked for.
     fn limit(&mut self, c: &mut Client) {
         let waiting = c.out.b.len() - c.net.written;
+        // Who did not log in has no business with much memory.
+        if !c.authed && (waiting > 1024 || waiting > 0 && crate::cmd::debug::FULL_BUFFERS.load(Relaxed)) {
+            crate::log::warn(&format!("Client {} did not log in and does not read its replies: closed.", c.info.addr));
+            c.flags |= state::CLOSING;
+            c.net.closing = false;
+            return;
+        }
         if waiting < 64 << 10 || c.flags & state::PRIMARY != 0 {
             return;
         }

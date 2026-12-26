@@ -14,6 +14,8 @@ pub const HEAP: u8 = 32;
 /// Reads since the background pass came by, up to 3.
 pub const SEEN: u8 = 0b1100_0000;
 pub const SEEN_ONE: u8 = 0b0100_0000;
+/// Kind of a string that a command changed in place. Clients expect to see it as "raw", however short it is.
+pub const EDITED: u8 = 6 << 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -284,7 +286,11 @@ impl Rec {
     }
     #[inline(always)]
     pub fn kind(&self) -> Kind {
+        // `EDITED` falls on the string.
         Kind::ALL[((self.flags & KIND) >> 2) as usize % 6]
+    }
+    pub fn edited(&self) -> bool {
+        self.flags & KIND == EDITED
     }
     #[inline(always)]
     pub fn has(&self, flag: u8) -> bool {

@@ -280,7 +280,8 @@ impl Config {
         }
         let x = self.find(&name).ok_or("Bad directive or wrong number of arguments")?;
         let value = words[1..].join(" ");
-        if words.len() == 1 || (words.len() > 2 && !(x.kind == Kind::Text || x.has('A'))) {
+        // A `save` without a value turns snapshots off.
+        if words.len() == 1 && !x.has('A') || (words.len() > 2 && !(x.kind == Kind::Text || x.has('A'))) {
             return Err("wrong number of arguments".into());
         }
         let mut new = x.check(&value)?;
@@ -293,7 +294,7 @@ impl Config {
     }
 }
 /// Lines of a file that are not settings.
-const LINES: [&str; 4] = ["user", "rename-command", "loadmodule", "include"];
+const LINES: [&str; 5] = ["user", "role", "rename-command", "loadmodule", "include"];
 /// Rules that only some settings have.
 fn rules(name: &str, old: &str, v: String) -> Result<String, String> {
     let w: Vec<&str> = v.split_whitespace().collect();

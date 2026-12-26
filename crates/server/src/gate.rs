@@ -37,6 +37,7 @@ pub fn protected(me: &Client, cmd: &Command) -> Option<String> {
 /// False: the command was answered, put aside or queued.
 pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> bool {
     let sv = srv();
+    me.cmd = cmd.id as u32 + 1;
     let busy_now = t.aside || sv.has(gate::BUSY);
     let mut no = |me: &mut Client, e: &str| {
         reject(t, me, Some(cmd), e);
@@ -90,7 +91,9 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
         if cmd.has(flag::EXEC) {
             me.end_multi();
         }
-        reject(t, me, Some(cmd), &e);
+        // Clients look at the first word of this error, also after EXEC.
+        t.st.per[cmd.id].rejected.add(1);
+        reject(t, me, None, &e);
         return false;
     }
     if gates & gate::MEMORY != 0 && !obeyed {

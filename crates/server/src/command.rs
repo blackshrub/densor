@@ -112,6 +112,26 @@ impl Command {
     pub fn group(&self) -> &str {
         self.doc.get("g").text()
     }
+    /// What two commands do with their key depends on the other arguments.
+    pub fn exact_flags(&self, a: Args) -> Option<&'static [&'static str]> {
+        let is = |b: &[u8], w: &str| b.eq_ignore_ascii_case(w.as_bytes());
+        match self.real() {
+            "set" if a.iter().skip(3).any(|w| is(w, "get")) => Some(&["RW", "access", "update"]),
+            "set" => Some(&["OW", "update"]),
+            "bitfield" => {
+                let mut i = 2;
+                while i < a.len() {
+                    match () {
+                        _ if is(a[i], "get") => i += 3,
+                        _ if is(a[i], "overflow") => i += 2,
+                        _ => return Some(&["RW", "access", "update"]),
+                    }
+                }
+                Some(&["RO", "access"])
+            }
+            _ => None,
+        }
+    }
     /// Finds the keys of a request. Err: the arguments make no sense.
     pub fn keys(&self, a: Args, out: &mut Vec<Place>) -> Result<(), ()> {
         out.clear();
@@ -128,6 +148,11 @@ impl Command {
             return Ok(());
         }
         if self.specs.is_empty() {
+            return Ok(());
+        }
+        if self.has(flag::EXEC) {
+            let keys = conditions(a).ok_or(())?;
+            out.extend(keys.map(|at| Place { at, read: true, write: false, spec: 0 }));
             return Ok(());
         }
         if self.has(flag::SORT | flag::GEO) {
@@ -200,6 +225,25 @@ fn sort_keys(a: Args, out: &mut Vec<Place>) {
     }
     out.extend(store.map(|at| Place { at, read: false, write: true, spec: 2 }));
 }
+/// Places of the keys in EXEC [IFEQ key value|IFNE key value|NX key|XX key ...]. None: these words make no sense.
+pub fn conditions(a: Args) -> Option<impl Iterator<Item = usize> + use<>> {
+    let mut keys = vec![];
+    let mut i = 1;
+    while i < a.len() {
+        let is = |w: &str| a[i].eq_ignore_ascii_case(w.as_bytes());
+        let words = match () {
+            _ if is("ifeq") || is("ifne") => 3,
+            _ if is("nx") || is("xx") => 2,
+            _ => return None,
+        };
+        if i + words > a.len() {
+            return None;
+        }
+        keys.push(i + 1);
+        i += words;
+    }
+    Some(keys.into_iter())
+}
 fn geo_keys(a: Args, out: &mut Vec<Place>) {
     out.push(Place { at: 1, read: true, write: false, spec: 0 });
     let (mut i, mut store) = (5, None);
@@ -231,7 +275,8 @@ fn code(n: &[u8]) -> usize {
 }
 const SLOTS: usize = 4096;
 impl Table {
-    pub fn new(handlers: &HashMap<&'static str, Handler>, renamed: &[(String, String)]) -> Table {
+    /// `renamed`: old and new names, in the order of the settings file. An empty new name hides the command.
+    pub fn new(handlers: &HashMap<&'static str, Handler>, renamed: &[(String, String)]) -> Result<Table, String> {
         let mut all: Vec<Command> = vec![];
         for l in include_str!("commands.jsonl").lines() {
             let d = Json::read(l);
@@ -276,20 +321,27 @@ impl Table {
             }
         }
         let mut t = Table { all, slots: vec![0; SLOTS] };
-        for i in 0..t.all.len() {
-            let n = t.all[i].name.clone();
-            if t.all[i].parent.is_none() {
-                match renamed.iter().find(|r| r.0.eq_ignore_ascii_case(&n)) {
-                    Some((_, new)) if new.is_empty() => {}
-                    Some((_, new)) => {
-                        t.all[i].name = new.to_ascii_lowercase();
-                        t.link(&new.to_ascii_lowercase(), i);
-                    }
-                    None => t.link(&n, i),
-                }
+        let mut hidden = vec![false; t.all.len()];
+        for (old, new) in renamed {
+            let find = |t: &Table, n: &str| {
+                let same = |i: &usize| t.all[*i].parent.is_none() && !hidden[*i] && t.all[*i].name.eq_ignore_ascii_case(n);
+                (0..t.all.len()).find(same)
+            };
+            let i = find(&t, old).ok_or("No such command in rename-command")?;
+            if new.is_empty() {
+                hidden[i] = true;
+            } else if find(&t, new).is_some() {
+                return Err("Target command name already exists".into());
+            } else {
+                t.all[i].name = new.to_ascii_lowercase();
             }
         }
-        t
+        for i in (0..t.all.len()).filter(|i| !hidden[*i]) {
+            if t.all[i].parent.is_none() {
+                t.link(&t.all[i].name.clone(), i);
+            }
+        }
+        Ok(t)
     }
     fn link(&mut self, name: &str, i: usize) {
         let mut h = code(name.as_bytes());
@@ -316,6 +368,11 @@ impl Table {
     pub fn sub(&self, c: &Command, name: &[u8]) -> Option<&Command> {
         c.subs.iter().map(|i| &self.all[*i]).find(|s| s.short().as_bytes().eq_ignore_ascii_case(name))
     }
+    /// A command by the full name it had before `rename-command`. Rules for users say it this way.
+    pub fn original(&self, name: &[u8]) -> Option<&Command> {
+        let same = |c: &&Command| c.real().as_bytes().eq_ignore_ascii_case(name);
+        self.full(name).filter(same).or_else(|| self.all.iter().find(same))
+    }
     /// A command by its full name, such as `config|get`.
     pub fn full(&self, name: &[u8]) -> Option<&Command> {
         match name.iter().position(|c| *c == b'|') {
@@ -326,7 +383,8 @@ impl Table {
 }
 fn special(name: &str) -> u64 {
     match name {
-        "flushall" | "flushdb" | "swapdb" | "debug" | "config|resetstat" => flag::ALONE,
+        "flushall" | "flushdb" | "swapdb" | "debug" | "config|resetstat" | "acl|setuser" | "acl|deluser"
+        | "acl|setrole" | "acl|load" => flag::ALONE,
         "keys"
         | "scan"
         | "randomkey"

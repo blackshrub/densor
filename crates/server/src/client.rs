@@ -4,6 +4,7 @@ use crate::command::Command;
 use crate::interest::Waiter;
 use crate::resp::Out;
 use crate::server::{Count, srv};
+use crate::text::lossy;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex};
@@ -71,6 +72,8 @@ pub struct Multi {
     pub queue: Vec<Queued>,
     /// A command was refused while the transaction was filled.
     pub broken: bool,
+    /// The database that a SELECT in the transaction leads to.
+    pub db: Option<usize>,
 }
 pub struct Watch {
     pub db: u32,
@@ -97,6 +100,8 @@ pub struct Info {
     pub tls: bool,
     pub since: u64,
     pub names: Mutex<Names>,
+    /// Number of its user.
+    pub user: AtomicU64,
     pub last: AtomicU64,
     pub db: AtomicU32,
     pub flags: AtomicU32,
@@ -141,6 +146,8 @@ pub struct Client {
     pub cmd: u32,
     pub gate: Gate,
     pub user: Arc<User>,
+    /// The version of the rules that `user` is from.
+    pub rules: u64,
     pub authed: bool,
     pub multi: Option<Box<Multi>>,
     pub watch: Vec<Watch>,
@@ -181,6 +188,7 @@ pub struct Net {
 impl Client {
     pub fn new(info: Info) -> Client {
         let sv = srv();
+        let rules = sv.acl.version.load(SeqCst);
         let user = sv.acl.default_user();
         let authed = user.logs_in_alone();
         let mut c = Client {
@@ -193,6 +201,7 @@ impl Client {
             gate: Gate::default(),
             net: Net { fd: info.fd, ..Default::default() },
             user,
+            rules,
             authed,
             multi: None,
             watch: vec![],
@@ -205,14 +214,20 @@ impl Client {
             waiter: None,
             sent: 0,
         };
-        c.info.names.lock().unwrap().user = c.user.name.clone();
+        c.belong();
         c.regate();
         c
+    }
+    /// Lets others see whose client this is.
+    fn belong(&self) {
+        self.info.names.lock().unwrap().user = lossy(&self.user.name);
+        self.info.user.store(self.user.number(), Relaxed);
     }
     /// A client without a connection, for the server itself.
     pub fn inner(flags: u32) -> Client {
         let mut c = Client::new(Info { fd: -1, ..Default::default() });
         c.flags = flags | state::NO_BLOCK;
+        c.user = User::server();
         c.authed = true;
         c.out.v3 = false;
         c.regate();
@@ -233,9 +248,12 @@ impl Client {
         self.channels.len() + self.patterns.len() + self.shards.len()
     }
     pub fn login(&mut self, user: Arc<User>) {
-        self.info.names.lock().unwrap().user = user.name.clone();
+        self.set_user(user, true);
+    }
+    pub fn set_user(&mut self, user: Arc<User>, authed: bool) {
         self.user = user;
-        self.authed = true;
+        self.authed = authed;
+        self.belong();
         self.regate();
     }
     /// Ends a transaction and stops watching.

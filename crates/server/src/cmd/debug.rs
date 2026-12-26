@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering::*};
 
 /// DEBUG PAUSE-CRON.
 pub static NO_CRON: AtomicBool = AtomicBool::new(false);
+/// For tests: every reply counts as one that fills a buffer.
+pub static FULL_BUFFERS: AtomicBool = AtomicBool::new(false);
 /// DEBUG SET-DISABLE-DENY-SCRIPTS.
 pub static ANY_COMMAND_IN_SCRIPTS: AtomicBool = AtomicBool::new(false);
 
@@ -78,7 +80,7 @@ fn debug(c: &mut Ctx, a: Args) -> Res {
             return Ok(());
         }
         ("listpack", 3) | ("quicklist", 3 | 4) => {
-            let e = c.look(a[2], |_, v| v.map(encoding)).ok_or(NO_KEY)?;
+            let e = super::keys::encoding_of(c, a[2])?;
             if e != w {
                 return Err(format!("ERR Not a {w} encoded object.").into());
             }
@@ -118,12 +120,15 @@ fn debug(c: &mut Ctx, a: Args) -> Res {
             return Ok(());
         }
         ("protocol", 3) => return protocol(c, a[2]),
-        ("set-active-expire", 3) => c.s.tidy.passive.store(number(2)? == 0, Relaxed),
+        ("set-active-expire", 3) => {
+            c.sv.passive_expire.store(number(2)? == 0, SeqCst);
+            c.sv.look_at_expiry();
+        }
         ("set-skip-checksum-validation", 3) => dump::ANY_CHECKSUM.store(number(2)? != 0, Relaxed),
         ("pause-cron", 3) => NO_CRON.store(number(2)? != 0, Relaxed),
         ("set-disable-deny-scripts", 3) => ANY_COMMAND_IN_SCRIPTS.store(number(2)? != 0, Relaxed),
         ("quicklist-packed-threshold", 3) => {
-            if !text::memory(a[2]).is_some_and(|n| (0..1 << 32).contains(&n) && n != 1) {
+            if !text::memory(a[2]).is_some_and(|n| (0..=(1 << 32) - (1 << 20)).contains(&n)) {
                 return Err("ERR argument must be a memory value bigger than 1 and smaller than 4gb".into());
             }
         }
@@ -201,7 +206,6 @@ fn debug(c: &mut Ctx, a: Args) -> Res {
             | "aof-flush-sleep"
             | "drop-cluster-packet-filter"
             | "close-cluster-link-on-packet-drop"
-            | "client-enforce-reply-list"
             | "pause-before-psync"
             | "sweep-tracking-table"
             | "force-tls-write-error"
@@ -209,6 +213,14 @@ fn debug(c: &mut Ctx, a: Args) -> Res {
             _,
         )
         | ("replybuffer", 4) => {}
+        ("client-enforce-reply-list", 3) => FULL_BUFFERS.store(number(2)? != 0, SeqCst),
+        ("protect-client", 3) => {
+            // Nothing here points to a client that is gone.
+            let id = number(2)?;
+            if c.sv.client(id as u64).is_none() {
+                return Err("ERR No such client".into());
+            }
+        }
         _ => {
             let w = String::from_utf8_lossy(&a[1][..a[1].len().min(128)]).into_owned();
             return Err(format!("ERR unknown subcommand or wrong number of arguments for '{w}'. Try DEBUG HELP.").into());
@@ -261,6 +273,8 @@ fn reload(c: &mut Ctx, a: Args) -> Res {
     Ok(())
 }
 fn object(c: &mut Ctx, key: &[u8]) -> Res {
+    // A key whose time is over counts as long as nobody removed it.
+    c.at = 0;
     let e = c.look(key, |_, v| {
         v.map(|v| {
             let n = dump::dump(&v).map_or(0, |d| d.len() - 11);
@@ -282,7 +296,9 @@ fn object(c: &mut Ctx, key: &[u8]) -> Res {
         })
     });
     let (n, more, e) = e.ok_or(NO_KEY)?;
-    let at = c.db.find(c.s, &c.key(key)).map_or(0, |h| h.rec.val().as_ptr() as usize);
+    let hit = c.db.find(c.s, &c.key(key));
+    let e = if hit.as_ref().is_some_and(|h| h.rec.edited()) { "raw" } else { e };
+    let at = hit.map_or(0, |h| h.rec.val().as_ptr() as usize);
     c.out.status(&format!(
         "Value at:{at:#x} refcount:1 encoding:{e} serializedlength:{n} lru:0 lru_seconds_idle:0{more}"
     ));

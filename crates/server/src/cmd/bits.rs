@@ -136,6 +136,7 @@ fn setbit(c: &mut Ctx, a: Args) -> Res {
         let old = t.with(|b| b.get(byte).copied());
         let was = old.unwrap_or(0) >> bit & 1;
         o.int(was as i64);
+        e.edited = true;
         e.same = old.is_some() && was == on;
         if !e.same {
             t.write(byte, &[old.unwrap_or(0) & !(1 << bit) | on << bit]);
@@ -305,6 +306,7 @@ fn bitfield(c: &mut Ctx, a: Args, only_read: bool) -> Res {
         return Err("ERR BITFIELD_RO only supports the GET subcommand".into());
     }
     let new = c.edit::<Text, _>(a[1], |o, t, e| {
+        e.edited = true;
         let longer = t.len() <= end;
         if longer {
             t.write(end, &[0]);

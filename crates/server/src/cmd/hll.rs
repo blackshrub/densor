@@ -281,7 +281,7 @@ fn pfadd(c: &mut Ctx, a: Args) -> Res {
             for (i, val) in &hits {
                 new |= raise(&mut v, *i, *val)?;
             }
-            e.same = !new;
+            (e.same, e.edited) = (!new, true);
             if new {
                 forget(&mut v);
                 *t = Text::new(&v);

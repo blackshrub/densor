@@ -267,7 +267,7 @@ pub struct Server {
     pub save: save::State,
     pub repl: repl::Repl,
     /// Refused by the access rules: logins, commands, keys, channels.
-    pub denied: [AtomicU64; 4],
+    pub denied: [AtomicU64; 5],
     pub errors: Mutex<BTreeMap<String, u64>>,
     pub error_count: AtomicU64,
     pub us_per_tick: f64,
@@ -317,7 +317,7 @@ pub mod helper {
 }
 impl Server {
     /// Makes the one server of this process.
-    pub fn start(config: Config) -> &'static Server {
+    pub fn start(config: Config) -> Result<&'static Server, String> {
         let workers = match config.num("threads") {
             0 => std::thread::available_parallelism().map_or(1, |n| n.get()).min(256),
             n => n as usize,
@@ -331,7 +331,7 @@ impl Server {
             .filter(|l| l[0].eq_ignore_ascii_case("rename-command") && l.len() == 3)
             .map(|l| (l[1].clone(), l[2].clone()))
             .collect();
-        let table = Table::new(&crate::cmd::handlers(), &renamed);
+        let table = Table::new(&crate::cmd::handlers(), &renamed)?;
         let limit = config.num("maxmemory");
         let memory = if limit > 0 { limit as u64 } else { machine_memory() };
         let stats = |_| Stats { per: table.all.iter().map(|_| PerCommand::default()).collect(), ..Default::default() };
@@ -346,7 +346,7 @@ impl Server {
             tracking: Default::default(),
             channels: Default::default(),
             feed: Default::default(),
-            acl: acl::Acl::new(&config),
+            acl: Default::default(),
             scripts: Default::default(),
             slow: Default::default(),
             slow_ticks: AtomicU64::new(u64::MAX),
@@ -376,7 +376,7 @@ impl Server {
         assert!(SERVER.set(s).is_ok(), "one server for a process");
         let s = srv();
         s.adjust();
-        s
+        Ok(s)
     }
     /// Brings what follows from settings up to date.
     pub fn adjust(&self) {
@@ -399,6 +399,14 @@ impl Server {
         } else {
             self.gates.fetch_and(!bit, SeqCst);
         }
+        if bit & (gate::REPLICA | gate::PAUSED) != 0 {
+            self.look_at_expiry();
+        }
+    }
+    /// The store removes keys whose time is over by itself, but not on a replica, and not while clients are paused.
+    pub fn look_at_expiry(&self) {
+        let off = self.passive_expire.load(SeqCst) || self.has(gate::REPLICA | gate::PAUSED);
+        self.store.tidy.passive.store(off, SeqCst);
     }
     #[inline(always)]
     pub fn has(&self, bit: u32) -> bool {

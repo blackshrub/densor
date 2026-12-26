@@ -309,6 +309,8 @@ enum If<'a> {
     Present,
     /// The value is this one.
     Is(&'a [u8]),
+    /// The value is another one, or there is none.
+    Not(&'a [u8]),
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Expiry {
@@ -336,6 +338,7 @@ fn store(c: &mut Ctx, key: &[u8], val: &[u8], exp: Expiry, cond: If, quiet: bool
         If::Absent => !c.exists(key),
         If::Present => c.exists(key),
         If::Is(want) => c.text(key, |_, v| v == Some(want))?,
+        If::Not(want) => c.text(key, |_, v| v != Some(want))?,
     };
     if !ok {
         return Ok(false);
@@ -373,8 +376,8 @@ fn set(c: &mut Ctx, a: Args) -> Res {
             _ if is(w, "xx") && cond == If::Always => cond = If::Present,
             _ if is(w, "get") => old = true,
             _ if is(w, "keepttl") && free => exp = Expiry::Keep,
-            Some(n) if is(w, "ifeq") && cond == If::Always => {
-                cond = If::Is(n);
+            Some(n) if (is(w, "ifeq") || is(w, "ifne")) && cond == If::Always => {
+                cond = if is(w, "ifeq") { If::Is(n) } else { If::Not(n) };
                 i += 1;
             }
             Some(n) if free && ["ex", "px", "exat", "pxat"].iter().any(|x| is(w, x)) => {
@@ -475,8 +478,9 @@ fn incrbyfloat(c: &mut Ctx, a: Args) -> Res {
     Ok(())
 }
 fn append(c: &mut Ctx, a: Args) -> Res {
-    let r = c.edit::<Text, _>(a[1], |o, t, _| -> Res {
+    let r = c.edit::<Text, _>(a[1], |o, t, e| -> Res {
         size_ok(t.len() + a[2].len())?;
+        e.edited = e.found;
         t.push(a[2]);
         o.count(t.len());
         Ok(())
@@ -497,6 +501,7 @@ fn setrange(c: &mut Ctx, a: Args) -> Res {
             return Ok(false);
         }
         size_ok((at as usize).saturating_add(a[3].len()))?;
+        e.edited = true;
         t.write(at as usize, a[3]);
         o.count(t.len());
         Ok(true)

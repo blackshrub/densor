@@ -96,6 +96,17 @@ impl Channels {
         v.sort();
         v
     }
+    /// Every subscription: the name, whether it is a pattern, and the client.
+    pub fn each(&self, mut f: impl FnMut(&[u8], bool, u64)) {
+        for p in self.names.iter().chain(&self.shards) {
+            for (n, l) in p.read().unwrap().iter() {
+                l.iter().for_each(|r| f(n, false, r.0));
+            }
+        }
+        for (n, l) in self.patterns.read().unwrap().iter() {
+            l.iter().for_each(|r| f(n, true, r.0));
+        }
+    }
     pub fn readers(&self, n: &[u8], shard: bool) -> usize {
         self.part(n, shard).read().unwrap().get(n).map_or(0, |v| v.len())
     }

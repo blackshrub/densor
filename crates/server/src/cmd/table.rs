@@ -301,32 +301,10 @@ fn get_keys(c: &mut Ctx, a: Args, with_flags: bool) -> Res {
         }
         c.out.array(2);
         c.out.bulk(a[p.at]);
-        match flags_by_arguments(x, a) {
+        match x.exact_flags(a) {
             Some(f) => statuses(&mut c.out, f.iter().copied()),
             None => key_flags(&mut c.out, &x.specs[p.spec].flags, true),
         }
     }
     Ok(())
-}
-/// For commands whose options decide whether they read or write.
-fn flags_by_arguments(x: &Command, a: Args) -> Option<&'static [&'static str]> {
-    match x.real() {
-        "set" if a.iter().skip(3).any(|w| is(w, "get")) => Some(&["RW", "access", "update"]),
-        "set" => Some(&["OW", "update"]),
-        "bitfield" => {
-            let (mut i, mut reads) = (2, true);
-            while i < a.len() {
-                match () {
-                    _ if is(a[i], "get") => i += 3,
-                    _ if is(a[i], "set") || is(a[i], "incrby") => {
-                        reads = false;
-                        i += 4
-                    }
-                    _ => i += 2,
-                }
-            }
-            Some(if reads { &["RO", "access"] } else { &["RW", "access", "update"] })
-        }
-        _ => None,
-    }
 }

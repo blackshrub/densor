@@ -72,8 +72,10 @@ impl Effects {
 pub struct Thread {
     pub id: usize,
     pub l: Local,
-    /// Wall clock in milliseconds, refreshed for each command.
+    /// Wall clock in milliseconds, refreshed for each command. It stands still in scripts and transactions.
     pub now: u64,
+    /// The same in microseconds.
+    pub now_us: u64,
     mark: (u64, u64),
     pub st: &'static Stats,
     pub fx: Effects,
@@ -99,6 +101,8 @@ pub struct Thread {
     pub full: bool,
     /// Keys that a command found expired and could not remove at once.
     over: Vec<(u32, Vec<u8>)>,
+    /// The reply has to wait until no other thread works with the rules that were true before.
+    pub settle: bool,
     /// Commands run so far.
     pub ran: u64,
     /// This one only answers clients while another on the same thread is in the middle of something. It takes no
@@ -118,6 +122,7 @@ impl Thread {
             id,
             l: sv.store.local(id),
             now: clock::now_ms(),
+            now_us: clock::now_us(),
             mark: (clock::now_ms(), clock::ticks()),
             st: &sv.stats[id],
             fx: Effects::default(),
@@ -134,26 +139,29 @@ impl Thread {
             own: vec![],
             full: false,
             over: vec![],
+            settle: false,
             ran: 0,
             aside: false,
         }
     }
     /// Start of a turn: reads the clock.
     pub fn sync_clock(&mut self) {
-        self.now = clock::now_ms();
         self.mark = (clock::now_us(), clock::ticks());
+        (self.now, self.now_us) = (self.mark.0 / 1000, self.mark.0);
         self.feeding = srv().feed.on();
     }
     #[inline(always)]
     fn tick(&mut self, ticks: u64) {
-        self.now = (self.mark.0 + (ticks.wrapping_sub(self.mark.1) as f64 * srv().us_per_tick) as u64) / 1000;
+        self.now_us = self.mark.0 + (ticks.wrapping_sub(self.mark.1) as f64 * srv().us_per_tick) as u64;
+        self.now = self.now_us / 1000;
     }
     /// All other threads are stopped.
     #[inline(always)]
     pub fn alone(&self) -> bool {
         self.world.is_some()
     }
-    pub fn now_us(&self) -> u64 {
+    /// This very moment, also in the middle of a script.
+    pub fn moment(&self) -> u64 {
         self.mark.0 + (clock::ticks().wrapping_sub(self.mark.1) as f64 * srv().us_per_tick) as u64
     }
 }
@@ -369,7 +377,11 @@ impl Ctx<'_> {
     }
     /// Now or later, for a timeout in seconds as a client writes it. Err when it makes no sense.
     pub fn deadline(&self, b: &[u8], ms: bool) -> Res<u64> {
-        let v = if ms { crate::text::int(b).map(|n| n as f64) } else { crate::text::float(b).map(|s| s * 1000.0) };
+        let hex = || u64::from_str_radix(std::str::from_utf8(b.strip_prefix(b"0x")?).ok()?, 16).ok().map(|n| n as f64);
+        let v = match ms {
+            true => crate::text::int(b).map(|n| n as f64),
+            false => crate::text::float(b).or_else(hex).map(|s| s * 1000.0),
+        };
         let what = if ms {
             "ERR timeout is not an integer or out of range"
         } else {
@@ -575,7 +587,7 @@ fn plan(t: &mut Thread, me: &Client, cmd: &'static Command, a: Args) -> Need {
         return Need::Nothing;
     }
     if cmd.has(flag::EXEC) {
-        return plan_exec(t, me);
+        return plan_exec(t, me, cmd, a);
     }
     if cmd.specs.is_empty() {
         return Need::Nothing;
@@ -589,10 +601,11 @@ fn plan(t: &mut Thread, me: &Client, cmd: &'static Command, a: Args) -> Need {
     let writes = if cmd.has(flag::SCRIPT) { crate::script::writes(cmd, a) } else { write };
     if writes { Need::Writer } else { Need::Shared }
 }
-/// EXEC locks what its commands need, and what the client watches.
-fn plan_exec(t: &mut Thread, me: &Client) -> Need {
+/// EXEC locks what its commands and its conditions need, and what the client watches.
+fn plan_exec(t: &mut Thread, me: &Client, cmd: &'static Command, a: Args) -> Need {
     let s = &srv().store;
     let (mut db, mut writes) = (me.db, false);
+    note(t, db, cmd, a);
     for q in me.multi.as_ref().map_or(&[][..], |m| &m.queue) {
         let a: Vec<&[u8]> = q.args.iter().map(|x| &x[..]).collect();
         if roams(q.cmd, &a) || q.cmd.has(flag::SCRIPT) {
@@ -686,7 +699,8 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     if held && at != 0 && cmd.has(flag::WRITE) && db.timed_ever() && sv.may_expire() {
         purge_all(t, cmd, a, db, at);
     }
-    let out = std::mem::take(&mut me.out);
+    let v3 = me.out.v3;
+    let out = std::mem::replace(&mut me.out, Out { v3, ..Out::default() });
     let mark = out.at();
     let now = t.now;
     let mut c = Ctx { t, me, cmd, out, sv, s: &sv.store, db, now, at, held, dirty: 0, custom: false, block: None };
@@ -713,6 +727,9 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     let waits = block.map(|b| crate::interest::wait(t, me, cmd, a, b));
     if !nested && t.world.take().is_some() {
         t.locks.clear();
+        if std::mem::take(&mut t.settle) {
+            sv.store.epochs.settle(t.id);
+        }
     } else if matches!(need, Need::Shared | Need::Writer) && !t.locks.is_empty() {
         sv.store.unlock_all(&t.locks, need == Need::Writer, hide);
     }
@@ -721,9 +738,11 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     }
     let took = clock::ticks().wrapping_sub(start);
     let st = &t.st.per[cmd.id];
-    st.ticks.add(took);
-    // A command that waits counts when it is served.
-    if waits.is_none() {
+    // A command that waits counts when it is served, with the time it took so far.
+    if let Some(w) = &waits {
+        w.ticks.fetch_add(took, Relaxed);
+    } else {
+        st.ticks.add(took);
         st.calls.add(1);
         if r.is_err() {
             st.failed.add(1);
@@ -802,7 +821,19 @@ fn serve(t: &mut Thread) {
 fn serve_one(t: &mut Thread, w: &Arc<Waiter>) -> bool {
     let mut me = w.stand_in();
     let a: Vec<&[u8]> = w.args.iter().map(|x| &x[..]).collect();
-    call(t, &mut me, w.cmd, &a);
+    if me.flags & state::CLOSING != 0 {
+        reject(t, &mut me, Some(w.cmd), "NOPERM The user of this client does not exist any more");
+    } else if me.gate.0 & Gate::RULES != 0
+        && let Err(e) = crate::acl::check(&me, w.cmd, &a)
+    {
+        let e = crate::acl::denied(t.now, &me, w.cmd, &a, e, "toplevel");
+        reject(t, &mut me, Some(w.cmd), &e);
+    } else {
+        call(t, &mut me, w.cmd, &a);
+        if me.flags & state::BLOCKED == 0 {
+            t.st.per[w.cmd.id].ticks.add(w.ticks.load(Relaxed));
+        }
+    }
     if me.flags & state::BLOCKED != 0 {
         return false;
     }
@@ -855,6 +886,13 @@ pub fn reject(t: &mut Thread, me: &mut Client, cmd: Option<&Command>, e: &str) {
     }
     if let Some(c) = cmd {
         t.st.per[c.id].rejected.add(1);
+        if c.has(flag::EXEC) {
+            // An EXEC that cannot run ends its transaction.
+            me.end_multi();
+            let e = format!("EXECABORT Transaction discarded because of: {e}");
+            srv().failed(&e);
+            return me.out.error(&e);
+        }
     }
     srv().failed(e);
     me.out.error(e);
@@ -877,7 +915,13 @@ fn unknown(t: &mut Thread, me: &mut Client, a: Args) {
 /// Puts a command into the open transaction.
 pub fn queue(me: &mut Client, cmd: &'static Command, a: Args) {
     let q = Queued { cmd, args: a.iter().map(|x| x.to_vec()).collect() };
-    me.multi.as_mut().unwrap().queue.push(q);
+    let m = me.multi.as_mut().unwrap();
+    if cmd.real() == "select"
+        && let Some(n) = crate::text::int(a[1])
+    {
+        m.db = usize::try_from(n).ok();
+    }
+    m.queue.push(q);
     me.out.raw(b"+QUEUED\r\n");
 }
 impl Gate {

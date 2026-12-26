@@ -27,6 +27,7 @@ macro_rules! wide {
     )*};
 }
 
+pub mod acl;
 pub mod admin;
 pub mod bits;
 pub mod client;
@@ -51,6 +52,7 @@ pub mod zset;
 pub type List = &'static [(&'static str, Handler)];
 pub fn handlers() -> HashMap<&'static str, Handler> {
     let all: &[List] = &[
+        acl::LIST,
         admin::LIST,
         bits::LIST,
         client::LIST,

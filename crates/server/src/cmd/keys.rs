@@ -4,12 +4,10 @@ use crate::command::Command;
 use crate::config;
 use crate::exec::{Args, Ctx, Fail, NO_KEY, NOT_INT, Res, SYNTAX};
 use crate::notify::GENERIC;
-use crate::server::srv;
 use crate::text;
 use densor_store::bytes::IntText;
 use densor_store::record::Kind;
 use densor_store::value::{Value, View};
-use std::sync::atomic::Ordering::*;
 
 pub const LIST: List = &[
     ("del", |c, a| del(c, a)),
@@ -102,7 +100,7 @@ pub const LIST: List = &[
     ("object", |c, _| Err(super::admin::no_sub(c.cmd))),
     ("object|help", super::admin::help),
     ("object|encoding", |c, a| {
-        let e = c.look(a[2], |_, v| v.map(encoding)).ok_or(NO_KEY)?;
+        let e = encoding_of(c, a[2])?;
         c.out.text(e);
         Ok(())
     }),
@@ -143,8 +141,22 @@ pub fn other_db<'a>(cmd: &Command, a: Args<'a>) -> Option<(usize, &'a [u8])> {
     if cmd.name == "move" {
         return Some((n(a.get(2)?)?, a[1]));
     }
-    let i = (3..a.len()).find(|i| is(a[*i], "db"))?;
-    Some((n(a.get(i + 1)?)?, a[2]))
+    // The last one counts.
+    Some((n(a[copy_dbs(a).last()?])?, a[2]))
+}
+/// Places of the database numbers of COPY.
+pub fn copy_dbs(a: Args) -> impl Iterator<Item = usize> {
+    let mut i = 3;
+    std::iter::from_fn(move || {
+        while i < a.len() {
+            i += 1;
+            if is(a[i - 1], "db") && i < a.len() {
+                i += 1;
+                return Some(i - 1);
+            }
+        }
+        None
+    })
 }
 impl Ctx<'_> {
     pub fn set_expiry(&mut self, key: &[u8], at: u64) {
@@ -318,10 +330,11 @@ pub fn duplicate(c: &mut Ctx, key: &[u8]) -> Option<(Value, u64)> {
 }
 fn copy(c: &mut Ctx, a: Args) -> Res {
     let (mut n, mut replace, mut i) = (c.me.db as i64, false, 3);
+    let mut dbs = copy_dbs(a).peekable();
     while i < a.len() {
         if is(a[i], "replace") {
             replace = true;
-        } else if is(a[i], "db") && i + 1 < a.len() {
+        } else if dbs.next_if_eq(&(i + 1)).is_some() {
             n = text::int(a[i + 1]).ok_or(NOT_INT)?;
             if !(0..c.s.dbs() as i64).contains(&n) {
                 return Err("ERR DB index is out of range".into());
@@ -357,6 +370,11 @@ fn copy(c: &mut Ctx, a: Args) -> Res {
     c.changed_in(n, GENERIC, "copy_to", a[2]);
     c.out.int(1);
     Ok(())
+}
+pub fn encoding_of(c: &mut Ctx, key: &[u8]) -> Res<&'static str> {
+    let e = c.look(key, |_, v| v.map(encoding)).ok_or(NO_KEY)?;
+    let edited = c.db.head(c.s, &c.key(key), c.at, c.held).is_some_and(|r| r.edited());
+    Ok(if edited { "raw" } else { e })
 }
 /// What OBJECT ENCODING says. Clients expect these names.
 pub fn encoding(v: View) -> &'static str {
@@ -444,10 +462,12 @@ fn flush(c: &mut Ctx, a: Args, one: Option<usize>) -> Res {
         _ => return Err(SYNTAX),
     }
     empty(c, one);
+    // It counts as a change before the save, which starts to count anew.
+    c.t.st.dirty.add(1);
+    c.send(a);
     if one.is_none() {
         crate::save::emptied();
     }
-    c.dirty += 1;
     c.out.ok();
     Ok(())
 }
@@ -491,8 +511,4 @@ fn swap(c: &mut Ctx, a: Args) -> Res {
 /// Kinds by the names clients use.
 pub fn kind_of(b: &[u8]) -> Option<Kind> {
     Kind::ALL.into_iter().find(|k| is(b, k.name()))
-}
-/// Whether the policy for memory keeps track of reads.
-pub fn passive() -> bool {
-    srv().passive_expire.load(Relaxed)
 }

@@ -33,8 +33,13 @@ pub const LIST: List = &[
         let i = text::int(a[2]).ok_or(NOT_INT)?;
         let done = c.edit::<Items, _>(a[1], |_, l, _| {
             let Some(i) = place(i, l.len()) else { return false };
+            // The new entry counts on top of the old one for a moment.
+            let (most, count) = limits();
+            if l.view().enc() == 0 && (l.len() + 1 > count || bytes(l) + a[3].len() > most) {
+                l.set_enc(1);
+            }
             l.put(i, Item::new(a[3]), true);
-            fit(l);
+            shrink(l);
             true
         })?;
         if !done {

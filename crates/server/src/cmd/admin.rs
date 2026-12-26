@@ -341,9 +341,14 @@ pub fn rewrite(all: bool) -> Result<(), String> {
         // An empty value of a setting that nobody set says nothing.
         put(i.name, lines(i, &v), all || !i.is_default(&v));
     }
-    let users = srv().acl.lines();
-    let n = users.len();
-    put("user", users, n > 1);
+    // With an ACL file the users are there.
+    let acl = &srv().acl;
+    let show = conf.text("aclfile").is_empty() && !acl.untouched(&conf.text("requirepass"));
+    let users: Vec<String> = if show { acl.lines().iter().map(|l| crate::acl::for_file(l)).collect() } else { vec![] };
+    for kind in ["role", "user"] {
+        let mine = |l: &&String| l.split(' ').next() == Some(kind);
+        put(kind, users.iter().filter(mine).cloned().collect(), true);
+    }
     let mut text = String::new();
     let mut empty = true;
     for l in out.into_iter().flatten() {
@@ -388,7 +393,7 @@ pub fn show(t: &mut Thread, me: &Client, cmd: &Command, a: Args) {
     if !srv().has(gate::MONITOR) {
         return;
     }
-    let us = t.now_us();
+    let us = t.moment();
     let from = match () {
         _ if me.flags & state::SCRIPT != 0 => "lua".into(),
         _ if me.flags & state::UNIX != 0 => format!("unix:{}", me.info.addr.trim_end_matches(":0")),

@@ -5,7 +5,7 @@ use crate::chunk::Chunk;
 use crate::epoch::{Epochs, wait};
 use crate::index::{HEAPED, Hit, Segment, TAG_BITS, Table};
 use crate::pack;
-use crate::record::{EXP, HEAP, KeyCode, Kind, PACKED, Rec, flags, racy_copy, room, write};
+use crate::record::{EDITED, EXP, HEAP, KeyCode, Kind, PACKED, Rec, flags, racy_copy, room, write};
 use crate::snap::Snapshots;
 use crate::value::{Form, Text, Typed, Value, View};
 use std::sync::Mutex;
@@ -22,6 +22,8 @@ pub struct Edit {
     pub found: bool,
     /// Set by the command when it left the value as it was: nothing is written.
     pub same: bool,
+    /// Set by the commands that change a string in place.
+    pub edited: bool,
 }
 #[derive(Clone, Copy)]
 pub struct Key<'a> {
@@ -513,8 +515,12 @@ impl Db {
     pub fn unlock(&self, seg: usize, hidden: bool) {
         self.segs[seg].unlock(hidden)
     }
-    /// Stores a string and drops what was there. `packed` tells that `val` is packed already.
+    /// Stores a string and drops what was there.
     pub fn set(&self, s: &Store, l: &mut Local, k: &Key, val: &[u8], exp: u64) {
+        self.set_as(s, l, k, val, exp, false)
+    }
+    #[inline(always)]
+    fn set_as(&self, s: &Store, l: &mut Local, k: &Key, val: &[u8], exp: u64, edited: bool) {
         if val.len() > INLINE_MOST {
             return self.put(s, l, k, Value::Str(Text::Big(Chunk::new(val, 0))), exp);
         }
@@ -522,6 +528,7 @@ impl Db {
         if let Some(h) = &hit
             && h.rec.vlen == val.len()
             && h.rec.kind() == Kind::Str
+            && h.rec.edited() == edited
             && !h.rec.has(HEAP | PACKED)
             && (h.rec.exp != 0) == (exp != 0)
             && !s.snaps.active()
@@ -540,7 +547,7 @@ impl Db {
             h.rec.seen();
             return;
         }
-        self.replace(s, l, k, hit, flags(Kind::Str, false, false), exp, val, u64::MAX, true);
+        self.replace(s, l, k, hit, if edited { EDITED } else { 0 }, exp, val, u64::MAX, true);
     }
     fn due(&self, s: &Store, r: &Rec, exp: u64) {
         let m = s.arena.meta((s.arena.offset(r.p) / BLOCK) as u32);
@@ -703,7 +710,7 @@ impl Db {
         }
         let large = live.is_some_and(|r| r.has(HEAP));
         let was = live.map_or(0, |r| r.exp);
-        let mut edit = Edit { exp: was, found: live.is_some(), same: false };
+        let mut edit = Edit { exp: was, found: live.is_some(), same: false, edited: false };
         let mut v = match live {
             Some(r) if large => {
                 // SAFETY: the hold of the record is taken over until the value is written back below.
@@ -731,7 +738,7 @@ impl Db {
         };
         let res = f(&mut v, &mut edit);
         let mut v = v.into();
-        let exp = edit.exp;
+        let (exp, edited) = (edit.exp, edit.edited);
         if v.is_gone() || (edit.same && live.is_none()) {
             if let Some(h) = &hit
                 && (live.is_some() || !edit.same)
@@ -765,9 +772,13 @@ impl Db {
             (Form::Large(p), _) => {
                 self.replace(s, l, k, hit, flags(kind, true, false), exp, &p.to_le_bytes(), due, !large)
             }
-            (Form::Small(b), Some(r)) if exp == was && !r.has(HEAP | PACKED) && r.val() == b => {}
-            (Form::Small(b), _) if kind == Kind::Str && !large => self.set(s, l, k, b, exp),
-            (Form::Small(b), _) => self.replace(s, l, k, hit, flags(kind, false, false), exp, b, due, !large),
+            (Form::Small(b), Some(r))
+                if exp == was && !r.has(HEAP | PACKED) && r.edited() == edited && r.val() == b => {}
+            (Form::Small(b), _) if kind == Kind::Str && !large => self.set_as(s, l, k, b, exp, edited),
+            (Form::Small(b), _) => {
+                let flags = if edited { EDITED } else { flags(kind, false, false) };
+                self.replace(s, l, k, hit, flags, exp, b, due, !large)
+            }
         });
         Ok(res)
     }
