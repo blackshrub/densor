@@ -58,7 +58,215 @@ pub const LIST: List = &[
     ("append", append),
     ("strlen", |c, a| c.text(a[1], |o, v| o.count(v.map_or(0, |v| v.len())))),
     ("lcs", lcs),
+    ("delifeq", |c, a| delete_if(c, a[1], |v| v == a[2])),
+    ("delex", |c, a| match () {
+        _ if is(a[2], "ifeq") => delete_if(c, a[1], |v| v == a[3]),
+        _ if is(a[2], "ifne") => delete_if(c, a[1], |v| v != a[3]),
+        _ => Err(SYNTAX),
+    }),
+    ("msetex", msetex),
+    ("increx", increx),
 ];
+/// Deletes a string if its value passes a test, as the end of a lock or a lease needs it.
+fn delete_if(c: &mut Ctx, key: &[u8], f: impl FnOnce(&[u8]) -> bool) -> Res {
+    let hit = c.text(key, |_, v| v.is_some_and(f))?;
+    if hit {
+        c.remove(key);
+        c.changed(GENERIC, "del", key);
+        c.send(&[b"DEL", key]);
+    }
+    c.out.int(hit as i64);
+    Ok(())
+}
+/// Reads the words that say when a key ends. None: the word is none of them.
+fn read_expiry(c: &Ctx, w: &[u8], next: Option<&&[u8]>) -> Option<Res<u64>> {
+    let unit = match () {
+        _ if is(w, "ex") || is(w, "exat") => 1000,
+        _ if is(w, "px") || is(w, "pxat") => 1,
+        _ => return None,
+    };
+    Some(next.ok_or(SYNTAX).and_then(|n| expiry(c, n, unit, w.len() == 2)))
+}
+/// MSETEX count key value ... [NX|XX] [EX s|PX ms|EXAT s|PXAT ms|KEEPTTL]
+fn msetex(c: &mut Ctx, a: Args) -> Res {
+    let bad = "ERR invalid numkeys value or out of range";
+    let n = text::int(a[1]).filter(|n| (1..=i32::MAX as i64).contains(n)).ok_or(bad)? as usize;
+    let from = 2 + 2 * n;
+    if from > a.len() {
+        return Err(SYNTAX);
+    }
+    let (mut cond, mut exp, mut i) = (None, Expiry::None, from);
+    while i < a.len() {
+        if cond.is_none() && (is(a[i], "nx") || is(a[i], "xx")) {
+            cond = Some(is(a[i], "xx"));
+        } else if exp == Expiry::None && is(a[i], "keepttl") {
+            exp = Expiry::Keep;
+        } else if exp == Expiry::None
+            && let Some(at) = read_expiry(c, a[i], a.get(i + 1))
+        {
+            exp = Expiry::At(at?);
+            i += 1;
+        } else {
+            return Err(SYNTAX);
+        }
+        i += 1;
+    }
+    if let Some(there) = cond
+        && a[2..from].iter().step_by(2).any(|k| c.exists(k) != there)
+    {
+        c.out.int(0);
+        return Ok(());
+    }
+    for p in a[2..from].chunks(2) {
+        let at = match exp {
+            Expiry::None => 0,
+            Expiry::Keep => c.expiry(p[0]).unwrap_or(0),
+            Expiry::At(t) => t,
+        };
+        c.set(p[0], p[1], at);
+        c.changed(STRING, "set", p[0]);
+        if let Expiry::At(_) = exp {
+            c.event(GENERIC, "expire", p[0]);
+        }
+    }
+    if let Expiry::At(t) = exp {
+        let t = IntText::new(t as i64);
+        let mut v = a[..from].to_vec();
+        v.extend([b"PXAT" as &[u8], &t]);
+        c.send(&v);
+    }
+    c.out.int(1);
+    Ok(())
+}
+/// INCREX key [NX|XX] [EX s|PX ms|EXAT s|PXAT ms|PERSIST] [ENX] [BYINT n|BYFLOAT f] [LBOUND l] [UBOUND u] [SATURATE]
+fn increx(c: &mut Ctx, a: Args) -> Res {
+    let (mut cond, mut at, mut keep_time, mut full) = (None, None, false, false);
+    let (mut by, mut low, mut high): (Option<(&[u8], bool)>, Option<&[u8]>, Option<&[u8]>) = (None, None, None);
+    let mut i = 2;
+    while i < a.len() {
+        let (w, next) = (a[i], a.get(i + 1));
+        let mut two = true;
+        match next {
+            _ if cond.is_none() && (is(w, "nx") || is(w, "xx")) => (cond, two) = (Some(is(w, "xx")), false),
+            _ if at.is_none() && is(w, "persist") => (at, two) = (Some(0), false),
+            _ if is(w, "enx") => (keep_time, two) = (true, false),
+            _ if is(w, "saturate") => (full, two) = (true, false),
+            Some(n) if by.is_none() && (is(w, "byint") || is(w, "byfloat")) => by = Some((n, w.len() == 7)),
+            Some(n) if low.is_none() && is(w, "lbound") => low = Some(n),
+            Some(n) if high.is_none() && is(w, "ubound") => high = Some(n),
+            n => match read_expiry(c, w, n).filter(|_| at.is_none()) {
+                Some(t) => at = Some(t?),
+                None => return Err(SYNTAX),
+            },
+        }
+        i += 1 + two as usize;
+    }
+    let (by, float) = by.unwrap_or((b"1", false));
+    let (kind, by_kind) = if float {
+        ("is not a valid float", "ERR Increment is not a valid float")
+    } else {
+        ("is not an integer or out of range", "ERR Increment is not an integer or out of range")
+    };
+    let number = |b: &[u8]| if float { text::float(b) } else { text::int(b).map(|n| n as f64) };
+    if number(by).ok_or(by_kind)?.is_infinite() {
+        return Err("ERR BYFLOAT increment cannot be Infinity".into());
+    }
+    for (name, v) in [("LBOUND", low), ("UBOUND", high)] {
+        if v.is_some_and(|v| number(v).is_none()) {
+            return Err(format!("ERR {name} {kind}").into());
+        }
+    }
+    // Whole numbers are compared as such: a float does not hold all of them.
+    let less = |x: &[u8], y: &[u8]| match float {
+        true => text::float(x) < text::float(y),
+        false => text::int(x) < text::int(y),
+    };
+    if let (Some(l), Some(h)) = (low, high)
+        && less(h, l)
+    {
+        return Err("ERR LBOUND can't be greater than UBOUND".into());
+    }
+    if keep_time && at.is_none_or(|t| t == 0) {
+        return Err("ERR ENX flag requires an expiration".into());
+    }
+    let old = c.text(a[1], |_, v| v.map(|v| v.to_vec()))?;
+    let reply = |c: &mut Ctx, new: &[u8], step: &[u8]| {
+        c.out.array(2);
+        for v in [new, step] {
+            if float { c.out.precise(v) } else { c.out.int(text::int(v).unwrap_or(0)) }
+        }
+        Ok(())
+    };
+    let was = old.as_deref().unwrap_or(b"0");
+    match number(was) {
+        None => return Err(if float { NOT_FLOAT } else { NOT_INT }),
+        Some(v) if v.is_infinite() => return Err("ERR value cannot be Infinity".into()),
+        _ => {}
+    }
+    if cond.is_some_and(|there| old.is_some() != there) {
+        return reply(c, was, b"0");
+    }
+    let minus = |b: &[u8]| match b.strip_prefix(b"-") {
+        Some(b) => b.to_vec(),
+        None => [b"-", b.strip_prefix(b"+").unwrap_or(b)].concat(),
+    };
+    let sum = |x: &[u8], y: &[u8]| match float {
+        true => text::add(x, y),
+        false => text::int(x)?.checked_add(text::int(y)?).map(|n| IntText::new(n).to_vec()),
+    };
+    let new = sum(was, by);
+    // Which bound the sum breaks: true for the upper one.
+    let broken = match &new {
+        None => Some(!by.starts_with(b"-")),
+        Some(n) if high.is_some_and(|h| less(h, n)) => Some(true),
+        Some(n) if low.is_some_and(|l| less(n, l)) => Some(false),
+        _ => None,
+    };
+    let new = match broken {
+        None => new.unwrap(),
+        Some(_) if !full => return reply(c, was, b"0"),
+        Some(up) => match if up { high } else { low } {
+            Some(b) if float => text::add(b, b"0").ok_or("ERR applied increment would be Infinity")?,
+            Some(b) => IntText::new(text::int(b).unwrap()).to_vec(),
+            None if float => return Err("ERR applied increment would be Infinity".into()),
+            None => IntText::new(if up { i64::MAX } else { i64::MIN }).to_vec(),
+        },
+    };
+    let step = if float {
+        text::add(&new, &minus(was)).ok_or("ERR applied increment would be Infinity")?
+    } else {
+        let (n, w) = (text::int(&new).unwrap(), text::int(was).unwrap());
+        IntText::new(n.checked_sub(w).ok_or("ERR applied increment would overflow")?).to_vec()
+    };
+    let had = c.expiry(a[1]).unwrap_or(0);
+    if keep_time && had != 0 {
+        at = None;
+    }
+    if at.is_some_and(|t| t != 0 && t <= c.now) {
+        if old.is_some() {
+            c.remove(a[1]);
+            c.changed(GENERIC, "del", a[1]);
+            c.send(&[b"DEL", a[1]]);
+        }
+        return reply(c, &new, &step);
+    }
+    c.set(a[1], &new, at.unwrap_or(had));
+    c.changed(STRING, if float { "incrbyfloat" } else { "incrby" }, a[1]);
+    match at {
+        Some(0) => {
+            if had != 0 {
+                c.event(GENERIC, "persist", a[1]);
+            }
+            c.send(&[b"SET", a[1], &new]);
+        }
+        Some(t) => {
+            c.event(GENERIC, "expire", a[1]);
+            c.send(&[b"SET", a[1], &new, b"PXAT", &IntText::new(t as i64)]);
+        }
+        None => c.send(&[b"SET", a[1], &new, b"KEEPTTL"]),
+    }
+    reply(c, &new, &step)
+}
 
 fn get(c: &mut Ctx, a: Args) -> Res {
     if !c.held {

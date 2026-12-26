@@ -129,9 +129,13 @@ pub const LIST: List = &[
     ("zinterstore", |c, a| combine(c, a, Op::Inter, true)),
     ("zdiffstore", |c, a| combine(c, a, Op::Diff, true)),
     ("zintercard", |c, a| {
-        let n = text::int(a[1]).filter(|n| *n > 0).ok_or("ERR numkeys should be greater than 0")? as usize;
+        let n = text::int(a[1]).ok_or(NOT_INT)?;
+        if n < 1 {
+            return Err(format!("ERR at least 1 input key is needed for '{}' command", c.cmd.name).into());
+        }
+        let n = n as usize;
         if n > a.len() - 2 {
-            return Err("ERR Number of keys can't be greater than number of args".into());
+            return Err(SYNTAX);
         }
         let most = match &a[2 + n..] {
             [] => 0,

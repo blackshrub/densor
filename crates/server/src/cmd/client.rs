@@ -144,7 +144,9 @@ pub const LIST: List = &[
         let done = w.is_some_and(|w| {
             let hit = w.cancel();
             if hit {
-                let b = w.answer(error.then_some("UNBLOCKED client unblocked via CLIENT UNBLOCK"));
+                let error = error.then_some("UNBLOCKED client unblocked via CLIENT UNBLOCK");
+                w.count(c.t, error);
+                let b = w.answer(error);
                 post(c.t, w.info.thread, Mail::Woken { id: id as u64, b, sent: 0 });
             }
             hit

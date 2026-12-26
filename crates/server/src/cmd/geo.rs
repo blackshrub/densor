@@ -353,16 +353,7 @@ fn radius(a: &[&[u8]]) -> Res<(Shape, f64)> {
 }
 fn position(o: &mut Out, p: Point) {
     o.array(2);
-    for v in [p.0, p.1] {
-        let t = text::human(v);
-        if o.v3 {
-            o.raw(b",");
-            o.raw(&t);
-            o.raw(b"\r\n");
-        } else {
-            o.bulk(&t);
-        }
-    }
+    [p.0, p.1].iter().for_each(|v| o.precise(&text::human(*v)));
 }
 /// A distance with four digits behind the point.
 fn metres(o: &mut Out, d: f64) {

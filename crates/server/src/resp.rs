@@ -91,6 +91,15 @@ impl Out {
             self.bulk(&t)
         }
     }
+    /// A number that is text already, with all its digits.
+    pub fn precise(&mut self, t: &[u8]) {
+        if !self.v3 {
+            return self.bulk(t);
+        }
+        self.b.push(b',');
+        self.raw(t);
+        self.raw(b"\r\n")
+    }
     pub fn bool(&mut self, v: bool) {
         match (self.v3, v) {
             (true, true) => self.raw(b"#t\r\n"),
@@ -156,9 +165,11 @@ pub struct Limits {
     /// Clients that did not log in yet may send small requests only.
     pub trusted: bool,
 }
-/// The number behind a type byte. None: the line is not complete.
+const NO_CRLF: &str = "invalid CRLF in request";
+/// The number behind a type byte. None: the line is not complete. Err: what is wrong with it, or nothing for the
+/// number itself.
 #[inline(always)]
-fn number(b: &[u8], mut i: usize) -> Option<Result<(i64, usize), ()>> {
+fn number(b: &[u8], mut i: usize) -> Option<Result<(i64, usize), Option<&'static str>>> {
     let (from, neg) = (i, b.get(i) == Some(&b'-'));
     i += neg as usize;
     let mut n = 0i64;
@@ -168,12 +179,15 @@ fn number(b: &[u8], mut i: usize) -> Option<Result<(i64, usize), ()>> {
             if i + 1 >= b.len() {
                 return None;
             }
-            let empty = i == from + neg as usize;
-            return Some(if empty { Err(()) } else { Ok((if neg { -n } else { n }, i + 2)) });
+            return Some(match () {
+                _ if i == from + neg as usize => Err(None),
+                _ if b[i + 1] != b'\n' => Err(Some(NO_CRLF)),
+                _ => Ok((if neg { -n } else { n }, i + 2)),
+            });
         }
         if !c.is_ascii_digit() || i - from > 18 {
             // Wait for the end of the line before calling it wrong.
-            return b[i..].iter().take(1 << 16).any(|c| *c == b'\r').then_some(Err(()));
+            return b[i..].iter().take(1 << 16).any(|c| *c == b'\r').then_some(Err(None));
         }
         n = n * 10 + (c - b'0') as i64;
         i += 1;
@@ -189,7 +203,9 @@ pub fn parse(b: &[u8], at: usize, args: &mut Vec<(u32, u32)>, lim: &Limits) -> P
         return Parsed::More(1);
     }
     if b[at] != b'*' {
-        return match b[at..].iter().position(|c| *c == b'\n') {
+        // A zero hides the end of the line, as it does in the servers clients know.
+        let end = b[at..].iter().position(|c| *c == b'\n' || *c == 0).filter(|n| b[at + n] != 0);
+        return match end {
             Some(n) if n <= lim.line => {
                 let end = if n > 0 && b[at + n - 1] == b'\r' { at + n - 1 } else { at + n };
                 args.push((at as u32, end as u32));
@@ -203,7 +219,7 @@ pub fn parse(b: &[u8], at: usize, args: &mut Vec<(u32, u32)>, lim: &Limits) -> P
     let (n, mut i) = match number(b, at + 1) {
         None if left > lim.line => return bad(long),
         None => return Parsed::More(left + 1),
-        Some(Err(())) => return bad("invalid multibulk length"),
+        Some(Err(e)) => return bad(e.unwrap_or("invalid multibulk length")),
         Some(Ok(x)) => x,
     };
     if n > i32::MAX as i64 {
@@ -222,6 +238,7 @@ pub fn parse(b: &[u8], at: usize, args: &mut Vec<(u32, u32)>, lim: &Limits) -> P
             None if b.len() - i > lim.line => return bad("too big bulk count string"),
             None => return Parsed::More(left + 1),
             Some(Ok((len, j))) if len >= 0 && len <= lim.bulk as i64 => (len as usize, j),
+            Some(Err(Some(e))) => return bad(e),
             Some(_) => return bad("invalid bulk length"),
         };
         if len > 16384 && !lim.trusted {
@@ -229,6 +246,9 @@ pub fn parse(b: &[u8], at: usize, args: &mut Vec<(u32, u32)>, lim: &Limits) -> P
         }
         if j + len + 2 > b.len() {
             return Parsed::More(j + len + 2 - at);
+        }
+        if b[j + len..j + len + 2] != *b"\r\n" {
+            return bad(NO_CRLF);
         }
         args.push((j as u32, (j + len) as u32));
         i = j + len + 2;
@@ -253,9 +273,10 @@ mod tests {
             let Parsed::More(m) = parse(&b[..n], 0, &mut a, &lim) else { panic!("{n}") };
             assert!(m > n && m <= 20, "{n} {m}");
         }
-        for x in ["*x\r\n", "*1\r\n+3\r\n", "*1\r\n$-1\r\n", "*1\r\n$2000000\r\n", "*\r\n"] {
+        for x in ["*x\r\n", "*1\r\n+3\r\n", "*1\r\n$-1\r\n", "*1\r\n$2000000\r\n", "*\r\n", "*1\rx", "*1\r\n$1\r\nabc"] {
             assert!(matches!(parse(x.as_bytes(), 0, &mut a, &lim), Parsed::Bad(_)), "{x}");
         }
+        assert_eq!(parse(b"\0a\nPING\r\n", 0, &mut a, &lim), Parsed::More(10));
         assert_eq!(parse(b"*0\r\n", 0, &mut a, &lim), Parsed::Done(4));
         assert_eq!(parse(b"*-1\r\n", 0, &mut a, &lim), Parsed::Done(5));
     }

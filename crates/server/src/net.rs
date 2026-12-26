@@ -177,7 +177,7 @@ impl Worker {
     }
     /// One turn: memory that `f` finds stays valid until the end, and nobody stops the world meanwhile.
     fn turn(&mut self, f: impl FnOnce(&mut Worker)) {
-        let (sv, start) = (srv(), clock::ticks());
+        let (sv, start, ran) = (srv(), clock::ticks(), self.t.ran);
         sv.store.epochs.enter(self.t.id);
         self.t.sync_clock();
         f(self);
@@ -195,8 +195,11 @@ impl Worker {
         }
         sv.store.epochs.leave(self.t.id);
         sv.store.collect(&mut self.t.l, self.t.now);
-        self.t.st.turns.add(1);
-        self.t.st.busy.add(clock::ticks().wrapping_sub(start));
+        let (st, took) = (self.t.st, clock::ticks().wrapping_sub(start));
+        st.turns.add(1);
+        st.busy.add(took);
+        st.longest.most(took);
+        st.fullest.most(self.t.ran - ran);
     }
 
     // ---- mail
@@ -494,7 +497,9 @@ impl Worker {
                     let line = &data[at..end];
                     match text::words(line) {
                         None => {
-                            c.out.error("ERR Protocol error: unbalanced quotes in request");
+                            let e = "ERR Protocol error: unbalanced quotes in request";
+                            srv().failed(e);
+                            c.out.error(e);
                             self.end_after_reply(c);
                             break;
                         }
@@ -517,7 +522,9 @@ impl Worker {
                     at = after;
                 }
                 Some(Parsed::Bad(e)) => {
-                    c.out.error(&format!("ERR {e}"));
+                    let e = format!("ERR {e}");
+                    srv().failed(&e);
+                    c.out.error(&e);
                     self.end_after_reply(c);
                     break;
                 }
@@ -702,6 +709,7 @@ impl Worker {
                     return;
                 }
                 w.wake(c);
+                x.count(&w.t, None);
                 let from = c.out.at();
                 crate::interest::time_is_over(&mut c.out, &x);
                 w.after(c, from);

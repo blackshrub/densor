@@ -333,7 +333,8 @@ fn bitfield(c: &mut Ctx, a: Args, only_read: bool) -> Res {
             new += (longer || v != old) as u64;
         }
         // The string grew even when no field was written.
-        e.same = new == 0 && !longer;
+        new = new.max(longer as u64);
+        e.same = new == 0;
         new
     })?;
     if new > 0 {

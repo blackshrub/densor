@@ -15,9 +15,15 @@ use std::sync::{Arc, Mutex};
 const SHARDS: usize = 256;
 const FILTER: usize = 1 << 16;
 
+/// A client that watches a key.
+struct Watcher {
+    spoiled: Arc<AtomicBool>,
+    /// The time of the key was over already, so that its end is no change.
+    stale: Arc<AtomicBool>,
+}
 #[derive(Default)]
 struct Entry {
-    watch: Vec<Arc<AtomicBool>>,
+    watch: Vec<Watcher>,
     wait: Vec<Arc<Waiter>>,
 }
 type Shard = Mutex<HashMap<Box<[u8]>, Entry>>;
@@ -69,38 +75,60 @@ impl Interest {
         }
         self.shards[h as usize % SHARDS].lock().unwrap().get(&n[..]).map(f)
     }
-    /// A key changed. The lock of the key is held.
-    pub fn touch(&self, db: u32, key: &[u8], ready: &mut VecDeque<(u32, Vec<u8>)>) {
+    /// A key changed, or was removed because its time was over (`over`). The lock of the key is held.
+    pub fn touch(&self, db: u32, key: &[u8], over: bool, ready: &mut VecDeque<(u32, Vec<u8>)>) {
         let waits = self.look(db, key, |e| {
-            e.watch.iter().for_each(|w| w.store(true, SeqCst));
+            for w in &e.watch {
+                if !(over && w.stale.swap(false, SeqCst)) {
+                    w.spoiled.store(true, SeqCst);
+                }
+            }
             !e.wait.is_empty()
         });
         if waits == Some(true) && !ready.iter().any(|r| r.0 == db && r.1 == key) {
             ready.push_back((db, key.to_vec()));
         }
     }
-    /// Marks all watchers of a database, for commands that change it as a whole. `hit` tells which keys changed.
-    pub fn touch_all(&self, db: u32, mut hit: impl FnMut(&[u8]) -> bool, ready: &mut VecDeque<(u32, Vec<u8>)>) {
+    /// A whole database makes way for another, or for nothing. `old` and `new` tell whether a key is there, and then
+    /// whether its time is over.
+    pub fn touch_all(
+        &self,
+        db: u32,
+        old: impl Fn(&[u8]) -> Option<bool>,
+        new: impl Fn(&[u8]) -> Option<bool>,
+        ready: &mut VecDeque<(u32, Vec<u8>)>,
+    ) {
         for s in &self.shards {
-            for (n, e) in s.lock().unwrap().iter() {
-                if n[..4] == db.to_le_bytes() && hit(&n[4..]) {
-                    e.watch.iter().for_each(|w| w.store(true, SeqCst));
-                    if !e.wait.is_empty() {
-                        ready.push_back((db, n[4..].to_vec()));
+            for (n, e) in s.lock().unwrap().iter().filter(|(n, _)| n[..4] == db.to_le_bytes()) {
+                let (old, new) = (old(&n[4..]), new(&n[4..]));
+                if old.is_none() && new.is_none() {
+                    continue;
+                }
+                for w in &e.watch {
+                    // A key that was over and is still over, or gone, did not change for anybody.
+                    let was = w.stale.load(SeqCst) || old.is_none();
+                    if was && new != Some(false) {
+                        w.stale.store(new.is_some(), SeqCst);
+                    } else {
+                        w.spoiled.store(true, SeqCst);
                     }
+                }
+                if !e.wait.is_empty() {
+                    ready.push_back((db, n[4..].to_vec()));
                 }
             }
         }
     }
     /// The lock of the key is held, at least shared.
     pub fn watch(&self, me: &mut Client, db: u32, key: &[u8], stale: bool) {
-        self.change(db, key, 1, |e| e.watch.push(me.spoiled.clone()));
+        let stale = Arc::new(AtomicBool::new(stale));
+        self.change(db, key, 1, |e| e.watch.push(Watcher { spoiled: me.spoiled.clone(), stale: stale.clone() }));
         me.watch.push(Watch { db, key: key.to_vec(), stale });
     }
     pub fn unwatch(&self, me: &Client) {
         for w in &me.watch {
             self.change(w.db, &w.key, -1, |e| {
-                if let Some(i) = e.watch.iter().position(|x| Arc::ptr_eq(x, &me.spoiled)) {
+                if let Some(i) = e.watch.iter().position(|x| Arc::ptr_eq(&x.stale, &w.stale)) {
                     e.watch.swap_remove(i);
                 }
             });
@@ -183,6 +211,15 @@ impl Waiter {
         let i = &srv().interest;
         for k in &self.keys {
             i.change(self.db as u32, k, -1, |e| e.wait.retain(|w| !std::ptr::eq(&**w, self)));
+        }
+    }
+    /// Counts the command of a wait that nobody served.
+    pub fn count(&self, t: &Thread, error: Option<&str>) {
+        let st = &t.st.per[self.cmd.id];
+        st.calls.add(1);
+        if let Some(e) = error {
+            st.failed.add(1);
+            srv().failed(e);
         }
     }
     /// What the client hears when its wait ends early, with the usual empty reply or an error.

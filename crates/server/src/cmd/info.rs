@@ -224,12 +224,12 @@ pub fn info(c: &Ctx, words: &[&[u8]]) -> String {
     let has = |w: &str| words.iter().any(|x| x == w);
     let everything = has("everything");
     let mut p = Page(String::new());
-    for s in ALL {
+    for s in ALL.into_iter().chain(["debug"]) {
         let usual = words.is_empty() || has("default");
         let on = has(s)
             || (usual && DEFAULT.contains(&s))
-            || (has("all") && s != "module_list")
-            || everything
+            || (has("all") && s != "module_list" && s != "debug")
+            || (everything && s != "debug")
             || (s == "module_list" && has("modules"));
         if on {
             if !p.0.is_empty() {
@@ -256,6 +256,13 @@ fn section(c: &Ctx, name: &str, p: &mut Page) {
         "stats" => about_work(p),
         "replication" => crate::repl::info(&mut |k, v| p.put(k, v)),
         "cpu" => about_cpu(p),
+        "debug" => {
+            let most = |f: fn(&crate::server::Stats) -> &crate::server::Count| c.sv.stats.iter().map(|s| f(s).get()).max();
+            p.put("eventloop_duration_aof_sum", 0);
+            p.put("eventloop_duration_cron_sum", clock::to_us(crate::cron::BUSY.load(Relaxed)));
+            p.put("eventloop_duration_max", clock::to_us(most(|s| &s.longest).unwrap_or(0)));
+            p.put("eventloop_cmd_per_cycle_max", most(|s| &s.fullest).unwrap_or(0));
+        }
         "commandstats" => {
             for (cmd, n) in c.sv.table.all.iter().map(|x| (x, totals(x.id))).filter(|x| x.1[0] + x.1[2] + x.1[3] > 0) {
                 let name = cmd.name.replace(['#', ':', '\n', '\r'], "_");

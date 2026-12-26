@@ -10,7 +10,7 @@ macro_rules! bits {
 }
 /// Command flags, with the names clients see.
 pub mod flag {
-    bits! { u32;
+    bits! { u64;
         WRITE "write" READONLY "readonly" DENYOOM "denyoom" MODULE "module" ADMIN "admin" PUBSUB "pubsub"
         NOSCRIPT "noscript" BLOCKING "blocking" LOADING "loading" STALE "stale" SKIP_MONITOR "skip_monitor"
         SKIP_SLOWLOG "skip_slowlog" ASKING "asking" FAST "fast" NO_AUTH "no_auth" MAY_REPLICATE "may_replicate"
@@ -19,20 +19,24 @@ pub mod flag {
         ALLOW_BUSY "allow_busy" ARBITRARY "touches_arbitrary_keys" ALL_DBS "all_dbs"
     }
     /// Runs while all other threads are stopped.
-    pub const ALONE: u32 = 1 << 30;
+    pub const ALONE: u64 = 1 << 44;
     /// Goes through the database by itself, and so must not run while this thread holds locks.
-    pub const WALKS: u32 = 1 << 31;
-    pub const EXEC: u32 = 1 << 29;
-    pub const SORT: u32 = 1 << 28;
-    pub const SCRIPT: u32 = 1 << 27;
+    pub const WALKS: u64 = 1 << 45;
+    pub const EXEC: u64 = 1 << 43;
+    pub const SORT: u64 = 1 << 42;
+    pub const SCRIPT: u64 = 1 << 41;
     /// May name a key of another database.
-    pub const OTHER_DB: u32 = 1 << 26;
+    pub const OTHER_DB: u64 = 1 << 40;
+    /// Names the key it writes behind STORE or STOREDIST. The last one counts.
+    pub const GEO: u64 = 1 << 39;
+    /// Reads each key by itself, so that one key alone needs no lock.
+    pub const SINGLE: u64 = 1 << 38;
     /// Not shown by COMMAND INFO.
-    pub const HIDDEN: u32 = NO_MANDATORY_KEYS | PROTECTED | 63 << 26;
+    pub const HIDDEN: u64 = NO_MANDATORY_KEYS | PROTECTED | u64::MAX << 32;
 }
 /// Categories of commands, for access rules.
 pub mod category {
-    bits! { u32;
+    bits! { u64;
         KEYSPACE "keyspace" READ "read" WRITE "write" SET "set" SORTEDSET "sortedset" LIST "list" HASH "hash"
         STRING "string" BITMAP "bitmap" HYPERLOGLOG "hyperloglog" GEO "geo" STREAM "stream" PUBSUB "pubsub"
         ADMIN "admin" FAST "fast" SLOW "slow" BLOCKING "blocking" DANGEROUS "dangerous" CONNECTION "connection"
@@ -79,8 +83,8 @@ pub struct Command {
     pub name: String,
     pub run: Handler,
     pub arity: i32,
-    pub flags: u32,
-    pub acl: u32,
+    pub flags: u64,
+    pub acl: u64,
     pub specs: Vec<Spec>,
     /// First key, last key, step, for the common case. (0, 0, 0): no keys or not this simple.
     pub span: (usize, i64, usize),
@@ -90,7 +94,7 @@ pub struct Command {
 }
 impl Command {
     #[inline(always)]
-    pub fn has(&self, f: u32) -> bool {
+    pub fn has(&self, f: u64) -> bool {
         self.flags & f != 0
     }
     #[inline(always)]
@@ -126,8 +130,9 @@ impl Command {
         if self.specs.is_empty() {
             return Ok(());
         }
-        if self.name == "sort" || self.name == "sort_ro" {
-            return sort_keys(a, out);
+        if self.has(flag::SORT | flag::GEO) {
+            if self.has(flag::SORT) { sort_keys(a, out) } else { geo_keys(a, out) }
+            return Ok(());
         }
         for (n, s) in self.specs.iter().enumerate() {
             let first = match &s.begin {
@@ -178,7 +183,7 @@ impl Command {
     }
 }
 /// SORT names a second key behind STORE, at any place.
-fn sort_keys(a: Args, out: &mut Vec<Place>) -> Result<(), ()> {
+fn sort_keys(a: Args, out: &mut Vec<Place>) {
     out.push(Place { at: 1, read: true, write: false, spec: 0 });
     let (mut i, mut store) = (2, None);
     while i < a.len() {
@@ -194,7 +199,19 @@ fn sort_keys(a: Args, out: &mut Vec<Place>) -> Result<(), ()> {
         i += 1;
     }
     out.extend(store.map(|at| Place { at, read: false, write: true, spec: 2 }));
-    Ok(())
+}
+fn geo_keys(a: Args, out: &mut Vec<Place>) {
+    out.push(Place { at: 1, read: true, write: false, spec: 0 });
+    let (mut i, mut store) = (5, None);
+    while i + 1 < a.len() {
+        let spec = 1 + a[i].eq_ignore_ascii_case(b"storedist") as usize;
+        if spec == 2 || a[i].eq_ignore_ascii_case(b"store") {
+            store = Some(Place { at: i + 1, read: false, write: true, spec });
+            i += 1;
+        }
+        i += 1;
+    }
+    out.extend(store);
 }
 
 pub struct Table {
@@ -220,7 +237,7 @@ impl Table {
             let d = Json::read(l);
             let name = d.get("n").text().to_string();
             let Some(run) = handlers.get(name.as_str()).copied() else { continue };
-            let bits = |k: &str, names: &[(u32, &str)]| {
+            let bits = |k: &str, names: &[(u64, &str)]| {
                 d.get(k).list().iter().fold(0, |x, f| {
                     x | names.iter().find(|n| n.1 == f.text()).unwrap_or_else(|| panic!("flag {f:?}")).0
                 })
@@ -307,7 +324,7 @@ impl Table {
         }
     }
 }
-fn special(name: &str) -> u32 {
+fn special(name: &str) -> u64 {
     match name {
         "flushall" | "flushdb" | "swapdb" | "debug" | "config|resetstat" => flag::ALONE,
         "keys"
@@ -323,7 +340,9 @@ fn special(name: &str) -> u32 {
         | "replicaof"
         | "slaveof"
         | "function|restore" => flag::WALKS,
-        "exec" => flag::EXEC,
+        "exec" => flag::EXEC | flag::SKIP_SLOWLOG,
+        "georadius" | "georadiusbymember" => flag::GEO,
+        "pfcount" | "mget" | "exists" | "touch" => flag::SINGLE,
         "sort" | "sort_ro" => flag::SORT,
         "eval" | "evalsha" | "fcall" | "eval_ro" | "evalsha_ro" | "fcall_ro" => flag::SCRIPT,
         "copy" | "move" => flag::OTHER_DB,

@@ -467,10 +467,12 @@ mod tests {
 
     #[test]
     fn the_check_of_the_server_passes() {
+        config::HLL_SPARSE.put(3000);
         selftest(&mut Rng::new(1)).map_err(|e| e.0).unwrap();
     }
     #[test]
     fn the_sparse_form_holds_what_was_put_in() {
+        config::HLL_SPARSE.put(3000);
         let (mut r, mut v, mut m) = (Rng::new(2), empty(), [0u8; REGS]);
         for n in 0..1200 {
             // Few registers next to each other, so that steps are divided and joined.

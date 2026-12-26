@@ -251,10 +251,13 @@ fn run(c: config::Config) {
     for id in 0..sv.workers {
         memory::thread(&format!("work-{id}"), move || net::Worker::new(id).run());
     }
+    let _ = sv.store.tidy.hook.set(Box::new(exec::gone));
     memory::thread("tidy", move || {
-        let mut l = sv.store.local(sv.workers + server::helper::TIDY);
+        let mut t = exec::Thread::new(sv.workers + server::helper::TIDY);
         loop {
-            if !sv.store.tidy(&mut l, clock::now_ms()) {
+            let more = sv.store.tidy(&mut t.l, clock::now_ms());
+            exec::after_gone();
+            if !more {
                 sv.store.tidy.rest(std::time::Duration::from_millis(50));
             }
         }
@@ -273,6 +276,13 @@ fn run(c: config::Config) {
         }
         tell_supervisor(&sv.config);
     });
+    // Little data is there at once: nobody has to see a server that is not ready.
+    for _ in 0..200 {
+        if !sv.has(server::gate::LOADING) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     cron::run()
 }
 /// Reads what the disk holds.

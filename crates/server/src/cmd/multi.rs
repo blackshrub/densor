@@ -56,7 +56,7 @@ fn exec(c: &mut Ctx, _: Args) -> Res {
     // A watched key whose time ran out counts as changed, even when nobody removed it yet.
     let gone = c.me.watch.iter().any(|w| {
         let db = c.s.db(w.db as usize);
-        !w.stale && db.head(c.s, &c.s.key(&w.key), 0, c.held).is_some_and(|r| r.expired(c.now))
+        !w.stale.load(SeqCst) && db.head(c.s, &c.s.key(&w.key), 0, c.held).is_some_and(|r| r.expired(c.now))
     });
     let spoiled = c.me.spoiled.load(Relaxed) || gone;
     c.me.end_multi();

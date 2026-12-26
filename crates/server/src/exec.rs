@@ -16,9 +16,11 @@ use densor_store::list::ListRef;
 use densor_store::map::{HashRef, SetRef};
 use densor_store::record::{HEAP, Kind};
 use densor_store::stream::Stream;
+use densor_store::tidy::Gone;
 use densor_store::value::{Typed, View};
 use densor_store::zset::ZSetRef;
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
@@ -95,10 +97,20 @@ pub struct Thread {
     pub own: Vec<crate::net::Mail>,
     /// The limit for memory was reached when the command started.
     pub full: bool,
+    /// Keys that a command found expired and could not remove at once.
+    over: Vec<(u32, Vec<u8>)>,
+    /// Commands run so far.
+    pub ran: u64,
+}
+thread_local! {
+    static ID: Cell<usize> = const { Cell::new(usize::MAX) };
+    /// What the store's own work tells about keys goes through here: the thread itself is busy then.
+    static SIDE: RefCell<Option<Box<Thread>>> = const { RefCell::new(None) };
 }
 impl Thread {
     pub fn new(id: usize) -> Thread {
         let sv = srv();
+        ID.set(id);
         Thread {
             id,
             l: sv.store.local(id),
@@ -118,6 +130,8 @@ impl Thread {
             own_news: vec![],
             own: vec![],
             full: false,
+            over: vec![],
+            ran: 0,
         }
     }
     /// Start of a turn: reads the clock.
@@ -263,20 +277,17 @@ impl Ctx<'_> {
             return self.t.st.hits.add(1);
         }
         self.t.st.misses.add(1);
-        if self.db.timed_ever()
-            && !self.held
-            && self.at != 0
-            && self.sv.may_expire()
-            && self.db.head(self.s, k, 0, false).is_some()
-        {
-            let at = self.at;
-            locked(self.t, self.me.db, k, |t, db| {
-                purge(t, db, k, at);
-                commit(t);
-            });
+        if self.db.timed_ever() && self.db.head(self.s, k, 0, self.held).is_some() {
+            self.over(k.b);
         }
         if config::NOTIFY.on() {
             notify::event(self.t, self.me.db, notify::MISS, "keymiss", k.b);
+        }
+    }
+    /// A key was found expired. It goes as soon as this thread holds no lock.
+    pub fn over(&mut self, key: &[u8]) {
+        if self.at != 0 && self.sv.may_expire() {
+            self.t.over.push((self.me.db as u32, key.to_vec()));
         }
     }
     pub fn exists(&mut self, key: &[u8]) -> bool {
@@ -406,7 +417,7 @@ impl Ctx<'_> {
 pub fn touched(t: &mut Thread, db: usize, key: &[u8], by: u64, no_loop: bool) {
     let sv = srv();
     if sv.interest.active() {
-        sv.interest.touch(db as u32, key, &mut t.ready);
+        sv.interest.touch(db as u32, key, false, &mut t.ready);
     }
     if sv.tracking.active() {
         sv.tracking.changed(t, key, by, no_loop);
@@ -419,16 +430,65 @@ pub fn purge(t: &mut Thread, db: &Db, k: &Key, now: u64) -> bool {
         return false;
     }
     db.remove(s, &mut t.l, k);
-    let n = db.number.load(Relaxed) as usize;
-    if t.feeding {
-        t.fx.add(n, &[if srv().lazy_expire() { b"UNLINK" } else { b"DEL" }, k.b]);
-    }
     t.st.expired.add(1);
-    touched(t, n, k.b, 0, false);
-    if config::NOTIFY.on() {
-        notify::event(t, n, notify::EXPIRED, "expired", k.b);
-    }
+    key_gone(t, db.number.load(Relaxed) as usize, k.b, true);
     true
+}
+/// Tells others that the server removed a key by itself: its time was over, or its room was needed.
+fn key_gone(t: &mut Thread, n: usize, key: &[u8], over: bool) {
+    let sv = srv();
+    if t.feeding {
+        let lazy = if over { sv.lazy_expire() } else { sv.config.on("lazyfree-lazy-eviction") };
+        t.fx.add(n, &[if lazy { b"UNLINK" } else { b"DEL" }, key]);
+    }
+    if sv.interest.active() {
+        sv.interest.touch(n as u32, key, over, &mut t.ready);
+    }
+    if sv.tracking.active() {
+        sv.tracking.changed(t, key, 0, false);
+    }
+    if config::NOTIFY.on() {
+        let (class, event) = if over { (notify::EXPIRED, "expired") } else { (notify::EVICTED, "evicted") };
+        notify::event(t, n, class, event, key);
+    }
+}
+/// What the store removed by itself. It holds the lock of the key.
+pub fn gone(db: &Db, g: Gone) {
+    SIDE.with_borrow_mut(|side| {
+        let t = side.get_or_insert_with(|| Box::new(Thread::new(ID.get())));
+        t.feeding = srv().feed.on();
+        let n = db.number.load(Relaxed) as usize;
+        match g {
+            Gone::Expired(k) => key_gone(t, n, k, true),
+            Gone::Evicted(k) => key_gone(t, n, k, false),
+            Gone::Fields(k, names, whole) => fields_gone(t, n, k, names, whole),
+        }
+        commit(t);
+    })
+}
+/// Serves the clients that waited for a key which `gone` told about. The thread is not in a turn.
+pub fn after_gone() {
+    SIDE.with_borrow_mut(|side| {
+        if let Some(t) = side.as_mut().filter(|t| !t.ready.is_empty()) {
+            let e = &srv().store.epochs;
+            e.enter(t.id);
+            t.sync_clock();
+            serve(t);
+            e.leave(t.id);
+        }
+    })
+}
+/// Removes the expired keys that commands came across.
+#[cold]
+fn sweep(t: &mut Thread) {
+    let now = t.now;
+    for (n, key) in std::mem::take(&mut t.over) {
+        let k = srv().store.key(&key);
+        locked(t, n as usize, &k, |t, db| {
+            purge(t, db, &k, now);
+            commit(t);
+        });
+    }
 }
 /// Tells others that fields of a hash are over, and whether the hash went with them.
 pub fn fields_gone(t: &mut Thread, n: usize, key: &[u8], names: &[Vec<u8>], whole: bool) {
@@ -437,7 +497,6 @@ pub fn fields_gone(t: &mut Thread, n: usize, key: &[u8], names: &[Vec<u8>], whol
         v.extend(names.iter().map(|x| &x[..]));
         t.fx.add(n, &v);
     }
-    t.st.expired_fields.add(names.len() as u64);
     touched(t, n, key, 0, false);
     notify::event(t, n, notify::HASH, "hexpired", key);
     if whole {
@@ -504,6 +563,9 @@ fn plan(t: &mut Thread, me: &Client, cmd: &'static Command, a: Args) -> Need {
         }
         t.locks.push((me.db as u32, s.db(me.db).seg_of(s.key(a[1]).h) as u32));
         return if write { Need::Writer } else { Need::Shared };
+    }
+    if cmd.has(flag::SINGLE) && a.len() == 2 {
+        return Need::Nothing;
     }
     if cmd.has(flag::EXEC) {
         return plan_exec(t, me);
@@ -583,6 +645,7 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     let nested = t.depth > 0;
     if !nested {
         me.cmd = cmd.id as u32 + 1;
+        t.ran += 1;
     }
     if nested && !t.alone() {
         claim(t, me, cmd, a);
@@ -667,6 +730,9 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     }
     if let Some(w) = waits {
         crate::interest::settle(me, w);
+    }
+    if !nested && !t.over.is_empty() {
+        sweep(t);
     }
     if !nested && !t.ready.is_empty() && !t.serving {
         serve(t);

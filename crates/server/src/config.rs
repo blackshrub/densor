@@ -26,6 +26,10 @@ impl Fast {
     pub fn size(&self) -> usize {
         self.get().max(0) as usize
     }
+    #[cfg(test)]
+    pub fn put(&self, v: i64) {
+        self.1.store(v, Relaxed)
+    }
 }
 macro_rules! fast {
     ($($n:ident $s:literal)*) => {

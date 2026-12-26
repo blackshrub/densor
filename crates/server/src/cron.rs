@@ -125,8 +125,15 @@ pub fn oom_score() -> Result<(), String> {
         "Failed to apply new oom_score_adj configuration, check server logs.".into()
     })
 }
+/// Time spent on regular work, in ticks.
+pub static BUSY: AtomicU64 = AtomicU64::new(0);
 /// Ten times in a second.
 fn tick() {
+    let start = clock::ticks();
+    work();
+    BUSY.fetch_add(clock::ticks().wrapping_sub(start), Relaxed);
+}
+fn work() {
     let (sv, now) = (srv(), clock::now_ms());
     if cmd::debug::NO_CRON.load(Relaxed) {
         return;

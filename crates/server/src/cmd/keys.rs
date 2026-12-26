@@ -70,7 +70,10 @@ pub const LIST: List = &[
             c.t.l.rng = r;
             match hit {
                 None => break,
-                Some(false) => continue,
+                Some(false) => {
+                    c.over(&k);
+                    continue;
+                }
                 Some(true) => {
                     c.out.bulk(&k);
                     return Ok(());
@@ -104,8 +107,11 @@ pub const LIST: List = &[
         Ok(())
     }),
     ("object|refcount", |c, a| {
-        c.kind(a[2]).ok_or(NO_KEY)?;
-        c.out.int(1);
+        // Small numbers are one shared object in the servers clients know, and count as used by all.
+        let shared = c.look(a[2], |_, v| {
+            v.map(|v| matches!(v, View::Str(b) if text::int(b).is_some_and(|n| (0..10_000).contains(&n))))
+        });
+        c.out.int(if shared.ok_or(NO_KEY)? { i32::MAX as i64 } else { 1 });
         Ok(())
     }),
     ("object|idletime", |c, a| {
@@ -403,16 +409,19 @@ pub fn scan_options<'a>(a: &[&'a [u8]], at: usize, keys: bool, hash: bool) -> Re
 }
 fn scan(c: &mut Ctx, a: Args) -> Res {
     let o = scan_options(a, 1, true, false)?;
-    let mut names = vec![];
+    let (mut names, mut over) = (vec![], vec![]);
     let now = c.now;
     let next = c.db.scan(c.s, o.cursor, o.count, |r| {
         let mut k = vec![];
         r.put_key(&mut k);
         let fits = o.kind.is_none_or(|t| is(t, r.kind().name())) && o.pattern.is_none_or(|p| text::glob(p, &k, false));
-        if fits && !r.expired(now) {
+        if r.expired(now) {
+            over.push(k);
+        } else if fits {
             names.push(k);
         }
     });
+    over.iter().for_each(|k| c.over(k));
     c.out.array(2);
     c.out.text(&next.to_string());
     c.out.texts(&names);
@@ -423,8 +432,9 @@ fn emptied(c: &mut Ctx, n: usize) {
     let (s, sv) = (c.s, c.sv);
     if sv.interest.active() {
         let db = s.db(n);
-        let ready = &mut c.t.ready;
-        sv.interest.touch_all(n as u32, |k| db.head(s, &s.key(k), 0, true).is_some(), ready);
+        let now = c.now;
+        let old = |k: &[u8]| db.head(s, &s.key(k), 0, true).map(|r| r.expired(now));
+        sv.interest.touch_all(n as u32, old, |_| None, &mut c.t.ready);
     }
 }
 fn flush(c: &mut Ctx, a: Args, one: Option<usize>) -> Res {
@@ -467,9 +477,9 @@ fn swap(c: &mut Ctx, a: Args) -> Res {
         let (s, sv) = (c.s, c.sv);
         let (p, q, now) = (s.db(x), s.db(y), c.now);
         // Watched keys that exist on either side now stand for something else.
-        let live = |k: &[u8]| [p, q].iter().any(|d| d.head(s, &s.key(k), now, true).is_some());
-        for n in [x, y] {
-            sv.interest.touch_all(n as u32, live, &mut c.t.ready);
+        let there = |d: &'static densor_store::db::Db, k: &[u8]| d.head(s, &s.key(k), 0, true).map(|r| r.expired(now));
+        for (n, old, new) in [(x, p, q), (y, q, p)] {
+            sv.interest.touch_all(n as u32, |k| there(old, k), |k| there(new, k), &mut c.t.ready);
         }
         s.swap(x, y);
         c.db = s.db(c.me.db);

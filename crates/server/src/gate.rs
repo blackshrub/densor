@@ -47,13 +47,13 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     }
     let gates = sv.gates.load(Relaxed);
     let queued =
-        |f: u32| cmd.has(flag::EXEC) && me.multi.as_ref().is_some_and(|m| m.queue.iter().any(|q| q.cmd.has(f)));
+        |f: u64| cmd.has(flag::EXEC) && me.multi.as_ref().is_some_and(|m| m.queue.iter().any(|q| q.cmd.has(f)));
     let write = cmd.has(flag::WRITE) || queued(flag::WRITE);
     let read = cmd.has(flag::READONLY) || queued(flag::READONLY);
     let may_send = cmd.has(flag::MAY_REPLICATE) || queued(flag::MAY_REPLICATE);
     let no_oom = cmd.has(flag::DENYOOM) || queued(flag::DENYOOM);
     // Whether the command, and every one of the transaction it runs, has a flag.
-    let all = |f: u32| {
+    let all = |f: u64| {
         let odd = |m: &Multi| m.queue.iter().any(|q| !q.cmd.has(f));
         cmd.has(f) && !(cmd.has(flag::EXEC) && me.multi.as_deref().is_some_and(odd))
     };
@@ -62,7 +62,8 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     if !me.authed && !cmd.has(flag::NO_AUTH) {
         return no(me, NO_AUTH);
     }
-    if me.multi.is_some() && cmd.has(flag::NO_MULTI) {
+    // These two answer with an error of their own, which does not break the transaction.
+    if me.multi.is_some() && cmd.has(flag::NO_MULTI) && !matches!(cmd.name.as_str(), "multi" | "watch") {
         return no(me, "ERR Command not allowed inside a transaction");
     }
     if me.gate.0 & Gate::RULES != 0

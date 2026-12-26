@@ -125,6 +125,7 @@ fn edit<R>(c: &mut Ctx, key: &[u8], f: impl FnOnce(&mut Out, &mut Hash, &mut Edi
     })?;
     if !gone.is_empty() {
         let left = c.exists(key);
+        c.t.st.expired_fields.add(gone.len() as u64);
         crate::exec::fields_gone(c.t, c.me.db, key, &gone, !left);
     }
     Ok(r)

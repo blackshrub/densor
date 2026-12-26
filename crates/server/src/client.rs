@@ -76,7 +76,7 @@ pub struct Watch {
     pub db: u32,
     pub key: Vec<u8>,
     /// It was expired already when the client started to watch it.
-    pub stale: bool,
+    pub stale: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Default, Clone)]

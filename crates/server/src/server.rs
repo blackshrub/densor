@@ -35,6 +35,12 @@ impl Count {
     pub fn add(&self, n: u64) {
         self.0.store(self.0.load(Relaxed).wrapping_add(n), Relaxed)
     }
+    #[inline(always)]
+    pub fn most(&self, n: u64) {
+        if n > self.0.load(Relaxed) {
+            self.0.store(n, Relaxed)
+        }
+    }
     pub fn get(&self) -> u64 {
         self.0.load(Relaxed)
     }
@@ -102,6 +108,9 @@ pub struct Stats {
     pub turns: Count,
     /// Ticks spent in turns.
     pub busy: Count,
+    /// Ticks of the longest turn, and most commands in one.
+    pub longest: Count,
+    pub fullest: Count,
     pub per: Box<[PerCommand]>,
 }
 
@@ -410,6 +419,8 @@ impl Server {
                 &s.writes,
                 &s.turns,
                 &s.busy,
+                &s.longest,
+                &s.fullest,
             ] {
                 c.clear();
             }

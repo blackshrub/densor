@@ -20,3 +20,9 @@ lto = false
 codegen-units = 16
 incremental = true
 panic = "unwind"
+
+# The server itself changes most: it is built fast here, its parts underneath stay as they are.
+[profile.quick.package.densor-server]
+opt-level = 1
+codegen-units = 64
+debug = false
