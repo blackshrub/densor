@@ -40,8 +40,7 @@ impl From<String> for Fail {
         Fail(Cow::Owned(s))
     }
 }
-pub const WRONG_TYPE: Fail =
-    Fail(Cow::Borrowed("WRONGTYPE Operation against a key holding the wrong kind of value"));
+pub const WRONG_TYPE: Fail = Fail(Cow::Borrowed("WRONGTYPE Operation against a key holding the wrong kind of value"));
 pub const SYNTAX: Fail = Fail(Cow::Borrowed("ERR syntax error"));
 pub const NOT_INT: Fail = Fail(Cow::Borrowed("ERR value is not an integer or out of range"));
 pub const NOT_FLOAT: Fail = Fail(Cow::Borrowed("ERR value is not a valid float"));
@@ -299,7 +298,9 @@ impl Ctx<'_> {
     pub fn edit<T: Typed, R>(&mut self, key: &[u8], f: impl FnOnce(&mut Out, &mut T, &mut Edit) -> R) -> Res<R> {
         debug_assert!(self.held || self.t.alone(), "a change needs a lock");
         let out = &mut self.out;
-        self.db.update::<T, R>(self.s, &mut self.t.l, &self.s.key(key), self.at, |v, e| f(out, v, e)).or(Err(WRONG_TYPE))
+        self.db
+            .update::<T, R>(self.s, &mut self.t.l, &self.s.key(key), self.at, |v, e| f(out, v, e))
+            .or(Err(WRONG_TYPE))
     }
     pub fn set(&mut self, key: &[u8], val: &[u8], exp: u64) {
         self.db.set(self.s, &mut self.t.l, &self.s.key(key), val, exp)
@@ -350,7 +351,11 @@ impl Ctx<'_> {
     /// Now or later, for a timeout in seconds as a client writes it. Err when it makes no sense.
     pub fn deadline(&self, b: &[u8], ms: bool) -> Res<u64> {
         let v = if ms { crate::text::int(b).map(|n| n as f64) } else { crate::text::float(b).map(|s| s * 1000.0) };
-        let what = if ms { "ERR timeout is not an integer or out of range" } else { "ERR timeout is not a float or out of range" };
+        let what = if ms {
+            "ERR timeout is not an integer or out of range"
+        } else {
+            "ERR timeout is not a float or out of range"
+        };
         let v = v.ok_or(what)?;
         if v < 0.0 {
             return Err("ERR timeout is negative".into());
@@ -727,7 +732,11 @@ pub fn request(t: &mut Thread, me: &mut Client, cmd: Option<&'static Command>, a
             None => {
                 let s = String::from_utf8_lossy(&a[1][..a[1].len().min(128)]).into_owned();
                 let e = format!("ERR unknown subcommand '{s}'. Try {} HELP.", cmd.name.to_uppercase());
-                return if gated(me, sv) && !me.authed { reject(t, me, Some(cmd), NO_AUTH) } else { reject(t, me, Some(cmd), &e) };
+                return if gated(me, sv) && !me.authed {
+                    reject(t, me, Some(cmd), NO_AUTH)
+                } else {
+                    reject(t, me, Some(cmd), &e)
+                };
             }
         }
     }

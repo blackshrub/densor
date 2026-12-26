@@ -320,7 +320,8 @@ impl Server {
         self.clients.iter().find_map(|m| m.lock().unwrap().get(&id).cloned())
     }
     pub fn all_clients(&self) -> Vec<Arc<Info>> {
-        let mut v: Vec<_> = self.clients.iter().flat_map(|m| m.lock().unwrap().values().cloned().collect::<Vec<_>>()).collect();
+        let mut v: Vec<_> =
+            self.clients.iter().flat_map(|m| m.lock().unwrap().values().cloned().collect::<Vec<_>>()).collect();
         v.sort_by_key(|i| i.id);
         v
     }

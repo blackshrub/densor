@@ -27,6 +27,7 @@ records, use every core, and never lose a write that was answered as durable.
 
 ## Decisions
 
+- 2026-12-26: The name is Densor, from the Latin *densare*, to make dense.
 - 2026-12-26: Rust. Shared index instead of data divided between threads. Compatible with the protocol, commands and files of Redis 7.2.
 - 2026-12-26: Apache-2.0.
 - 2026-12-26: Lua is our own interpreter in safe Rust. The C interpreter was the way into Redis, Valkey and Dragonfly more than once.

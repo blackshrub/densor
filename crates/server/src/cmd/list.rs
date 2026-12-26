@@ -68,7 +68,11 @@ pub const LIST: List = &[
                 return -1;
             };
             let i = i + after as usize;
-            if i == l.len() { l.push(Item::new(a[4]), false) } else { l.put(i, Item::new(a[4]), false) }
+            if i == l.len() {
+                l.push(Item::new(a[4]), false)
+            } else {
+                l.put(i, Item::new(a[4]), false)
+            }
             fit(l);
             l.len() as i64
         })?;
@@ -395,13 +399,16 @@ fn lpos(c: &mut Ctx, a: Args) -> Res {
         if is(a[i], "rank") {
             rank = text::int(v).ok_or(NOT_INT)?;
             if rank == 0 {
-                return Err("ERR RANK can't be zero: use 1 to start from the first match, 2 from the second ... or use \
+                return Err(
+                    "ERR RANK can't be zero: use 1 to start from the first match, 2 from the second ... or use \
                             negative to start from the end of the list"
-                    .into());
+                        .into(),
+                );
             }
             if rank == i64::MIN {
-                return Err("ERR value is out of range, value must between -9223372036854775807 and 9223372036854775807"
-                    .into());
+                return Err(
+                    "ERR value is out of range, value must between -9223372036854775807 and 9223372036854775807".into(),
+                );
             }
         } else if is(a[i], "count") {
             count = Some(text::int(v).filter(|n| *n >= 0).ok_or("ERR COUNT can't be negative")? as usize);

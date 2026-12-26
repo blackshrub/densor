@@ -80,9 +80,7 @@ fn decimal(b: &[u8]) -> Option<i128> {
     if whole.len() + part.len() == 0 || whole.len() > 20 || part.len() > 17 {
         return None;
     }
-    let digits = |x: &[u8]| {
-        x.iter().try_fold(0i128, |n, c| c.is_ascii_digit().then(|| n * 10 + (*c - b'0') as i128))
-    };
+    let digits = |x: &[u8]| x.iter().try_fold(0i128, |n, c| c.is_ascii_digit().then(|| n * 10 + (*c - b'0') as i128));
     let v = digits(whole)? * DEC + digits(part)? * 10i128.pow(17 - part.len() as u32);
     Some(if neg { -v } else { v })
 }

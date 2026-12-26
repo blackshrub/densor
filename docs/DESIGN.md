@@ -2,7 +2,7 @@
 
 One process, one thread for each core, one index that all threads share. A command runs on the thread that read it from
 the network. There is no message to another thread and no process that is forked. This page says how that stays correct
-and why each part looks the way it does. Terms are in `PRODUCT.md`, numbers against other servers in `SCOREBOARD.md`.
+and why each part looks the way it does. Terms are in `PRODUCT.md`.
 
 ## Records and blocks (`arena`, `record`)
 

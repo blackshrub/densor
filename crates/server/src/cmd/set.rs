@@ -35,9 +35,7 @@ pub const LIST: List = &[
         Ok(())
     }),
     ("scard", |c, a| c.members(a[1], |o, s| o.count(s.map_or(0, |s| s.len())))),
-    ("sismember", |c, a| {
-        c.members(a[1], |o, s| o.int(s.is_some_and(|s| s.has(Item::new(a[2]))) as i64))
-    }),
+    ("sismember", |c, a| c.members(a[1], |o, s| o.int(s.is_some_and(|s| s.has(Item::new(a[2]))) as i64))),
     ("smismember", |c, a| {
         c.members(a[1], |o, s| {
             o.array(a.len() - 2);
@@ -87,9 +85,7 @@ pub const LIST: List = &[
         }
         let most = match &a[2 + n..] {
             [] => 0,
-            [w, v] if is(w, "limit") => {
-                text::int(v).filter(|n| *n >= 0).ok_or("ERR LIMIT can't be negative")? as usize
-            }
+            [w, v] if is(w, "limit") => text::int(v).filter(|n| *n >= 0).ok_or("ERR LIMIT can't be negative")? as usize,
             _ => return Err(SYNTAX),
         };
         let sets = open(c, &a[2..2 + n])?;
@@ -128,7 +124,13 @@ pub fn add(s: &mut Set, m: &[u8], hint: usize) -> bool {
     };
     let fits = n < small && m.len() <= config::SET_VALUE.size();
     let e = match was {
-        0 if int => if n < ints { 0 } else { 2 },
+        0 if int => {
+            if n < ints {
+                0
+            } else {
+                2
+            }
+        }
         0 | 1 if fits && (was == 1 || longest_int(s.view(), x) <= config::SET_VALUE.size()) => 1,
         _ => 2,
     };

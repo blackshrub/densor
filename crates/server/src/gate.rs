@@ -12,10 +12,8 @@ pub const READ_ONLY: &str = "READONLY You can't write against a read only replic
 pub const LOADING: &str = "LOADING Valkey is loading the dataset in memory";
 const STALE: &str = "MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.";
 const FEW: &str = "NOREPLICAS Not enough good replicas to write.";
-const BUSY: &str =
-    "BUSY Valkey is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.";
-const BUSY_FUNCTION: &str =
-    "BUSY Valkey is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE.";
+const BUSY: &str = "BUSY Valkey is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.";
+const BUSY_FUNCTION: &str = "BUSY Valkey is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE.";
 
 /// DEBUG and MODULE work only where the settings allow them.
 pub fn protected(me: &Client, cmd: &Command) -> Option<String> {
@@ -48,7 +46,8 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
         return no(me, &e);
     }
     let gates = sv.gates.load(Relaxed);
-    let queued = |f: u32| cmd.has(flag::EXEC) && me.multi.as_ref().is_some_and(|m| m.queue.iter().any(|q| q.cmd.has(f)));
+    let queued =
+        |f: u32| cmd.has(flag::EXEC) && me.multi.as_ref().is_some_and(|m| m.queue.iter().any(|q| q.cmd.has(f)));
     let write = cmd.has(flag::WRITE) || queued(flag::WRITE);
     let read = cmd.has(flag::READONLY) || queued(flag::READONLY);
     let may_send = cmd.has(flag::MAY_REPLICATE) || queued(flag::MAY_REPLICATE);

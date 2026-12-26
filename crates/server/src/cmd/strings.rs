@@ -56,9 +56,7 @@ pub const LIST: List = &[
     }),
     ("incrbyfloat", incrbyfloat),
     ("append", append),
-    ("strlen", |c, a| {
-        c.text(a[1], |o, v| o.count(v.map_or(0, |v| v.len())))
-    }),
+    ("strlen", |c, a| c.text(a[1], |o, v| o.count(v.map_or(0, |v| v.len())))),
     ("lcs", lcs),
 ];
 
@@ -377,7 +375,11 @@ fn lcs(c: &mut Ctx, a: Args) -> Res {
             (i, j) = (i - 1, j - 1);
             end |= i == 0 || j == 0;
         } else {
-            if best[at(i - 1, j)] > best[at(i, j - 1)] { i -= 1 } else { j -= 1 }
+            if best[at(i - 1, j)] > best[at(i, j - 1)] {
+                i -= 1
+            } else {
+                j -= 1
+            }
             end = true;
         }
         if end {

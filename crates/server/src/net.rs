@@ -16,10 +16,19 @@ pub enum Mail {
     /// A new connection.
     Accept(Box<Info>),
     /// The reply for a client that waited, written by another thread.
-    Woken { id: u64, b: Vec<u8>, sent: u64 },
+    Woken {
+        id: u64,
+        b: Vec<u8>,
+        sent: u64,
+    },
     /// A message for some clients. Its first byte is the one of protocol 2.
-    Push { ids: Vec<u64>, b: Arc<[u8]> },
-    Kill { id: u64 },
+    Push {
+        ids: Vec<u64>,
+        b: Arc<[u8]>,
+    },
+    Kill {
+        id: u64,
+    },
     /// Paused clients may go on.
     Resume,
     Run(Job),
@@ -436,7 +445,11 @@ impl Worker {
                 if c.flags & state::STOPPED != 0 {
                     if c.flags & state::PAUSED != 0 {
                         // It was not run. It comes again when the pause is over.
-                        at = if i == 0 { at - (end as usize - start(data, &places, from)) } else { batch[i - 1].2 as usize };
+                        at = if i == 0 {
+                            at - (end as usize - start(data, &places, from))
+                        } else {
+                            batch[i - 1].2 as usize
+                        };
                         self.paused.push(c.id);
                     }
                     break;
@@ -636,10 +649,7 @@ impl Worker {
             c.net.soft_since = 0;
         }
         if over && c.flags & state::CLOSING == 0 {
-            crate::log::warn(&format!(
-                "Client {} closed for overcoming of output buffer limits.",
-                c.info.addr
-            ));
+            crate::log::warn(&format!("Client {} closed for overcoming of output buffer limits.", c.info.addr));
             c.flags |= state::CLOSING;
             c.net.closing = false;
         }
@@ -781,7 +791,10 @@ pub fn listen_unix(path: &str, mode: u32, backlog: i32) -> std::io::Result<i32> 
     }
     Ok(fd)
 }
-fn name_of(fd: i32, f: unsafe extern "C" fn(i32, *mut libc::sockaddr, *mut u32) -> i32) -> Option<std::net::SocketAddr> {
+fn name_of(
+    fd: i32,
+    f: unsafe extern "C" fn(i32, *mut libc::sockaddr, *mut u32) -> i32,
+) -> Option<std::net::SocketAddr> {
     // SAFETY: the structure is large enough for every kind of address.
     unsafe {
         let mut s: libc::sockaddr_storage = std::mem::zeroed();

@@ -17,7 +17,15 @@ pub mod zset;
 pub type List = &'static [(&'static str, Handler)];
 pub fn handlers() -> HashMap<&'static str, Handler> {
     let all: &[List] = &[
-        admin::LIST, hash::LIST, keys::LIST, list::LIST, multi::LIST, pubsub::LIST, set::LIST, sort::LIST, strings::LIST,
+        admin::LIST,
+        hash::LIST,
+        keys::LIST,
+        list::LIST,
+        multi::LIST,
+        pubsub::LIST,
+        set::LIST,
+        sort::LIST,
+        strings::LIST,
         zset::LIST,
     ];
     let mut m = HashMap::new();

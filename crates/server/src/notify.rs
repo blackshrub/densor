@@ -34,14 +34,16 @@ fn all() -> i64 {
 /// Reads the letters of the setting.
 pub fn classes(s: &str) -> Option<i64> {
     s.chars().try_fold(0, |x, c| {
-        Some(x | match c {
-            'A' => all(),
-            'K' => KEYSPACE,
-            'E' => KEYEVENT,
-            'm' => MISS,
-            'n' => NEW,
-            _ => LETTERS.iter().find(|l| l.0 == c)?.1,
-        })
+        Some(
+            x | match c {
+                'A' => all(),
+                'K' => KEYSPACE,
+                'E' => KEYEVENT,
+                'm' => MISS,
+                'n' => NEW,
+                _ => LETTERS.iter().find(|l| l.0 == c)?.1,
+            },
+        )
     })
 }
 /// The letters for a set of classes, in the usual order.

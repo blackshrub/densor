@@ -135,9 +135,7 @@ pub const LIST: List = &[
         }
         let most = match &a[2 + n..] {
             [] => 0,
-            [w, v] if is(w, "limit") => {
-                text::int(v).filter(|n| *n >= 0).ok_or("ERR LIMIT can't be negative")? as usize
-            }
+            [w, v] if is(w, "limit") => text::int(v).filter(|n| *n >= 0).ok_or("ERR LIMIT can't be negative")? as usize,
             _ => return Err(SYNTAX),
         };
         let v = open(c, &a[2..2 + n])?;
@@ -178,7 +176,15 @@ pub fn store(c: &mut Ctx, key: &[u8], new: ZSet) {
     if n > 0 {
         c.put(key, Value::ZSet(new), 0);
         let name = c.cmd.name.clone();
-        c.changed(CLASS, if name.starts_with("geo") { if name == "geosearchstore" { "geosearchstore" } else { "georadiusstore" } } else { &name }, key);
+        c.changed(
+            CLASS,
+            if name.starts_with("geo") {
+                if name == "geosearchstore" { "geosearchstore" } else { "georadiusstore" }
+            } else {
+                &name
+            },
+            key,
+        );
     } else if was {
         c.remove(key);
         c.changed(GENERIC, "del", key);

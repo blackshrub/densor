@@ -245,7 +245,8 @@ impl Client {
         i.unread.store(self.net.rest.len() as u64, Relaxed);
         i.unread_room.store((self.net.rest.capacity() - self.net.rest.len()) as u64, Relaxed);
         i.waiting.store((self.out.b.len() - self.net.written) as u64, Relaxed);
-        let queued = |m: &Multi| m.queue.iter().map(|q| q.args.iter().map(|a| a.len() + 24).sum::<usize>()).sum::<usize>();
+        let queued =
+            |m: &Multi| m.queue.iter().map(|q| q.args.iter().map(|a| a.len() + 24).sum::<usize>()).sum::<usize>();
         i.multi_bytes.store(self.multi.as_ref().map_or(0, |m| queued(m)) as u64, Relaxed);
     }
 }

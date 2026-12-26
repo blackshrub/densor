@@ -60,9 +60,7 @@ pub const LIST: List = &[
     }),
     ("hexists", |c, a| {
         let now = c.at;
-        c.hash(a[1], |o, h| {
-            o.int(h.and_then(|h| h.get(Item::new(a[2]), |e| live(&e, now))).unwrap_or(false) as i64)
-        })
+        c.hash(a[1], |o, h| o.int(h.and_then(|h| h.get(Item::new(a[2]), |e| live(&e, now))).unwrap_or(false) as i64))
     }),
     ("hdel", |c, a| {
         let n = edit(c, a[1], |_, h, e, _| {
@@ -91,9 +89,8 @@ pub const LIST: List = &[
     ("hpexpiretime", |c, a| left(c, a, 1, false)),
     ("hpersist", hpersist),
 ];
-const FIELDS: Fail = Fail(std::borrow::Cow::Borrowed(
-    "ERR numfields should be greater than 0 and match the provided number of fields",
-));
+const FIELDS: Fail =
+    Fail(std::borrow::Cow::Borrowed("ERR numfields should be greater than 0 and match the provided number of fields"));
 
 #[inline(always)]
 pub fn live(e: &Entry, now: u64) -> bool {
@@ -313,7 +310,10 @@ fn hexpire(c: &mut Ctx, a: Args, unit: i64, from_now: bool) -> Res {
                 o.int(-2);
                 continue;
             };
-            if (nx && was != 0) || (xx && was == 0) || (gt && (was == 0 || when <= was)) || (lt && was != 0 && when >= was)
+            if (nx && was != 0)
+                || (xx && was == 0)
+                || (gt && (was == 0 || when <= was))
+                || (lt && was != 0 && when >= was)
             {
                 o.int(0);
                 continue;
@@ -629,7 +629,11 @@ fn hrandfield(c: &mut Ctx, a: Args) -> Res {
                 one(o, &x.0, &x.1);
             }
         } else {
-            let p = if count as usize >= all.len() { (0..all.len()).collect() } else { pick(&mut rng, all.len(), count as usize) };
+            let p = if count as usize >= all.len() {
+                (0..all.len()).collect()
+            } else {
+                pick(&mut rng, all.len(), count as usize)
+            };
             head(o, p.len());
             p.iter().for_each(|i| one(o, &all[*i].0, &all[*i].1));
         }

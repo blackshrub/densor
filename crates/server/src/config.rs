@@ -110,9 +110,9 @@ impl Item {
         match self.kind {
             Kind::Bool => (s == "yes") as i64,
             Kind::Int if self.has('O') => i64::from_str_radix(s, 8).unwrap_or(0),
-            Kind::Int | Kind::Memory => s.trim_end_matches('%').parse().map_or(0, |n: i64| {
-                if s.ends_with('%') { -n } else { n }
-            }),
+            Kind::Int | Kind::Memory => {
+                s.trim_end_matches('%').parse().map_or(0, |n: i64| if s.ends_with('%') { -n } else { n })
+            }
             Kind::Choice => self.choices.iter().position(|c| *c == s).unwrap_or(0) as i64,
             Kind::Text if self.name == "notify-keyspace-events" => crate::notify::classes(s).unwrap_or(0),
             Kind::Text => 0,
@@ -283,8 +283,12 @@ pub fn limits(old: &str, new: &str) -> Result<String, String> {
     if w.len() % 4 != 0 {
         return Err("Wrong number of arguments in buffer limit configuration.".into());
     }
-    let mut all: Vec<Vec<String>> =
-        old.split_whitespace().collect::<Vec<_>>().chunks(4).map(|c| c.iter().map(|s| s.to_string()).collect()).collect();
+    let mut all: Vec<Vec<String>> = old
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .chunks(4)
+        .map(|c| c.iter().map(|s| s.to_string()).collect())
+        .collect();
     for c in w.chunks(4) {
         let class = match c[0].to_ascii_lowercase().as_str() {
             "normal" => 0,

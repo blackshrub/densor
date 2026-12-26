@@ -145,7 +145,8 @@ impl Command {
             let (from, last, step) = match s.find {
                 Find::Range(last, step, limit) => {
                     let last = if last >= 0 { first as i64 + last } else { a.len() as i64 + last };
-                    let last = if limit > 1 { first as i64 + (last - first as i64 + 1) / limit as i64 - 1 } else { last };
+                    let last =
+                        if limit > 1 { first as i64 + (last - first as i64 + 1) / limit as i64 - 1 } else { last };
                     (first, last, step)
                 }
                 Find::Count(at, from, step) => {
@@ -305,8 +306,20 @@ impl Table {
 fn special(name: &str) -> u32 {
     match name {
         "flushall" | "flushdb" | "swapdb" => flag::ALONE,
-        "keys" | "scan" | "randomkey" | "debug" | "clusterscan" | "cluster|getkeysinslot" | "cluster|countkeysinslot"
-        | "save" | "bgsave" | "bgrewriteaof" | "shutdown" | "replicaof" | "slaveof" | "function|restore" => flag::WALKS,
+        "keys"
+        | "scan"
+        | "randomkey"
+        | "debug"
+        | "clusterscan"
+        | "cluster|getkeysinslot"
+        | "cluster|countkeysinslot"
+        | "save"
+        | "bgsave"
+        | "bgrewriteaof"
+        | "shutdown"
+        | "replicaof"
+        | "slaveof"
+        | "function|restore" => flag::WALKS,
         "exec" => flag::EXEC,
         "sort" | "sort_ro" => flag::SORT,
         "eval" | "evalsha" | "fcall" | "eval_ro" | "evalsha_ro" | "fcall_ro" => flag::SCRIPT,

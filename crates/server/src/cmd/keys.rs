@@ -246,7 +246,11 @@ fn rename(c: &mut Ctx, a: Args, only_new: bool) -> Res {
         return Err(NO_KEY);
     }
     if from == to {
-        if only_new { c.out.int(0) } else { c.out.ok() }
+        if only_new {
+            c.out.int(0)
+        } else {
+            c.out.ok()
+        }
         return Ok(());
     }
     if only_new && c.exists(to) {
@@ -257,7 +261,11 @@ fn rename(c: &mut Ctx, a: Args, only_new: bool) -> Res {
     c.put(to, v, exp);
     c.changed(GENERIC, "rename_from", from);
     c.changed(GENERIC, "rename_to", to);
-    if only_new { c.out.int(1) } else { c.out.ok() }
+    if only_new {
+        c.out.int(1)
+    } else {
+        c.out.ok()
+    }
     Ok(())
 }
 fn move_to(c: &mut Ctx, a: Args) -> Res {

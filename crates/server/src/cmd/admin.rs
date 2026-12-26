@@ -61,7 +61,9 @@ pub const LIST: List = &[
                 return Err(format!("ERR Unknown option or number of arguments for CONFIG SET - '{n}'").into());
             };
             let v = i.check(&crate::text::lossy(p[1]));
-            let v = v.map_err(|e| Fail(format!("ERR CONFIG SET failed (possibly related to argument '{n}') - {e}").into()))?;
+            let v = v.map_err(|e| {
+                Fail(format!("ERR CONFIG SET failed (possibly related to argument '{n}') - {e}").into())
+            })?;
             i.put(&v);
         }
         c.sv.adjust();
@@ -69,7 +71,10 @@ pub const LIST: List = &[
         Ok(())
     }),
     ("info", |c, _| {
-        c.out.verbatim("txt", format!("# Server\r\nredis_version:7.2.4\r\nprocess_id:{}\r\n", std::process::id()).as_bytes());
+        c.out.verbatim(
+            "txt",
+            format!("# Server\r\nredis_version:7.2.4\r\nprocess_id:{}\r\n", std::process::id()).as_bytes(),
+        );
         Ok(())
     }),
     ("command", |c, _| {

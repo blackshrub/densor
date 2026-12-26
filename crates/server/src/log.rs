@@ -8,11 +8,8 @@ static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
 pub static LEVEL: AtomicI64 = AtomicI64::new(2);
 /// Sends the log to a file from now on. An empty name means the standard output.
 pub fn to_file(path: &str) -> std::io::Result<()> {
-    let f = if path.is_empty() {
-        None
-    } else {
-        Some(std::fs::OpenOptions::new().create(true).append(true).open(path)?)
-    };
+    let f =
+        if path.is_empty() { None } else { Some(std::fs::OpenOptions::new().create(true).append(true).open(path)?) };
     *FILE.lock().unwrap() = f;
     Ok(())
 }
