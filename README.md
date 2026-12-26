@@ -3,8 +3,8 @@
 An in-memory data store that speaks the Redis protocol. It packs your values by itself, runs commands on every core,
 and is Apache-2.0.
 
-**Status: early.** The data commands below answer today. Densor does not write to disk yet and has no passwords, TLS or
-replication. Do not keep anything in it that you still need tomorrow.
+**Status: early.** The commands below answer today. Densor saves snapshots, but it has no append-only file, no TLS and no
+replication yet. Do not keep anything in it that you cannot load again from somewhere else.
 
 ## Why
 
@@ -41,14 +41,15 @@ As long as no password is set, only clients on the same machine are served.
 
 | Works | Missing |
 |---|---|
-| Strings, hashes (with expiry for single fields), lists, sets, sorted sets | Streams, bitmaps, HyperLogLog, geo, `SORT` |
-| Expiry, `SCAN`, `COPY`, `RENAME`, several databases | `DUMP`, `RESTORE`, `MIGRATE`, eviction |
-| `MULTI`, `EXEC`, `WATCH` | Lua scripts in the server (the interpreter is ready in `crates/lua`) |
-| Publish and subscribe, blocking list and sorted set commands | `HELLO` with protocol 3, users, passwords, TLS |
-| Unix sockets, `CONFIG GET` and `CONFIG SET` | Snapshots, append-only file, replicas, cluster |
+| Strings, bitmaps, hashes (with expiry for single fields), lists, sets, sorted sets, streams with consumer groups, HyperLogLog, geo, `SORT` | The path hash type of Valkey 9.2 |
+| `MULTI` with the conditions of Valkey 9.2, blocking commands, publish and subscribe | Eviction when memory is full, client side caching |
+| Lua scripts and functions, with slow scripts that can always be stopped | Scripts on many cores at once |
+| Users, roles, rights on keys, channels and databases | TLS |
+| Snapshots in the file format of Redis and Valkey, `DUMP` and `RESTORE` | Append-only file, replicas, `MIGRATE`, cluster |
+| `INFO`, `CONFIG`, `CLIENT`, `MONITOR`, slow log, latency monitor, `MEMORY` | `HOTKEYS` |
 
-That is 194 of the 397 commands and subcommands of Valkey 9.2. The missing ones are being added in this order: server
-administration, scripts and security, files on disk, replicas, cluster.
+That is 354 of the 425 commands and subcommands of Valkey 9.2.2. The missing ones are being added in this order: files on
+disk and replicas, eviction, client side caching, TLS, cluster.
 
 ## Measured so far
 

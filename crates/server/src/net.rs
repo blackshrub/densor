@@ -695,6 +695,9 @@ impl Worker {
         if c.net.hold > sv.feed.safe() {
             return;
         }
+        if !c.authed && crate::cmd::debug::FULL_BUFFERS.load(Relaxed) {
+            return self.limit(c);
+        }
         while c.net.written < c.out.b.len() || c.net.tls.as_ref().is_some_and(|t| t.waits_to_write()) {
             let b = &c.out.b[c.net.written..];
             let n = match &mut c.net.tls {
