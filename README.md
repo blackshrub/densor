@@ -4,7 +4,7 @@ An in-memory data store that speaks the Redis protocol. It packs your values by 
 and is Apache-2.0.
 
 **Status: early.** The commands below answer today. Densor writes an append-only file and snapshots, and it replicates
-with other Densor servers and with Valkey, in both directions. TLS, eviction and the cluster are missing, and nobody has
+with other Densor servers, Valkey and Redis, in both directions. TLS, eviction and the cluster are missing, and nobody has
 run it in production. Do not keep anything in it that you cannot load again from somewhere else.
 
 ## Why
@@ -47,7 +47,7 @@ As long as no password is set, only clients on the same machine are served.
 | Lua scripts and functions, with slow scripts that can always be stopped | Scripts on many cores at once |
 | Users, roles, rights on keys, channels and databases | TLS |
 | Append-only file and snapshots in the formats of Redis 7 and Valkey, `DUMP`, `RESTORE` and `MIGRATE` | |
-| Replicas, also of and for a Valkey server, `WAIT`, `WAITAOF`, planned `FAILOVER` | Cluster, failover without an operator |
+| Replicas, also of and for a Valkey or Redis server, `WAIT`, `WAITAOF`, planned `FAILOVER` | Cluster, failover without an operator |
 | `INFO`, `CONFIG`, `CLIENT`, `MONITOR`, slow log, latency monitor, `MEMORY` | `HOTKEYS` |
 
 That is 364 of the 425 commands and subcommands of Valkey 9.2.2. The missing ones are being added in this order:
@@ -64,8 +64,9 @@ redis-cli -p 6380 info replication
 redis-cli -p 6380 replicaof no one
 ```
 
-This was tested with Valkey 9.2.2. Both servers also read the `dump.rdb` and the `appendonlydir` of the other, and
-`DEBUG DIGEST` gives the same number on both sides for the same data.
+Replication was tested in both directions with Valkey 9.2.2 and Redis 8.12.2: `DEBUG DIGEST` gives the same number on
+both sides, also after the connection was cut again and again. Valkey and Densor also read the `dump.rdb` and the
+`appendonlydir` of each other.
 
 ## Measured so far
 
