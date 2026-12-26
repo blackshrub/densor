@@ -58,7 +58,7 @@ impl Vm {
     pub(crate) fn rel(pos: i64, len: usize) -> i64 {
         if pos < 0 { (pos + len as i64 + 1).max(0) } else { pos }
     }
-    /// Starts `math.random` again from a seed, as Redis does before every script.
+    /// Starts `math.random` again from a seed.
     pub fn seed_random(&mut self, seed: i32) {
         self.rng = u64::from(seed as u32) << 16 | 0x330E;
     }
@@ -142,7 +142,9 @@ fn strtoul(s: &[u8], base: u32) -> Option<f64> {
     (n > 0 && rest).then_some(if neg { v.wrapping_neg() } else { v } as f64)
 }
 
-const BASE: &[(&str, NativeFn)] = &[
+type Lib = &'static [(&'static str, NativeFn)];
+
+const BASE: Lib = &[
     ("assert", |vm, _, a| {
         if vm.arg_any(a, 0)?.truthy() {
             (0..a.len()).for_each(|i| vm.ret(vm.arg(a, i)));
@@ -201,10 +203,12 @@ const BASE: &[(&str, NativeFn)] = &[
     ("next", |vm, _, a| {
         let t = vm.arg_table(a, 0)?;
         let k = vm.heap.key(vm.arg(a, 1));
-        match vm.heap.tab(t).next(k) {
+        let entry = vm.heap.tab(t).next_at(k);
+        vm.work(4 * entry.map_or(0, |e| e.0));
+        match entry.map(|e| e.1) {
             Ok(Some((k, v))) => vm.ret.extend([k, v]),
             Ok(None) => vm.ret(Value::Nil),
-            Err(()) => return Err(vm.error("invalid key to 'next'")),
+            Err(()) => return Err(vm.raise("invalid key to 'next'")),
         }
         Ok(())
     }),
@@ -222,12 +226,15 @@ const BASE: &[(&str, NativeFn)] = &[
             match vm.call_one(h, handler, &[e.value]) {
                 Ok(v) => e.value = v,
                 Err(x) if x.fatal => return Err(x),
-                Err(x) => e.value = x.value,
+                Err(_) => e.value = vm.string(b"error in error handling"),
             }
         }
         protected(vm, r)
     }),
     ("rawequal", |vm, _, a| {
+        if let Value::Str(s) = vm.arg(a, 0) {
+            vm.work(vm.heap.text(s).len());
+        }
         let (x, y) = (vm.arg_any(a, 0)?, vm.arg_any(a, 1)?);
         vm.ret(Value::Bool(vm.heap.eq(x, y)));
         Ok(())
@@ -264,9 +271,11 @@ const BASE: &[(&str, NativeFn)] = &[
         let base = vm.opt_int(a, 1, 10)?;
         let v = if base == 10 {
             let v = vm.arg_any(a, 0)?;
+
             vm.to_number(v)
         } else {
             let s = vm.arg_str(a, 0)?;
+            vm.work(vm.heap.text(s).len() << 5);
             if !(2..=36).contains(&base) {
                 return Err(vm.arg_error(2, "base out of range"));
             }
@@ -334,7 +343,7 @@ const BASE: &[(&str, NativeFn)] = &[
                     vm.check_mem(src.len())?;
                 }
                 _ => {
-                    let e = vm.raise("reader function must return a string");
+                    let e = vm.error("reader function must return a string");
                     return load_result(vm, Err(e));
                 }
             }
@@ -537,6 +546,7 @@ const TABLE: &[(&str, NativeFn)] = &[
         let to = i64::from(vm.opt_int(a, 3, len)? as i32);
         let mut out = Vec::new();
         for i in from..=to {
+            vm.work(32);
             let v = at(vm, t, i);
             if !vm.push_text(&mut out, v) {
                 return Err(vm.error(format!("invalid value ({}) at index {i} in table for 'concat'", v.type_name())));
@@ -608,6 +618,8 @@ const TABLE: &[(&str, NativeFn)] = &[
     ("maxn", |vm, _, a| {
         let t = vm.arg_table(a, 0)?;
         let (mut max, mut k) = (0.0, Value::Nil);
+        let size = vm.heap.tab(t).arr.len() + vm.heap.tab(t).nodes_len();
+        vm.work(size << 6);
         while let Ok(Some((key, _))) = vm.heap.tab(t).next(k) {
             if let Value::Num(n) = key {
                 max = f64::max(max, n);
@@ -753,7 +765,7 @@ pub(crate) fn open(vm: &mut Vm) {
     if let (Value::Native(i), Value::Native(y)) = (iter, yielder) {
         (vm.ipairs_fn, vm.yield_fn) = (i.0, y.0);
     }
-    let libs: [(&str, &[&[(&str, NativeFn)]]); 4] = [
+    let libs: [(&str, &[Lib]); 4] = [
         ("coroutine", &[COROUTINE]),
         ("table", &[TABLE]),
         ("math", &[MATH1, MATH]),
@@ -777,5 +789,6 @@ pub(crate) fn open(vm: &mut Vm) {
             vm.set_name(t, "huge", Value::Num(f64::INFINITY));
         }
     }
-    vm.seed_random(0);
+    // The state `lrand48` has before anybody seeds it.
+    vm.rng = 0x1234_ABCD_330E;
 }

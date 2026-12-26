@@ -62,3 +62,33 @@ local s='' for i=1,61 do s=s..'local a'..i..'='..i..' ' end s=s..'return functio
 local t={} for i=1,50 do t[#t+1]=i end for i=1,20 do table.remove(t,1) end for i=1,10 do t[#t]=nil end return {#t,t[1],t[#t]}
 ----
 local x=0 local function f(...) for i=1,select('#',...) do x=x+(select(i,...)) end return ... end return {f(1,2,3),f(4),x}
+----
+local r={} for i=1,60 do local t={} for n=1,i do t[('long key '):rep(5)..n]=n end for k,v in pairs(t) do r[#r+1]=v end r[#r+1]='/' end return table.concat(r,' ')
+----
+local r={} local function try(...) local ok,e=pcall(...) r[#r+1]=tostring(ok)..' '..tostring(e) end
+local t={1,2,x=1,y=2} t.x=nil try(function() t[nil]=1 end) try(rawset,t,nil,1) try(function() return {a=1,b=2,[t.zz]=3} end) try(function() t[0/0]=1 end)
+for k,v in pairs(t) do r[#r+1]=tostring(k)..'='..tostring(v) end
+local a,b=('k'):rep(100),{} b[a]=1 for k in pairs(b) do r[#r+1]=tostring(k==a)..tostring(a==k)..tostring(b[('k'):rep(100)])..tostring(k==('k'):rep(100)) end
+return table.concat(r,'|')
+----
+local s=cmsgpack.pack(('x'):rep(99)) local cut=s:sub(1,60) local t={[cut]=1}
+local ok,bad=pcall(cmsgpack.unpack,cut),pcall(struct.unpack,'>I4c99',cut)
+return tostring(ok)..tostring(bad)..#cut..t[cut]..cut:sub(-2)..#cmsgpack.unpack(s)
+----
+local s=('\1\2\3\4'):rep(20) local n,at=0,1
+while at<=#s do local v v,at=struct.unpack('>I4',s,at) n=n+v end return n..' '..#s
+----
+local s=('b'):rep(50) return table.concat({struct.unpack(s,s)},' ')
+----
+local s=('0'):rep(49)..'3' return table.concat({struct.unpack('>I2',s,s)},' ')
+----
+local s=cmsgpack.pack({1,2,{3,'abc'}},('y'):rep(50),7) local r,at={},0
+while at~=-1 do local v at,v=cmsgpack.unpack_one(s,at) r[#r+1]=type(v)=='table' and #v or tostring(v) end
+return table.concat(r,',')..#s
+----
+local s=('x'):rep(45) local t={[s]=1} local a=struct.unpack('c45',s) local b=struct.unpack('s',s..'\0')
+return t[a]+t[b]+t[s]..tostring(a==s)..tostring(b==s)
+----
+local t={[('k'):rep(60)]=1} for k in pairs(t) do return struct.unpack('c0',k)==nil end
+----
+local t={[cmsgpack.pack('',('k'):rep(60),'')]=1} for k in pairs(t) do local a,b,c=cmsgpack.unpack(k) return a..'|'..#b..'|'..c..'|'..t[k] end

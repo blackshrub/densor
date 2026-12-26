@@ -14,6 +14,7 @@ impl Fmt {
     fn new(vm: &mut Vm, a: Args) -> Res<Fmt> {
         let s = vm.arg_str(a, 0)?;
         let s = vm.heap.text(s).split(|c| *c == 0).next().unwrap_or_default().to_vec();
+        vm.work(s.len() << 3);
         Ok(Fmt { s, at: 0, big: false, align: 1 })
     }
     fn num(&mut self, vm: &mut Vm, default: usize) -> Res<usize> {
@@ -76,6 +77,69 @@ impl Fmt {
     }
 }
 
+fn unpack(vm: &mut Vm, mut f: Fmt, data: &[u8], mut pos: usize) -> Res {
+    let mut out: Vec<Value> = Vec::new();
+    while let Some((c, mut size)) = f.next(vm)? {
+        pos = pos.wrapping_add(f.gap(pos, c, size));
+        if size > data.len() || pos > data.len() - size {
+            return Err(vm.arg_error(2, "data string too short"));
+        }
+        if out.len() >= 7990 {
+            return Err(vm.error("stack overflow (too many results)"));
+        }
+        match c {
+            b'b' | b'B' | b'h' | b'H' | b'l' | b'L' | b'T' | b'i' | b'I' => {
+                let b = &data[pos..pos + size];
+                let add = |v: u64, x: &u8| v << 8 | u64::from(*x);
+                let mut v = if f.big { b.iter().fold(0, add) } else { b.iter().rev().fold(0, add) };
+                out.push(Value::Num(if c.is_ascii_lowercase() {
+                    let mask = u64::MAX.wrapping_shl((size as u32 * 8).wrapping_sub(1));
+                    if v & mask != 0 {
+                        v |= mask;
+                    }
+                    v as i64 as f64
+                } else {
+                    v as f64
+                }));
+            }
+            b'f' | b'd' => {
+                let mut b = [0; 8];
+                b[..size].copy_from_slice(&data[pos..pos + size]);
+                if f.big {
+                    b[..size].reverse();
+                }
+                let v = u64::from_le_bytes(b);
+                out.push(Value::Num(if c == b'f' { f64::from(f32::from_bits(v as u32)) } else { f64::from_bits(v) }));
+            }
+            b'c' => {
+                if size == 0 {
+                    let Some(n) = out.pop().and_then(|v| vm.to_number(v)) else {
+                        return Err(vm.error("format 'c0' needs a previous size"));
+                    };
+                    size = n as usize;
+                    if size > data.len() || pos > data.len() - size {
+                        return Err(vm.arg_error(2, "data string too short"));
+                    }
+                }
+                out.push(vm.string(&data[pos..pos + size]));
+            }
+            b's' => {
+                let Some(n) = data[pos..].iter().position(|c| *c == 0) else {
+                    vm.work((data.len() - pos) << 2);
+                    return Err(vm.error("unfinished string in data"));
+                };
+                out.push(vm.string(&data[pos..pos + n]));
+                size = n + 1;
+            }
+            b'x' => {}
+            _ => f.control(vm, c)?,
+        }
+        pos += size;
+    }
+    vm.ret.extend(out);
+    vm.num((pos + 1) as f64)
+}
+
 const STRUCT: &[(&str, NativeFn)] = &[
     ("pack", |vm, _, a| {
         let mut f = Fmt::new(vm, a)?;
@@ -134,77 +198,18 @@ const STRUCT: &[(&str, NativeFn)] = &[
         Ok(())
     }),
     ("unpack", |vm, _, a| {
-        let mut f = Fmt::new(vm, a)?;
+        let f = Fmt::new(vm, a)?;
         let s = vm.arg_str(a, 1)?;
-        let data = vm.heap.text(s).to_vec();
         let pos = vm.opt_int(a, 2, 1)?;
         if pos == 0 {
             return Err(vm.arg_error(3, "offset must be 1 or greater"));
         }
-        let mut pos = (pos - 1) as usize;
-        let mut out: Vec<Value> = Vec::new();
-        while let Some((c, mut size)) = f.next(vm)? {
-            pos = pos.wrapping_add(f.gap(pos, c, size));
-            if size > data.len() || pos > data.len() - size {
-                return Err(vm.arg_error(2, "data string too short"));
-            }
-            if out.len() >= 7990 {
-                return Err(vm.error("stack overflow (too many results)"));
-            }
-            match c {
-                b'b' | b'B' | b'h' | b'H' | b'l' | b'L' | b'T' | b'i' | b'I' => {
-                    let b = &data[pos..pos + size];
-                    let add = |v: u64, x: &u8| v << 8 | u64::from(*x);
-                    let mut v = if f.big { b.iter().fold(0, add) } else { b.iter().rev().fold(0, add) };
-                    out.push(Value::Num(if c.is_ascii_lowercase() {
-                        let mask = u64::MAX.wrapping_shl((size as u32 * 8).wrapping_sub(1));
-                        if v & mask != 0 {
-                            v |= mask;
-                        }
-                        v as i64 as f64
-                    } else {
-                        v as f64
-                    }));
-                }
-                b'f' | b'd' => {
-                    let mut b = [0; 8];
-                    b[..size].copy_from_slice(&data[pos..pos + size]);
-                    if f.big {
-                        b[..size].reverse();
-                    }
-                    let v = u64::from_le_bytes(b);
-                    out.push(Value::Num(if c == b'f' {
-                        f64::from(f32::from_bits(v as u32))
-                    } else {
-                        f64::from_bits(v)
-                    }));
-                }
-                b'c' => {
-                    if size == 0 {
-                        let Some(n) = out.pop().and_then(|v| vm.to_number(v)) else {
-                            return Err(vm.error("format 'c0' needs a previous size"));
-                        };
-                        size = n as usize;
-                        if size > data.len() || pos > data.len() - size {
-                            return Err(vm.arg_error(2, "data string too short"));
-                        }
-                    }
-                    out.push(vm.string(&data[pos..pos + size]));
-                }
-                b's' => {
-                    let Some(n) = data[pos..].iter().position(|c| *c == 0) else {
-                        return Err(vm.error("unfinished string in data"));
-                    };
-                    out.push(vm.string(&data[pos..pos + n]));
-                    size = n + 1;
-                }
-                b'x' => {}
-                _ => f.control(vm, c)?,
-            }
-            pos += size;
-        }
-        vm.ret.extend(out);
-        vm.num((pos + 1) as f64)
+        // Lent, not copied: a script may read a long text piece by piece.
+        let data = vm.heap.take_text(s);
+        // As in C, a negative offset is a very large one.
+        let r = unpack(vm, f, &data, (pos as usize).wrapping_sub(1));
+        vm.heap.put_text(s, data);
+        r
     }),
     ("size", |vm, _, a| {
         let mut f = Fmt::new(vm, a)?;
@@ -212,8 +217,8 @@ const STRUCT: &[(&str, NativeFn)] = &[
         while let Some((c, size)) = f.next(vm)? {
             pos += f.gap(pos, c, size);
             match c {
-                b's' => return Err(vm.arg_error(1, "variable-size format in size")),
-                b'c' if size == 0 => return Err(vm.arg_error(1, "variable-length format in size")),
+                b's' => return Err(vm.arg_error(1, "option 's' has no fixed size")),
+                b'c' if size == 0 => return Err(vm.arg_error(1, "option 'c0' has no fixed size")),
                 c if !c.is_ascii_alphanumeric() => f.control(vm, c)?,
                 _ => {}
             }

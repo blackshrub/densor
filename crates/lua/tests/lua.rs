@@ -5,7 +5,15 @@ use std::any::Any;
 fn vm() -> Vm {
     Vm::new(Limits { memory: 32 << 20, ..Limits::default() })
 }
+/// Runs with less stack than a server thread has. Debug code needs far more.
+fn deep<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    let size = if cfg!(debug_assertions) { 64 << 20 } else { 1 << 20 };
+    std::thread::scope(|s| std::thread::Builder::new().stack_size(size).spawn_scoped(s, f).unwrap().join().unwrap())
+}
 fn run_in(vm: &mut Vm, src: &str) -> Result<String, String> {
+    deep(|| run_here(vm, src))
+}
+fn run_here(vm: &mut Vm, src: &str) -> Result<String, String> {
     let f = vm.compile("@user_script", src.as_bytes()).map_err(|e| text(vm, &e))?;
     let r = vm.call(&f, &[], &mut NoHost);
     vm.release(f);
@@ -101,6 +109,35 @@ fn garbage_is_collected() {
 }
 
 #[test]
+fn environments_and_upvalues() {
+    ok(
+        "local f=function() return z end setfenv(f,{z=5}) return f(),tostring(getfenv(f)==_G),tostring(getfenv(1)==_G)",
+        "5 false true",
+    );
+    fails("setfenv(type,{})", "'setfenv' cannot change environment of given object");
+    fails("getfenv(50)", "bad argument #1 to 'getfenv' (invalid level)");
+    let src = "local r=0 for x=1,50 do for y=1,3 do (function() r=r+x end)() collectgarbage()
+        local t={} for i=1,20 do t[i]=function() return i end end end end return r";
+    ok(src, "3825");
+}
+
+#[test]
+fn keys() {
+    fails("local t={1,x=1} t.x=nil t[nil]=1", "index is nil");
+    fails("return {1,[...]=2}", "index is nil");
+    let src = "local k=('k'):rep(100) local t={[k]=1} for x in pairs(t) do return tostring(x==k),t[('k'):rep(100)] end";
+    ok(src, "true 1");
+}
+
+#[test]
+fn replies_have_an_end() {
+    let mut vm = vm();
+    let f = vm.compile("@user_script", b"local t={} for i=1,60 do t={t,t} end return t").unwrap();
+    let v = vm.call(&f, &[], &mut NoHost).unwrap();
+    assert!(matches!(from_lua(&mut vm, v[0], 3), Reply::Error(_)));
+}
+
+#[test]
 fn hostile_input_gives_errors() {
     let deep = |a: &str, n: usize, b: &str| format!("return {}1{}", a.repeat(n), b.repeat(n));
     for src in [deep("(", 100_000, ")"), deep("{", 100_000, "}"), deep("- ", 100_000, ""), deep("not ", 100_000, "")] {
@@ -129,13 +166,12 @@ fn hostile_input_gives_errors() {
     );
     ok("return tostring((pcall(cmsgpack.unpack,('\\145'):rep(1e6))))", "false");
     ok("local t={} t[('k'):rep(1e6)]=1 return t[('k'):rep(1e6)]", "1");
-    fails("local t={1} table.insert(t,-2^31,0)", "not enough memory");
     fails("return unpack({},1,1e8)", "too many results to unpack");
     ok("return tostring((pcall(string.format,('%99.99f'):rep(9),1)))", "false");
     ok("local t={3,1,2,5,4,9,8,7} return tostring((pcall(table.sort,t,function() return true end)))", "false");
     ok(
         "local a={} for i=1,250 do a[i]='local v'..i..'=1' end return (select(2,loadstring(table.concat(a,' '))))",
-        "[string \"local v1=1 local v2=1 local v3=1 local v4...\"]:1: main function has more than 200 local variables",
+        "[string \"local v1=1 local v2=1 local v3=1 local v4=1...\"]:1: main function has more than 200 local variables",
     );
     ok(
         "local a={} for i=1,300 do a[i]='f('..i end return tostring((loadstring('return '..table.concat(a,',')..(')'):rep(300))))",
@@ -161,6 +197,9 @@ impl Host for Server<'_> {
 
 #[test]
 fn host_functions_hook_and_kill() {
+    deep(host_functions_hook_and_kill_body);
+}
+fn host_functions_hook_and_kill_body() {
     let mut vm = vm();
     let call = vm.native(
         |vm, host, args| {
@@ -191,6 +230,12 @@ fn host_functions_hook_and_kill() {
         "while true do pcall(function() while true do end end) end",
         "return (('a'):rep(40)):find(('a?'):rep(40)..('a'):rep(41))",
         "local function f() pcall(f) return f() end f()",
+        "table.insert({1},-2^31,0)",
+        "return ('('):rep(1e6):find('%b()')",
+        "return load(function() return 'a ' end)",
+        "local t={} for i=1,60 do t={t,t} end return cjson.encode(t)",
+        "local t={1} for i=1,15 do t={t,t,t,t,t,t,t,t,t,t} end return cmsgpack.pack(t)",
+        "local t={} for i=1,1e5 do t[i]=i end for i=1,1e5 do t[i]=nil end while true do next(t) end",
     ] {
         host.hooks = 0;
         let f = vm.compile("@user_script", src.as_bytes()).unwrap();
@@ -232,11 +277,14 @@ fn readonly_tables_globals_and_pins() {
 
 #[test]
 fn replies() {
+    deep(replies_body);
+}
+fn replies_body() {
     let mut vm = vm();
     let b = |s: &str| s.as_bytes().to_vec();
     let mut conv = |src: &str, resp| {
         let f = vm.compile("@s", src.as_bytes()).unwrap();
-        let v = vm.call(&f, &[], &mut NoHost).unwrap();
+        let v = vm.call(&f, &[], &mut NoHost).unwrap_or_else(|e| panic!("{src}: {}", text(&vm, &e)));
         from_lua(&mut vm, v.first().copied().unwrap_or_default(), resp)
     };
     assert_eq!(

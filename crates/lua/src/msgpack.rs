@@ -23,7 +23,7 @@ fn head(out: &mut Vec<u8>, n: usize, fix: u8, fix_max: usize, tags: [u8; 3]) {
 
 fn pack_num(out: &mut Vec<u8>, x: f64) {
     let i = x as i64;
-    if i as f64 != x || x >= 9.223_372_036_854_775_8e18 {
+    if i as f64 != x || x >= 9_223_372_036_854_775_808.0 {
         if f64::from(x as f32) == x {
             out.push(0xca);
             out.extend_from_slice(&(x as f32).to_be_bytes());
@@ -35,7 +35,7 @@ fn pack_num(out: &mut Vec<u8>, x: f64) {
     }
     let b = i.to_be_bytes();
     let (tag, len) = match i {
-        0..=127 | -32..=-1 => return out.push(i as u8),
+        -32..=127 => return out.push(i as u8),
         128..=0xFF => (0xcc, 1),
         0x100..=0xFFFF => (0xcd, 2),
         0x1_0000..=0xFFFF_FFFF => (0xce, 4),
@@ -49,9 +49,12 @@ fn pack_num(out: &mut Vec<u8>, x: f64) {
     out.extend_from_slice(&b[8 - len..]);
 }
 
-fn pack(vm: &mut Vm, out: &mut Vec<u8>, v: Value, level: u32) -> Res {
+fn pack(vm: &mut Vm, h: &mut dyn Host, out: &mut Vec<u8>, v: Value, level: u32) -> Res {
     match v {
         Value::Str(s) => {
+            let len = vm.heap.text(s).len();
+            vm.check_mem(out.len() + len)?;
+            vm.work(len);
             let t = vm.heap.text(s);
             head(out, t.len(), 0xa0, 31, [0xd9, 0xda, 0xdb]);
             out.extend_from_slice(t);
@@ -60,6 +63,8 @@ fn pack(vm: &mut Vm, out: &mut Vec<u8>, v: Value, level: u32) -> Res {
         Value::Num(n) => pack_num(out, n),
         Value::Table(t) if level < MAX_NESTING => {
             vm.check_mem(out.len())?;
+            let size = vm.heap.tab(t).arr.len() + vm.heap.tab(t).nodes_len();
+            vm.tick(h, 4 + size as i64)?;
             let (mut max, mut n, mut array, mut k) = (0f64, 0usize, true, Value::Nil);
             while let Ok(Some((key, _))) = vm.heap.tab(t).next(k) {
                 match key {
@@ -73,14 +78,14 @@ fn pack(vm: &mut Vm, out: &mut Vec<u8>, v: Value, level: u32) -> Res {
                 head(out, n, 0x90, 15, [0, 0xdc, 0xdd]);
                 for i in 1..=n {
                     let v = vm.heap.tab(t).get(Value::Num(i as f64));
-                    pack(vm, out, v, level + 1)?;
+                    pack(vm, h, out, v, level + 1)?;
                 }
             } else {
                 head(out, n, 0x80, 15, [0, 0xde, 0xdf]);
                 k = Value::Nil;
                 while let Ok(Some((key, v))) = vm.heap.tab(t).next(k) {
-                    pack(vm, out, key, level + 1)?;
-                    pack(vm, out, v, level + 1)?;
+                    pack(vm, h, out, key, level + 1)?;
+                    pack(vm, h, out, v, level + 1)?;
                     k = key;
                 }
             }
@@ -129,7 +134,7 @@ impl Cur {
             }
             0x80..=0x9f | 0xdc..=0xdf => {
                 let n = if tag < 0xa0 { u64::from(tag & 15) } else { self.uint(vm, if tag & 1 == 0 { 2 } else { 4 })? };
-                let map = tag < 0x90 || tag > 0xdd;
+                let map = !(0x90..=0xdd).contains(&tag);
                 if depth >= MAX_DEPTH {
                     let kind = if map { "hash" } else { "array" };
                     return Err(vm.error(format!("stack overflow (in function mp_decode_to_lua_{kind})")));
@@ -151,16 +156,22 @@ impl Cur {
 
 fn unpack(vm: &mut Vm, a: Args, limit: i64, offset: i64) -> Res {
     let s = vm.arg_str(a, 0)?;
-    let s = vm.heap.text(s).to_vec();
-    let len = s.len() as i64;
+    let len = vm.heap.text(s).len() as i64;
     if offset < 0 || limit < 0 {
         return Err(vm.error(format!("Invalid request to unpack with offset of {offset} and limit of {len}.")));
     }
     if offset > len {
         return Err(vm.error(format!("Start offset {offset} greater than input length {len}.")));
     }
-    let all = limit == 0 && offset == 0;
-    let mut c = Cur { s, at: offset as usize };
+    let from = offset as usize;
+    let mut c = Cur { s: vm.heap.take_text(s), at: from };
+    let r = values(vm, &mut c, limit == 0 && offset == 0, limit);
+    vm.work((c.at - from) << 3);
+    vm.heap.put_text(s, c.s);
+    r
+}
+
+fn values(vm: &mut Vm, c: &mut Cur, all: bool, limit: i64) -> Res {
     let mut out = Vec::new();
     while c.at < c.s.len() && (all || (out.len() as i64) < limit) {
         if out.len() >= 7990 {
@@ -176,13 +187,13 @@ fn unpack(vm: &mut Vm, a: Args, limit: i64, offset: i64) -> Res {
 }
 
 const MSGPACK: &[(&str, NativeFn)] = &[
-    ("pack", |vm, _, a| {
+    ("pack", |vm, h, a| {
         if a.len() == 0 {
             return Err(vm.arg_error(0, "MessagePack pack needs input."));
         }
         let mut out = Vec::new();
         for i in 0..a.len() {
-            pack(vm, &mut out, vm.arg(a, i), 0)?;
+            pack(vm, h, &mut out, vm.arg(a, i), 0)?;
         }
         vm.check_mem(out.len())?;
         let v = vm.string_owned(out);

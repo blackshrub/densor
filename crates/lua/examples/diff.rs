@@ -63,6 +63,16 @@ fn sandbox() -> Vm {
         },
         &[],
     );
+    for name in ["setfenv", "getfenv"] {
+        vm.set_global(name, Value::Nil);
+    }
+    let mut k = Value::Nil;
+    while let Some((key, v)) = vm.table_next(g, k) {
+        if let Value::Table(t) = v {
+            vm.set_readonly(t, true);
+        }
+        k = key;
+    }
     vm.set_name(m, "__index", missing);
     vm.set_metatable(g, Some(m));
     vm.set_readonly(g, true);
@@ -70,7 +80,6 @@ fn sandbox() -> Vm {
 }
 
 fn ours(vm: &mut Vm, src: &str) -> Reply {
-    vm.seed_random(0);
     let r = vm.compile("@user_script", src.as_bytes()).and_then(|f| {
         let r = vm.call(&f, &[], &mut NoHost);
         vm.release(f);
@@ -171,6 +180,8 @@ fn main() {
     let mut server = std::process::Command::new(&args[1])
         .args(["--port", PORT, "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--dir"])
         .arg(&dir)
+        // Redis refuses to start with a locale that the machine does not have.
+        .env("LC_ALL", "C")
         .stdout(std::process::Stdio::null())
         .spawn()
         .expect("oracle starts");

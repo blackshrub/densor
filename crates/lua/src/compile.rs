@@ -130,14 +130,13 @@ impl Func {
         self.emit(Ins::new(op, a, b, c))
     }
     fn load_nil(&mut self, from: u32, n: u32) {
-        if self.pc() > self.last_target {
-            if let Some(p) = self.p.code.last_mut().filter(|p| p.op == Op::LoadNil)
-                && u32::from(p.a) <= from
-                && from <= u32::from(p.b) + 1
-            {
-                p.b = p.b.max((from + n - 1) as u16);
-                return;
-            }
+        if self.pc() > self.last_target
+            && let Some(p) = self.p.code.last_mut().filter(|p| p.op == Op::LoadNil)
+            && u32::from(p.a) <= from
+            && from <= u32::from(p.b) + 1
+        {
+            p.b = p.b.max((from + n - 1) as u16);
+            return;
         }
         self.op(Op::LoadNil, from, from + n - 1, 0);
     }
@@ -171,11 +170,20 @@ impl Func {
             *l1 = l2;
             return;
         }
-        let mut list = *l1;
-        while self.dest(list) != NO_JUMP {
-            list = self.dest(list);
+        // Goes only as far as the shorter list, or a long chain of `elseif` takes quadratic time.
+        let (mut a, mut b) = (*l1, l2);
+        loop {
+            let (next_a, next_b) = (self.dest(a), self.dest(b));
+            if next_a == NO_JUMP {
+                return self.fix(a, l2);
+            }
+            if next_b == NO_JUMP {
+                self.fix(b, *l1);
+                *l1 = l2;
+                return;
+            }
+            (a, b) = (next_a, next_b);
         }
-        self.fix(list, l2);
     }
     /// The instruction that controls a jump: the test before it, if there is one.
     fn control(&mut self, pc: i32) -> &mut Ins {
@@ -291,7 +299,7 @@ impl Func {
         let c = k.wrapping_sub(u32::from(K));
         if matches!(self.p.consts.get(c as usize), Some(Value::Str(_))) { (field, c) } else { (table, k) }
     }
-    fn to_reg(&mut self, e: &mut Exp, r: u32) {
+    fn put_reg(&mut self, e: &mut Exp, r: u32) {
         self.discharge_vars(e);
         match e.k {
             E::Nil => self.load_nil(r, 1),
@@ -302,7 +310,7 @@ impl Func {
                 self.emit(Ins::wide(Op::LoadK, r, k as i32));
             }
             E::Num(n) => {
-                let k = self.konst((1, n.to_bits()), Value::Num(n));
+                let k = self.konst(num_key(n), Value::Num(n));
                 self.emit(Ins::wide(Op::LoadK, r, k as i32));
             }
             E::Reloc(pc) => self.p.code[pc as usize].a = r as u8,
@@ -315,7 +323,7 @@ impl Func {
         e.k = E::Reg(r);
     }
     fn exp_to_reg(&mut self, e: &mut Exp, r: u32) {
-        self.to_reg(e, r);
+        self.put_reg(e, r);
         if let E::Jmp(pc) = e.k {
             let mut t = e.t;
             self.concat(&mut t, pc);
@@ -357,7 +365,7 @@ impl Func {
         self.next_reg(e);
         if let E::Reg(r) = e.k { r } else { 0 }
     }
-    fn to_val(&mut self, e: &mut Exp) {
+    fn settle(&mut self, e: &mut Exp) {
         if e.t != e.f {
             self.any_reg(e);
         } else {
@@ -365,11 +373,11 @@ impl Func {
         }
     }
     fn rk(&mut self, e: &mut Exp) -> u32 {
-        self.to_val(e);
+        self.settle(e);
         if e.t == e.f {
             let k = match e.k {
                 E::K(k) => Some(k),
-                E::Num(n) => Some(self.konst((1, n.to_bits()), Value::Num(n))),
+                E::Num(n) => Some(self.konst(num_key(n), Value::Num(n))),
                 E::Nil => Some(self.konst((2, 0), Value::Nil)),
                 E::True => Some(self.konst((2, 1), Value::Bool(true))),
                 E::False => Some(self.konst((2, 2), Value::Bool(false))),
@@ -427,7 +435,7 @@ impl Func {
         }
         if !matches!(e.k, E::Reg(_)) {
             self.reserve(1);
-            self.to_reg(e, self.free.saturating_sub(1));
+            self.put_reg(e, self.free.saturating_sub(1));
         }
         self.free_exp(e);
         let E::Reg(r) = e.k else { return NO_JUMP };
@@ -464,7 +472,7 @@ impl Func {
             _ => {
                 if !matches!(e.k, E::Reg(_)) {
                     self.reserve(1);
-                    self.to_reg(e, self.free.saturating_sub(1));
+                    self.put_reg(e, self.free.saturating_sub(1));
                 }
                 self.free_exp(e);
                 if let E::Reg(r) = e.k {
@@ -761,7 +769,7 @@ impl Parser<'_> {
     fn index(&mut self) -> Res<Exp> {
         self.next()?;
         let mut e = self.expr()?;
-        self.fs().to_val(&mut e);
+        self.fs().settle(&mut e);
         self.check_next(Tok::Ch(b']'))?;
         Ok(e)
     }
@@ -1042,7 +1050,7 @@ impl Parser<'_> {
                     a = b;
                 }
                 Bin::Concat => {
-                    f.to_val(&mut b);
+                    f.settle(&mut b);
                     let E::Reg(ra) = a.k else { continue };
                     if let E::Reloc(pc) = b.k
                         && f.p.code[pc as usize].op == Op::Concat
@@ -1419,6 +1427,11 @@ impl Parser<'_> {
         self.leave_block();
         Ok(())
     }
+}
+
+/// Zero and minus zero share one constant, whichever comes first, as in the C compiler.
+fn num_key(n: f64) -> (u8, u64) {
+    (1, if n == 0.0 { 0 } else { n.to_bits() })
 }
 
 /// Table sizes in the code go through the 8 bit float format of Lua 5.1, which rounds them up.

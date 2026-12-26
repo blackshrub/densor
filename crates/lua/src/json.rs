@@ -29,6 +29,16 @@ fn store(vm: &mut Vm, a: Args, i: usize, v: i64) {
     }
 }
 
+/// Bytes that a JSON text cannot hold as they are.
+const ESCAPED: [bool; 256] = {
+    let (mut t, mut i) = ([false; 256], 0);
+    while i < 256 {
+        t[i] = i < 32 || i == 127 || matches!(i as u8, b'"' | b'\\' | b'/');
+        i += 1;
+    }
+    t
+};
+
 struct Enc {
     out: Vec<u8>,
     cfg: [i64; 10],
@@ -39,21 +49,47 @@ fn refuse(vm: &mut Vm, v: Value, why: &str) -> LuaError {
 }
 
 impl Enc {
-    fn string(&mut self, s: &[u8]) {
+    /// False when the text does not fit in `room` bytes.
+    fn string(&mut self, s: &[u8], room: usize) -> bool {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         self.out.push(b'"');
-        for &c in s {
-            match c {
-                b'"' | b'\\' | b'/' => self.out.extend_from_slice(&[b'\\', c]),
-                8 => self.out.extend_from_slice(b"\\b"),
-                b'\t' => self.out.extend_from_slice(b"\\t"),
-                b'\n' => self.out.extend_from_slice(b"\\n"),
-                12 => self.out.extend_from_slice(b"\\f"),
-                b'\r' => self.out.extend_from_slice(b"\\r"),
-                0..=31 | 127 => self.out.extend_from_slice(format!("\\u{c:04x}").as_bytes()),
-                _ => self.out.push(c),
+        for mut rest in s.chunks(1 << 16) {
+            if self.out.len() + rest.len() > room {
+                return false;
             }
+            while let Some(i) = rest.iter().position(|c| ESCAPED[usize::from(*c)]) {
+                self.out.extend_from_slice(&rest[..i]);
+                let c = rest[i];
+                rest = &rest[i + 1..];
+                let short = match c {
+                    b'"' | b'\\' | b'/' => c,
+                    8 => b'b',
+                    b'\t' => b't',
+                    b'\n' => b'n',
+                    12 => b'f',
+                    b'\r' => b'r',
+                    _ => {
+                        let (hi, lo) = (HEX[usize::from(c >> 4)], HEX[usize::from(c & 15)]);
+                        self.out.extend_from_slice(&[b'\\', b'u', b'0', b'0', hi, lo]);
+                        continue;
+                    }
+                };
+                self.out.extend_from_slice(&[b'\\', short]);
+            }
+            self.out.extend_from_slice(rest);
         }
         self.out.push(b'"');
+        true
+    }
+    fn text(&mut self, vm: &mut Vm, s: StrRef) -> Res {
+        let room = vm.heap.limit.saturating_sub(vm.heap.bytes);
+        let text = vm.heap.text(s);
+        let len = text.len();
+        if !self.string(text, room) {
+            return vm.check_mem(usize::MAX);
+        }
+        vm.work(len);
+        Ok(())
     }
     fn number(&mut self, vm: &mut Vm, v: Value, n: f64) -> Res {
         match self.cfg[ENC_INVALID] {
@@ -85,18 +121,20 @@ impl Enc {
         }
         Ok(Some(max as usize).filter(|n| *n > 0))
     }
-    fn value(&mut self, vm: &mut Vm, v: Value, depth: i64) -> Res {
+    fn value(&mut self, vm: &mut Vm, h: &mut dyn Host, v: Value, depth: i64) -> Res {
         match v {
-            Value::Str(s) => self.string(vm.heap.text(s)),
+            Value::Str(s) => self.text(vm, s)?,
             Value::Num(n) => self.number(vm, v, n)?,
             Value::Bool(b) => self.out.extend_from_slice(if b { b"true" } else { b"false" }),
             Value::Nil | Value::Null => self.out.extend_from_slice(b"null"),
             Value::Table(t) => {
                 let depth = depth + 1;
                 if depth > self.cfg[ENC_DEPTH].min(MAX_DEPTH) {
-                    return Err(vm.error(format!("Cannot serialise, excessive depth ({depth})")));
+                    return Err(vm.error(format!("Cannot serialise, excessive nesting ({depth})")));
                 }
                 vm.check_mem(self.out.len())?;
+                let size = vm.heap.tab(t).arr.len() + vm.heap.tab(t).nodes_len();
+                vm.tick(h, 4 + size as i64)?;
                 if let Some(n) = self.array_len(vm, t)? {
                     self.out.push(b'[');
                     for i in 1..=n {
@@ -104,9 +142,10 @@ impl Enc {
                             self.out.push(b',');
                         }
                         let v = vm.heap.tab(t).get(Value::Num(i as f64));
-                        self.value(vm, v, depth)?;
+                        self.value(vm, h, v, depth)?;
                         if i % 4096 == 0 {
                             vm.check_mem(self.out.len())?;
+                            vm.tick(h, 4096)?;
                         }
                     }
                     self.out.push(b']');
@@ -118,7 +157,7 @@ impl Enc {
                             self.out.push(b',');
                         }
                         match key {
-                            Value::Str(s) => self.string(vm.heap.text(s)),
+                            Value::Str(s) => self.text(vm, s)?,
                             Value::Num(n) => {
                                 self.out.push(b'"');
                                 self.number(vm, key, n)?;
@@ -127,7 +166,7 @@ impl Enc {
                             _ => return Err(refuse(vm, key, "table key must be a number or string")),
                         }
                         self.out.push(b':');
-                        self.value(vm, v, depth)?;
+                        self.value(vm, h, v, depth)?;
                         k = key;
                     }
                     self.out.push(b'}');
@@ -311,7 +350,7 @@ impl Dec {
         };
         let depth = depth + 1;
         if depth > self.max_depth.min(MAX_DEPTH) {
-            return Err(vm.error(format!("Found too many nested data structures ({depth})")));
+            return Err(vm.error(format!("Found too many nested data structures ({depth}) at character {}", self.at)));
         }
         vm.check_mem(0)?;
         let tab = vm.table();
@@ -384,14 +423,14 @@ fn enum_option(vm: &mut Vm, a: Args, i: usize, slot: usize, words: &[&str]) -> R
 }
 
 const JSON: &[(&str, NativeFn)] = &[
-    ("encode", |vm, _, a| {
+    ("encode", |vm, h, a| {
         if a.len() != 1 {
             return Err(vm.arg_error(1, "expected 1 argument"));
         }
         let mut cfg = [0; 10];
         (1..10).for_each(|i| cfg[i] = setting(vm, a, i));
         let mut e = Enc { out: Vec::new(), cfg };
-        e.value(vm, vm.arg(a, 0), 0)?;
+        e.value(vm, h, vm.arg(a, 0), 0)?;
         vm.check_mem(e.out.len())?;
         let v = vm.string_owned(e.out);
         vm.ret(v);
@@ -403,6 +442,7 @@ const JSON: &[(&str, NativeFn)] = &[
         }
         let s = vm.arg_str(a, 0)?;
         let s = vm.heap.text(s).to_vec();
+        vm.work(s.len() << 3);
         if s.len() >= 2 && (s[0] == 0 || s[1] == 0) {
             return Err(vm.error("JSON parser does not support UTF-16 or UTF-32"));
         }

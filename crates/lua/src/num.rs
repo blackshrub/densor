@@ -148,5 +148,5 @@ pub(crate) fn str2d(s: &[u8]) -> Option<f64> {
 
 /// A C cast from double to a 64 bit integer: out of range gives the smallest one.
 pub(crate) fn to_i64(x: f64) -> i64 {
-    if (-9.223_372_036_854_775_8e18..9.223_372_036_854_775_8e18).contains(&x) { x as i64 } else { i64::MIN }
+    if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&x) { x as i64 } else { i64::MIN }
 }

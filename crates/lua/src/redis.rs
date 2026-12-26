@@ -88,7 +88,12 @@ fn wrap(vm: &mut Vm, name: &str, v: Value) -> Value {
 
 /// The reply for the value a script returned. `resp` is what the script chose with `redis.setresp`.
 pub fn from_lua(vm: &mut Vm, v: Value, resp: u8) -> Reply {
-    convert(vm, v, resp, 0)
+    let mut room = vm.heap.limit;
+    let reply = convert(vm, v, resp, 0, &mut room);
+    if room == 0 {
+        return Reply::Error(b"ERR the reply of the script is larger than its memory limit".to_vec());
+    }
+    reply
 }
 
 /// A line of the protocol cannot hold line breaks.
@@ -96,7 +101,14 @@ fn one_line(b: &[u8]) -> Vec<u8> {
     b.iter().map(|c| if matches!(c, b'\r' | b'\n') { b' ' } else { *c }).collect()
 }
 
-fn convert(vm: &mut Vm, v: Value, resp: u8, depth: u32) -> Reply {
+/// `room` is what the reply may still take, in bytes: a few tables that hold each other twice
+/// describe a reply without end.
+fn convert(vm: &mut Vm, v: Value, resp: u8, depth: u32, room: &mut usize) -> Reply {
+    let text = if let Value::Str(s) = v { vm.heap.text(s).len() } else { 0 };
+    *room = room.saturating_sub(text + 2 * size_of::<Reply>());
+    if *room == 0 {
+        return Reply::Nil;
+    }
     if depth > MAX_DEPTH {
         return Reply::Error(b"ERR reached lua stack limit".to_vec());
     }
@@ -105,15 +117,17 @@ fn convert(vm: &mut Vm, v: Value, resp: u8, depth: u32) -> Reply {
         Value::Num(n) => Reply::Int(crate::num::to_i64(n)),
         Value::Bool(b) if resp >= 3 => Reply::Bool(b),
         Value::Bool(true) => Reply::Int(1),
-        Value::Table(t) => table(vm, t, resp, depth + 1),
+        Value::Table(t) => table(vm, t, resp, depth + 1, room),
         _ => Reply::Nil,
     }
 }
 
-fn table(vm: &mut Vm, t: TabRef, resp: u8, depth: u32) -> Reply {
-    let field = |vm: &mut Vm, t, name| {
+fn table(vm: &mut Vm, t: TabRef, resp: u8, depth: u32, room: &mut usize) -> Reply {
+    let mut field = |vm: &mut Vm, t, name| {
         let v = vm.get_name(t, name);
-        vm.bytes(v).map(<[u8]>::to_vec)
+        let text = vm.bytes(v).map(<[u8]>::to_vec);
+        *room = room.saturating_sub(text.as_ref().map_or(0, Vec::len));
+        text
     };
     if let Some(e) = field(vm, t, "err") {
         return Reply::Error(one_line(&e));
@@ -135,7 +149,10 @@ fn table(vm: &mut Vm, t: TabRef, resp: u8, depth: u32) -> Reply {
     if let Value::Table(m) = vm.get_name(t, "map") {
         let (mut out, mut k) = (Vec::new(), Value::Nil);
         while let Some((key, v)) = vm.table_next(m, k) {
-            out.push((convert(vm, key, resp, depth), convert(vm, v, resp, depth)));
+            out.push((convert(vm, key, resp, depth, room), convert(vm, v, resp, depth, room)));
+            if *room == 0 {
+                break;
+            }
             k = key;
         }
         return Reply::Map(out);
@@ -143,7 +160,10 @@ fn table(vm: &mut Vm, t: TabRef, resp: u8, depth: u32) -> Reply {
     if let Value::Table(m) = vm.get_name(t, "set") {
         let (mut out, mut k) = (Vec::new(), Value::Nil);
         while let Some((key, _)) = vm.table_next(m, k) {
-            out.push(convert(vm, key, resp, depth));
+            out.push(convert(vm, key, resp, depth, room));
+            if *room == 0 {
+                break;
+            }
             k = key;
         }
         return Reply::Set(out);
@@ -151,9 +171,9 @@ fn table(vm: &mut Vm, t: TabRef, resp: u8, depth: u32) -> Reply {
     let mut out = Vec::new();
     loop {
         let v = vm.get(t, Value::Num((out.len() + 1) as f64));
-        if v.is_nil() {
+        if v.is_nil() || *room == 0 {
             return Reply::Array(out);
         }
-        out.push(convert(vm, v, resp, depth));
+        out.push(convert(vm, v, resp, depth, room));
     }
 }

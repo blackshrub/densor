@@ -158,6 +158,9 @@ struct Node {
 
 const FREE_NODE: Node = Node { key: Value::Nil, val: Value::Nil, next: NONE };
 
+/// A key with its value, or nothing at the end of a table.
+pub(crate) type Entry = Option<(Value, Value)>;
+
 /// Same layout and growth rules as `ltable.c`, so `#` on tables with holes and the order of `pairs`
 /// match what scripts see on Redis.
 pub(crate) struct Table {
@@ -190,6 +193,19 @@ fn array_index(k: Value) -> Option<usize> {
         }
     }
     None
+}
+
+/// Where a key is in an array part that is long enough, or a position that no array has.
+#[inline(always)]
+fn array_pos(k: Value) -> usize {
+    if let Value::Num(n) = k {
+        // Adding 2^52 leaves a whole number in the low bits, which is faster than a checked conversion.
+        let i = (n + 4_503_599_627_370_496.0).to_bits() as u32;
+        if f64::from(i) == n {
+            return (i as usize).wrapping_sub(1);
+        }
+    }
+    usize::MAX
 }
 
 impl Table {
@@ -232,7 +248,8 @@ impl Table {
         }
     }
     fn find(&self, k: Value) -> Option<usize> {
-        if self.nodes.is_empty() {
+        // Free nodes have a nil key, which must never count as found.
+        if self.nodes.is_empty() || k.is_nil() {
             return None;
         }
         let mut i = self.main_pos(k);
@@ -261,23 +278,18 @@ impl Table {
         match k {
             Value::Str(s) => self.get_str(s),
             Value::Nil => Value::Nil,
-            _ => {
-                if let Some(i) = array_index(k)
-                    && i <= self.arr.len()
-                {
-                    return self.arr[i - 1];
-                }
-                self.find(k).map_or(Value::Nil, |i| self.nodes[i].val)
-            }
+            _ => match self.arr.get(array_pos(k)) {
+                Some(v) => *v,
+                None => self.find(k).map_or(Value::Nil, |i| self.nodes[i].val),
+            },
         }
     }
     /// The slot of an existing key.
     #[inline(always)]
     pub fn slot(&mut self, k: Value) -> Option<&mut Value> {
-        if let Some(i) = array_index(k)
-            && i <= self.arr.len()
-        {
-            return Some(&mut self.arr[i - 1]);
+        let at = array_pos(k);
+        if at < self.arr.len() {
+            return Some(&mut self.arr[at]);
         }
         let i = if let Value::Str(s) = k { self.find_str(s) } else { self.find(k) }?;
         Some(&mut self.nodes[i].val)
@@ -411,22 +423,31 @@ impl Table {
         i
     }
     /// The entry after `k`, or `Err` when `k` is not a key of this table.
-    pub fn next(&self, k: Value) -> Result<Option<(Value, Value)>, ()> {
-        let mut i = match k {
+    pub fn next(&self, k: Value) -> Result<Entry, ()> {
+        self.next_at(k).map(|e| e.1)
+    }
+    /// As `next`, with the number of empty slots that were passed.
+    #[inline]
+    pub fn next_at(&self, k: Value) -> Result<(usize, Entry), ()> {
+        let start = match k {
             Value::Nil => 0,
             _ => match array_index(k).filter(|i| *i <= self.arr.len()) {
                 Some(i) => i,
                 None => self.find(k).ok_or(())? + self.arr.len() + 1,
             },
         };
+        let mut i = start;
         while i < self.arr.len() {
             if !self.arr[i].is_nil() {
-                return Ok(Some((Value::Num((i + 1) as f64), self.arr[i])));
+                return Ok((i - start, Some((Value::Num((i + 1) as f64), self.arr[i]))));
             }
             i += 1;
         }
         let rest = &self.nodes[i - self.arr.len()..];
-        Ok(rest.iter().find(|n| !n.val.is_nil()).map(|n| (n.key, n.val)))
+        Ok(match rest.iter().enumerate().find(|(_, n)| !n.val.is_nil()) {
+            Some((n, e)) => (i - start + n, Some((e.key, e.val))),
+            None => (i - start + rest.len(), None),
+        })
     }
 }
 
@@ -470,7 +491,12 @@ pub(crate) struct Heap {
     mode_key: Option<StrRef>,
 }
 
-pub(crate) fn lua_hash(s: &[u8]) -> u32 {
+/// The string hash of Redis, which reads every byte where plain Lua 5.1 skips some.
+fn lua_hash(s: &[u8]) -> u32 {
+    s.iter().rev().fold(s.len() as u32, |h, &c| h ^ (h << 5).wrapping_add(h >> 2).wrapping_add(u32::from(c)))
+}
+/// Tells most long texts apart from at most 32 of their bytes.
+fn quick_hash(s: &[u8]) -> u32 {
     let step = (s.len() >> 5) + 1;
     let (mut h, mut l) = (s.len() as u32, s.len());
     while l >= step {
@@ -505,6 +531,10 @@ impl Heap {
         h.mode_key = Some(h.str(b"__mode"));
         h
     }
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
+        self.schedule_gc();
+    }
     /// Next collection at twice the live size, but always before the memory limit is reached.
     fn schedule_gc(&mut self) {
         let room = self.limit.saturating_sub(self.bytes) / 2;
@@ -513,6 +543,19 @@ impl Heap {
     #[inline(always)]
     pub fn text(&self, s: StrRef) -> &[u8] {
         &self.strs.items[(s.idx & !LONG) as usize].data
+    }
+    /// Lends the bytes of a string to code that also changes the heap. Only a text outside the intern
+    /// table is moved: a lookup may compare with any other.
+    pub fn take_text(&mut self, s: StrRef) -> Vec<u8> {
+        let o = &mut self.strs.items[(s.idx & !LONG) as usize];
+        if o.interned { o.data.to_vec() } else { std::mem::take(&mut o.data).into_vec() }
+    }
+    /// Gives back what `take_text` lent.
+    pub fn put_text(&mut self, s: StrRef, data: Vec<u8>) {
+        let o = &mut self.strs.items[(s.idx & !LONG) as usize];
+        if !o.interned {
+            o.data = data.into_boxed_slice();
+        }
     }
     fn lookup(&self, b: &[u8], hash: u32) -> Option<StrRef> {
         let mut i = self.buckets[hash as usize & (self.buckets.len() - 1)];
@@ -540,7 +583,12 @@ impl Heap {
         self.buckets.clear();
         self.buckets.resize(size, NONE);
         self.interned = 0;
-        for (i, o) in self.strs.items.iter_mut().enumerate().filter(|(_, o)| o.interned) {
+        for (i, o) in self.strs.items.iter_mut().enumerate() {
+            if !o.interned {
+                // Where `intern_long` keeps an equal string, which may be gone now.
+                o.next = NONE;
+                continue;
+            }
             o.next = std::mem::replace(&mut self.buckets[o.hash as usize & (size - 1)], i as u32);
             self.interned += 1;
         }
@@ -556,10 +604,11 @@ impl Heap {
         StrRef { idx: idx | LONG, hash }
     }
     pub fn str(&mut self, b: &[u8]) -> StrRef {
+        if b.len() > SHORT_MAX {
+            return self.add_str(b.into(), quick_hash(b));
+        }
         let hash = lua_hash(b);
-        if b.len() <= SHORT_MAX
-            && let Some(s) = self.lookup(b, hash)
-        {
+        if let Some(s) = self.lookup(b, hash) {
             return s;
         }
         self.add_str(b.into(), hash)
@@ -568,7 +617,7 @@ impl Heap {
         if b.len() <= SHORT_MAX {
             return self.str(&b);
         }
-        let hash = lua_hash(&b);
+        let hash = quick_hash(&b);
         self.add_str(b.into_boxed_slice(), hash)
     }
     /// Table keys compare by identity, so a long string is interned the first time it is used as one.
@@ -581,19 +630,30 @@ impl Heap {
     }
     pub fn intern_long(&mut self, s: StrRef) -> StrRef {
         let idx = s.idx & !LONG;
-        if self.strs.items[idx as usize].interned {
-            return StrRef { idx, hash: s.hash };
+        let o = &self.strs.items[idx as usize];
+        if o.interned {
+            return StrRef { idx, hash: o.hash };
         }
-        if let Some(o) = self.lookup(&self.strs.items[idx as usize].data, s.hash) {
-            return o;
+        if o.next != NONE {
+            return StrRef { idx: o.next, hash: self.strs.items[o.next as usize].hash };
         }
+        let hash = lua_hash(&o.data);
+        if let Some(twin) = self.lookup(&o.data, hash) {
+            self.strs.items[idx as usize].next = twin.idx;
+            return twin;
+        }
+        self.strs.items[idx as usize].hash = hash;
         self.link(idx);
-        StrRef { idx, hash: s.hash }
+        StrRef { idx, hash }
     }
     #[inline(always)]
     pub fn eq(&self, a: Value, b: Value) -> bool {
         if let (Value::Str(x), Value::Str(y)) = (a, b) {
-            return x.idx == y.idx || (x.idx | y.idx) & LONG != 0 && x.hash == y.hash && self.text(x) == self.text(y);
+            // The hashes of an interned and of another long text are not the same function.
+            return x.idx == y.idx
+                || (x.idx | y.idx) & LONG != 0
+                    && (x.idx & y.idx & LONG == 0 || x.hash == y.hash)
+                    && self.text(x) == self.text(y);
         }
         a.same(b)
     }
@@ -648,6 +708,9 @@ impl Heap {
         if new {
             self.gray.push(v);
         }
+    }
+    pub fn mark_upval(&mut self, u: u32) {
+        self.upvals.mark(u);
     }
     pub fn mark_proto(&mut self, p: u32) {
         if self.protos.mark(p) {

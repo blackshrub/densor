@@ -137,6 +137,8 @@ impl Coroutine {
         // Slots above may name freed objects later on, so they must not survive a collection.
         self.stack[top..].fill(Value::Nil);
         self.frames.iter().for_each(|f| heap.mark(Value::Func(FuncRef(f.func))));
+        // The next closure over the same local finds these through `open`, even if no closure is left.
+        self.open.iter().for_each(|o| heap.mark_upval(o.1));
         if self.parent != NONE {
             heap.mark(Value::Thread(CoRef(self.parent)));
         }
@@ -181,8 +183,10 @@ pub struct Vm {
     pub(crate) rng: u64,
     tm: Vec<StrRef>,
     pins: Vec<Value>,
+    free_pins: Vec<u32>,
     limits: Limits,
-    budget: i64,
+    /// A cell, so that code which only reads the heap can charge its work.
+    budget: std::cell::Cell<i64>,
     depth: u32,
     scratch: Vec<u8>,
 }
@@ -215,8 +219,9 @@ impl Vm {
             rng: 0,
             tm,
             pins: Vec::new(),
+            free_pins: Vec::new(),
             limits,
-            budget: i64::from(limits.hook_interval),
+            budget: std::cell::Cell::new(i64::from(limits.hook_interval)),
             depth: 0,
             scratch: Vec::new(),
         };
@@ -234,18 +239,18 @@ impl Vm {
         Ok(self.pin(f))
     }
     pub(crate) fn load(&mut self, name: &[u8], source: &[u8]) -> Res<Value> {
+        self.work(source.len() << 9);
         let proto = compile(&mut self.heap, name, source).map_err(|m| self.raise(m))?;
         Ok(Value::Func(FuncRef(self.heap.funcs.alloc(Closure { proto, env: self.globals, upvals: Box::default() }))))
     }
     /// Keeps a value alive until [`Vm::release`].
     pub fn pin(&mut self, v: Value) -> Func {
-        let i = self.pins.iter().position(|p| p.is_nil()).unwrap_or(self.pins.len());
-        if i == self.pins.len() {
-            self.pins.push(v);
-        } else {
-            self.pins[i] = v;
+        if let Some(i) = self.free_pins.pop() {
+            self.pins[i as usize] = v;
+            return Func(i);
         }
-        Func(i as u32)
+        self.pins.push(v);
+        Func((self.pins.len() - 1) as u32)
     }
     pub fn pinned(&self, f: &Func) -> Value {
         self.pins.get(f.0 as usize).copied().unwrap_or_default()
@@ -253,15 +258,16 @@ impl Vm {
     pub fn release(&mut self, f: Func) {
         if let Some(p) = self.pins.get_mut(f.0 as usize) {
             *p = Value::Nil;
+            self.free_pins.push(f.0);
         }
     }
     /// Runs a function. The results stay valid until the next call unless they are pinned.
     pub fn call(&mut self, f: &Func, args: &[Value], host: &mut dyn Host) -> Res<Vec<Value>> {
-        self.budget = i64::from(self.limits.hook_interval);
+        self.budget.set(i64::from(self.limits.hook_interval));
         self.st.top = 0;
         let r = self.call_value(host, self.pinned(f), args);
         self.temps.clear();
-        r.map(|()| self.ret.clone())
+        r.map(|()| std::mem::take(&mut self.ret))
     }
     /// Frees everything the host has not pinned and no global reaches.
     pub fn collect_garbage(&mut self) {
@@ -271,8 +277,9 @@ impl Vm {
     pub fn memory_used(&self) -> usize {
         self.heap.bytes
     }
-    pub fn limits_mut(&mut self) -> &mut Limits {
-        &mut self.limits
+    pub fn set_limits(&mut self, limits: Limits) {
+        self.limits = limits;
+        self.heap.set_limit(limits.memory);
     }
 
     pub fn globals(&self) -> TabRef {
@@ -282,10 +289,17 @@ impl Vm {
         self.heap.set_name(self.globals, name, v);
     }
     pub fn string(&mut self, b: &[u8]) -> Value {
+        self.work(b.len());
         Value::Str(self.heap.str(b))
     }
     pub fn string_owned(&mut self, b: Vec<u8>) -> Value {
+        self.work(b.len());
         Value::Str(self.heap.str_owned(b))
+    }
+    /// Lets long texts count towards the hook like the instructions that would take as long.
+    #[inline(always)]
+    pub(crate) fn work(&self, bytes: usize) {
+        self.budget.set(self.budget.get() - (bytes >> 5) as i64);
     }
     /// The bytes of a string value.
     pub fn bytes(&self, v: Value) -> Option<&[u8]> {
@@ -430,9 +444,9 @@ impl Vm {
         }
     }
     pub(crate) fn tick(&mut self, host: &mut dyn Host, cost: i64) -> Res {
-        self.budget -= cost;
-        if self.budget < 0 {
-            self.budget = i64::from(self.limits.hook_interval);
+        self.budget.set(self.budget.get() - cost);
+        if self.budget.get() < 0 {
+            self.budget.set(i64::from(self.limits.hook_interval));
             host.on_hook().map_err(|m| LuaError { fatal: true, ..self.raise(m) })?;
         }
         Ok(())
@@ -462,6 +476,7 @@ impl Vm {
         let saved = self.st.top;
         self.gc(top.max(self.st.live_top(&self.heap)));
         self.st.top = saved;
+        self.work(self.heap.bytes);
         self.check_mem(0)
     }
 
@@ -559,6 +574,11 @@ impl Vm {
         self.st.stack[slot + 1..=slot + args.len()].copy_from_slice(args);
         self.call_at(host, slot, args.len())
     }
+    /// Takes the results of the last [`Vm::call_value`], so that a native function can return
+    /// something else. Pin what has to live through another call.
+    pub fn take_results(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.ret)
+    }
     /// As `call_value`, with the arguments taken from the stack.
     pub(crate) fn call_range(&mut self, host: &mut dyn Host, f: Value, from: usize, n: usize) -> Res {
         let slot = self.st.live_top(&self.heap).max(from + n);
@@ -571,6 +591,8 @@ impl Vm {
         if self.depth >= MAX_NATIVE {
             return Err(self.fault("C stack overflow"));
         }
+        // Native code that calls back in a loop must not keep the hook waiting.
+        self.tick(host, 8)?;
         self.depth += 1;
         let frames = self.st.frames.len();
         let saved = (self.st.top, self.from_lua, self.in_native);
@@ -820,7 +842,12 @@ impl Vm {
     pub(crate) fn to_number(&self, v: Value) -> Option<f64> {
         match v {
             Value::Num(n) => Some(n),
-            Value::Str(s) => crate::num::str2d(self.heap.text(s)),
+            Value::Str(s) => {
+                // The number in a long text takes time to read.
+                let b = self.heap.text(s);
+                self.work(b.len() << 5);
+                crate::num::str2d(b)
+            }
             _ => None,
         }
     }
@@ -867,6 +894,7 @@ impl Vm {
             }
         }
         if plain {
+            self.work(buf.len());
             let r = self.check_mem(buf.len());
             let v = r.map(|()| Value::Str(self.heap.str(&buf)));
             if buf.capacity() < 1 << 16 {
@@ -908,10 +936,17 @@ impl Vm {
         }
         true
     }
+    /// Compares two texts. For long ones that is work the hook has to know about.
+    fn order(&mut self, x: StrRef, y: StrRef) -> std::cmp::Ordering {
+        let (x, y) = (self.heap.text(x), self.heap.text(y));
+        let (order, len) = (x.cmp(y), x.len().min(y.len()));
+        self.work(len);
+        order
+    }
     pub(crate) fn less(&mut self, host: &mut dyn Host, a: Value, b: Value) -> Res<bool> {
         match (a, b) {
             (Value::Num(x), Value::Num(y)) => Ok(x < y),
-            (Value::Str(x), Value::Str(y)) => Ok(self.heap.text(x) < self.heap.text(y)),
+            (Value::Str(x), Value::Str(y)) => Ok(self.order(x, y).is_lt()),
             _ => match self.order_tm(host, a, b, Tm::Lt)? {
                 Some(r) => Ok(r),
                 None => Err(self.compare_error(a, b)),
@@ -921,7 +956,7 @@ impl Vm {
     fn less_eq(&mut self, host: &mut dyn Host, a: Value, b: Value) -> Res<bool> {
         match (a, b) {
             (Value::Num(x), Value::Num(y)) => Ok(x <= y),
-            (Value::Str(x), Value::Str(y)) => Ok(self.heap.text(x) <= self.heap.text(y)),
+            (Value::Str(x), Value::Str(y)) => Ok(self.order(x, y).is_le()),
             _ => {
                 if let Some(r) = self.order_tm(host, a, b, Tm::Le)? {
                     return Ok(r);
@@ -1138,8 +1173,8 @@ impl Vm {
                         let off = code[pc].x();
                         pc = (pc as i64 + 1 + i64::from(off)) as usize;
                         if off < 0 {
-                            self.budget += i64::from(off);
-                            if self.budget < 0 {
+                            self.budget.set(self.budget.get() + i64::from(off));
+                            if self.budget.get() < 0 {
                                 save!();
                                 self.tick(host, 0)?;
                                 continue 'frame;
@@ -1355,8 +1390,8 @@ impl Vm {
                         let off = i.x();
                         pc = (pc as i64 + i64::from(off)) as usize;
                         if off < 0 {
-                            self.budget += i64::from(off);
-                            if self.budget < 0 {
+                            self.budget.set(self.budget.get() + i64::from(off));
+                            if self.budget.get() < 0 {
                                 save!();
                                 self.tick(host, 0)?;
                                 continue 'frame;
@@ -1375,6 +1410,10 @@ impl Vm {
                                 _ => true,
                             };
                         if !sure {
+                            if let (Value::Str(a), Value::Str(b)) = (x, y) {
+                                let (a, b) = (self.heap.text(a).len(), self.heap.text(b).len());
+                                self.work(if a == b { a } else { 0 });
+                            }
                             slow_branch!(i, self.equals(host, x, y))
                         }
                         branch!(same == (i.a != 0))
@@ -1480,8 +1519,8 @@ impl Vm {
                                 reg!(i.a + 3) = Value::Num(at);
                                 let off = i.x();
                                 pc = (pc as i64 + i64::from(off)) as usize;
-                                self.budget += i64::from(off);
-                                if self.budget < 0 {
+                                self.budget.set(self.budget.get() + i64::from(off));
+                                if self.budget.get() < 0 {
                                     save!();
                                     self.tick(host, 0)?;
                                     continue 'frame;
@@ -1493,7 +1532,10 @@ impl Vm {
                         if let (Value::Native(f), Value::Table(t)) = (reg!(i.a), reg!(i.a + 1)) {
                             let (t, at) = (&tabs[t.0 as usize], reg!(i.a + 2));
                             let step = if f.0 == self.next_fn {
-                                t.next(at).ok()
+                                t.next_at(at).ok().map(|(skipped, entry)| {
+                                    self.budget.set(self.budget.get() - (skipped >> 3) as i64);
+                                    entry
+                                })
                             } else if let (true, Value::Num(n)) = (f.0 == self.ipairs_fn, at) {
                                 let k = Value::Num(n + 1.0);
                                 Some(Some((k, t.get(k))).filter(|e| !e.1.is_nil()))
@@ -1524,7 +1566,7 @@ impl Vm {
                             self.run_native(host, f, at + 3, 2, true)?;
                         } else {
                             if !matches!(f, Value::Func(_)) && self.metamethod(f, Tm::Call).is_nil() {
-                                return Err(self.type_error("call", f, Some(u16::from(i.a))));
+                                return Err(self.type_error("call", f, None));
                             }
                             self.call_range(host, f, at + 1, 2)?;
                         }

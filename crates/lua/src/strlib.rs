@@ -72,6 +72,11 @@ impl<'a> Matcher<'a> {
         }
         Ok(())
     }
+    /// Counts bytes that were read in one go.
+    fn spend(&mut self, n: usize) -> P<()> {
+        self.steps = self.steps.saturating_sub(n as u32).max(1);
+        self.step()
+    }
     fn class_end(&self, p: usize) -> P<usize> {
         match self.pat[p] {
             b'%' if p + 1 >= self.pat.len() => Err(Stop::Msg("malformed pattern (ends with '%')")),
@@ -175,6 +180,7 @@ impl<'a> Matcher<'a> {
                         return Err(Stop::Msg("invalid capture index"));
                     }
                     let (from, len) = (self.caps[i].0, self.caps[i].1.max(0) as usize);
+                    self.spend(len >> 4)?;
                     if self.src.len() - s < len || self.src[from..from + len] != self.src[s..s + len] {
                         return Ok(None);
                     }
@@ -261,17 +267,19 @@ impl<'a> Matcher<'a> {
         if self.src.get(s) != Some(&b) {
             return Ok(None);
         }
-        let mut depth = 1;
-        for (i, &c) in self.src.iter().enumerate().skip(s + 1) {
+        let (src, mut depth) = (self.src, 1);
+        for (i, &c) in src.iter().enumerate().skip(s + 1) {
             if c == e {
                 depth -= 1;
                 if depth == 0 {
+                    self.spend(i - s)?;
                     return Ok(Some(i + 1));
                 }
             } else if c == b {
                 depth += 1;
             }
         }
+        self.spend(src.len() - s)?;
         Ok(None)
     }
     fn cap(&self, i: usize, s: usize, e: usize) -> P<Cap> {
@@ -354,6 +362,8 @@ fn find(vm: &mut Vm, h: &mut dyn Host, a: Args, is_find: bool) -> Res {
         let skip = usize::from(pat.first() == Some(&b'^'));
         Matcher::new(src, pat, h).search(from, skip, !is_find)
     };
+    let end = found.as_ref().ok().and_then(Option::as_ref).map_or(src.len(), |f| f.1);
+    vm.work(end.saturating_sub(from));
     match found {
         Err(e) => Err(stopped(vm, e)),
         Ok(None) => {
@@ -578,7 +588,7 @@ fn format(vm: &mut Vm, _: &mut dyn Host, a: Args) -> Res {
             }
             b'o' | b'u' | b'x' | b'X' => {
                 let x = vm.arg_num(a, arg)?;
-                let n = if x >= 9.223_372_036_854_775_8e18 { x as u64 } else { to_i64(x) as u64 };
+                let n = if x >= 9_223_372_036_854_775_808.0 { x as u64 } else { to_i64(x) as u64 };
                 let (pre, digits) = match conv {
                     b'o' => (if sp.alt { "0" } else { "" }, format!("{n:o}")),
                     b'x' => (if sp.alt { "0x" } else { "" }, format!("{n:x}")),
@@ -704,7 +714,10 @@ const STRING: &[(&str, NativeFn)] = &[
                     vm.ret(Value::Nil);
                     return Ok(());
                 }
-                match Matcher::new(src, vm.heap.text(p), h).search(at as usize, 0, true) {
+                let found = Matcher::new(src, vm.heap.text(p), h).search(at as usize, 0, true);
+                let end = found.as_ref().ok().and_then(Option::as_ref).map_or(src.len(), |f| f.1);
+                vm.work(end.saturating_sub(at as usize));
+                match found {
                     Err(e) => return Err(stopped(vm, e)),
                     Ok(None) => vm.ret(Value::Nil),
                     Ok(Some((b, e, caps))) => {
