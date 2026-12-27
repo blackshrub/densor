@@ -170,6 +170,7 @@ impl<'a> Runner<'a> {
                 false => "Reading RDB base file on AOF loading...",
             });
             let mut l = save::Loader::new(self.t, self.turns);
+            l.call_workers();
             // The changes that follow decide what becomes of a key whose time is over.
             l.now = 0;
             at = save::load_from(&mut l, &mut input).map_err(|e| match e {

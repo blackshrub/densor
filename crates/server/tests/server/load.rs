@@ -1,0 +1,208 @@
+//! A start with a file. One thread reads it and all workers load it.
+use super::*;
+
+/// Fills a database with keys of all types. Some of them end one day.
+const FILL: &str = r#"
+redis.call('select', ARGV[1])
+for i = 1, tonumber(ARGV[2]) do
+  local k, t = 'k' .. i, i % 10
+  if t == 0 then redis.call('set', k, i * 7)
+  elseif t == 1 then redis.call('set', k, string.rep('x', i % 300) .. i)
+  elseif t == 2 then redis.call('rpush', k, i, 'b', i * 2)
+  elseif t == 3 then redis.call('sadd', k, i, i + 1, i % 7)
+  elseif t == 4 then redis.call('sadd', k, 'a' .. i, 'b')
+  elseif t == 5 then redis.call('zadd', k, i, 'm' .. i, 2.5, 'b')
+  elseif t == 6 then redis.call('hset', k, 'f', i, 'g', 'v' .. i)
+  elseif t == 7 then redis.call('xadd', k, i .. '-1', 'f', i)
+  elseif t == 8 then redis.call('set', k, redis.sha1hex(i))
+  else redis.call('hset', k, 'f', i, 'g', i) redis.call('hpexpire', k, 9999999, 'fields', 1, 'f') end
+  if i % 7 == 0 then redis.call('pexpire', k, 9999999 + i) end
+end
+"#;
+/// Collections that are larger than a piece of the file.
+const LARGE: &str = r#"
+for i = 1, 40000 do
+  redis.call('rpush', 'list', 'entry ' .. redis.sha1hex(i))
+  redis.call('hset', 'hash', 'f' .. i, redis.sha1hex(i))
+  redis.call('zadd', 'zset', i / 3, 'm' .. i)
+  redis.call('sadd', 'set', 'm' .. i)
+end
+"#;
+/// Text that cannot be packed.
+fn noise(len: usize) -> String {
+    let mut n = 88172645463325252u64;
+    let next = |_| {
+        n ^= n << 13;
+        n ^= n >> 7;
+        n ^= n << 17;
+        (b'!' + (n >> 32) as u8 % 90) as char
+    };
+    (0..len).map(next).collect()
+}
+/// What the server wrote about its last start with a file.
+fn told(s: &Server) -> String {
+    let log = std::fs::read_to_string(s.dir.join("log")).unwrap();
+    let line = log.lines().rfind(|l| l.contains("Done loading RDB")).unwrap_or_default();
+    line.split_once("keys loaded: ").unwrap_or_default().1.into()
+}
+
+#[test]
+fn a_start_loads_all_there_is() {
+    let mut s = Server::start(&[]);
+    let mut c = s.client();
+    let lib = "#!lua name=lib\nredis.register_function('five', function() return 5 end)";
+    assert_eq!(c.ask(&["function", "load", lib]), "lib");
+    let mut keys = 0;
+    for db in ["0", "3", "9"] {
+        assert_eq!(c.ask(&["eval", FILL, "0", db, "67000"]), "(nil)");
+        c.ask(&["select", db]);
+        if db == "3" {
+            c.ask(&["eval", LARGE, "0"]);
+            // One is larger than what is read at once, the other than what a piece may hold.
+            assert_eq!(c.ask(&["set", "long", &noise(3 << 20)]), "OK");
+            assert_eq!(c.ask(&["set", "longer", &noise(17 << 20)]), "OK");
+        }
+        keys += c.ask(&["dbsize"]).parse::<u64>().unwrap();
+    }
+    let digest = c.ask(&["debug", "digest"]);
+    // The file has them, but their time is over when it is loaded.
+    c.ask(&["debug", "set-active-expire", "0"]);
+    c.ask(&["eval", "for i = 1, 1000 do redis.call('set', 'gone' .. i, i, 'px', 1) end", "0"]);
+    assert_eq!(c.ask(&["save"]), "OK");
+    s.crash();
+    assert_eq!(told(&s), format!("{keys}, keys expired: 1000."));
+    let mut c = s.client();
+    assert_eq!(c.ask(&["debug", "digest"]), digest);
+    assert_eq!(c.ask(&["fcall", "five", "0"]), "5");
+
+    // The file becomes the base of a log, and the next start reads it from there. Its changes come after all of it.
+    s.args.extend(["--appendonly", "yes", "--appendfsync", "always"].map(String::from));
+    s.crash();
+    let mut c = s.client();
+    assert_eq!(c.ask(&["debug", "digest"]), digest);
+    c.ask(&["eval", "for i = 1, 67000, 3 do redis.call('del', 'k' .. i) end", "0"]);
+    c.ask(&["set", "k2", "new"]);
+    let digest = c.ask(&["debug", "digest"]);
+    s.crash();
+    let mut c = s.client();
+    // The base file still has the keys whose time is over.
+    until("the keys that are over are gone", || c.ask(&["debug", "digest"]) == digest);
+    assert_eq!(c.ask(&["get", "k2"]), "new");
+}
+
+/// However many load a file: what they say about a damaged one is the same.
+#[test]
+fn a_damaged_file_gives_one_error() {
+    let s = Server::start(&[]);
+    let mut c = s.client();
+    c.ask(&["eval", FILL, "0", "0", "60000"]);
+    assert_eq!(c.ask(&["save"]), "OK");
+    let good = std::fs::read(s.dir.join("dump.rdb")).unwrap();
+    let dir = s.dir.join("damaged");
+    std::fs::create_dir(&dir).unwrap();
+    let error = |args: &[&str]| {
+        let _ = std::fs::remove_file(dir.join("log"));
+        let args = args.iter().chain(&["--port", "0"]).map(|a| a.to_string()).collect();
+        let mut p = Server::run(&dir, &args);
+        until("the server ends", || p.try_wait().unwrap().is_some());
+        let log = std::fs::read_to_string(dir.join("log")).unwrap();
+        let lines = log.lines().filter_map(|l| Some(l.split_once(" # ")?.1)).filter(|l| l.contains("rror"));
+        (p.wait().unwrap().code(), lines.collect::<Vec<_>>().join("\n"))
+    };
+    let mut different = std::collections::HashSet::new();
+    for part in 1..16 {
+        let (mut bad, at) = (good.clone(), good.len() / 16 * part);
+        bad[at] ^= 0xff;
+        std::fs::write(dir.join("dump.rdb"), bad).unwrap();
+        let one = error(&["--threads", "1"]);
+        assert_eq!(one.0, Some(1), "byte {at}: {}", one.1);
+        assert_eq!(error(&["--threads", "4"]), one, "byte {at}");
+        // With a delay for each key the thread that reads does all of it.
+        let alone = error(&["--key-load-delay", "-1000000000"]);
+        let what = |e: &str| e.lines().map(|l| l.split_once(" -> ").map_or(l, |l| l.1).to_string()).collect::<Vec<_>>();
+        assert_eq!(what(&alone.1), what(&one.1), "byte {at}");
+        different.insert(what(&one.1));
+    }
+    assert!(different.len() > 2, "all are found by the checksum: {different:?}");
+}
+
+#[test]
+fn a_start_with_little_room_ends() {
+    const MB: u64 = 1 << 20;
+    let mut s = Server::start(&[]);
+    let mut c = s.client();
+    let fill = "for i = 1, 200000 do
+        redis.call('set', 'k' .. i, redis.sha1hex(i) .. redis.sha1hex(-i) .. redis.sha1hex(i / 3) .. redis.sha1hex(i / 7))
+    end";
+    c.ask(&["eval", fill, "0"]);
+    assert_eq!(c.ask(&["save"]), "OK");
+    let number = |s: &Server, n: &str| s.info(n).parse::<u64>().unwrap();
+    let used = |s: &Server| number(s, "used_memory") - number(s, "mem_not_counted_for_evict");
+    s.args.extend(["--maxmemory", "16mb", "--maxmemory-policy", "allkeys-lru"].map(String::from));
+    s.crash();
+    let (now, peak, keys) = (used(&s), number(&s, "used_memory_peak"), s.client().ask(&["dbsize"]));
+    // The most is for all that is in use: also what the threads pack with, which has nothing to do with the limit.
+    assert!(now < 18 * MB && peak < 30 * MB, "{keys} keys, {now} bytes, at most {peak}");
+    assert!((10_000..190_000).contains(&keys.parse::<u32>().unwrap()), "{keys} keys");
+    *s.args.last_mut().unwrap() = "noeviction".into();
+    s.crash();
+    let mut c = s.client();
+    assert_eq!(c.ask(&["dbsize"]), "200000");
+    assert!(c.ask(&["set", "one", "more"]).starts_with("OOM"));
+}
+
+/// A key that went while a log is read would come back with nothing but what the log changes.
+#[test]
+fn a_log_finds_all_its_keys() {
+    let mut s = Server::start(&["--appendonly", "yes", "--appendfsync", "always"]);
+    let mut c = s.client();
+    let fill = "for i = 1, 20000 do redis.call('set', 'c' .. i, 1000) end
+    for i = 1, 150000 do
+        redis.call('set', 'k' .. i, redis.sha1hex(i) .. redis.sha1hex(-i) .. redis.sha1hex(i / 3) .. redis.sha1hex(i / 7))
+    end";
+    c.ask(&["eval", fill, "0"]);
+    let before = s.info("aof_rewrites");
+    c.ask(&["bgrewriteaof"]);
+    until("the log has a new base", || s.info("aof_rewrites") != before && s.info("aof_rewrite_in_progress") == "0");
+    c.ask(&["eval", "for i = 1, 20000 do redis.call('incr', 'c' .. i) end", "0"]);
+    s.args.extend(["--maxmemory", "16mb", "--maxmemory-policy", "allkeys-lru"].map(String::from));
+    s.crash();
+    let wrong = "local n = 0
+    for i = 1, 20000 do
+        local v = redis.call('get', 'c' .. i)
+        if v and v ~= '1001' then n = n + 1 end
+    end
+    return n";
+    assert_eq!(s.client().ask(&["eval", wrong, "0"]), "0");
+    until("keys go when the log is read", || s.info("evicted_keys") != "0");
+}
+
+/// The replica has the same data as the file its primary starts with, and so also what had to go from it meanwhile.
+#[test]
+fn a_replica_hears_what_its_primary_left_out() {
+    let mut s = Server::start(&["--repl-diskless-sync-delay", "0", "--repl-ping-replica-period", "3600"]);
+    let r = Server::start(&["--threads", "2"]);
+    let fill = "for i = 1, 150000 do
+        redis.call('set', 'k' .. i, redis.sha1hex(i) .. redis.sha1hex(-i) .. redis.sha1hex(i / 3) .. redis.sha1hex(i / 7))
+    end";
+    s.client().ask(&["eval", fill, "0"]);
+    assert_eq!(r.client().ask(&["replicaof", "127.0.0.1", &s.port.to_string()]), "OK");
+    let digest = |s: &Server| s.client().ask(&["debug", "digest"]);
+    // Full copies, and how often the replica could go on.
+    let copies = |s: &Server| {
+        until("the replica is there", || s.info("connected_slaves") == "1" && r.info("master_link_status") == "up");
+        until("both have the same", || digest(s) == digest(&r));
+        (s.info("sync_full"), s.info("sync_partial_ok"))
+    };
+    let (once, never) = (|| "1".to_string(), || "0".to_string());
+    assert_eq!(copies(&s), (once(), never()));
+    assert_eq!(s.client().ask(&["save"]), "OK");
+    s.crash();
+    assert_eq!(copies(&s), (never(), once()), "nothing went");
+    assert_eq!(s.client().ask(&["save"]), "OK");
+    s.args.extend(["--maxmemory", "16mb", "--maxmemory-policy", "allkeys-lru"].map(String::from));
+    s.crash();
+    assert_ne!(s.info("evicted_keys"), "0");
+    assert_eq!(copies(&s), (once(), never()), "keys went");
+    assert_ne!(r.client().ask(&["dbsize"]), "150000");
+}

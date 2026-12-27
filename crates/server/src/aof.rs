@@ -851,6 +851,8 @@ impl Log {
         }
         list.take_old(&place)?;
         place.make()?;
+        // Keys that have to go do so when this log can tell it.
+        crate::evict::keep_all(true);
         let (size, past) = if list.is_empty() {
             (0, self.first_base(&mut t, &place, &mut list)?)
         } else {
@@ -893,6 +895,7 @@ impl Log {
             self.state.store(ON, SeqCst);
         }
         self.begin_thread();
+        crate::evict::keep_all(false);
         self.clean();
         Ok(())
     }

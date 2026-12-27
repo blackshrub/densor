@@ -28,6 +28,8 @@ static TOO_MUCH: AtomicBool = AtomicBool::new(false);
 /// Since when memory has been over the limit, and for how long before that.
 static OVER_SINCE: AtomicU64 = AtomicU64::new(0);
 static OVER_FOR: AtomicU64 = AtomicU64::new(0);
+/// See `keep_all`.
+static KEEPS: AtomicBool = AtomicBool::new(false);
 
 /// How keys are chosen, and whether only keys with an expiry may go. None: nothing is removed.
 fn rule() -> Option<(Rule, bool)> {
@@ -53,6 +55,16 @@ pub fn adjust() {
         s.tidy.wake();
     }
 }
+/// While a log is read no key goes: it has changes for keys that it expects to be there. Values are packed all the same.
+pub fn keep_all(on: bool) {
+    KEEPS.store(on, SeqCst);
+    if !on && config::MAX_MEMORY.on() {
+        // Everybody looks again now.
+        ROOM.store(0, SeqCst);
+        BEHIND.store(true, Relaxed);
+        srv().store.tidy.wake();
+    }
+}
 /// What every thread may take or give back before it looks at the sum of all again. The last look decides for all: a
 /// thread that was quiet must not go on with what it was told when there was more room. With 0 all look at once.
 static ROOM: AtomicU64 = AtomicU64::new(0);
@@ -67,6 +79,15 @@ fn step(limit: u64) -> u64 {
 #[inline(always)]
 pub fn make_room(t: &mut Thread, me: &Client) -> bool {
     has_room(t) || look(t, Some(me))
+}
+/// A replica leaves it to its primary which keys go.
+fn ignores() -> bool {
+    srv().has(gate::REPLICA) && srv().config.on("replica-ignore-maxmemory")
+}
+/// What counts for the limit, when that is more than the limit and this server keeps to it.
+pub fn over() -> Option<u64> {
+    let limit = config::MAX_MEMORY.size() as u64;
+    if limit == 0 || ignores() { None } else { Some(memory::counted()).filter(|n| *n > limit) }
 }
 /// The same at the end of a turn, for what the replies took.
 #[inline(always)]
@@ -110,10 +131,10 @@ fn look_for(t: &mut Thread, limit: u64, me: Option<&Client>) -> (bool, u64) {
         return (true, NO_LIMIT);
     }
     // A script that this thread runs may hold the locks of any key.
-    if t.aside || sv.has(gate::PAUSED) || sv.has(gate::REPLICA) && sv.config.on("replica-ignore-maxmemory") {
+    if t.aside || sv.has(gate::PAUSED) || ignores() {
         return (true, 0);
     }
-    let (rule, step) = (rule(), step(limit));
+    let (rule, step) = (rule().filter(|_| !KEEPS.load(Relaxed)), step(limit));
     let want = if rule.is_some() { step } else { 0 };
     // First what others are about to free, then what is in use: so nothing they free meanwhile counts as missing.
     let (mut going, mut used) = (GOING.load(Relaxed), memory::counted());

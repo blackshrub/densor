@@ -365,6 +365,8 @@ pub fn begin(t: &mut Thread, past: Option<&Past>) {
     let sv = srv();
     let _alone = sv.store.epochs.stop_world(t.id);
     let follows = sv.has(gate::REPLICA);
+    // Nobody heard which keys had to go while the data was loaded: who has them still gets everything again.
+    let past = past.filter(|_| follows || sv.sum(|s| &s.evicted) == 0);
     if let Some(p) = past {
         let mut n = Names::of(p.id.clone());
         if !follows {
@@ -375,6 +377,9 @@ pub fn begin(t: &mut Thread, past: Option<&Past>) {
         sv.feed.keep(backlog());
         sv.feed.want(feed::COPY, true);
         sv.repl.lonely.store(clock::now_ms(), SeqCst);
+    } else {
+        // What was told while the data was loaded is of no use to anybody.
+        no_more(feed::COPY);
     }
     if follows {
         link::resume(past);

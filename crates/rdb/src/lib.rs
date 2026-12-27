@@ -11,7 +11,7 @@ mod read;
 mod write;
 
 pub use densor_crc64::crc64;
-pub use read::{Access, Sink, known, read, restore};
+pub use read::{Access, Piece, Sink, known, read, restore};
 pub use write::{Fields, Items, Options, Scored, StreamEntries, StreamRef, Target, ValueRef, Writer, dump, encode};
 
 use std::fmt;

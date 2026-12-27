@@ -1,7 +1,9 @@
-<a href="https://densor.io"><picture>
+<a href="https://densor.io">
+<picture>
   <source media="(max-width: 600px)" srcset="docs/pictures/pieces-phone.svg">
   <img width="100%" src="docs/pictures/pieces.svg" alt="Put your cluster back into one server. Memory for 500 million JSON events: Redis 273 GiB in 12 processes, Valkey 271 GiB in 12 processes, Dragonfly 244 GiB in 8 pieces, Densor 70 GiB in one process. That gives 203 GiB back.">
-</picture></a>
+</picture>
+</a>
 
 # Densor
 
