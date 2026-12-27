@@ -25,7 +25,8 @@ densor-bench load --port PORT
   --memcached      speaks the text protocol of memcached
 densor-bench fill  writes every key once: --port --threads --keys --size --lines --memcached
 
-prints: requests a second, milliseconds (median, 99%, 99.9%, longest), misses, errors";
+prints: requests a second, milliseconds (median, 99%, 99.9%, longest), misses, errors. The longest time also counts for
+requests without a reply at the end. SIGINT ends a load early.";
 
 struct Plan {
     port: u16,
@@ -129,8 +130,15 @@ pub fn connect(port: u16) -> TcpStream {
     s
 }
 
+static ENOUGH: AtomicBool = AtomicBool::new(false);
+extern "C" fn enough(_: i32) {
+    ENOUGH.store(true, Relaxed);
+}
+
 pub fn load(o: &Options) {
     let p = Plan::new(o);
+    // SAFETY: the function only writes a flag.
+    unsafe { libc::signal(libc::SIGINT, enough as extern "C" fn(i32) as libc::sighandler_t) };
     let (secs, warm) = (Duration::from_secs_f64(o.get("--secs", 5.0)), Duration::from_secs_f64(o.get("--warm", 0.5)));
     let (counts, stop) = (AtomicBool::new(false), AtomicBool::new(false));
     let (all, took) = scope(|t| {
@@ -143,7 +151,9 @@ pub fn load(o: &Options) {
         sleep(warm);
         counts.store(true, Relaxed);
         let since = Instant::now();
-        sleep(secs);
+        while !ENOUGH.load(Relaxed) && since.elapsed() < secs {
+            sleep(Duration::from_millis(10).min(secs - since.elapsed().min(secs)));
+        }
         stop.store(true, Relaxed);
         let took = since.elapsed();
         (threads.into_iter().map(|t| t.join().expect("a thread that sends")).collect::<Vec<_>>(), took)
@@ -248,6 +258,10 @@ fn one_thread(p: &Plan, id: usize, counts: &AtomicBool, stop: &AtomicBool) -> Co
                 }
             }
         }
+    }
+    let now = Instant::now();
+    for open in conns.iter().filter(|c| c.open > 0 && counts.load(Relaxed)) {
+        c.times.most = c.times.most.max((now - open.since).as_nanos() as u64);
     }
     c
 }

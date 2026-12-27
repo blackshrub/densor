@@ -15,10 +15,28 @@ It has no dependency besides `libc`, and it works the same way for every server,
   values has no advantage from them. `--lines FILE` takes values from a file, for data as it is in practice.
 - With `--rate N` the time of a request counts from the moment it was due, not from when it was sent. A server that
   stops for a second then shows a second, also for the requests that had to wait behind the first one.
+- The longest time (`max`) also counts requests that never got a reply before the end.
 - `misses` and `errors` belong to the result. A run with errors measured something else than it was meant to.
 - `replay` plays the requests of a real cache (the form `oracleGeneral` of
   [cache_dataset](https://github.com/cacheMon/cache_dataset)): a key is read, and written when it is not there. The
   share of misses says how good a server is at keeping what is needed, with the memory it was given.
+
+## Everything on a fresh machine
+
+Two commands repeat all measurements, as root on a machine with Ubuntu 24.04 that does nothing else:
+
+    git clone https://github.com/blackshrub/densor && cd densor
+    bench/setup.sh
+    bench/all.sh /root/results
+
+- `setup.sh` takes about ten minutes. It builds Densor from this folder and fetches the official releases of the other
+  servers, at the versions written in `get-servers.sh`, each with its checksum. What has no package for Ubuntu is taken
+  from the official image and runs without a container. It also sets the processors to full speed.
+- `all.sh` takes about three hours. Its first lines list the parts, and `bench/all.sh FOLDER race memory` runs only
+  those two. For each part it leaves the raw data (`.tsv`) and a table (`.txt`).
+- The server gets one thread of each of the first cores, its load the other cores of the same processor. For the part
+  `grow` the load comes from the other processor.
+- Both run on one machine, so no network card is part of any result.
 
 ## How to compare servers
 
@@ -43,6 +61,9 @@ It has no dependency besides `libc`, and it works the same way for every server,
 - Three of the tests use [memtier_benchmark](https://github.com/RedisLabs/memtier_benchmark), so that not all of the
   numbers come from a load generator of ours: `TESTS="m1 m16 shake"`.
 - Encrypted: `bench/certs.sh FOLDER` makes certificates, `TLS=FOLDER bench/race.sh ...` uses them.
+- With a log of all changes on disk: `PERSIST=always` writes it before each reply, `PERSIST=everysec` once a second.
+- In the table `cores` is what the server used of the processor, `us each` the processor time for one request, `load` how many
+  cores the load used. When `load` comes close to the cores that it had, the load was the limit and not the server.
 
 ## Memory
 
@@ -55,5 +76,13 @@ The records are real: `data.sh` fetches four hours of [GH Archive](https://www.g
 
 The table shows the memory of the process (RSS) for each record, what the server counts itself, and the bytes that were
 stored. Data that nobody can make smaller belongs to the test as well: the case `small` has random values.
+
+## Other questions
+
+| Script | Question |
+|---|---|
+| `keep.sh` | With the same limit for memory, how many of 20 million records are still there, and how many requests find one? |
+| `pause.sh` | How long do others wait while one client sends `KEYS`, deletes two million members or runs a long script? |
+| `restart.sh` | How long does a copy of everything on disk take, and how long until the server answers again after a restart? |
 
 Results are in [results](results), with the raw data of each run.

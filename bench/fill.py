@@ -1,5 +1,5 @@
 """fill.py SERVER PORT CASE [FOLDER BENCH PID]: puts the data of one case of memory.sh into a server and prints how many
-records and bytes that were. "0 0" when the server has no such type. CASE used: what the server counts as its memory."""
+records and bytes that were. "0 0" when the server has no such type. CASE used: what the server counts as its memory. CASE kept: how many records memcached holds."""
 import json
 import os
 import resource
@@ -24,6 +24,9 @@ def ask(line):
         return got.decode(errors="replace")
 
 
+if case == "kept":
+    print(next(l.split()[2] for l in ask(b"stats").splitlines() if l.startswith("STAT curr_items ")))
+    sys.exit()
 if case == "used":
     try:
         text = ask(b"stats" if memcached else b"INFO memory")

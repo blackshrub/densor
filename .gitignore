@@ -2,3 +2,4 @@
 *.rdb
 *.aof
 /bench/servers
+/bench/records
