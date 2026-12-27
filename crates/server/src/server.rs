@@ -276,6 +276,7 @@ impl Pause {
         }
         self.all.store(p.iter().any(|x| x.1), SeqCst);
         if p.iter().all(|x| x.0 == 0) {
+            srv().gate(gate::PAUSED, false);
             net::resume();
         }
     }
@@ -420,7 +421,12 @@ impl Server {
             .filter(|l| l[0].eq_ignore_ascii_case("rename-command") && l.len() == 3)
             .map(|l| (l[1].clone(), l[2].clone()))
             .collect();
-        let table = Table::new(&crate::cmd::handlers(), &renamed)?;
+        let mut handlers = crate::cmd::handlers();
+        if config.text("group").is_empty() {
+            // Only the servers of a group answer what clients ask a Sentinel.
+            handlers.retain(|name, _| !name.starts_with("sentinel"));
+        }
+        let table = Table::new(&handlers, &renamed)?;
         assert!(table.all.len() <= COMMANDS);
         let limit = config.num("maxmemory");
         let memory = if limit > 0 { limit as u64 } else { machine_memory() };

@@ -55,6 +55,7 @@ fn stay() {
     let sv = srv();
     UNTIL.store(0, Relaxed);
     sv.pause.end(clock::now_ms(), Some(Pause::END));
+    sv.group.reopen();
     let mine = |i: &Info| i.waiter.lock().unwrap().clone().filter(|w| w.why == Why::End);
     for i in sv.all_clients() {
         if let Some(w) = mine(&i).filter(|w| w.cancel()) {
@@ -239,16 +240,23 @@ fn try_to_end(e: Ending) {
     }
     let me = sv.workers + helper::MAIN;
     if UNTIL.load(Relaxed) == 0 {
-        // From here on no write is answered that the last save would not hold.
-        sv.pause.start(Pause::END, u64::MAX, false, Some(me));
         let secs = sv.config.num("shutdown-timeout") as u64;
         UNTIL.store(now + secs * 1000, Relaxed);
+        if !e.now && secs > 0 && sv.group.on() && sv.failover.leave(me, secs * 1000) {
+            log::note("Another server of the group takes over before this one ends.");
+        }
+        // From here on no write is answered that the last save would not hold.
+        sv.pause.start(Pause::END, u64::MAX, false, Some(me));
         if !e.now && secs > 0 && repl::behind() > 0 {
             repl::ask_all(me);
             log::note("Waiting for replicas before shutting down.");
         }
     }
-    if !e.now && now < UNTIL.load(Relaxed) && repl::behind() > 0 {
+    if !e.now && now < UNTIL.load(Relaxed) && (repl::behind() > 0 || sv.failover.runs()) {
+        return;
+    }
+    // Nobody can call it off any more.
+    if REQUEST.lock().unwrap().take().is_none() {
         return;
     }
     repl::last_words();
@@ -280,7 +288,8 @@ fn finish(e: Ending, me: usize) -> bool {
         log::warn("There is a child rewriting the AOF. Killing it!");
         sv.log.stop_rewrite();
     }
-    sv.log.close();
+    let closed = sv.group.close();
+    let mut kept = sv.log.close() && config::APPEND_ONLY.on() && !sv.has(gate::LOADING);
     let wants = e.save.unwrap_or(!save::points().is_empty()) && !sv.has(gate::LOADING);
     if wants {
         log::note("Saving the final RDB snapshot before exiting.");
@@ -290,7 +299,13 @@ fn finish(e: Ending, me: usize) -> bool {
                 return false;
             }
             log::warn("Error trying to save the DB. Exit anyway.");
+        } else {
+            // With a log the next start does not look at this file.
+            kept |= !config::APPEND_ONLY.on();
         }
+    }
+    if sv.group.on() && closed && kept {
+        sv.group.ended(sv.feed.position());
     }
     remove_files();
     true

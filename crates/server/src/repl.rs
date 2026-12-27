@@ -202,7 +202,7 @@ pub struct Copy {
     reader: OnceLock<Arc<Reader>>,
     pub address: Mutex<Option<Address>>,
     told: String,
-    member: Option<crate::group::Guest>,
+    pub member: Option<crate::group::Guest>,
 }
 impl Side {
     /// Something came from it, if only an empty line while it loads.
@@ -390,6 +390,9 @@ pub fn begin(t: &mut Thread, past: Option<&Past>) {
     let follows = sv.has(gate::REPLICA);
     // Nobody heard which keys had to go while the data was loaded: who has them still gets everything again.
     let past = past.filter(|_| follows || sv.sum(|s| &s.evicted) == 0);
+    if sv.group.on() && (0..sv.store.dbs()).any(|n| sv.store.db(n).len() > 0) {
+        sv.group.brings(past.map(|p| &p.id[..]));
+    }
     if let Some(p) = past {
         let mut n = Names::of(p.id.clone());
         if !follows {
@@ -1187,6 +1190,8 @@ pub struct Replica {
     pub state: &'static str,
     /// How many seconds ago it confirmed something.
     pub lag: u64,
+    /// Its number in the group.
+    pub member: Option<usize>,
 }
 pub fn replicas() -> Vec<Replica> {
     let now = clock::now_ms();
@@ -1201,6 +1206,7 @@ pub fn replicas() -> Vec<Replica> {
             address: r.address.lock().unwrap().clone(),
             state: r.word(),
             lag: if online { r.lag(now) } else { 0 },
+            member: r.member.as_ref().map(|m| m.number),
         }
     };
     all().iter().map(one).collect()

@@ -131,6 +131,8 @@ pub struct Info {
     /// Bytes that are free as soon as it is closed, for a client that has to go.
     pub leaving: AtomicI64,
     pub commands: Count,
+    /// Its command waits until somebody leads, or until a pause is over.
+    pub paused: AtomicBool,
     /// The connection is closed.
     pub dead: AtomicBool,
     /// The descriptor went back to the system, and may stand for something else by now.
@@ -268,11 +270,12 @@ pub struct Hold {
     era: u64,
 }
 impl Hold {
-    /// The client learns something about the data. The node of a cluster says itself that it does not lead any more. With
-    /// any other server a client that goes on would not notice that the data is older now, so its connection ends.
+    /// The client learns something about the data. The node of a cluster says itself that it does not lead any more, and
+    /// a leader (`leads`) has everything that anybody was told. With any other server a client that goes on would not
+    /// notice that the data is older now, so its connection ends.
     #[inline(always)]
-    pub fn touch(&mut self, era: u64) {
-        if self.era == 0 || !self.touched && self.needs == 0 && crate::config::CLUSTER.on() {
+    pub fn touch(&mut self, era: u64, leads: bool) {
+        if self.era == 0 || !self.touched && self.needs == 0 && (leads || crate::config::CLUSTER.on()) {
             self.era = era;
         }
         self.touched = true;

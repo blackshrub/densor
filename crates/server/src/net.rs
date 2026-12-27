@@ -20,7 +20,7 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*, fence};
 use std::sync::{Arc, Mutex};
 
 pub type Job = Box<dyn FnOnce(&mut Worker) + Send>;
@@ -124,6 +124,22 @@ pub fn everywhere(f: impl Fn(&mut Worker) + Send + Sync + 'static) {
     for m in &srv().mail[..srv().workers] {
         let f = f.clone();
         m.put(Mail::Run(Box::new(move |w| f(w))));
+    }
+}
+
+/// Waits until every worker has sent what it could send now, each time at most this many milliseconds.
+pub fn all_sent(ms: u64) {
+    // A worker reads its mail at the begin of a round, and sends at the end of it.
+    for _ in 0..2 {
+        let left = Arc::new(AtomicUsize::new(srv().workers));
+        let l = left.clone();
+        everywhere(move |_| {
+            l.fetch_sub(1, SeqCst);
+        });
+        let until = clock::mono_ms() + ms;
+        while left.load(SeqCst) > 0 && clock::mono_ms() < until {
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
     }
 }
 
@@ -975,7 +991,7 @@ impl Worker {
                 self.client(id, |w, s, c| {
                     if c.waiter.is_some() {
                         w.wake(c);
-                        c.net.hold.touch(srv().group.era());
+                        c.net.hold.touch(srv().group.era(), !srv().has(gate::REPLICA));
                         let from = c.out.at();
                         c.out.raw(&b);
                         c.sent = c.sent.max(sent);
@@ -1026,6 +1042,7 @@ impl Worker {
                 for id in paused {
                     self.client(id, |w, s, c| {
                         c.flags &= !state::PAUSED;
+                        c.info.paused.store(false, SeqCst);
                         srv().interest.blocked.fetch_sub(1, Relaxed);
                         w.go_on(s, c);
                     });
@@ -1837,6 +1854,7 @@ impl Worker {
             return self.conns().parked.push_back(c.id);
         }
         self.conns().paused.push(c.id);
+        c.info.paused.store(true, SeqCst);
         srv().interest.blocked.fetch_add(1, Relaxed);
     }
     /// Finds the commands of a batch, and asks the processor to fetch what they will need.
@@ -2596,9 +2614,8 @@ pub fn keepalive(fd: i32, secs: i32) {
         option(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3);
     }
 }
-/// Ends the pause of clients.
+/// Clients that had to wait try again.
 pub fn resume() {
-    srv().gate(gate::PAUSED, false);
     srv().mail[..srv().workers].iter().for_each(|m| m.put(Mail::Resume));
     // What a primary sent waits as well.
     srv().mail[srv().workers + crate::server::helper::REPLICA].call();

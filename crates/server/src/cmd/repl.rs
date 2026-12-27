@@ -3,6 +3,7 @@ use super::{List, is};
 use crate::client::state;
 use crate::cluster::Address;
 use crate::exec::{Args, Ctx, NOT_INT, Res, SYNTAX};
+use crate::failover::To;
 use crate::server::gate;
 use crate::{acl, clock, link, log, repl, text};
 
@@ -55,9 +56,6 @@ fn port(b: &[u8]) -> Res<u16> {
 pub const IN_GROUP: &str = "ERR This server belongs to a group, which decides itself who leads";
 /// FAILOVER: a replica becomes the primary, and this server follows it.
 fn failover(c: &mut Ctx, a: Args) -> Res {
-    if c.sv.group.on() {
-        return Err(IN_GROUP.into());
-    }
     if a.len() == 2 && is(a[1], "abort") {
         if !c.sv.failover.stop(c.t, "Failover manually aborted") {
             return Err("ERR No failover in progress.".into());
@@ -65,7 +63,7 @@ fn failover(c: &mut Ctx, a: Args) -> Res {
         c.out.ok();
         return Ok(());
     }
-    let (mut ms, mut force, mut to, mut i) = (0, false, None, 1);
+    let (mut ms, mut force, mut to, mut i) = (0, false, To::Any, 1);
     while i < a.len() {
         if is(a[i], "timeout") && i + 1 < a.len() && ms == 0 {
             ms = text::int(a[i + 1]).ok_or(NOT_INT)?;
@@ -73,9 +71,9 @@ fn failover(c: &mut Ctx, a: Args) -> Res {
                 return Err("ERR FAILOVER timeout must be greater than 0".into());
             }
             i += 2;
-        } else if is(a[i], "to") && i + 2 < a.len() && to.is_none() {
+        } else if is(a[i], "to") && i + 2 < a.len() && matches!(to, To::Any) {
             let n = text::int(a[i + 2]).ok_or(NOT_INT)?;
-            to = Some((text::lossy(a[i + 1]), u16::try_from(n).unwrap_or(0)));
+            to = To::At(text::lossy(a[i + 1]), u16::try_from(n).unwrap_or(0));
             i += 3;
         } else if is(a[i], "force") && !force {
             force = true;
@@ -92,15 +90,16 @@ fn failover(c: &mut Ctx, a: Args) -> Res {
 /// reads no answers, so a refusal stands only in the log here, also when its user may not use FAILOVER. The client
 /// that asked the replica had its OK before.
 fn role(c: &mut Ctx, v: &[u8], r: &repl::Copy) -> Res {
-    if c.sv.group.on() {
-        return Err(IN_GROUP.into());
-    }
     let (cmd, a) = (c.sv.table.find(b"failover").expect("a known command"), [&b"failover"[..]]);
     acl::check(c.me, cmd, &a).map_err(|e| acl::why(&c.me.user, cmd, &a, e, true))?;
     let (ip, port) = r.place();
     if is(v, "hand-over") {
         let ms = c.sv.config.num("cluster-manual-failover-timeout") as u64;
-        return c.sv.failover.begin(c, Some((ip, port)), ms, false);
+        let to = r.member.as_ref().map_or(To::At(ip, port), |m| To::Member(m.number));
+        return c.sv.failover.begin(c, to, ms, false);
+    }
+    if c.sv.group.on() {
+        return Err(IN_GROUP.into());
     }
     if !is(v, "taken-over") {
         return Err("ERR Unknown word in REPLCONF densor-role".into());

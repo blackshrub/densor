@@ -963,7 +963,7 @@ fn run<const ONE: bool>(t: &mut Thread, me: &mut Client, cmd: &'static Command, 
     };
     let hide = !ONE && (several || t.locks.len() > 1) || need == Need::Writer && sv.hides.load(Relaxed);
     if sv.group.on() && cmd.has(flag::LOOKS) {
-        me.net.hold.touch(sv.group.era());
+        me.net.hold.touch(sv.group.era(), !sv.has(gate::REPLICA));
     }
     if !ONE && t.open && !nested && need != Need::Nothing {
         let free = need != Need::World && sv.store.try_lock_all(&t.locks, need == Need::Writer, hide);

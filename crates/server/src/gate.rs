@@ -4,13 +4,15 @@ use crate::client::{Client, Gate, state};
 use crate::command::{Command, category, flag};
 use crate::exec::{Args, NO_AUTH, Thread, queue, reject, wrong_arity};
 use crate::server::{gate, srv};
-use crate::{acl, config};
+use crate::{acl, config, group};
 use std::sync::atomic::Ordering::*;
 
 pub const OOM: &str = "OOM command not allowed when used memory > 'maxmemory'.";
 pub const READ_ONLY: &str = "READONLY You can't write against a read only replica.";
 pub const LOADING: &str = "LOADING Valkey is loading the dataset in memory";
 pub const STALE: &str = "MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.";
+const NO_LEADER: &str = "MASTERDOWN The group has no leader at the moment, so nobody knows which changes count.";
+const CLUSTER_DOWN: &str = "CLUSTERDOWN The cluster is down";
 pub const FEW: &str = "NOREPLICAS Not enough good replicas to write.";
 pub const BUSY: &str = "BUSY Valkey is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.";
 pub const BUSY_FUNCTION: &str =
@@ -86,8 +88,26 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
         return false;
     }
     // A primary has all slots. What the server loads from its own disk is not for others.
-    let routed = gates & gate::REPLICA != 0 && !obeyed && me.id != 0 && config::CLUSTER.on();
-    if routed && crate::server::srv().failover.goes() {
+    let follows = gates & gate::REPLICA != 0 && !obeyed && me.id != 0;
+    let routed = follows && config::CLUSTER.on();
+    let lacks = if follows && gates & gate::LOADING == 0 { sv.group.lacks() } else { group::LED };
+    if lacks != group::LED {
+        let slot = routed && crate::cluster::for_primary(me, cmd, a, write).is_some();
+        if lacks == group::SOON {
+            // There will be a leader in a moment, here or at another server. A read gets its answer when that is certain.
+            if write || may_send || slot || cmd.has(flag::SEEKS) {
+                me.flags |= state::PAUSED;
+                return false;
+            }
+        } else if write || slot || any & flag::LOOKS != 0 && !stale_ok && sv.group.unsure() {
+            if routed && cmd.has(flag::EXEC) {
+                me.end_multi();
+            }
+            t.st.per(cmd.id).rejected.add(1);
+            reject(t, me, None, if routed { CLUSTER_DOWN } else { NO_LEADER });
+            return false;
+        }
+    } else if routed && sv.failover.goes() {
         // The other server does not lead yet and would send the client back. Nothing changes until it does: who wants to
         // change something waits, and all others get their answer here.
         if write || may_send {
@@ -135,7 +155,9 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     if gates & gate::MIN_REPLICAS != 0 && write && !obeyed && !crate::repl::enough_replicas() {
         return no(me, FEW);
     }
-    if gates & gate::REPLICA != 0 && write && !obeyed && srv().read_only() {
+    // A server of a group that loads its data does not know yet whether it will lead.
+    let loads = gates & gate::LOADING != 0 && sv.group.on() && !loading_ok;
+    if gates & gate::REPLICA != 0 && write && !obeyed && srv().read_only() && !loads {
         return no(me, READ_ONLY);
     }
     if me.gate.0 & Gate::PUBSUB != 0

@@ -444,19 +444,23 @@ impl Log {
             memory::thread("log", || self.run());
         }
     }
-    /// Brings everything to the disk, for the end of the server.
-    pub fn close(&self) {
+    /// Brings everything to the disk, for the end of the server. False when the log does not have all data then.
+    pub fn close(&self) -> bool {
         if !self.on() {
-            return;
+            return false;
         }
         log::note("Calling fsync() on the AOF file.");
         let mut f = self.files.lock().unwrap();
-        self.write(&mut f, srv().feed.position());
+        let end = srv().feed.position();
+        self.write(&mut f, end);
+        let mut fine = true;
         for x in f.old.iter().chain(f.out.as_ref().map(|o| &o.file)) {
             if let Err(e) = x.sync_all() {
                 log::warn(&format!("Fail to fsync the AOF file: {}.", text::os(&e)));
+                fine = false;
             }
         }
+        fine && self.whole() && self.written.0.load(SeqCst) >= end && !self.failing.load(SeqCst)
     }
 
     // ---- making it short again

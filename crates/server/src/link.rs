@@ -191,9 +191,12 @@ pub fn ask_role() -> Result<(), &'static str> {
     let link = &srv().link;
     let _to = link.to.lock().unwrap();
     if link.now() != UP {
-        return Err("ERR Master is down or failed, please use CLUSTER FAILOVER FORCE");
+        return Err(match srv().group.on() {
+            true => "ERR This server does not hear a leader that could give its role away",
+            false => "ERR Master is down or failed, please use CLUSTER FAILOVER FORCE",
+        });
     }
-    if link.told.lock().unwrap().is_none() {
+    if !srv().group.on() && link.told.lock().unwrap().is_none() {
         return Err("ERR The primary cannot be asked for its role. Use FAILOVER there, or CLUSTER FAILOVER FORCE here");
     }
     link.role.store(HAND_OVER, SeqCst);
@@ -399,9 +402,10 @@ pub fn is_up() -> bool {
 /// The first fields of INFO about replication.
 pub fn info(f: &mut dyn FnMut(&str, String)) {
     let (sv, l, now) = (srv(), &srv().link, clock::now_ms());
-    let Some((host, port)) = l.to.lock().unwrap().clone() else {
-        // In a group a server can wait for the choice of a leader.
-        return f("role", if sv.has(gate::REPLICA) { "slave" } else { "master" }.into());
+    let to = l.to.lock().unwrap().clone();
+    // In a group a server can wait for the choice of a leader.
+    let Some((host, port)) = to.or_else(|| sv.has(gate::REPLICA).then(Default::default)) else {
+        return f("role", "master".into());
     };
     let s = l.now();
     let known = s == UP || l.known.load(SeqCst);
@@ -1069,6 +1073,7 @@ impl Wire {
         }
         let file = file.map(|tmp| {
             let to = save::paths().0;
+            sv.group.puts_aside(&to.to_string_lossy());
             std::fs::rename(&tmp, &to).map(|()| to.clone()).map_err(|e| {
                 let _ = std::fs::remove_file(&tmp);
                 Stop::Lost(format!(
@@ -1145,6 +1150,14 @@ impl Wire {
             self.need(READ)?;
         }
     }
+    /// Files that this server had before it came to its group are not written over. `file`: the last save is new already.
+    fn puts_aside(&self, file: bool) {
+        let g = &srv().group;
+        if !file {
+            g.puts_aside(&save::paths().0.to_string_lossy());
+        }
+        g.puts_aside(&srv().config.text("appenddirname"));
+    }
     /// Puts the copy in the place of our data. Without a file it comes from the connection meanwhile. `aside`: our data
     /// stays until all of the copy is here, and clients can still read it when it has the same history.
     fn take_over(
@@ -1176,6 +1189,7 @@ impl Wire {
             if sv.log.on() {
                 sv.log.turn_off(r.t);
             }
+            self.puts_aside(file.is_some());
             log::note("MASTER <-> REPLICA sync: Flushing old data");
             r.t.now = clock::now_ms();
             let _alone = sv.store.epochs.stop_world(me);
@@ -1210,8 +1224,11 @@ impl Wire {
         log::note(&format!("Done loading RDB, keys loaded: {keys}, in {secs:.3} seconds"));
         let mut past = past.unwrap_or_else(|| Past { id: random_name(40), at: 0, db: 0 });
         past.db = db;
-        if aside && sv.log.on() {
-            sv.log.turn_off(r.t);
+        if aside {
+            if sv.log.on() {
+                sv.log.turn_off(r.t);
+            }
+            self.puts_aside(file.is_some());
         }
         {
             let _alone = sv.store.epochs.stop_world(me);

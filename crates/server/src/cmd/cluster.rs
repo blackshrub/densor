@@ -1,12 +1,16 @@
 //! CLUSTER, for clients that expect many servers with a part of the keys each. This one has all slots.
+use super::repl::IN_GROUP;
 use super::{List, is};
 use crate::cluster::{self, Node, SLOTS};
 use crate::exec::{Args, Ctx, NOT_INT, Res, SYNTAX};
+use crate::failover::To;
+use crate::group::LED;
 use crate::server::gate;
 use crate::{client::state, clock, config, link, log, repl, text};
 
 const OFF: &str = "ERR This instance has cluster support disabled";
 const FIXED: &str = "ERR This server holds all slots by itself: slots and nodes cannot be changed";
+pub const NOT_FOUND: &str = "ERR This server does not find itself in the setting 'group' yet";
 
 pub const LIST: List = &[
     // It follows a redirect to a server that is about to get the slot. That never happens here.
@@ -85,13 +89,17 @@ pub const LIST: List = &[
         )
     }),
     ("cluster|info", |c, _| {
-        let n = nodes(c)?.len();
+        let (l, epoch) = (nodes(c)?, cluster::epoch());
+        let (n, gone) = (l.len(), l.iter().filter(|n| n.fails).count());
+        let (state, ok) = if c.sv.group.lacks() == LED { ("ok", SLOTS) } else { ("fail", 0) };
+        let fail = SLOTS - ok;
         let s = format!(
-            "cluster_state:ok\r\ncluster_slots_assigned:{SLOTS}\r\ncluster_slots_ok:{SLOTS}\r\n\
-             cluster_slots_pfail:0\r\ncluster_slots_fail:0\r\ncluster_nodes_pfail:0\r\ncluster_nodes_fail:0\r\n\
-             cluster_voting_nodes_pfail:0\r\ncluster_voting_nodes_fail:0\r\ncluster_known_nodes:{n}\r\n\
-             cluster_size:1\r\ncluster_current_epoch:1\r\ncluster_my_epoch:1\r\ncluster_stats_messages_sent:0\r\n\
-             cluster_stats_messages_received:0\r\ntotal_cluster_links_buffer_limit_exceeded:0\r\n"
+            "cluster_state:{state}\r\ncluster_slots_assigned:{SLOTS}\r\ncluster_slots_ok:{ok}\r\n\
+             cluster_slots_pfail:0\r\ncluster_slots_fail:{fail}\r\ncluster_nodes_pfail:0\r\n\
+             cluster_nodes_fail:{gone}\r\ncluster_voting_nodes_pfail:0\r\ncluster_voting_nodes_fail:0\r\n\
+             cluster_known_nodes:{n}\r\ncluster_size:1\r\ncluster_current_epoch:{epoch}\r\n\
+             cluster_my_epoch:{epoch}\r\ncluster_stats_messages_sent:0\r\ncluster_stats_messages_received:0\r\n\
+             total_cluster_links_buffer_limit_exceeded:0\r\n"
         );
         c.out.verbatim("txt", s.as_bytes());
         Ok(())
@@ -106,18 +114,17 @@ pub const LIST: List = &[
     ("cluster|migrateslots", fixed),
     ("cluster|myid", |c, _| {
         let l = nodes(c)?;
-        l.iter().filter(|n| n.me).for_each(|n| c.out.text(&n.id));
+        c.out.text(&l.iter().find(|n| n.me).ok_or(NOT_FOUND)?.id);
         Ok(())
     }),
-    // The servers of a shard have to agree on this name, and all of them know the one of the primary.
     ("cluster|myshardid", |c, _| {
         let l = nodes(c)?;
-        c.out.text(&l[0].id);
+        c.out.text(&shard(c, &l));
         Ok(())
     }),
     ("cluster|nodes", |c, _| {
         let (l, tls) = (nodes(c)?, c.me.info.tls);
-        let s: String = l.iter().map(|n| n.line(tls, &l[0].id) + "\n").collect();
+        let s: String = l.iter().map(|n| n.line(tls, primary(&l)) + "\n").collect();
         c.out.verbatim("txt", s.as_bytes());
         Ok(())
     }),
@@ -168,6 +175,14 @@ fn nodes(c: &Ctx) -> Res<Vec<Node>> {
     on()?;
     Ok(cluster::nodes(&c.me.info))
 }
+/// The servers of a shard have to agree on its name, and all of them know the one of the primary. A group has its own.
+fn shard(c: &Ctx, l: &[Node]) -> String {
+    if c.sv.group.on() { c.sv.group.name() } else { l[0].id.clone() }
+}
+/// The name of the primary.
+fn primary(l: &[Node]) -> &str {
+    if l[0].primary { &l[0].id } else { "-" }
+}
 /// All servers, and which of them has this name.
 fn node(c: &Ctx, id: &[u8]) -> Res<(Vec<Node>, usize)> {
     let l = nodes(c)?;
@@ -178,11 +193,11 @@ fn node(c: &Ctx, id: &[u8]) -> Res<(Vec<Node>, usize)> {
 }
 fn replicas(c: &mut Ctx, a: Args) -> Res {
     let ((l, i), tls) = (node(c, a[2])?, c.me.info.tls);
-    if i != 0 {
+    if !l[i].primary {
         return Err("ERR The specified node is not a master".into());
     }
     c.out.array(l.len() - 1);
-    l[1..].iter().for_each(|n| c.out.text(&n.line(tls, &l[0].id)));
+    l[1..].iter().for_each(|n| c.out.text(&n.line(tls, primary(&l))));
     Ok(())
 }
 /// This replica becomes the primary. OK says that it goes on, not that it is done, as in Valkey.
@@ -198,6 +213,9 @@ fn failover(c: &mut Ctx, a: Args) -> Res {
     }
     if !c.sv.has(gate::REPLICA) {
         return Err("ERR You should send CLUSTER FAILOVER to a replica".into());
+    }
+    if force && c.sv.group.on() {
+        return Err(IN_GROUP.into());
     }
     if force {
         let by = super::client::line(&c.me.info, clock::now_ms());
@@ -225,17 +243,29 @@ fn replicate(c: &mut Ctx, a: Args) -> Res {
             return Err("ERR I can only replicate a master, not a replica.".into());
         }
         // Not the address in the list: that one is for clients.
-        let r = repl::replicas().into_iter().find(|r| cluster::id_of(&r.ip, r.port) == l[i].id);
-        let r = r.ok_or("ERR The replica is not connected any more")?;
+        let to = match c.sv.group.number_of(&l[i].id) {
+            Some(n) => Some(To::Member(n)),
+            None => {
+                let r = repl::replicas().into_iter().find(|r| cluster::id_of(&r.ip, r.port) == l[i].id);
+                r.map(|r| To::At(r.ip, r.port))
+            }
+        };
+        let to = to.ok_or("ERR The replica is not connected any more")?;
         let ms = c.sv.config.num("cluster-manual-failover-timeout") as u64;
-        c.sv.failover.begin(c, Some((r.ip, r.port)), ms, false)?;
+        c.sv.failover.begin(c, to, ms, false)?;
     }
     c.out.ok();
     Ok(())
 }
 fn slots(c: &mut Ctx, _: Args) -> Res {
-    let (l, tls) = (nodes(c)?, c.me.info.tls);
+    let (mut l, tls) = (nodes(c)?, c.me.info.tls);
     let kind = c.sv.config.text("cluster-preferred-endpoint-type");
+    if !l[0].primary {
+        c.out.array(0);
+        return Ok(());
+    }
+    // Nobody shall read from a server that is gone.
+    l.retain(|n| n.primary || !n.fails);
     c.out.array(1);
     c.out.array(2 + l.len());
     c.out.int(0);
@@ -263,9 +293,13 @@ fn shards(c: &mut Ctx, _: Args) -> Res {
     c.out.array(1);
     c.out.map(3);
     c.out.text("slots");
-    c.out.array(2);
-    c.out.int(0);
-    c.out.int(SLOTS - 1);
+    if l[0].primary {
+        c.out.array(2);
+        c.out.int(0);
+        c.out.int(SLOTS - 1);
+    } else {
+        c.out.array(0);
+    }
     c.out.text("nodes");
     c.out.array(l.len());
     for n in &l {
@@ -286,9 +320,15 @@ fn shards(c: &mut Ctx, _: Args) -> Res {
         c.out.text("replication-offset");
         c.out.int(n.at);
         c.out.text("health");
-        c.out.text(if n.primary || n.at != 0 { "online" } else { "loading" });
+        c.out.text(if n.fails {
+            "fail"
+        } else if n.primary || n.at != 0 {
+            "online"
+        } else {
+            "loading"
+        });
     }
     c.out.text("id");
-    c.out.text(&l[0].id);
+    c.out.text(&shard(c, &l));
     Ok(())
 }

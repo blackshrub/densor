@@ -121,6 +121,11 @@ fn deliver(t: &mut Thread, to: &Readers, parts: &[&[u8]]) {
         post(t, th, Mail::Push { ids, b: b.clone() });
     }
 }
+/// The clients that listen to a channel.
+pub fn readers(ch: &[u8]) -> Vec<u64> {
+    let to = srv().channels.part(ch, false).read().unwrap().get(ch).cloned();
+    to.into_iter().flatten().map(|r| r.0).collect()
+}
 /// Sends a message to all readers of a channel, and returns how many there are.
 pub fn publish(t: &mut Thread, ch: &[u8], msg: &[u8], shard: bool) -> usize {
     let c = &srv().channels;

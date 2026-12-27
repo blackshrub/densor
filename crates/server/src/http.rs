@@ -32,6 +32,8 @@ struct Page {
 const PAGES: &[Page] = &[
     Page { path: "/health", right: None, make: health },
     Page { path: "/ready", right: None, make: ready },
+    Page { path: "/leader", right: None, make: |_| role(true) },
+    Page { path: "/follower", right: None, make: |_| role(false) },
     Page { path: "/metrics", right: Some("info"), make: numbers },
 ];
 fn health(_: &Request) -> Reply {
@@ -40,6 +42,17 @@ fn health(_: &Request) -> Reply {
 fn ready(_: &Request) -> Reply {
     let s = state();
     Reply::words(if s == "ready" { 200 } else { 503 }, s)
+}
+/// For a load balancer that sends all requests to the server that leads, or reads to the others.
+fn role(leads: bool) -> Reply {
+    let word = match state() {
+        "ready" if srv().has(gate::REPLICA) => "follower",
+        // For a moment two servers can think that they lead. Only one of them is sure.
+        "ready" if srv().group.leads() => "leader",
+        "ready" => "unsure",
+        s => s,
+    };
+    Reply::words(if word == if leads { "leader" } else { "follower" } { 200 } else { 503 }, word)
 }
 /// Whether requests get their data here, and if not, why.
 pub fn state() -> &'static str {
