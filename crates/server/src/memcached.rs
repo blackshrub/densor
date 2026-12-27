@@ -124,7 +124,7 @@ pub fn parse<'a>(b: &'a [u8], limit: usize) -> Parsed<'a> {
         },
         (b"stats", [b"reset", ..]) => run(vec![b"config", b"resetstat"], "RESET\r\n", end),
         (b"stats", what) => Parsed::Run { words: [&[&b"mc.stats"[..]], what].concat(), says: "", quiet: false, end },
-        (b"version", _) => say("VERSION 1.6.41-densor\r\n"),
+        (b"version", _) => Parsed::Say { text: VERSION_LINE, end, close: false },
         (b"verbosity", [level, ..]) if number::<u32>(level).is_some() => refuse("OK\r\n", end),
         (b"verbosity", _) => refuse(BAD, end),
         (b"quit", _) => Parsed::Say { text: "", end, close: true },
@@ -150,6 +150,9 @@ pub fn moment(exptime: i64, now: u64) -> u64 {
     }
 }
 
+/// The version of Memcached whose answers these are. Some clients fail at anything but three numbers.
+pub const VERSION: &str = "1.6.47";
+const VERSION_LINE: &str = "VERSION 1.6.47\r\n";
 pub const OPAQUE: &str = "CLIENT_ERROR opaque token too long\r\n";
 /// The flags of a meta command in their order: each a letter, some with a word behind it.
 pub struct Flags<'a>(&'a [&'a [u8]]);

@@ -1021,6 +1021,10 @@ impl Acl {
                     return bad(name, &e);
                 }
                 let user = kind == "user";
+                if user && has_spaces(name.as_bytes()) {
+                    // All rules within one pair of quotes, for example.
+                    return bad(name, "Usernames can't contain spaces or null characters");
+                }
                 let mut ops: Vec<&[u8]> = l[2..].iter().map(|w| w.as_bytes()).collect();
                 if user && name == "default" {
                     ops.insert(0, b"reset");

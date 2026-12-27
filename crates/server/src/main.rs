@@ -29,6 +29,7 @@ mod link;
 mod log;
 mod manifest;
 mod memcached;
+mod memcached_binary;
 mod memory;
 mod metrics;
 mod migrate;

@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering::*;
 
 /// The version of Redis whose commands and replies clients may expect.
 pub const VERSION: &str = "7.2.4";
-const OWN: &str = env!("CARGO_PKG_VERSION");
+pub const OWN: &str = env!("CARGO_PKG_VERSION");
 
 pub const LIST: List = &[
     ("info", |c, a| {

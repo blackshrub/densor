@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sends the same random requests to Memcached and to Densor and compares every answer.
+"""Sends the same random requests, as text and in binary form, to Memcached and to Densor and compares every answer.
 
 memcached.py "MEMCACHED COMMAND" "DENSOR COMMAND" [--seconds 20] [--seed 1] [--show 12]
 The commands start the servers; {port} in them is replaced. Exit code 1: answers differ.
@@ -11,7 +11,7 @@ Left out of the comparison: the numbers of `gets` themselves (but the same numbe
 Densor), `h` and `l` (Densor counts a new value for a key as a use too), two seconds more or less in `t`, and blanks that
 Memcached leaves behind a number that got shorter.
 """
-import argparse, base64, random, re, shlex, socket, subprocess, sys, time
+import argparse, base64, random, re, shlex, socket, struct, subprocess, sys, time
 
 p = argparse.ArgumentParser()
 p.add_argument("memcached"), p.add_argument("densor")
@@ -26,9 +26,10 @@ class Client:
     def __init__(self, command, port):
         words = shlex.split(command.replace("{port}", str(port)))
         self.process = subprocess.Popen(words, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.open = lambda: socket.create_connection(("127.0.0.1", port), 5)
         for _ in range(100):
             try:
-                self.s = socket.create_connection(("127.0.0.1", port), 5)
+                self.s, self.binary = self.open(), self.open()
                 break
             except OSError:
                 time.sleep(0.05)
@@ -44,6 +45,32 @@ class Client:
             self.b += more
         answer, self.b = self.b[:-4], b""
         return answer
+
+    def ask_binary(self, frames):
+        """The frames that come back before the answer to a request that does nothing, or before the connection ends."""
+        self.binary.sendall(frames + frame(10, of=END))
+        b, out = b"", []
+        while not out or out[-1][-2] != END:
+            while len(b) < 24 or len(b) < 24 + int.from_bytes(b[8:12], "big"):
+                more = self.binary.recv(1 << 20)
+                if not more:
+                    self.binary = self.open()
+                    return out + [("closed",)]
+                b += more
+            _, op, key, extras, _, status, body, of, cas = struct.unpack(HEAD, b[:24])
+            body, b = b[24:24 + body], b[24 + body:]
+            v = body[extras + key:]
+            v = v.rstrip() if re.fullmatch(rb"\d+ +", v) else v
+            out.append((op, status, body[:extras], body[extras:extras + key], v, cas > 0, of, cas))
+        return out[:-1]
+
+
+HEAD, END = ">BBHBBHIIQ", 2**32 - 1
+
+
+def frame(op, key=b"", value=b"", extras=b"", cas=0, of=0):
+    head = struct.pack(HEAD, 0x80, op, len(key), len(extras), 0, 0, len(extras + key + value), of, cas)
+    return head + extras + key + value
 
 
 def parts(answer):
@@ -63,7 +90,9 @@ def parts(answer):
         if words[0] == b"ME":
             keep = [w for w in words if w[:4] not in (b"cas=", b"size", b"cls=", b"la=0", b"la=1", b"la=2", b"fetc")]
             numbers.append((words[1], int(next(w for w in words if w[:4] == b"cas=")[4:])))
-            words = [b"t" + w[4:] if w[:4] == b"exp=" else w for w in keep]
+            # A time beyond 68 years shows as a negative one there.
+            left = next(int(w[4:]) for w in words if w[:4] == b"exp=")
+            words = [b"t%d" % (left + 2**32 * (left < -1)) if w[:4] == b"exp=" else w for w in keep]
         elif words[0] in (b"VA", b"HD", b"EX", b"NS", b"NF"):
             for w in words[1 + (size is not None):]:
                 if re.fullmatch(rb"c\d+", w) and w != b"c0":
@@ -228,6 +257,44 @@ def request():
     return r, r, key
 
 
+def binary_request():
+    """The same as `request` in binary form. All its keys."""
+    key, keys = rnd.choice(TEXT + COUNTERS), []
+    count = key in COUNTERS
+    when = rnd.choice([0, 0, 0, 100, 1000, 2592000, int(time.time()) + 5000, 2**32 - 1])
+    kind = rnd.choice(["get"] * 5 + ["touch"] * 2 + ["store"] * 5 + ["add"] * (3 - 3 * count) + ["count"] * (1 + 4 * count)
+                      + ["delete", "odd"])
+    if kind in ("get", "touch"):
+        keys = [key] + rnd.choices(TEXT + COUNTERS, k=rnd.choice([0, 0, 2]))
+        ops, extras = ([0, 9, 12, 13], b"") if kind == "get" else ([28, 29, 30, 35, 36], struct.pack(">I", when))
+        r = b"".join(frame(rnd.choice(ops), k, b"", extras, 0, i) for i, k in enumerate(keys))
+        return r, r, keys
+    cas = number(key) if rnd.random() < 0.3 else (0, 0)
+    if kind == "store":
+        extras = struct.pack(">II", rnd.choice([0, 5, 2**32 - 1]), when)
+        what = rnd.choice([1, 1, 1, 2, 3, 17, 18, 19]), key, value(key), extras
+    elif kind == "add":
+        what = rnd.choice([14, 15, 25, 26]), key, value(key), b""
+    elif kind == "delete":
+        what = rnd.choice([4, 20]), key, b"", b""
+    elif kind == "count":
+        numbers = rnd.choice([0, 1, 7, 10**6, 2**64 - 1]), rnd.choice([0, 13, 2**64 - 1]), rnd.choice([0, 100, 2**32 - 1])
+        what = rnd.choice([5, 6, 21, 22]), key, b"", struct.pack(">QQI", *numbers)
+    else:
+        if rnd.random() < 0.02:
+            time.sleep(2.1)
+            cas, what = (0, 0), (rnd.choice([8, 24]), b"", b"", rnd.choice([b"", bytes(4)]))
+        else:
+            # Behind an unknown request with a key Memcached loses its place.
+            what = rnd.choice([
+                (10,), (11,), (32,), (33, b"PLAIN", b"\0a\0b"), (27,), (85, b"", b"more"), (16, b"nonsense"),
+                (0, key, b"more"), (0,), (0, b"k" * 251), (1, key, b"v"), (1, b"", b"v", bytes(8)), (4,), (4, key, b"", b"e"),
+                (5, key), (6, key, b"v", bytes(20)), (8, key), (8, b"", b"", b"e"), (10, key), (11, b"", b"v"), (14, b"", b"v"),
+                (14, key, b"v", bytes(4)), (28, key), (29, b"", b"", bytes(4)), (7,), (23,), (7, key), (32, key),
+            ])
+    return frame(*what, **{"cas": cas[0]}), frame(*what, **{"cas": cas[1]}), [key]
+
+
 servers = [Client(o.memcached, 7311), Client(o.densor, 7312)]
 history, done, wrong = [], 0, 0
 # So that no number is one of the small ones that nobody gave.
@@ -236,13 +303,23 @@ for s in servers:
 try:
     end = time.time() + o.seconds
     while time.time() < end and not wrong:
-        first, second, key = request()
-        answers = [servers[0].ask(first), servers[1].ask(second)]
+        if rnd.random() < 0.3:
+            first, second, keys = binary_request()
+            answers = [servers[0].ask_binary(first), servers[1].ask_binary(second)]
+            key, a, b = keys[0], *([f[:-1] for f in x] for x in answers)
+            m, n = ([(keys[f[-2]], f[-1]) for f in x if len(f) > 1 and f[-1]] for x in answers)
+            same = a == b
+            words = {key} | set(keys)
+        else:
+            first, second, key = request()
+            answers = [servers[0].ask(first), servers[1].ask(second)]
+            (a, m), (b, n) = parts(answers[0]), parts(answers[1])
+            same = alike(a, b)
+            words = set(first.split(b"\r\n")[0].split())
         done += 1
-        history.append((first, second, answers))
+        history.append((first, second, answers, words))
         del history[:-5000]
-        (a, m), (b, n) = parts(answers[0]), parts(answers[1])
-        if not alike(a, b):
+        if not same:
             wrong = "the answers differ"
         elif [k for k, _ in m] != [k for k, _ in n]:
             wrong = "other numbers"
@@ -255,12 +332,10 @@ try:
                 del pairs[:-6]
         if wrong:
             print(f"after {done} requests with seed {o.seed}: {wrong}")
-            named = {key, b"flush_all"} | set(first.split(b"\r\n")[0].split()) & set(TEXT + COUNTERS + CODED)
-            shown = [h for h in history if named & set(h[0].split(b"\r\n")[0].split())][-o.show:]
-            for x, y, z in shown:
-                same = z[0] == z[1]
+            named = {key, b"flush_all"} | words & set(TEXT + COUNTERS + CODED)
+            for x, y, z, _ in [h for h in history if named & h[3]][-o.show:]:
                 print(f"  {x[:150]!r}" + ("" if x == y else f"\n  {y[:150]!r}"))
-                print(f"      {z[0][:200]!r}" + ("" if same else f"\n   -> {z[1][:200]!r}"))
+                print(f"      {str(z[0])[:220]}" + ("" if z[0] == z[1] else f"\n   -> {str(z[1])[:220]}"))
 finally:
     for s in servers:
         s.process.kill()

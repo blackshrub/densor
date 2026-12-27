@@ -9,7 +9,7 @@ use crate::ring::{self, Event, Ring, Wait};
 use crate::server::{gate, helper, srv};
 use crate::tls::{PIECE, Session};
 use crate::tracking::letter;
-use crate::{clock, config, feed, log, memory, repl, text};
+use crate::{clock, config, feed, log, memcached_binary, memory, repl, text};
 use densor_store::db::give_back;
 use densor_store::epoch::{self, Pause};
 use densor_store::index::{Bucket, prefetch};
@@ -1776,6 +1776,20 @@ impl Worker {
                 break;
             }
             let from = c.out.at();
+            if data[at] == memcached_binary::REQUEST {
+                match self.binary(c, from, &data[at..], limit) {
+                    Ok(_) if c.flags & (state::PAUSED | state::LATER) != 0 => {
+                        self.put_aside(c);
+                        break;
+                    }
+                    Ok(n) => at += n,
+                    Err(need) => {
+                        c.net.need = need;
+                        break;
+                    }
+                }
+                continue;
+            }
             let next = match parse(&data[at..], limit) {
                 Parsed::More(need) => {
                     c.net.need = need;
@@ -1845,6 +1859,31 @@ impl Worker {
         }
         self.t.known = (0, 0, 0);
         at
+    }
+    /// Runs a request of Memcached's binary protocol and gives its length. An error says how many bytes it needs.
+    fn binary(&mut self, c: &mut Client, from: usize, b: &[u8], limit: usize) -> Result<usize, usize> {
+        let (mut r, acl) = (memcached_binary::read(b, limit)?, &srv().acl);
+        if r.is_login() && acl.default_user().logs_in_alone() && acl.names(false).len() == 1 {
+            r.has_no_use();
+        }
+        let stranger = !c.authed && !r.is_open();
+        if !stranger {
+            let words = r.words();
+            let words: Vec<&[u8]> = words.iter().map(|w| &w[..]).collect();
+            match words.first() {
+                None => {}
+                Some(w) if w.starts_with(b"mc.m") => self.meta(c, from, &words),
+                Some(_) => _ = self.line(c, from, false, &words),
+            }
+        }
+        if c.flags & (state::PAUSED | state::LATER) == 0 {
+            let text = c.out.b.split_off(from);
+            r.answer((!stranger).then_some(&text), &mut c.out.b);
+            if stranger || r.ends() {
+                end_after_reply(c);
+            }
+        }
+        Ok(r.len)
     }
     /// Runs a meta command of Memcached's protocol.
     fn meta(&mut self, c: &mut Client, from: usize, words: &[&[u8]]) {

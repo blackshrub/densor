@@ -544,7 +544,8 @@ fn stats(c: &mut Ctx, a: Args) -> Res {
             let count = |k: &str| all.get(k).and_then(|v| v.parse().ok()).unwrap_or(0u64);
             put("cmd_get", &(count("keyspace_hits") + count("keyspace_misses")));
             put("time", &now);
-            put("version", &"1.6.41-densor");
+            put("version", &crate::memcached::VERSION);
+            put("densor_version", &info::OWN);
             put("pointer_size", &64);
             put("accepting_conns", &1);
             put("curr_items", &sv.store.db(0).len());

@@ -54,7 +54,7 @@ fn memcached_requests_and_answers() {
         ("set n 0 0 1 noreply\r\n1\r\nadd n 0 0 1 noreply\r\n2\r\nget n\r\n", "VALUE n 0 1\r\n1\r\nEND\r\n".into()),
         ("touch n 9 noreply\r\ndelete n noreply\r\nset n x 0 1 noreply\r\n1\r\nget n\r\n", "END\r\n".into()),
         ("set gone 0 -1 1\r\nx\r\nget gone\r\n", "STORED\r\nEND\r\n".into()),
-        ("version\r\nverbosity 1\r\nverbosity 1 noreply\r\n", "VERSION 1.6.41-densor\r\nOK\r\n".into()),
+        ("version\r\nverbosity 1\r\nverbosity 1 noreply\r\n", "VERSION 1.6.47\r\nOK\r\n".into()),
         ("nonsense\r\nGET a\r\nnonsense noreply\r\n", "ERROR\r\n".repeat(2)),
         ("\r\nget\r\nset a 0 0\r\nset a 0 0 noreply\r\n", BAD.repeat(4)),
         ("get a\nget  a \r\n", format!("{A}END\r\n").repeat(2)),
@@ -285,6 +285,13 @@ fn memcached_requests_wait_while_writes_are_paused() {
     let send = "mg a v\r\nincr a 1\r\nmg b N30\r\nmg b N30\r\nms a 1 q\r\n7\r\nget a\r\n";
     assert_eq!(talk(port, &[send]), "VA 1\r\n1\r\n2\r\nHD W\r\nHD Z\r\nVALUE a 0 1\r\n7\r\nEND\r\n");
     assert!(start.elapsed() > Duration::from_millis(390));
+    c.ask(&["client", "pause", "300", "write"]);
+    let start = std::time::Instant::now();
+    let [set, get] = [frame(0x01, "a", "8", &[0; 8], 0), frame(0x0c, "a", "", &[], 0)];
+    let got = answers(port, &[get.clone(), set, get]);
+    let want = [(0x0c, "\0\0\0\0a7"), (0x01, ""), (0x0c, "\0\0\0\0a8"), (0x07, "")];
+    assert_eq!(got, want.map(|(op, b)| (op, 0, b.to_string())));
+    assert!(start.elapsed() > Duration::from_millis(290));
 }
 
 #[test]
@@ -300,4 +307,84 @@ fn memcached_clients_can_be_encrypted() {
     let mut got = String::new();
     m.read_to_string(&mut got).unwrap();
     assert_eq!(got, "STORED\r\nVALUE a 0 2\r\nhi\r\nEND\r\n");
+}
+
+/// A request of the binary protocol.
+fn frame(op: u8, key: &str, value: &str, extras: &[u8], cas: u64) -> Vec<u8> {
+    let size = (extras.len() + key.len() + value.len()) as u32;
+    let mut b = vec![0x80, op, 0, key.len() as u8, extras.len() as u8, 0, 0, 0];
+    b.extend(size.to_be_bytes());
+    b.extend(*b"mark");
+    b.extend(cas.to_be_bytes());
+    [extras, key.as_bytes(), value.as_bytes()].iter().for_each(|x| b.extend_from_slice(x));
+    b
+}
+/// What comes back for the requests until the server closes: request, status and body of each answer.
+fn answers(port: &str, requests: &[Vec<u8>]) -> Vec<(u8, u8, String)> {
+    let mut c = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+    c.write_all(&requests.concat()).unwrap();
+    let mut b = vec![];
+    c.write_all(&frame(7, "", "", &[], 0)).unwrap();
+    c.read_to_end(&mut b).unwrap();
+    let (mut rest, mut out) = (&b[..], vec![]);
+    while !rest.is_empty() {
+        assert_eq!((rest[0], &rest[12..16]), (0x81, &b"mark"[..]));
+        let end = 24 + u32::from_be_bytes(rest[8..12].try_into().unwrap()) as usize;
+        out.push((rest[1], rest[7], rest[24..end].iter().map(|b| *b as char).collect()));
+        rest = &rest[end..];
+    }
+    out
+}
+#[test]
+fn memcached_binary_requests() {
+    let [port] = &free_ports::<1>();
+    let s = Server::start(&["--memcached-port", port]);
+    let long = "v".repeat(3_000_000);
+    let of = |a: &[(u8, u8, &str)]| a.iter().map(|(op, st, b)| (*op, *st, b.to_string())).collect::<Vec<_>>();
+    let five = &[0, 0, 0, 5, 0, 0, 0, 0];
+    let count = [&3u64.to_be_bytes()[..], &7u64.to_be_bytes(), &[0; 4]].concat();
+    let got = answers(
+        port,
+        &[
+            // Three quiet reads and a request that does nothing: only what is there is answered.
+            frame(0x11, "a", "x", five, 0),
+            frame(0x09, "none", "", &[], 0),
+            frame(0x0d, "a", "", &[], 0),
+            frame(0x0a, "", "", &[], 0),
+            frame(0x02, "a", "y", five, 0),
+            frame(0x01, "a", "y", five, 99),
+            frame(0x05, "n", "", &count, 0),
+            frame(0x05, "n", "", &count, 0),
+            frame(0x0b, "", "", &[], 0),
+            frame(0x20, "", "", &[], 0),
+            frame(0x11, "long", &long, five, 0),
+        ],
+    );
+    let want = [
+        (0x0d, 0, "\0\0\0\u{5}ax"),
+        (0x0a, 0, ""),
+        (0x02, 2, "Data exists for key."),
+        (0x01, 2, "Data exists for key."),
+        (0x05, 0, "\0\0\0\0\0\0\0\u{7}"),
+        (0x05, 0, "\0\0\0\0\0\0\0\u{a}"),
+        (0x0b, 0, "1.6.47"),
+        (0x20, 0x81, "Unknown command"),
+        (0x07, 0, ""),
+    ];
+    assert_eq!(got, of(&want));
+    assert_eq!(answers(port, &[frame(0x0c, "long", "", &[], 0)])[0].2, format!("\0\0\0\u{5}long{long}"));
+    assert_eq!(talk(port, &["get n\r\n"]), "VALUE n 0 2\r\n10\r\nEND\r\n");
+    let mut c = s.client();
+    c.ask(&["rpush", "list", "x"]);
+    let e = "Operation against a key holding the wrong kind of value";
+    assert_eq!(answers(port, &[frame(0x00, "list", "", &[], 0)]), of(&[(0x00, 0x84, e), (0x07, 0, "")]));
+
+    c.ask(&["config", "set", "requirepass", "secret"]);
+    let (get, no) = (frame(0x00, "n", "", &[], 0), (0x00, 0x20, "Auth failure."));
+    assert_eq!(answers(port, &[get.clone(), get.clone()]), of(&[no]));
+    let login = |password: &str| frame(0x21, "PLAIN", &format!("\0default\0{password}"), &[], 0);
+    let wrong = [(0x20, 0, "PLAIN"), (0x21, 0x20, "Auth failure."), no];
+    assert_eq!(answers(port, &[frame(0x20, "", "", &[], 0), login("wrong"), get.clone()]), of(&wrong));
+    let right = [(0x21, 0, "Authenticated"), (0x00, 0, "\0\0\0\010"), (0x07, 0, "")];
+    assert_eq!(answers(port, &[login("secret"), get]), of(&right));
 }
