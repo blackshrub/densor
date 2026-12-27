@@ -151,11 +151,22 @@ struct Server {
     /// The log on the disk. It is the same as the one in memory up to `kept`, and can have an older history after that.
     on_disk: Vec<Entry>,
     kept: usize,
+    /// So long is the whole copy that this server got. The old log stays on the disk until the new one has all of that.
+    copied: usize,
     saved: Option<(u64, Option<usize>)>,
     /// All that it ever confirmed is in its memory, or on its disk while it is down.
     holds: bool,
     /// The disk alone has all that.
     disk_holds: bool,
+}
+/// Something bad that is going to happen.
+enum Blow {
+    Dies(usize),
+    Starts(usize),
+    /// The server that leads by then is gone in one way or another.
+    NoLeader,
+    /// Everybody reaches everybody again, but for the one that was the leader.
+    Meet,
 }
 struct World {
     now: u64,
@@ -175,6 +186,8 @@ struct World {
     rate: u64,
     /// The next trouble comes then.
     trouble: u64,
+    /// What an attacker does next, and when. The last one comes first.
+    plan: Vec<(u64, Blow)>,
     /// What the clients were told to be safe.
     confirmed: Vec<Entry>,
     /// Which leader confirmed how much: its term, and how long the list was then.
@@ -202,6 +215,8 @@ impl World {
             calm: false,
             rate: [2, 3, 30, 300][random.below(4) as usize],
             trouble: 0,
+            plan: vec![],
+
             confirmed: vec![],
             reigns: vec![],
             times,
@@ -230,6 +245,8 @@ impl World {
                 follows: None,
                 disk,
                 on_disk: vec![],
+                copied: 0,
+
                 kept: 0,
                 saved,
                 holds: true,
@@ -339,7 +356,7 @@ impl World {
             }
         }
         self.servers[i].holds |= self.servers[i].group.whole();
-        self.confirm(i, i, 0, 0, 0);
+        self.confirm(i, i, 0, 0);
     }
     fn unlink(&mut self, i: usize) {
         for l in 0..self.links.len() {
@@ -351,11 +368,17 @@ impl World {
     fn empty(&mut self, i: usize) {
         let s = &mut self.servers[i];
         (s.log, s.past, s.data, s.wants_all, s.kept) = (vec![], Past::default(), Data::new(), false, 0);
+        s.copied = 0;
     }
     /// The disk gets the log up to `to`.
     fn sync(&mut self, i: usize, to: usize) {
         let s = &mut self.servers[i];
+        if to < s.copied {
+            return;
+        }
+        s.copied = 0;
         s.on_disk.truncate(s.kept);
+
         s.on_disk.extend_from_slice(&s.log[s.kept..to]);
         s.kept = to;
         s.disk_holds |= s.disk == Disk::Always && s.group.whole() && to == s.log.len();
@@ -399,11 +422,11 @@ impl World {
         s.log.push(e);
     }
     /// `from` has the stream of `i` up to `at`. What is safe now is what the clients hear.
-    fn confirm(&mut self, i: usize, from: usize, run: u64, term: u64, at: u64) {
+    fn confirm(&mut self, i: usize, from: usize, term: u64, at: u64) {
         let own = self.own(i);
         let s = &mut self.servers[i];
         let term = if i == from { s.group.term() } else { term };
-        if !s.group.held(from, run, term, at, own) {
+        if !s.group.held(from, term, at, own) {
             return;
         }
         let safe = s.group.safe() as usize;
@@ -576,6 +599,8 @@ impl World {
                 if holds && (!self.may_lose(i) || self.random.once_in(2)) {
                     let s = &mut self.servers[i];
                     (s.log, s.past, s.data, s.wants_all, s.kept) = (log, past, data, false, 0);
+                    s.copied = s.log.len();
+
                     self.fact("whole copies beside the old data");
                 } else {
                     let run = self.random.next();
@@ -592,6 +617,8 @@ impl World {
                     }
                     let s = &mut self.servers[i];
                     (s.log, s.past, s.data) = (log, past, data);
+                    s.copied = s.log.len();
+
                     self.links[link.unwrap()].run = run;
                 }
                 self.servers[i].linked = true;
@@ -621,9 +648,10 @@ impl World {
                 self.acknowledge(i, from, link);
             }
             Packet::Ack { at } => {
-                let (run, term) = (self.links[link.unwrap()].run, self.links[link.unwrap()].term);
+                let term = self.links[link.unwrap()].term;
+
                 if self.servers[i].group.leads() {
-                    self.confirm(i, from, run, term, at);
+                    self.confirm(i, from, term, at);
                 }
             }
             Packet::Keys(l) => {
@@ -702,7 +730,7 @@ impl World {
             let to = len - self.random.below((len - self.servers[i].kept + 1) as u64) as usize;
             self.sync(i, to);
             if self.servers[i].group.leads() {
-                self.confirm(i, i, 0, 0, 0);
+                self.confirm(i, i, 0, 0);
             } else if let Some(l) = self.servers[i].link
                 && self.servers[i].disk == Disk::Always
             {
@@ -727,7 +755,7 @@ impl World {
                 _ => Entry::Copy(a, b),
             };
             self.write(i, e);
-            self.confirm(i, i, 0, 0, 0);
+            self.confirm(i, i, 0, 0);
         }
         for l in 0..self.links.len() {
             let link = &self.links[l];
@@ -753,9 +781,70 @@ impl World {
         }
     }
     /// Something goes wrong.
+    /// Not by chance: what somebody would do who wants a confirmed change to get lost.
+    fn attack(&mut self) {
+        let n = self.servers.len();
+        let Some(l) = self.leader().filter(|_| n > 2 && self.plan.is_empty()) else { return };
+        let mut order: Vec<usize> = (0..n).filter(|i| *i != l).collect();
+        for i in 1..order.len() {
+            order.swap(i, self.random.below(i as u64 + 1) as usize);
+        }
+        if self.random.once_in(2) {
+            self.slow = 1 + self.random.below(400);
+        }
+        let mut at = self.now;
+        let mut next = |w: &mut World, most: u64, b: Blow| {
+            at += w.random.below(most);
+            w.plan.insert(0, (at, b));
+        };
+        if n > 3 && self.random.once_in(2) {
+            self.fact("attacks on a leader with few others");
+            for (i, j) in order[1..].iter().flat_map(|i| [(*i, l), (*i, order[0])]) {
+                self.cut.extend([(i, j), (j, i)]);
+            }
+            next(self, 4000, Blow::Meet);
+        } else {
+            self.fact("attacks on who has more than another");
+            for i in &order[..(n - 1) / 2] {
+                self.cut.extend([(l, *i), (*i, l)]);
+            }
+            for i in &order[(n - 1) / 2..] {
+                next(self, 400, Blow::Dies(*i));
+                next(self, 60, Blow::Starts(*i));
+            }
+        }
+        next(self, 600, Blow::NoLeader);
+        next(self, 60, Blow::Meet);
+    }
+    fn leader(&self) -> Option<usize> {
+        self.servers.iter().position(|s| s.up && s.group.leads())
+    }
+    fn blow(&mut self, b: Blow) {
+        match b {
+            Blow::Dies(i) if self.may_die(i) => self.crash(i),
+            Blow::Starts(i) => self.start(i, false),
+            Blow::NoLeader => {
+                let Some(l) = self.leader() else { return };
+                match self.random.below(3) {
+                    0 if self.may_die(l) => self.crash(l),
+                    1 => self.servers[l].sleeps = self.now + self.random.below(3000),
+                    _ => self.cut.extend((0..self.servers.len()).flat_map(|j| [(l, j), (j, l)])),
+                }
+            }
+            Blow::Meet => {
+                let l = self.leader();
+                self.cut.retain(|c| l.is_some_and(|l| c.0 == l || c.1 == l));
+            }
+            _ => {}
+        }
+    }
     fn trouble(&mut self) {
         let n = self.servers.len();
-        let leader = self.servers.iter().position(|s| s.up && s.group.leads());
+        if self.random.once_in(4) {
+            return self.attack();
+        }
+        let leader = self.leader();
+
         let any = self.random.below(n as u64) as usize;
         let i = leader.filter(|_| self.random.once_in(2)).unwrap_or(any);
         match self.random.below(16) {
@@ -810,6 +899,10 @@ fn day(seed: u64, facts: &Rc<RefCell<BTreeMap<&'static str, u64>>>) {
         if w.random.once_in(often) || w.trouble > 0 && w.trouble <= w.now {
             w.trouble = 0;
             w.trouble();
+        }
+        while w.plan.last().is_some_and(|p| p.0 <= w.now) {
+            let b = w.plan.pop().unwrap().1;
+            w.blow(b);
         }
     }
     // Then everything is well again, and the group has to be so too, soon.

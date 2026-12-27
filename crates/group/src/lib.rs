@@ -32,8 +32,8 @@ pub enum Say {
     Heard { stamp: u64 },
     /// You have everything. Lead!
     Yield,
-    /// Only the term counts. `again`: who gets this shall say the same.
-    Hello { again: bool },
+    /// Only the term counts.
+    Hello,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Message {
@@ -76,8 +76,6 @@ pub struct Times {
 #[derive(Clone, Copy, Default, Debug)]
 struct Other {
     run: u64,
-    /// It answered this run of ours, so we know a term that is not older than what it had then.
-    told: bool,
     /// So far it has our stream.
     held: u64,
     /// The last stamp of ours that came back.
@@ -97,8 +95,7 @@ pub struct Group {
     others: Vec<Other>,
     /// This server has every change that it ever confirmed.
     whole: bool,
-    /// It knows its last term. Without its file it has to ask all others.
-    sure: bool,
+
     /// Its data can be read, so it may lead.
     fit: bool,
     /// Where it is whole again.
@@ -140,7 +137,7 @@ impl Group {
             leader: None,
             others: vec![Other::default(); count],
             whole: whole && saved.is_some(),
-            sure: saved.is_some() || count == 1,
+
             fit: true,
             goal: None,
             // The run before this one may have promised it.
@@ -198,8 +195,7 @@ impl Group {
     pub fn next(&self) -> u64 {
         match self.role {
             Role::Leads => self.next,
-            _ if self.sure => self.wake,
-            _ => self.next.min(self.wake),
+            _ => self.wake,
         }
     }
     /// The last stamp that came back from another server, and the place it confirmed.
@@ -222,13 +218,10 @@ impl Group {
             }
             return;
         }
-        if !self.sure && now >= self.next {
-            self.next = now + self.times.beat;
-            self.all(Say::Hello { again: true }, out);
-        }
+
         if now >= self.wake {
             self.wake = self.later(now);
-            if self.sure && self.fit {
+            if self.fit {
                 self.begin(Role::Tries, log, false, out);
             }
         }
@@ -242,13 +235,13 @@ impl Group {
             self.others[from] = Other { run: m.from_run, ..Default::default() };
         }
         let mine = m.to_run == self.run;
-        self.others[from].told |= mine;
+
         if m.term > self.term {
             (self.term, self.vote) = (m.term, None);
             out.push(Do::Save);
             self.leave(now, out);
         }
-        self.sure = self.sure || self.each().all(|i| self.others[i].told);
+
         let old = m.term < self.term;
         match m.say {
             Say::Ask { trial, order, last } => self.asked(from, (trial, order, last, old), now, log, out),
@@ -262,9 +255,9 @@ impl Group {
             Say::Beat { stamp, at, safe } => {
                 if old {
                     // It learns that its time is over.
-                    return self.send(from, Say::Hello { again: false }, out);
+                    return self.send(from, Say::Hello, out);
                 }
-                if !self.sure || self.leads() {
+                if self.leads() {
                     return;
                 }
                 if self.leader != Some(from) {
@@ -296,24 +289,21 @@ impl Group {
                     self.begin(Role::Asks, log, true, out);
                 }
             }
-            Say::Hello { again } => {
-                if again {
-                    self.send(from, Say::Hello { again: false }, out);
-                }
-            }
+            Say::Hello => {}
         }
     }
     /// The entry with the term of this leader ends here.
     pub fn begun(&mut self, at: u64) {
         self.first = Some(at);
     }
-    /// The run `run` of a member has the stream of this leader up to `at`. It said so while it followed in `term`. `own`:
-    /// up to where this server can confirm itself. True when more is safe now.
-    pub fn held(&mut self, from: usize, run: u64, term: u64, at: u64, own: u64) -> bool {
+    /// A member has the stream of this leader up to `at`. It said so while it followed in `term`. `own`: up to where this
+    /// server can confirm itself. True when more is safe now.
+    pub fn held(&mut self, from: usize, term: u64, at: u64, own: u64) -> bool {
         if !self.leads() || term != self.term {
             return false;
         }
-        if from != self.me && self.others[from].run == run {
+        if from != self.me {
+            // It may have lost that again meanwhile. Then it counts as one that is not whole.
             self.others[from].held = self.others[from].held.max(at);
         }
         let Some(first) = self.first else { return false };
@@ -330,7 +320,7 @@ impl Group {
         more
     }
     /// Something that this server had confirmed is gone, for example because a whole copy begins. That is like a new
-    /// start: with another number nobody counts what it said before.
+    /// start, with another number.
     pub fn lost(&mut self, run: u64) {
         (self.run, self.whole, self.goal) = (run, false, None);
     }
@@ -440,7 +430,7 @@ impl Group {
         log: Place,
         out: &mut Vec<Do>,
     ) {
-        let free = self.sure && !self.leads() && (order || now >= self.quiet);
+        let free = !self.leads() && (order || now >= self.quiet);
         let yes = free && !old && last >= log && (trial || self.vote.is_none_or(|v| v == from));
         if yes && !trial {
             self.vote = Some(from);
