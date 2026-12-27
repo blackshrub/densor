@@ -283,8 +283,9 @@ KINDS = [
 
 def memory(d, phone, theme):
     names = d["names"]
-    rows = [(show, d["value"](what)) for what, show in KINDS]
     share = lambda v, s: v[s] / v["redis"]
+    # Those that save most come first.
+    rows = sorted(((show, d["value"](what)) for what, show in KINDS), key=lambda x: share(x[1], "densor"))
     label = "Memory for each record, Redis is 100 percent. " + ", ".join(f"{t}: Densor {share(v, 'densor') * 100:.0f}" for t, v in rows) + "."
     step = 96 if phone else 58
     p = Picture(600, 176 + step * len(rows), theme, label) if phone else Picture(1200, 138 + step * len(rows), theme, label)

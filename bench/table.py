@@ -34,6 +34,9 @@ if len(threads) == 1:
                 continue
             cores, load = (statistics.median(float(r.get(n) or 0) / float(r["wall_ms"]) for r in mine) for n in ("cpu_ms", "load_ms"))
             ops, errors = median(mine, "ops"), sum(float(r["errors"] or 0) for r in mine)
+            if not ops:
+                lines.append((0, f"  {server:<11}{'no answers':>12}"))
+                continue
             lines.append((ops, f"  {server:<11}{ops:>12,.0f}{max(float(r['ops']) for r in mine):>12,.0f}{median(mine, 'p50'):>9.3f}"
                                f"{median(mine, 'p99'):>9.3f}{median(mine, 'p999'):>10.3f}{median(mine, 'max'):>9.1f}{cores:>7.1f}"
                                f"{cores * 1e6 / ops:>9.2f}{load:>6.1f}{len(mine):>4}" + (f"  {errors:.0f} errors" if errors else "")))

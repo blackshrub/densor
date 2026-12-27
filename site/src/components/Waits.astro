@@ -8,7 +8,6 @@ const WHAT: Record<string, string> = {
   '`ZUNIONSTORE` of two sets with 500,000 members': 'ZUNIONSTORE of two sets with 500,000 members each',
   '`SMEMBERS` with 1 million names': 'SMEMBERS of a set with 1 million names',
   'a Lua script that counts to 100 million': 'A Lua script that counts to 100 million',
-  '`BGSAVE`': 'BGSAVE of 5 million keys',
 }
 const FOUR: Server[] = ['redis', 'valkey', 'dragonfly', 'densor']
 const tests = all.lines.filter((l) => l.what in WHAT)
@@ -44,7 +43,7 @@ const lane = (ms: number) => {
     ))
   }
 </div>
-<p class="small soft note">One lane is one second in which somebody else sends short requests. A stroke is an answer, a gap is the time without one: the longest wait of 1 in 100 requests that met the long one.</p>
+<p class="small soft note">One lane is one second in which others send 50,000 short requests. The strokes are answers, and the gap is the longest time that one of these requests had to wait: the middle of five rounds.</p>
 
 <style>
   .waits {
@@ -80,6 +79,18 @@ const lane = (ms: number) => {
   }
   path {
     vector-effect: non-scaling-stroke;
+  }
+  @media (max-width: 560px) {
+    li {
+      grid-template-columns: 1fr auto;
+      gap: 2px 12px;
+      margin-bottom: 10px;
+    }
+    svg {
+      grid-row: 2;
+      grid-column: 1 / -1;
+      stroke-width: 1.4px;
+    }
   }
   .note {
     margin-top: 24px;

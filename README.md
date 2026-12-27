@@ -1,7 +1,7 @@
 <a href="https://densor.io">
 <picture>
   <source media="(max-width: 600px)" srcset="docs/pictures/pieces-phone.svg">
-  <img width="100%" src="docs/pictures/pieces.svg" alt="Put your cluster back into one server. Memory for 500 million JSON events: Redis 273 GiB in 12 processes, Valkey 271 GiB in 12 processes, Dragonfly 244 GiB in 8 pieces, Densor 70 GiB in one process. That gives 203 GiB back.">
+  <img width="100%" src="docs/pictures/pieces.svg" alt="Put your cluster back into one server. Memory for 500 million JSON events: Redis 272 GiB in 12 processes, Valkey 271 GiB in 12 processes, Dragonfly 244 GiB in 8 pieces, Densor 63 GiB in one process. That gives 210 GiB back.">
 </picture>
 </a>
 
@@ -96,7 +96,7 @@ additional server makes faster.
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/one-key-phone-dark.svg">
   <source media="(max-width: 600px)" srcset="docs/pictures/one-key-phone-light.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/one-key-dark.svg">
-  <img width="100%" src="docs/pictures/one-key-light.svg" alt="Elsewhere a key belongs to one thread, and all clients that want it queue there. In Densor every thread works on every key. When all clients read the same key, Densor answers 18.9 million requests a second on 8 cores, Redis 2.9 million, Valkey 2.2 million, Dragonfly 1.6 million.">
+  <img width="100%" src="docs/pictures/one-key-light.svg" alt="Elsewhere a key belongs to one thread, and all clients that want it queue there. In Densor every thread works on every key. When all clients read the same key, Densor answers 18.7 million requests a second on 8 cores, Redis 2.9 million, Valkey 2.2 million, Dragonfly 1.6 million.">
 </picture>
 
 They say themselves that this stays:
@@ -115,6 +115,21 @@ and scripts may use any keys together, because there are no slots between them.
 Garnet, Memcached and Pogocache also let every thread work on every key. They come closest to Densor in the
 [speed test](#speed).
 
+### One long request keeps nobody waiting
+
+When a thread owns the keys, everybody who needs that thread waits until a long command is done. In Densor the client that
+sent it waits, and the others go on. This is the longest wait among 50,000 requests a second from other clients, in
+milliseconds:
+
+| While one client sends | Densor | Redis | Valkey | Dragonfly |
+|---|--:|--:|--:|--:|
+| `KEYS *` over 5 million keys | 0.3 | 363 | 311 | 0.2 |
+| a Lua script that counts to 100 million | 0.3 | 1,024 | 1,020 | 739 |
+| `ZUNIONSTORE` of two sets with 500,000 members each | 4 | 263 | 326 | 364 |
+| `SMEMBERS` with 1 million names | 7 | 86 | 127 | 60 |
+| `DEL` of a sorted set with 2 million members | 0.1 | 4 | 0.3 | 55 |
+| nothing, for comparison | 0.2 | 1.2 | 0.2 | 0.2 |
+
 ## Most of your memory says the same thing
 
 Sessions, profiles, carts, events: thousands of records with the same field names and often the same values. Most stores
@@ -125,16 +140,19 @@ have nothing to train, to set or to change in the application.
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/memory-phone-dark.svg">
   <source media="(max-width: 600px)" srcset="docs/pictures/memory-phone-light.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/memory-dark.svg">
-  <img width="100%" src="docs/pictures/memory-light.svg" alt="Memory for one record, compared with Redis 8.12: JSON events 151 instead of 587 bytes, 74% less. JSON events in a list 136 instead of 499, 73% less. Hashes with 8 fields 103 instead of 253, 59% less. Names in a set 41 instead of 58, 30% less. Members of a sorted set 31 instead of 42, 25% less. Random bytes 112 instead of 140, 20% less. Short JSON records 203 instead of 237, 14% less.">
+  <img width="100%" src="docs/pictures/memory-light.svg" alt="Memory for one record, compared with Redis 8.12: JSON events in a list 108 instead of 499 bytes, 78% less. JSON events 134 instead of 585, 77% less. Hashes with 8 fields 98 instead of 246, 60% less. Short JSON records 147 instead of 237, 38% less. Names in a set 43 instead of 60, 29% less. Random bytes 104 instead of 137, 24% less. Members of a sorted set 33 instead of 41, 19% less.">
 </picture>
 
 The JSON events are real: what happened on GitHub in four hours, from [GH Archive](https://www.gharchive.org). At the
 [price of ElastiCache](https://aws.amazon.com/elasticache/pricing/) for Valkey, $9.79 for one GiB and month
-(cache.r7g.large, on demand, us-east-1), 500 million of them cost about $1,970 a month less. Each replica saves the same
+(cache.r7g.large, on demand, us-east-1), 500 million of them cost about $2,040 a month less. Each replica saves the same
 amount again.
 
-Two servers need less in one of these cases: Kvrocks for random bytes, because it keeps its data on disk, and Dragonfly
-for the short JSON records.
+Only Kvrocks needs less in one of these cases, for random bytes: it keeps its data on disk.
+
+**A cache keeps more of your data.** Every server got a limit of 2 GB and 20 million JSON events. Densor still had 19.6
+million of them at the end, Pogocache 9.8, Garnet 4.2, Valkey 3.8 and Redis 3.7. So 98 of 100 requests found their record
+in Densor, and 19 of 100 in Redis and Valkey.
 
 ## What others charge for is free here
 
@@ -180,17 +198,28 @@ A data store stays for ten or twenty years.
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/speed-phone-dark.svg">
   <source media="(max-width: 600px)" srcset="docs/pictures/speed-phone-light.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/speed-dark.svg">
-  <img width="100%" src="docs/pictures/speed-light.svg" alt="Requests per second on 8 cores, Densor and nine other servers, with 16 requests at once on each connection: reads and writes 15.0 million, next Pogocache with 10.3. Only writes 14.0 million, next Pogocache with 9.2. Some keys more often 16.1 million, next Pogocache with 11.6. All read one key 18.9 million, next Garnet with 8.5. All change one key 4.0 million, next Garnet with 3.6. JSON values 9.8 million, next Pogocache with 8.5. One request at a time 1.63 million, Pogocache 1.65. JSON values one at a time 1.38 million, Pogocache 1.59.">
+  <img width="100%" src="docs/pictures/speed-light.svg" alt="Requests per second on 8 cores, Densor and nine other servers, with 16 requests at once on each connection: reads and writes 14.9 million, next Pogocache with 10.3. Only writes 13.8 million, next Pogocache with 9.2. Some keys more often 15.9 million, next Pogocache with 11.6. All read one key 18.7 million, next Garnet with 8.4. All change one key 4.0 million, next Garnet with 3.5. JSON values 9.8 million, next Pogocache with 8.5. One request at a time 1.63 million, Pogocache 1.66. JSON values one at a time 1.37 million, Pogocache 1.59.">
 </picture>
 
-We measured 41 things against Redis, Valkey, Dragonfly, KeyDB, Garnet, Redict, Kvrocks, Memcached and Pogocache. Densor is
-ahead in 19, level in 10 and behind in 12, and [the scoreboard](docs/SCOREBOARD.md) shows every one of them with all
-numbers. Behind are, among others, the slowest requests at a million a second, the memory of a connection that does
-nothing, and how long others wait during `KEYS`, `SMEMBERS` or a long script. Some of the 12 have been repaired since. They
-count when they have been measured again.
+We measured 62 things against Redis, Valkey, Dragonfly, KeyDB, Garnet, Redict, Kvrocks, Memcached and Pogocache. Densor is
+ahead in 35, level in 14 and behind in 13, and [the scoreboard](docs/SCOREBOARD.md) shows every one of them with all
+numbers. Some of what stands there:
+
+- **It grows with the machine.** With 16 requests at once, one thread answers 1.39 million requests a second and 24 threads
+  26.8 million. Redis reaches its most with 8 threads: 2.5 million.
+- **It stays even.** At a million requests a second, 99 of 100 take less than 0.030 ms and 999 of 1,000 less than 0.039 ms.
+  Pogocache is level with that. Redis needs 0.22 and 0.65 ms.
+- **A disk costs little.** When every write must be on the disk before its answer, Densor takes 4.2 million writes a second,
+  Redis 0.8 million.
+- **It is back soon.** 10 million keys are on the disk in 1.1 seconds (Redis 12.5) and answer 1.2 seconds after a start
+  (Redis 4.7).
+
+Densor is behind Pogocache in a few tests with one request at a time, in one of them with 16, and in the memory of a
+connection that does nothing. Others keep their clients waiting for a shorter time than Densor during `SMEMBERS`, `KEYS` and
+`BGSAVE`. Garnet and Memcached accept more new encrypted connections a second.
 
 The machine was rented for the purpose and did nothing else: Xeon Gold 6336Y, 8 cores for the server, the load on other
-cores of the same machine. [The raw data](bench/results/2026-12-27) is here, and `bench/setup.sh` followed by
+cores of the same machine. [The raw data](bench/results/2026-12-27-2) is here, and `bench/setup.sh` followed by
 `bench/all.sh` repeats all of it on a machine of yours.
 
 ## What is missing

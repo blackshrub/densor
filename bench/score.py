@@ -72,7 +72,8 @@ def tests(file, value, names=RACE, threads=None):
     return [(names[t], medians([r for r in data if r["test"] == t], value)) for t in dict.fromkeys(r["test"] for r in data) if t in names]
 
 
-ops = lambda r: number(r["ops"])
+# Without any answer there is nothing to compare.
+ops = lambda r: number(r["ops"]) or None
 group("Requests per second, values of 100 bytes", "more", "count", tests("race.tsv", ops))
 group("Requests per second, values are JSON records", "more", "count", tests("json.tsv", ops))
 group("Requests per second, measured with memtier_benchmark", "more", "count", tests("memtier.tsv", ops))

@@ -15,7 +15,7 @@ aspect. Aerospike, Hazelcast, Apache Ignite and ScyllaDB follow.
 `bench/setup.sh` and `bench/all.sh` repeat all of it on a fresh machine, see [bench/README.md](../bench/README.md).
 
 <!-- measured -->
-Of 41 lines Densor is ahead in 19, level in 10 and behind in 12.
+Of 62 lines Densor is ahead in 35, level in 14 and behind in 13.
 
 ### Requests per second, values of 100 bytes
 
@@ -23,12 +23,12 @@ More is better.
 
 | | Against the best | Densor | Redis | Valkey | Dragonfly | KeyDB | Garnet | Redict | Kvrocks | Memcached | Pogocache |
 |---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| one at a time | tie | 1.63M | 1.14M | 991k | 987k | 663k | 1.01M | 511k | 604k | 1.33M | 1.65M |
-| 16 at once | **ahead** 1.46x | **15.03M** | 2.13M | 1.57M | 3.42M | 1.08M | 7.92M | 1.08M | 1.14M | 5.87M | 10.31M |
-| 16 at once, only writes | **ahead** 1.51x | **13.95M** | 1.81M | 905k | 3.12M | 825k | 7.97M | 914k | 473k | 1.15M | 9.22M |
-| 16 at once, some keys much more often | **ahead** 1.39x | **16.10M** | 2.22M | 1.72M | 3.60M | 1.24M | 9.32M | 1.41M | 1.46M | 7.08M | 11.56M |
-| 16 at once, all read one key | **ahead** 2.22x | **18.91M** | 2.88M | 2.23M | 1.64M | 1.74M | 8.54M | 2.03M | 2.59M | 1.86M | 1.10M |
-| 16 at once, one key, half of them writes | **ahead** 1.09x | **3.98M** | 2.01M | 1.35M | 1.27M | 1.40M | 3.64M | 1.69M | 318k | 1.08M | 731k |
+| one at a time | tie | 1.63M | 1.14M | 1.00M | 988k | 666k | 1.02M | 514k | 599k | 1.34M | 1.66M |
+| 16 at once | **ahead** 1.45x | **14.90M** | 2.13M | 1.56M | 3.43M | 1.09M | 7.92M | 1.08M | 1.13M | 5.87M | 10.30M |
+| 16 at once, only writes | **ahead** 1.50x | **13.83M** | 1.81M | 905k | 3.13M | 845k | 7.95M | 914k | 471k | 1.13M | 9.19M |
+| 16 at once, some keys much more often | **ahead** 1.37x | **15.89M** | 2.21M | 1.72M | 3.60M | 1.25M | 9.30M | 1.41M | 1.45M | 7.06M | 11.58M |
+| 16 at once, all read one key | **ahead** 2.22x | **18.73M** | 2.90M | 2.24M | 1.64M | 1.75M | 8.44M | 2.04M | 2.50M | 1.72M | 1.56M |
+| 16 at once, one key, half of them writes | **ahead** 1.13x | **3.96M** | 2.03M | 1.34M | 1.26M | 1.41M | 3.49M | 1.70M | 318k | 1.04M | 961k |
 
 ### Requests per second, values are JSON records
 
@@ -36,8 +36,58 @@ More is better.
 
 | | Against the best | Densor | Redis | Valkey | Dragonfly | KeyDB | Garnet | Redict | Kvrocks | Memcached | Pogocache |
 |---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| one at a time | behind 1.15x | 1.38M | 1.12M | 996k | 945k | 625k | 1.00M | 473k | 518k | 1.36M | **1.59M** |
-| 16 at once | **ahead** 1.16x | **9.84M** | 2.10M | 1.60M | 2.92M | 945k | 6.83M | 928k | 787k | 5.30M | 8.47M |
+| one at a time | behind 1.16x | 1.37M | 1.12M | 1.00M | 945k | 626k | 995k | 471k | 516k | 1.35M | **1.59M** |
+| 16 at once | **ahead** 1.16x | **9.80M** | 2.09M | 1.59M | 2.92M | 945k | 6.81M | 927k | 796k | 5.32M | 8.47M |
+
+### Requests per second, measured with memtier_benchmark
+
+More is better.
+
+| | Against the best | Densor | Redis | Valkey | Dragonfly | KeyDB | Garnet | Redict | Kvrocks | Memcached | Pogocache |
+|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| one at a time | behind 1.07x | 1.51M | 1.15M | 993k | 1.02M | 751k | 1.02M | 630k | 638k | 1.41M | **1.61M** |
+| 16 at once | behind 1.13x | 11.04M | 2.49M | 1.82M | 3.82M | 1.44M | 10.10M | 1.53M | 1.25M | 8.03M | **12.50M** |
+
+### Requests per second, all connections encrypted
+
+More is better.
+
+| | Against the best | Densor | Redis | Valkey | Dragonfly | Garnet | Redict | Memcached | Pogocache |
+|---|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| one at a time | **ahead** 1.15x | **1.28M** | 745k | 688k | 709k | 606k | 442k | 926k | 1.12M |
+| 16 at once | tie | 9.70M | 2.39M | 1.79M | 3.08M | 6.79M | 1.33M | 7.00M | 9.84M |
+| a new connection for each request | behind 1.28x | 4,226 | 736 | 1,352 | 3,041 | **5,429** | 763 | 5,298 | 3,046 |
+
+### Requests per second with more threads, 16 at once
+
+More is better.
+
+| | Against the best | Densor | Redis | Valkey | Dragonfly | KeyDB | Garnet | Memcached | Pogocache |
+|---|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| 1 thread | **ahead** 1.32x | **1.39M** | 893k | 846k | 531k | 516k | 685k | 741k | 1.05M |
+| 2 threads | **ahead** 1.33x | **2.78M** | 1.30M | 1.22M | 962k | 817k | 1.62M | 1.36M | 2.09M |
+| 4 threads | **ahead** 1.31x | **5.58M** | 2.27M | 1.70M | 1.75M | 999k | 3.48M | 2.69M | 4.24M |
+| 8 threads | **ahead** 1.31x | **11.11M** | 2.49M | 1.76M | 3.35M | 1.19M | 6.61M | 5.38M | 8.49M |
+| 16 threads | **ahead** 1.30x | **20.47M** | 2.35M | 1.70M | 6.02M | 1.20M | 13.14M | 9.13M | 15.77M |
+| 24 threads | **ahead** 1.24x | **26.84M** | 2.11M | 1.70M | 7.90M |  | 18.59M | 10.56M | 21.64M |
+
+### Writes per second, each on disk before its reply
+
+More is better.
+
+| | Against the best | Densor | Redis | Valkey | KeyDB | Redict | Kvrocks |
+|---|---|--:|--:|--:|--:|--:|--:|
+| one at a time, only writes | **ahead** 1.73x | **716k** | 413k | 261k | 185k | 215k | 53k |
+| 16 at once, only writes | **ahead** 5.37x | **4.18M** | 779k | 483k | 304k | 375k | 68k |
+
+### Writes per second, on disk within a second
+
+More is better.
+
+| | Against the best | Densor | Redis | Valkey | KeyDB | Garnet | Redict |
+|---|---|--:|--:|--:|--:|--:|--:|
+| one at a time, only writes | behind 1.06x | 834k | 677k | 541k | 362k | **887k** | 230k |
+| 16 at once, only writes | **ahead** 1.48x | **4.55M** | 848k | 679k | 457k | 3.08M | 476k |
 
 ### Milliseconds for a request at an even rate
 
@@ -45,15 +95,15 @@ Less is better.
 
 | | Against the best | Densor | Redis | Valkey | Dragonfly | KeyDB | Garnet | Redict | Kvrocks | Memcached | Pogocache |
 |---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| 100,000 requests a second, median | tie | 0.013 | 0.024 | 0.017 | 0.022 | 0.018 | 0.015 | 0.016 | 0.024 | 0.014 | 0.014 |
-| 100,000 requests a second, p99 | tie | 0.018 | 0.034 | 0.027 | 0.030 | 0.024 | 0.022 | 0.030 | 0.044 | 0.018 | 0.018 |
-| 100,000 requests a second, p99.9 | tie | 0.019 | 0.040 | 0.195 | 0.037 | 0.101 | 0.026 | 0.170 | 0.057 | 0.021 | 0.020 |
-| 300,000 requests a second, median | tie | 0.013 | 0.026 | 0.019 | 0.024 | 0.035 | 0.015 | 0.087 | 0.033 | 0.014 | 0.014 |
-| 300,000 requests a second, p99 | tie | 0.019 | 0.045 | 0.042 | 0.040 | 831 | 0.021 | 0.154 | 0.077 | 0.021 | 0.019 |
-| 300,000 requests a second, p99.9 | tie | 0.022 | 0.059 | 0.209 | 0.052 | 847 | 0.028 | 0.299 | 0.120 | 0.024 | 0.022 |
-| 1,000,000 requests a second, median | tie | 0.017 | 0.097 |  |  |  | 56 |  |  | 0.018 | 0.019 |
-| 1,000,000 requests a second, p99 | behind 797x | 31 | 0.225 |  |  |  | 98 |  |  | 0.274 | **0.038** |
-| 1,000,000 requests a second, p99.9 | behind 1705x | 81 | 0.441 |  |  |  | 113 |  |  | 0.426 | **0.048** |
+| 100,000 requests a second, median | tie | 0.014 | 0.024 | 0.016 | 0.022 | 0.018 | 0.014 | 0.020 | 0.024 | 0.014 | 0.014 |
+| 100,000 requests a second, p99 | tie | 0.018 | 0.033 | 0.030 | 0.029 | 0.030 | 0.018 | 1,325 | 0.041 | 0.018 | 0.018 |
+| 100,000 requests a second, p99.9 | tie | 0.020 | 0.041 | 0.182 | 0.035 | 0.137 | 0.021 | 1,343 | 0.050 | 0.020 | 0.019 |
+| 300,000 requests a second, median | tie | 0.013 | 0.026 | 0.019 | 0.024 | 0.031 | 0.015 | 0.089 | 0.030 | 0.014 | 0.014 |
+| 300,000 requests a second, p99 | tie | 0.018 | 0.044 | 0.042 | 0.046 | 28 | 0.019 | 0.158 | 0.077 | 0.021 | 0.019 |
+| 300,000 requests a second, p99.9 | tie | 0.021 | 0.060 | 0.203 | 0.056 | 85 | 0.023 | 0.324 | 0.137 | 0.026 | 0.022 |
+| 1,000,000 requests a second, median | tie | 0.017 | 0.093 | 210 |  |  | 191 |  |  | 0.020 | 0.018 |
+| 1,000,000 requests a second, p99 | tie | 0.030 | 0.223 | 276 |  |  | 254 |  |  | 0.283 | 0.030 |
+| 1,000,000 requests a second, p99.9 | tie | 0.039 | 0.647 | 282 |  |  | 262 |  |  | 0.430 | 0.039 |
 
 ### Processor time for a request, microseconds
 
@@ -61,12 +111,21 @@ Less is better.
 
 | | Against the best | Densor | Redis | Valkey | Dragonfly | KeyDB | Garnet | Redict | Kvrocks | Memcached | Pogocache |
 |---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| one at a time | tie | 4.85 | 6.79 | 7.35 | 8.08 | 12 | 7.54 | 16 | 13 | 5.93 | 4.81 |
-| 16 at once | **ahead** 1.46x | **0.529** | 1.40 | 5.11 | 2.30 | 7.35 | 0.936 | 7.38 | 6.91 | 1.29 | 0.774 |
-| 16 at once, only writes | **ahead** 1.51x | **0.572** | 1.38 | 8.84 | 2.54 | 9.66 | 0.932 | 8.75 | 17 | 6.08 | 0.867 |
-| 16 at once, some keys much more often | **ahead** 1.40x | **0.493** | 1.33 | 4.64 | 2.18 | 6.41 | 0.801 | 5.65 | 5.39 | 1.08 | 0.688 |
-| 16 at once, all read one key | **ahead** 2.22x | **0.420** | 1.13 | 3.59 | 1.56 | 4.58 | 0.934 | 3.93 | 3.09 | 3.76 | 7.25 |
-| 16 at once, one key, half of them writes | behind 1.38x | 1.88 | **1.36** | 5.93 | 1.81 | 5.70 | 2.19 | 4.71 | 6.18 | 5.61 | 11 |
+| one at a time | tie | 4.90 | 6.77 | 7.35 | 8.07 | 12 | 7.47 | 16 | 13 | 5.91 | 4.81 |
+| 16 at once | **ahead** 1.45x | **0.536** | 1.41 | 5.11 | 2.30 | 7.28 | 0.935 | 7.39 | 6.98 | 1.29 | 0.775 |
+| 16 at once, only writes | **ahead** 1.51x | **0.577** | 1.37 | 8.84 | 2.53 | 9.44 | 0.933 | 8.75 | 17 | 6.16 | 0.869 |
+| 16 at once, some keys much more often | **ahead** 1.37x | **0.500** | 1.34 | 4.61 | 2.18 | 6.33 | 0.801 | 5.66 | 5.45 | 1.08 | 0.687 |
+| 16 at once, all read one key | **ahead** 2.21x | **0.426** | 1.11 | 3.57 | 1.56 | 4.56 | 0.943 | 3.93 | 3.19 | 4.10 | 5.11 |
+| 16 at once, one key, half of them writes | behind 1.47x | 1.94 | **1.32** | 5.95 | 1.81 | 5.65 | 2.29 | 4.70 | 6.14 | 5.91 | 8.31 |
+
+### Answered writes that are gone after `kill -9`, for each million, with a log written once a second
+
+Less is better.
+
+| | Against the best | Densor | Redis | Valkey | KeyDB | Garnet | Redict |
+|---|---|--:|--:|--:|--:|--:|--:|
+| 1 at once | tie | 0 | under 1 | 0 | 0 | 327,685 | 9 |
+| 16 at once | tie | 0 | 1 | 2 | 0 | 308,920 | 0 |
 
 ### Bytes of memory for each record
 
@@ -74,14 +133,23 @@ Less is better.
 
 | | Against the best | Densor | Redis | Valkey | Dragonfly | KeyDB | Garnet | Redict | Kvrocks | Memcached | Pogocache |
 |---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| random value of 64 bytes | behind 1.31x | 112 | 140 | 118 | 131 | 182 | 641 | 158 | **86** | 161 | 133 |
-| JSON event of about 480 bytes | **ahead** 1.27x | **151** | 587 | 583 | 525 | 620 | 1,575 | 601 | 192 | 639 | 574 |
-| JSON record of about 150 bytes | behind 1.12x | 203 | 237 | 220 | **182** | 279 | 2,529 | 249 | 216 | 280 | 225 |
-| hash with 8 fields | **ahead** 1.20x | **103** | 253 | 253 | 258 | 303 | 2,753 | 271 | 123 |  |  |
-| member of a sorted set | **ahead** 1.34x | **31** | 42 | 51 | 58 | 75 | 400 | 72 | 103 |  |  |
-| name in one large set | **ahead** 1.42x | **41** | 58 | 63 | 67 | 78 | 114 | 60 | 61 |  |  |
-| JSON event in one long list | **ahead** 1.83x | **136** | 499 | 497 | 576 | 500 | 608 | 498 | 250 |  |  |
-| connection that does nothing | behind 16x | 1,201 | 3,684 | 1,364 | 16,078 | 13,695 | 33,823 | 2,043 | 3,562 | 682 | **74** |
+| random value of 64 bytes | behind 1.30x | 104 | 137 | 118 | 131 | 170 | 641 | 157 | **80** | 161 | 134 |
+| JSON event of about 480 bytes | **ahead** 1.26x | **134** | 585 | 583 | 525 | 613 | 1,576 | 601 | 169 | 639 | 574 |
+| JSON record of about 150 bytes | **ahead** 1.24x | **147** | 237 | 220 | 182 | 292 | 2,529 | 249 | 208 | 280 | 225 |
+| hash with 8 fields | **ahead** 1.28x | **98** | 246 | 253 | 258 | 288 | 2,754 | 266 | 126 |  |  |
+| member of a sorted set | **ahead** 1.24x | **33** | 41 | 51 | 49 | 74 | 382 | 71 | 104 |  |  |
+| name in one large set | **ahead** 1.13x | **43** | 60 | 63 | 48 | 72 | 114 | 54 | 60 |  |  |
+| JSON event in one long list | **ahead** 2.32x | **108** | 499 | 497 | 577 | 500 | 609 | 498 | 251 |  |  |
+| connection that does nothing | behind 17x | 1,270 | 3,658 | 1,352 | 16,079 | 10,102 | 33,752 | 2,072 | 3,562 | 682 | **75** |
+
+### 20 million JSON records, a limit of 2 GB
+
+More is better.
+
+| | Against the best | Densor | Redis | Valkey | KeyDB | Garnet | Redict | Memcached | Pogocache |
+|---|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| records that are still there | **ahead** 2.01x | **19.59M** | 3.74M | 3.77M | 3.54M | 4.23M | 3.65M | 3.43M | 9.76M |
+| % of requests that find one | **ahead** 2.01x | **97.9** | 18.6 | 18.8 | 17.6 | 21.1 | 18.1 | 17.1 | 48.8 |
 
 ### Longest wait of other clients, milliseconds
 
@@ -89,16 +157,25 @@ Less is better.
 
 | | Against the best | Densor | Redis | Valkey | Dragonfly | KeyDB | Garnet | Redict | Kvrocks |
 |---|---|--:|--:|--:|--:|--:|--:|--:|--:|
-| nothing else happens | tie | 0.156 | 1.22 | 0.199 | 0.206 | 2.53 | 0.160 | 1.46 | 0.287 |
-| `KEYS` over 5 million keys | behind 2591x | 359 | 363 | 311 | 0.186 | 5.67 | **0.139** | 316 | 0.316 |
-| `DEL` of a sorted set with 2 million members | behind 1.12x | 0.091 | 4.46 | 0.280 | 54 | 387 | **0.081** | 346 | 0.723 |
-| `ZUNIONSTORE` of two sets with 500,000 members | behind 10x | 839 | 261 | 330 | 363 | 582 | **83** | 569 | 1,438 |
-| `SMEMBERS` with 1 million names | behind 80x | 50 | 85 | 130 | 59 | 171 | **0.628** | 96 | 231 |
-| a Lua script that counts to 100 million | behind 4.85x | 2,679 | 1,025 | 1,023 | 754 | 1,043 |  | 1,023 | **552** |
-| 1 million keys end at the same moment | **ahead** 2.11x | **0.151** | 27 | 28 | 3.56 | 42 | 0.318 | 29 | 1.27 |
-| `BGSAVE` | **ahead** 12x | **0.126** | 15 | 16 | 1.49 | 24 |  | 136 |  |
-| `BGREWRITEAOF` | **ahead** 116x | **0.128** | 15 | 15 |  | 20 |  | 299 |  |
-| `FLUSHALL` | **ahead** 1.18x | **0.165** | 0.218 | 0.261 | 127 | 2,346 | 0.239 | 1,869 | 0.195 |
+| nothing else happens | behind 1.20x | 0.165 | 1.17 | 0.195 | 0.204 | 2.20 | **0.137** | 1.46 | 0.394 |
+| `KEYS` over 5 million keys | behind 2.49x | 0.281 | 363 | 311 | 0.174 | 8.48 | 0.165 | 320 | **0.113** |
+| `DEL` of a sorted set with 2 million members | **ahead** 1.32x | **0.127** | 4.41 | 0.268 | 55 | 391 | 0.168 | 348 | 0.327 |
+| `ZUNIONSTORE` of two sets with 500,000 members | **ahead** 1.78x | **4.07** | 263 | 326 | 364 | 586 | 7.23 | 570 | 1,461 |
+| `SMEMBERS` with 1 million names | behind 28x | 7.44 | 86 | 127 | 60 | 174 | **0.265** | 96 | 256 |
+| a Lua script that counts to 100 million | **ahead** 1665x | **0.332** | 1,024 | 1,020 | 739 | 1,033 |  | 1,026 | 553 |
+| 1 million keys end at the same moment | **ahead** 1.67x | **0.147** | 27 | 28 | 0.485 | 28 | 0.245 | 42 | 0.620 |
+| `BGSAVE` | behind 1.62x | 2.44 | 16 | 16 | **1.50** | 20 |  | 187 |  |
+| `BGREWRITEAOF` | **ahead** 91x | **0.169** | 15 | 16 |  | 20 |  | 5,108 |  |
+| `FLUSHALL` | **ahead** 1.62x | **0.114** | 0.247 | 0.298 | 126 | 2,350 | 0.244 | 1,892 | 0.185 |
+
+### 10 million keys on disk and back, seconds
+
+Less is better.
+
+| | Against the best | Densor | Redis | Valkey | Dragonfly | KeyDB | Garnet | Redict | Kvrocks |
+|---|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| from the start of the program to the first answer | behind 4.32x | 1.16 | 4.66 | 6.65 | 1.39 | 7.22 | 2.38 | 8.09 | **0.269** |
+| `SAVE` | **ahead** 1.95x | **1.09** | 12 | 13 | 2.13 | 14 | 3.02 | 15 |  |
 
 <!-- /measured -->
 
