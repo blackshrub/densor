@@ -3,7 +3,7 @@
 const later = [
   {
     what: 'Somebody builds a quantum computer.',
-    then: 'What is recorded today is meant to stay closed. Connections agree on their keys with X25519 and <a href="https://csrc.nist.gov/pubs/fips/203/final">ML-KEM</a> together. Certificates can be signed with <a href="https://csrc.nist.gov/pubs/fips/204/final">ML-DSA</a>, for servers, clients and replicas, and a client that does not know it yet gets a second certificate.',
+    then: 'Traffic that is recorded today must stay unreadable then. Connections agree on their keys with X25519 and <a href="https://csrc.nist.gov/pubs/fips/203/final">ML-KEM</a> together. Certificates can be signed with <a href="https://csrc.nist.gov/pubs/fips/204/final">ML-DSA</a>, for servers, clients and replicas, and a client that does not know it yet gets a second certificate.',
   },
   {
     what: 'An algorithm turns out to be weak.',
@@ -11,7 +11,7 @@ const later = [
   },
   {
     what: 'Somebody sends a file that is built to break in.',
-    then: 'Valkey 9.2.2 is 206,000 lines of C and 20,800 more for Lua. Its maintainers published <a href="https://github.com/valkey-io/valkey/security/advisories">17 security advisories</a> in 2026, and twelve are about memory. Densor is written in Rust. The parts that read foreign files and run scripts contain no unsafe code, and the compiler refuses any.',
+    then: 'Valkey 9.2.2 is 206,000 lines of C and 20,800 more for Lua. Its maintainers published <a href="https://github.com/valkey-io/valkey/security/advisories">17 security advisories</a> in 2026, and twelve are about memory. Densor is written in Rust. The parsers for foreign files and the script engine contain no unsafe code, and the compiler refuses any.',
   },
   {
     what: 'A server has five hundred cores.',

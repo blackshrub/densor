@@ -16,11 +16,12 @@ export interface From {
   state: State
   steps: Step[]
   proof: string
+  /** What stays behind. */
+  apart?: string
 }
 export const day = '27 December 2026'
-const keys = '1,504 keys of every type, compared one by one after the copy, after new writes and after the way back'
 
-const live = (id: string, name: string, versions: string, more = ''): From => ({
+const live = (id: string, name: string, versions: string, answered: string, apart: string, more = ''): From => ({
   id,
   name,
   state: 'live',
@@ -33,20 +34,22 @@ const live = (id: string, name: string, versions: string, more = ''): From => ({
       flow: 'in',
     },
     {
-      title: 'You change one address',
-      text: 'Densor takes the writes from now on. The client library, the commands and the data are the ones you have.',
-      run: 'valkey-cli -p 6380 replicaof no one',
-      app: 'new',
-    },
-    {
-      title: `${name} follows Densor`,
-      text: 'So it stays complete while you work with Densor. To return, change the address back.',
-      run: 'valkey-cli -h 10.0.0.5 replicaof 10.0.0.6 6380',
+      title: 'One command moves the writes',
+      text: `${name} holds them for a moment, hands over what is missing and becomes the replica. If Densor does not catch up within five seconds, everything stays as it was. Then change the address in your application. A write that still goes to the old one gets an error.`,
+      run: 'valkey-cli -h 10.0.0.5 failover to 10.0.0.6 6380 timeout 5000',
       app: 'new',
       flow: 'out',
     },
+    {
+      title: 'The way back is the same',
+      text: `${name} follows Densor all the time and stays complete, for as long as you want a way back.`,
+      run: 'valkey-cli -h 10.0.0.6 -p 6380 failover to 10.0.0.5 6379 timeout 5000',
+      app: 'old',
+      flow: 'in',
+    },
   ],
-  proof: `Tried with ${name} ${versions}: ${keys}. No difference.${more}`,
+  proof: `Tried with ${name} ${versions}. Eight clients wrote all the time, on the way over and on the way back: ${answered} answered writes, none lost and none twice. Then every key of both servers was compared, with all types of data.${more}`,
+  apart,
 })
 /** For servers that let nobody follow them. */
 const front = (name: string): Step[] => [
@@ -72,10 +75,17 @@ const front = (name: string): Step[] => [
 ]
 
 export const from: From[] = [
-  live('redis', 'Redis', '5.0.14, 6.2.24, 7.0.15, 7.4.12 and 8.12.2', ' Data of modules such as search and JSON documents cannot come over.'),
-  live('valkey', 'Valkey', '8.1.13 and 9.2.2'),
-  live('keydb', 'KeyDB', '6.3.4', ' KeyDB reads files only up to those of Redis 6.2. Densor notices and writes them in that form.'),
-  live('redict', 'Redict', '7.3.6'),
+  live(
+    'redis',
+    'Redis',
+    '6.2.24, 7.0.15, 7.4.12 and 8.12.2',
+    '229,672',
+    'Data of modules: JSON documents, vectors, time series and Bloom filters. Densor names such a value and stops, so nothing goes missing unseen.',
+    ' Redis 5.0 does not know this command, and four plain ones do the same.',
+  ),
+  live('valkey', 'Valkey', '8.1.13 and 9.2.2', '92,991', 'Data of modules such as valkey-json and valkey-bloom. The commands for path hashes and HOTKEYS, new in 9.2, are not here yet.'),
+  live('keydb', 'KeyDB', '6.3.4', '42,922', 'What only KeyDB has: several primaries that all take writes, and EXPIREMEMBER.'),
+  live('redict', 'Redict', '7.3.6', '54,736', 'Data of modules.'),
   {
     id: 'dragonfly',
     name: 'Dragonfly',
@@ -83,25 +93,27 @@ export const from: From[] = [
     steps: [
       {
         title: 'Dragonfly writes a file',
-        text: 'It lets no server of another maker follow it. So writes wait while the file is written and read. Reads go on.',
-        run: 'redis-cli -h 10.0.0.5 client pause 60000 write\nredis-cli -h 10.0.0.5 save rdb',
+        text: 'It lets no server of another maker follow it. So writes wait until you have moved, for one hour at most, and reads go on. "client unpause" ends that, and nothing has changed.',
+        run: 'redis-cli -h 10.0.0.5 client pause 3600000 write\nredis-cli -h 10.0.0.5 save rdb densor',
         app: 'old',
       },
       {
-        title: 'You change one address',
-        text: 'Densor starts with the file. The client library, the commands and the data are the ones you have.',
-        run: 'densor-server --port 6380 --dbfilename dump-DATE.rdb',
+        title: 'Densor loads it, and you compare',
+        text: 'Take the file from the folder of Dragonfly to the new machine. Both servers must name the same number of keys. Only then change the address in your application.',
+        run: 'scp 10.0.0.5:/data/densor.rdb /data/dump.rdb\ndensor-server --port 6380 --dir /data\nredis-cli -h 10.0.0.6 -p 6380 dbsize\nredis-cli -h 10.0.0.5 dbsize',
         app: 'new',
+        flow: 'in',
       },
       {
         title: 'Dragonfly follows Densor',
-        text: 'The way back runs without a file and without a stop. To return, change the address back.',
+        text: 'The way back runs without a file and without a stop. To return, let it follow no one and change the address back.',
         run: 'redis-cli -h 10.0.0.5 replicaof 10.0.0.6 6380',
         app: 'new',
         flow: 'out',
       },
     ],
-    proof: `Tried with Dragonfly 2.2.1: ${keys}. No difference.`,
+    proof: 'Tried with Dragonfly 2.2.1, with exactly these commands: 2,001,503 keys, compared one by one, no difference. With much data the wait is as long as writing, copying and loading the file together. Try it once without the first command, and you know how long that is.',
+    apart: 'What the JSON, search and Bloom filter commands of Dragonfly have stored. Densor does not have these commands.',
   },
   {
     id: 'cloud',
@@ -115,10 +127,11 @@ export const from: From[] = [
         app: 'old',
       },
       {
-        title: 'You change one address',
-        text: 'Densor starts with the file. What was written after the export is missing, which a cache can bear.',
-        run: 'densor-server --port 6380 --dbfilename backup.rdb',
+        title: 'Densor loads it, and you compare',
+        text: 'The number of keys must fit the backup. Then change the address in your application. What was written after the export is missing, which a cache can bear.',
+        run: 'densor-server --port 6380 --dir /data --dbfilename backup.rdb\nvalkey-cli -h 10.0.0.6 -p 6380 dbsize',
         app: 'new',
+        flow: 'in',
       },
       {
         title: 'Next: without a file',
@@ -128,6 +141,7 @@ export const from: From[] = [
       },
     ],
     proof: 'We have loaded files of Redis, Valkey, KeyDB and Dragonfly without a difference, and not yet one from these services.',
+    apart: 'What was written after the export, and data of modules.',
   },
   {
     id: 'cluster',
@@ -135,7 +149,7 @@ export const from: From[] = [
     short: 'Your cluster',
     state: 'next',
     steps: front('all primaries of the cluster'),
-    proof: 'This is what we build next. One Densor holds what several primaries hold, and answers clients in cluster mode, so that they stay as they are.',
+    proof: 'This is what we build now. One Densor holds what several primaries hold, and answers clients in cluster mode, so that they stay as they are.',
   },
   {
     id: 'garnet',
@@ -143,7 +157,7 @@ export const from: From[] = [
     short: 'Garnet or Kvrocks',
     state: 'next',
     steps: front('the old server'),
-    proof: 'This is what we build next. Both refuse replicas of other makers, so Densor uses nothing but their normal commands.',
+    proof: 'This is what we build now. Both refuse replicas of other makers, so Densor uses nothing but their normal commands.',
   },
   {
     id: 'memcached',

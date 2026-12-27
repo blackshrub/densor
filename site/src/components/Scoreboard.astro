@@ -9,6 +9,8 @@ const first = (l: Line, better: 'more' | 'less') => {
   const all = Object.entries(l.values) as [Server, number][]
   return all.sort((a, b) => (better === 'more' ? b[1] - a[1] : a[1] - b[1]))[0]![0]
 }
+const sum = (l: Line[]) =>
+  (['ahead', 'tie', 'behind'] as const).flatMap((s) => (l.some((l) => l.state === s) ? [`${l.filter((l) => l.state === s).length} ${STATE[s]}`] : [])).join(', ')
 ---
 
 <div class="scroll" tabindex="0" role="region" aria-label="All measured lines">
@@ -48,33 +50,66 @@ const first = (l: Line, better: 'more' | 'less') => {
     }
   </table>
 </div>
-<ul class="cards">
-  {
-    groups.map((g) => (
-      <li>
-        <h3>{plain(g.title)}</h3>
-        <ul>
-          {g.lines.map((l) => (
-            <li class={l.state}>
-              <span class="what">{plain(l.what)}</span>
-              <span class="state">
-                <span>{STATE[l.state]}</span>
-              </span>
-              <span class="pair num">
-                <span>
-                  Densor <b>{show(l.values.densor, g.unit)}</b>
+<div class="narrow">
+  <p class="needs-js">
+    <label>Compare with <select id="rival"><option value="">the best of the others</option>{others.map((s) => <option value={s}>{names[s]}</option>)}</select></label>
+  </p>
+  <div class="cards">
+    {
+      groups.map((g, i) => (
+        <details open={i === 0} data-better={g.better} data-unit={g.unit}>
+          <summary>
+            <h3>{plain(g.title)}</h3>
+            <span class="small soft" data-out="sum">{sum(g.lines)}</span>
+          </summary>
+          <ul>
+            {g.lines.map((l) => (
+              <li class={l.state} data-values={JSON.stringify(l.values)} data-best={l.best}>
+                <span class="what">{plain(l.what)}</span>
+                <span class="state">
+                  <span>{STATE[l.state]}</span>
                 </span>
-                <span>
-                  {names[l.best]} <b>{show(l.values[l.best], g.unit)}</b>
+                <span class="pair num">
+                  <span>
+                    Densor <b>{show(l.values.densor, g.unit)}</b>
+                  </span>
+                  <span>
+                    <span class="other">{names[l.best]}</span> <b>{show(l.values[l.best], g.unit)}</b>
+                  </span>
                 </span>
-              </span>
-            </li>
-          ))}
-        </ul>
-      </li>
-    ))
-  }
-</ul>
+              </li>
+            ))}
+          </ul>
+        </details>
+      ))
+    }
+  </div>
+</div>
+
+<script>
+  import { against, show, type State, type Unit } from '../lib/show'
+  const words: Record<State | 'none', string> = { ahead: 'ahead', tie: 'level', behind: 'behind', none: 'not tried' }
+  const rival = document.querySelector<HTMLSelectElement>('#rival')!
+  const names = Object.fromEntries([...rival.options].map((o) => [o.value, o.text]))
+  rival.addEventListener('change', () => {
+    for (const g of document.querySelectorAll<HTMLElement>('.cards details')) {
+      const count: Record<string, number> = {}
+      const unit = g.dataset.unit as Unit
+      for (const l of g.querySelectorAll<HTMLElement>('li')) {
+        const values = JSON.parse(l.dataset.values!) as Record<string, number>
+        const other = rival.value || l.dataset.best!
+        const theirs = values[other]
+        const state = theirs === undefined ? 'none' : against(values.densor!, theirs, g.dataset.better as 'more' | 'less', unit)
+        count[state] = (count[state] ?? 0) + 1
+        l.className = state
+        l.querySelector('.state span')!.textContent = words[state]
+        l.querySelector('.other')!.textContent = names[other]!
+        l.querySelector('.pair span:last-child b')!.textContent = theirs === undefined ? '' : show(theirs, unit)
+      }
+      g.querySelector('[data-out=sum]')!.textContent = (['ahead', 'tie', 'behind', 'none'] as const).flatMap((s) => (count[s] ? [`${count[s]} ${words[s]}`] : [])).join(', ')
+    }
+  })
+</script>
 
 <style>
   .scroll {
@@ -152,25 +187,78 @@ const first = (l: Line, better: 'more' | 'less') => {
     background: linear-gradient(var(--line), var(--line)) 0 0 / 100% 100%;
     box-shadow: none;
   }
-  .cards {
+  .none .state span {
+    box-shadow: none;
+    font-weight: 460;
+  }
+  .narrow {
     display: none;
   }
   @media (max-width: 1199px) {
     .scroll {
       display: none;
     }
+    .narrow {
+      display: block;
+      margin-top: 24px;
+    }
+    select {
+      min-height: 46px;
+      margin-left: 6px;
+      padding: 0 12px;
+      border: 0;
+      border-radius: 0;
+      box-shadow: inset 0 0 0 2px var(--ink);
+      background: var(--field);
+      color: var(--ink);
+      font: inherit;
+      font-weight: 600;
+    }
     .cards {
       display: grid;
-      gap: 34px clamp(24px, 4vw, 56px);
+      gap: 0 clamp(24px, 4vw, 56px);
       grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
-      margin-top: 28px;
+      margin-top: 18px;
       align-items: start;
     }
-    .cards h3 {
-      padding-bottom: 6px;
+    summary {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 20px;
+      align-items: center;
+      gap: 0 12px;
+      padding-block: 12px;
       border-bottom: 2px solid var(--ink);
+      cursor: pointer;
+      list-style: none;
     }
-    .cards li li {
+    summary::-webkit-details-marker {
+      display: none;
+    }
+    summary h3 {
+      font-size: 1.06rem;
+    }
+    summary > span {
+      grid-column: 1;
+      margin: 0;
+    }
+    summary::after {
+      content: '';
+      grid-area: 1 / 2 / span 2;
+      justify-self: center;
+      width: 10px;
+      height: 10px;
+      border: solid var(--ink);
+      border-width: 0 2.5px 2.5px 0;
+      transform: translateY(-3px) rotate(45deg);
+      transition: transform 0.2s;
+    }
+    [open] > summary::after {
+      transform: translateY(2px) rotate(225deg);
+    }
+    .cards ul {
+      margin-bottom: 26px;
+    }
+    .cards li {
       display: grid;
       grid-template-columns: 1fr auto;
       gap: 2px 12px;

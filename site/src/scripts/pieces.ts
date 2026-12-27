@@ -25,18 +25,23 @@ const rows = all<HTMLElement>('.rows li').map((li) => ({
   back: li.querySelector<HTMLElement>('.back b'),
 }))
 const [count, price] = [one<HTMLInputElement>('#count'), one<HTMLInputElement>('#price')]
+const todays = all<HTMLInputElement>('[name=today]')
+const names = Object.fromEntries(rows.map((r) => [r.server, r.li.querySelector('.who b')!.textContent!])) as Record<Shown, string>
 const number = (i: HTMLInputElement) => Math.max(0, parseFloat(i.value.replace(',', '.')) || 0)
 
+/** What is drawn at this moment: bytes for a record in each server, their number, and the memory of the one that is compared. */
+type Look = Weights & { records: number; today: number }
 let chosen = measured
-let now = { ...chosen.weights }
+let today = (todays.find((r) => r.checked) ?? todays[0]!).value as Shown
+const aim = (): Look => ({ ...chosen.weights, records: number(count) * 1e6, today: chosen.weights[today] })
+let now = aim()
 let frame = 0
-function draw(w: Weights) {
-  const most = Math.max(...Object.values(w))
-  const records = number(count) * 1e6
+function draw(w: Look) {
+  const most = Math.max(...rows.map((r) => w[r.server]))
   const wide = rows[0]!.mass.clientWidth
   for (const { li, server, form: words, blocks, back } of rows) {
     const part = w[server] / most
-    const bytes = w[server] * records
+    const bytes = w[server] * w.records
     const n = pieces(server, bytes)
     li.style.setProperty('--part', `${(part * 100).toFixed(2)}%`)
     words.textContent = `${form(server, n)}, ${room(bytes)}`
@@ -50,49 +55,85 @@ function draw(w: Weights) {
       blocks.style.setProperty('--square', each < 9 ? '0px' : each < 20 ? '4px' : '6px')
     } else blocks.removeAttribute('style')
     if (back) {
-      back.textContent = `${room(most * records - bytes)} back`
-      back.style.visibility = (1 - part) * wide < back.offsetWidth + 24 ? 'hidden' : ''
+      const freed = Math.max(0, w.today - w.densor)
+      const orange = back.parentElement!
+      orange.style.setProperty('--freed', `${((freed / most) * 100).toFixed(2)}%`)
+      back.textContent = `${room(freed * w.records)} back`
+      back.style.visibility = (freed / most) * wide < back.offsetWidth + 8 ? 'hidden' : ''
     }
   }
-  const saved = ((w.valkey - w.densor) * records * number(price)) / 2 ** 30
-  one('[data-out=money]').textContent = `$${Math.round(Math.max(0, saved)).toLocaleString('en')}`
-  for (const i of [count, price]) i.style.setProperty('--n', String(Math.max(1, i.value.length)))
+}
+/** What the choice means in money, also when Densor is the one that costs more. */
+function judge() {
+  const w = aim()
+  const dollars = Math.round(((w.today - w.densor) * w.records * number(price)) / 2 ** 30)
+  const sum = document.createElement('b')
+  sum.className = dollars > 0 ? 'kept num' : 'num'
+  sum.textContent = `$${Math.abs(dollars).toLocaleString('en')}`
+  const out = one('[data-out=verdict]')
+  if (dollars > 0) out.replaceChildren(sum, ` stays with you every month when you leave ${names[today]}, and as much again for each replica.`)
+  else if (dollars < 0) out.replaceChildren(`Densor costs `, sum, ` more than ${names[today]}. For records like these ${names[today]} needs less memory.`)
+  else out.replaceChildren(`Densor costs as much as ${names[today]}.`)
+  // A point is narrow, so it does not count.
+  for (const i of [count, price]) i.style.setProperty('--n', String(Math.max(1, i.value.replace(/[.,]/, '').length)))
 }
 function tell() {
   const n = count.value.trim() || '0'
-  const each = rows.map((r) => Math.round(chosen.weights[r.server]).toLocaleString('en'))
+  const each = rows.map((r) => `${names[r.server]} ${Math.round(chosen.weights[r.server]).toLocaleString('en')}`).join(', ')
   one('[data-out=about]').textContent =
-    `Memory for ${n} million ${chosen.about}, ${chosen.guess ? 'estimated from our measurements' : 'counted up from what one million take'}: ` +
-    `${each.slice(0, -1).join(', ')} and ${each.at(-1)} bytes for each.`
+    `Memory for ${n} million ${chosen.about}. ${chosen.guess ? 'Estimated from what we measured with other JSON.' : 'Measured with one million and multiplied.'} Bytes for each record: ${each}.`
 }
-/** Shows another kind of records: the blocks grow or shrink to it. */
-export function show(to: Case) {
-  chosen = to
-  if (!cases.some((c) => c.id === to.id)) cases.push(to)
-  else cases[cases.findIndex((c) => c.id === to.id)] = to
-  for (const b of all<HTMLElement>('[data-case]')) b.setAttribute('aria-pressed', String(b.dataset.case === to.id))
+/** Moves the drawing from what it shows to what is chosen now. */
+function go() {
+  judge()
   tell()
-  const from = { ...now }
+  const [from, to] = [{ ...now }, aim()]
   const start = performance.now()
   cancelAnimationFrame(frame)
   const step = (t: number) => {
-    const x = calm.matches ? 1 : Math.min(1, Math.max(0, t - start) / 480)
+    const x = calm.matches ? 1 : Math.min(1, Math.max(0, t - start) / 420)
     const y = 1 - (1 - x) ** 4
-    now = Object.fromEntries(rows.map(({ server: s }) => [s, from[s] + (to.weights[s] - from[s]) * y])) as Weights
+    now = Object.fromEntries(Object.keys(to).map((k) => [k, from[k as keyof Look] + (to[k as keyof Look] - from[k as keyof Look]) * y])) as Look
     draw(now)
     if (x < 1) frame = requestAnimationFrame(step)
   }
   frame = requestAnimationFrame(step)
 }
-for (const b of all<HTMLElement>('[data-case]')) {
-  b.addEventListener('click', () => {
-    const c = cases.find((c) => c.id === b.dataset.case)
-    if (c) return show(c)
-    // Nothing of the visitor's own is there yet.
-    document.getElementById('own')!.scrollIntoView({ behavior: calm.matches ? 'auto' : 'smooth', block: 'center' })
-    document.getElementById('text')!.focus({ preventScroll: true })
-  })
+/** Shows another kind of records. */
+export function show(to: Case) {
+  chosen = to
+  if (!cases.some((c) => c.id === to.id)) cases.push(to)
+  else cases[cases.findIndex((c) => c.id === to.id)] = to
+  for (const b of all<HTMLElement>('[data-case]')) {
+    if (b.dataset.case === to.id) b.hidden = false
+    b.setAttribute('aria-pressed', String(b.dataset.case === to.id))
+  }
+  go()
 }
+for (const b of all<HTMLElement>('[data-case]')) b.addEventListener('click', () => show(cases.find((c) => c.id === b.dataset.case)!))
+one<HTMLAnchorElement>('.own').addEventListener('click', (e) => {
+  e.preventDefault()
+  document.getElementById('own')!.scrollIntoView({ behavior: calm.matches ? 'auto' : 'smooth', block: 'center' })
+  document.getElementById('text')!.focus({ preventScroll: true })
+})
 one('form').addEventListener('submit', (e) => e.preventDefault())
-for (const i of [count, price]) i.addEventListener('input', () => (draw(now), tell()))
+for (const i of [count, price]) i.addEventListener('input', go)
+// What somebody runs today is asked twice on the page, here and where it says how to move. Both show the same answer.
+for (const r of todays)
+  r.addEventListener('change', () => {
+    today = r.value as Shown
+    go()
+    const other = document.getElementById(`from-${today}`) as HTMLInputElement
+    if (!other.checked) {
+      other.checked = true
+      other.dispatchEvent(new Event('change', { bubbles: true }))
+    }
+  })
+document.getElementById('picker')!.addEventListener('change', (e) => {
+  const same = todays.find((r) => `from-${r.value}` === (e.target as HTMLElement).id)
+  if (!same || same.checked) return
+  same.checked = true
+  today = same.value as Shown
+  go()
+})
 addEventListener('resize', () => draw(now))
