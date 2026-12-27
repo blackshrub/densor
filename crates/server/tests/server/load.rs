@@ -176,3 +176,33 @@ fn a_log_finds_all_its_keys() {
     assert_eq!(s.client().ask(&["eval", wrong, "0"]), "0");
     until("keys go when the log is read", || s.info("evicted_keys") != "0");
 }
+
+/// The replica has the same data as the file its primary starts with, and so also what had to go from it meanwhile.
+#[test]
+fn a_replica_hears_what_its_primary_left_out() {
+    let mut s = Server::start(&["--repl-diskless-sync-delay", "0", "--repl-ping-replica-period", "3600"]);
+    let r = Server::start(&["--threads", "2"]);
+    let fill = "for i = 1, 150000 do
+        redis.call('set', 'k' .. i, redis.sha1hex(i) .. redis.sha1hex(-i) .. redis.sha1hex(i / 3) .. redis.sha1hex(i / 7))
+    end";
+    s.client().ask(&["eval", fill, "0"]);
+    assert_eq!(r.client().ask(&["replicaof", "127.0.0.1", &s.port.to_string()]), "OK");
+    let digest = |s: &Server| s.client().ask(&["debug", "digest"]);
+    // Full copies, and how often the replica could go on.
+    let copies = |s: &Server| {
+        until("the replica is there", || s.info("connected_slaves") == "1" && r.info("master_link_status") == "up");
+        until("both have the same", || digest(s) == digest(&r));
+        (s.info("sync_full"), s.info("sync_partial_ok"))
+    };
+    let (once, never) = (|| "1".to_string(), || "0".to_string());
+    assert_eq!(copies(&s), (once(), never()));
+    assert_eq!(s.client().ask(&["save"]), "OK");
+    s.crash();
+    assert_eq!(copies(&s), (never(), once()), "nothing went");
+    assert_eq!(s.client().ask(&["save"]), "OK");
+    s.args.extend(["--maxmemory", "16mb", "--maxmemory-policy", "allkeys-lru"].map(String::from));
+    s.crash();
+    assert_ne!(s.info("evicted_keys"), "0");
+    assert_eq!(copies(&s), (once(), never()), "keys went");
+    assert_ne!(r.client().ask(&["dbsize"]), "150000");
+}
