@@ -50,7 +50,10 @@ class Client:
         """The frames that come back before the answer to a request that does nothing, or before the connection ends."""
         self.binary.sendall(frames + frame(10, of=END))
         b, out = b"", []
-        while not out or out[-1][-2] != END:
+        # And once more: until then Memcached may still hold the values, and counts in new ones meanwhile.
+        while [f[-2:-1] for f in out[-2:]] != [(END,)] * 2:
+            if out and out[-1][-2] == END:
+                self.binary.sendall(frame(10, of=END))
             while len(b) < 24 or len(b) < 24 + int.from_bytes(b[8:12], "big"):
                 more = self.binary.recv(1 << 20)
                 if not more:
@@ -62,7 +65,7 @@ class Client:
             v = body[extras + key:]
             v = v.rstrip() if re.fullmatch(rb"\d+ +", v) else v
             out.append((op, status, body[:extras], body[extras:extras + key], v, cas > 0, of, cas))
-        return out[:-1]
+        return out[:-2]
 
 
 HEAD, END = ">BBHBBHIIQ", 2**32 - 1
@@ -278,7 +281,9 @@ def binary_request():
     elif kind == "delete":
         what = rnd.choice([4, 20]), key, b"", b""
     elif kind == "count":
-        numbers = rnd.choice([0, 1, 7, 10**6, 2**64 - 1]), rnd.choice([0, 13, 2**64 - 1]), rnd.choice([0, 100, 2**32 - 1])
+        # A new number at a key for text would get blanks when it becomes shorter.
+        late = rnd.choice([0, 100, 2**32 - 1]) if count else 2**32 - 1
+        numbers = rnd.choice([0, 1, 7, 10**6, 2**64 - 1]), rnd.choice([0, 13, 2**64 - 1]), late
         what = rnd.choice([5, 6, 21, 22]), key, b"", struct.pack(">QQI", *numbers)
     else:
         if rnd.random() < 0.02:
