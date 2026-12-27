@@ -13,11 +13,14 @@ pub const HELP: &str = "densor-bench faults --servers A,B,C --do SCRIPT [--secon
   [--seed 1] [--wait N] [--pause MICROSECONDS] [--name NAME]
     Clients count in keys that they share, read them, and add their own numbers to lists. Meanwhile one server after the
     other is killed (kill -9), stands still or loses its network: `SCRIPT kill|start|stop|cont|cut|heal NUMBER` does it.
+    More faults: `mute` and `deaf` (it is cut in one direction), and `all` (all servers are killed at once).
     Then: which answered changes are gone, which answers were older than others that came before them, and how long nobody
     got an answer. `--wait N`: a change counts as answered when `WAIT N 400` says so.";
 
 /// Counters that all clients share.
 const SHARED: u64 = 4;
+/// Instead of the number of a server.
+const ALL: usize = usize::MAX;
 
 #[derive(Debug, PartialEq)]
 enum Answer {
@@ -229,7 +232,9 @@ fn check(mut l: Vec<Look>, faults: &[Fault]) -> (u64, u64) {
     let mut seen = HashMap::new();
     let ago = |t: u64| {
         let f = faults.iter().rev().find(|f| f.from <= t);
-        f.map_or(String::new(), |f| format!(" ({} ms after {} {})", (t - f.from) / 1_000_000, f.kind, f.server + 1))
+        f.map_or(String::new(), |f| {
+            format!(" ({} ms after {} {})", (t - f.from) / 1_000_000, f.kind, f.server.wrapping_add(1))
+        })
     };
     for x in l.iter().filter(|x| x.adds) {
         if let Some(before) = seen.insert((x.key, x.value), x.to) {
@@ -298,8 +303,9 @@ pub fn faults(o: &Options) {
     let (clients, seconds, script) = (o.get("--clients", 16), o.get("--seconds", 60), o.text("--do").expect("--do"));
     let kinds: Vec<&str> = o.text("--faults").unwrap_or("kill,stop,cut").split(',').filter(|k| !k.is_empty()).collect();
     let act = |verb: &str, i: usize| {
-        let ok = Command::new(script).args([verb, &(i + 1).to_string()]).status().is_ok_and(|s| s.success());
-        assert!(ok, "{script} {verb} {} failed", i + 1);
+        let who = if i == ALL { "all".into() } else { (i + 1).to_string() };
+        let ok = Command::new(script).args([verb, &who]).status().is_ok_and(|s| s.success());
+        assert!(ok, "{script} {verb} {who} failed");
     };
     let (stop, mut r, mut faults) = (AtomicBool::new(false), Random::new(p.seed), vec![]);
     p.wait_for_leader();
@@ -324,17 +330,18 @@ pub fn faults(o: &Options) {
             let i = leader.filter(|_| r.part() < 0.7).unwrap_or(r.below(p.servers.len() as u64) as usize);
             let kind = kinds[r.below(kinds.len() as u64) as usize];
             let from = p.now();
-            act(kind, i);
+            let (verb, i) = if kind == "all" { ("kill", ALL) } else { (kind, i) };
+            act(verb, i);
             sleep(Duration::from_millis(300 + r.below(5000)));
             act(
-                match kind {
+                match verb {
                     "kill" => "start",
                     "stop" => "cont",
                     _ => "heal",
                 },
                 i,
             );
-            faults.push(Fault { kind: kind.into(), server: i, led: leader == Some(i), from, to: p.now() });
+            faults.push(Fault { kind: kind.into(), server: i, led: leader == Some(i) || i == ALL, from, to: p.now() });
         }
         // The last one gets time to heal too.
         p.wait_for_leader();
@@ -378,7 +385,7 @@ pub fn faults(o: &Options) {
             "{:>7} ms: {} {}{led} for {} ms, longest wait {} ms",
             f.from / 1_000_000,
             f.kind,
-            f.server + 1,
+            f.server.wrapping_add(1),
             (f.to - f.from) / 1_000_000,
             gap(f)
         );

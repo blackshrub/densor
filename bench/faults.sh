@@ -18,7 +18,12 @@ export LC_ALL=C
 
 # What `densor-bench faults` calls: verb and number of the server.
 if [ "${IN_DO:-}" = yes ]; then
+  if [ "$1" = all ]; then
+    for i in 1 2 3; do "$0" "$kind" $i || exit 1; done
+    exit
+  fi
   i=$1; d=$OUT/$i
+  inside() { nsenter -t "$(cat "$d/net")" -n "$@"; }
   case $kind in
     start) "$OUT/run" "$i" ;;
     kill) kill -9 $(cat "$d"/*.pid) ;;
@@ -26,7 +31,10 @@ if [ "${IN_DO:-}" = yes ]; then
     cont) kill -CONT $(cat "$d"/*.pid) ;;
     # Clients still reach it. The other servers do not.
     cut) ip link set "s$i" down ;;
-    heal) ip link set "s$i" up ;;
+    heal) ip link set "s$i" up; inside iptables -F ;;
+    # The others do not hear it any more, or it does not hear them.
+    mute) inside iptables -A OUTPUT -o one -j DROP ;;
+    deaf) inside iptables -A INPUT -i one -j DROP ;;
     *) echo "unknown: $kind" >&2; exit 1 ;;
   esac
   exit
