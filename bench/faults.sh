@@ -97,7 +97,18 @@ chmod +x "$OUT/run"
 for i in 1 2 3; do "$OUT/run" $i; done
 export IN_DO=yes OUT BIN
 # The clients of the others ask the Sentinels. Those of a group may do the same: --sentinels 6379.
-case $kind in densor*) ;; *) set -- --sentinels 26379 "$@" ;; esac
+case $kind in
+  densor*) ;;
+  *)
+    set -- --sentinels 26379 "$@"
+    # The day begins when every Sentinel knows both replicas and both other Sentinels. They look around only every ten
+    # seconds, and a replica that they do not know would stay behind at the first change.
+    knows() { "$BIN/$kind-cli" -h "10.9.2.$1" -p 26379 sentinel master mymaster 2>/dev/null | paste - - | grep -cE '^num-(slaves|other-sentinels)[[:space:]]2$'; }
+    for i in 1 2 3; do
+      for n in $(seq 300); do [ "$(knows $i)" = 2 ] && break; sleep 0.2; done
+      [ "$n" -lt 300 ] || { echo "Sentinel $i does not know everybody" >&2; exit 1; }
+    done ;;
+esac
 "$LOAD" faults --servers 10.9.2.1:6379,10.9.2.2:6379,10.9.2.3:6379 --inside 10.9.1.1:6379,10.9.1.2:6379,10.9.1.3:6379 \
   --do "$here/faults.sh" --name "$kind" "$@"
 e=$?
