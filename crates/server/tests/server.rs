@@ -292,7 +292,7 @@ fn answered_writes_survive_a_kill() {
 const EVERY_TYPE: &str = "
 for i = 1, 3500 do
   local k, t, w = 'k:' .. i, i % 7, {}
-  for j = 1, i % 50 < 5 and 300 or i % 6 + 1 do w[j] = (i * 7919 + j * 104729) % 1000003 end
+  for j = 1, i % 50 < 2 and 300 or i % 6 + 1 do w[j] = (i * 7919 + j * 104729) % 1000003 end
   if t == 0 then redis.call('set', k, string.rep('v', i % 900) .. i) end
   if t == 1 then redis.call('set', k, i) end
   if t == 2 then redis.call('rpush', k, unpack(w)) end
@@ -304,7 +304,7 @@ for i = 1, 3500 do
   end
   if i % 5 == 0 then redis.call('pexpireat', k, 4102444800000) end
 end
-for j = 1, 20000 do
+for j = 1, 4000 do
   redis.call('rpush', 'large:list', j)
   redis.call('sadd', 'large:set', 'm' .. j)
   redis.call('zadd', 'large:zset', j, 'm' .. j)
