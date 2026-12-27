@@ -14,19 +14,18 @@ const others = [
         ],
       ]
     : []),
-  ['A cluster over several machines', 'Today it is one server with replicas. Clients in cluster mode find all slots there, and Sentinel chooses a new primary when the old one is gone.'],
+  ['Data divided between machines', 'Every server has all of it, alone or in a group of three. Clients in cluster mode find all slots in one server.'],
   ['21 of the 425 commands of Valkey 9.2', 'Twelve of them belong to its path hash type. The rest answers, and is tested with the test suite of Valkey itself.'],
   ['Modules', 'No search, no vectors and no commands for JSON documents. A JSON text is a value like any other.'],
-  ['Eyes from outside', 'Nobody has audited the code yet, and nobody we know of runs it in production.'],
   ['Packages and images', 'There are none yet. You build Densor from its source.'],
 ]
 ---
 
 <div class="first">
-  <h3>An OK does not yet mean that a second server has your write</h3>
+  <h3>Nobody from outside has looked at it yet</h3>
   <div>
-    <p>Redis, Valkey and Dragonfly answer OK before a copy exists. When the server dies in that moment, a write you were told about is gone. Densor does the same today.</p>
-    <p>It is what we build next: three servers of which two must have the write before the answer goes out, and a test that kills them in the middle of it. Until that is there, keep nothing in Densor that you cannot load again from somewhere else.</p>
+    <p>The code has had no audit, and nobody we know of runs Densor in production. What we say about it comes from our own tests. All of them are in the repository, and you can run them against the server you have.</p>
+    <p>Keep the way back open until you trust it. Your old server can follow Densor, so going back is the same command as coming.</p>
   </div>
 </div>
 <dl>

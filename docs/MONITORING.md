@@ -10,6 +10,7 @@ Densor answers monitoring tools over HTTP by itself. This is off until a port is
 | --- | --- | --- |
 | `/metrics` | The numbers of `INFO`, for Prometheus and OpenTelemetry | When the default user has a password |
 | `/health` | 200 while the process answers, also while it loads data | Never |
+| `/leader`, `/follower` | 200 when this server leads its [group](GROUP.md), or follows in it. Otherwise 503. For load balancers | Never |
 | `/ready` | 200 when requests get their data. Otherwise 503 and one word: `loading`, `stopping`, or `disconnected` for a replica without its primary | Never |
 
 Names, labels and units are those of [redis_exporter](https://github.com/oliver006/redis_exporter), so dashboards and alerts written for it work here. What the exporter reads from other commands than `INFO`, such as the slow log or the size of single keys, is not there. Numbers that only Densor has begin with `densor_`.
@@ -58,6 +59,7 @@ groups:
     rules:
       - { alert: ServerGone, for: 1m, expr: 'up{job="densor"} == 0' }
       - { alert: NotReady, for: 5m, expr: densor_ready == 0 }
+      - { alert: NobodyLeads, for: 10s, expr: sum(densor_group_leads) != 1 }      # with a group
       - { alert: MemoryNearlyFull, for: 5m, expr: redis_memory_max_bytes > 0 and redis_memory_used_bytes / redis_memory_max_bytes > 0.9 }
       - { alert: ClientsRefused, expr: 'increase(redis_rejected_connections_total[5m]) > 0' }
       - { alert: ReplicaWithoutPrimary, for: 1m, expr: redis_master_link_up == 0 }

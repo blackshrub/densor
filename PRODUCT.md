@@ -43,6 +43,9 @@ A change that breaks one of them is not merged.
 | chunk | A piece of a large collection, up to a few kilobytes, that can be packed on its own |
 | packed | Compressed with a dictionary the server learned from the data |
 | feed | The ordered stream of changes, for the log on disk and for replicas |
+| group | Servers that watch each other and all have the same data. One leads, the others follow |
+| leader | The server of a group that takes the changes. The others are followers |
+| to count | A change counts once more than half of the servers of a group have it |
 
 ## Decisions
 

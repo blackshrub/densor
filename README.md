@@ -15,9 +15,10 @@ records that look alike share what they have in common. One process then holds w
 [densor.io](https://densor.io) · [Switching](#switching-costs-one-address) · [Start it](#start-it) · [Scoreboard](docs/SCOREBOARD.md) ·
 [How it works](docs/DESIGN.md) · [Roadmap](docs/ROADMAP.md) · [What is missing](#what-is-missing)
 
-> **On the way to 1.0.** Densor passes 3,310 of 3,378 tests from the suite of Valkey 7.2. It gets the number 1.0 when an `OK`
-> means that a second server has your write, and when the rest of the [roadmap](docs/ROADMAP.md) works. Until then, start it
-> as a replica beside the server you have and compare. Nothing changes for your application until you point it there.
+> **On the way to 1.0.** Densor passes 3,310 of 3,378 tests from the suite of Valkey 7.2. In a [group of three](docs/GROUP.md)
+> an `OK` means that a second server has your write. The number 1.0 comes when the rest of the [roadmap](docs/ROADMAP.md)
+> works. Until then, start it as a replica beside the server you have and compare. Nothing changes for your application
+> until you point it there.
 
 ## Switching costs one address
 
@@ -71,10 +72,10 @@ densor-server --check 10.0.0.5:6379
 | Memcached | planned: its own protocol | planned |
 | Hazelcast, Ignite, Aerospike, ScyllaDB | planned, and the application changes | |
 
-[SWITCHING.md](docs/SWITCHING.md) has the steps for each of them, and what does not come over. An OK of Densor does not yet
-mean that a second server has your write. Until that is built, keep nothing in it that you cannot load again.
+[SWITCHING.md](docs/SWITCHING.md) has the steps for each of them, and what does not come over. Densor is new, so keep the way
+back open until you trust it: your old server can follow Densor.
 
-The Sentinels you have can watch Densor too. When a primary dies, they put a replica in its place.
+The Sentinels you have can watch Densor too. A [group of three](#an-ok-that-outlives-the-server) needs none.
 
 <picture>
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/tests-phone-dark.svg">
@@ -154,6 +155,29 @@ Only Kvrocks needs less in one of these cases, for random bytes: it keeps its da
 million of them at the end, Pogocache 9.8, Garnet 4.2, Valkey 3.8 and Redis 3.7. So 98 of 100 requests found their record
 in Densor, and 19 of 100 in Redis and Valkey.
 
+## An `OK` that outlives the server
+
+Most stores answer first and copy afterwards. When the server dies in between, a write you were told about is gone.
+[Valkey's own guide](https://valkey.io/topics/cluster-tutorial) says it: "it is possible that Valkey Cluster will lose writes
+that were acknowledged by the system to the client."
+
+Give three Densor servers one setting, and `OK` waits until two of them have the change:
+
+```sh
+densor-server --group "10.0.0.1:6379 10.0.0.2:6379 10.0.0.3:6379"
+```
+
+- They watch each other. When the leader dies, stands still or loses its network for a second, another one leads, with
+  everything that was answered. No Sentinel and no etcd runs beside them.
+- Your client finds the leader with the support for Sentinel or for clusters that it already has.
+- `MULTI` and scripts count as a whole, whatever keys they use. The group has one stream of changes, where a cluster has
+  one for each shard.
+- A leader that was replaced and does not know it gives no old answers.
+
+`bench/faults.sh` is the test: it kills the servers, stops them and cuts their network while clients write, then looks for
+every answered change. It does the same to Valkey and Redis with their Sentinels. [GROUP.md](docs/GROUP.md) says what a group
+promises, what it costs, and how a running Valkey becomes one.
+
 ## What others charge for is free here
 
 There is one edition. It has no licence key and no limit on cores, memory, servers or data centres. Whatever other makers
@@ -166,7 +190,7 @@ than the original.
 | Encryption, login with a certificate | [Aerospike][a], [Hazelcast][h] | **works** |
 | Users, roles and rights | [Aerospike][a], [Hazelcast][h] | **works** |
 | A copy in another data centre | [Aerospike][a], [Hazelcast][h], [GridGain][g], [AWS][wg] | **works** |
-| A confirmed write survives the loss of a server | [Aerospike][a], [Hazelcast][h], [AWS][wm] | next |
+| A confirmed write survives the loss of a server | [Aerospike][a], [Hazelcast][h], [AWS][wm] | **works** |
 | Several data centres that all accept writes | [Redis][ro], [Aerospike][ax], [Hazelcast][h], [AWS][wr] | planned |
 | Backups to object storage, return to any moment | [Redis][rb], [Hazelcast][h], [GridGain][g] | planned |
 | Encrypted files | [Aerospike][a] | planned |
@@ -224,18 +248,14 @@ cores of the same machine. [The raw data](bench/results/2026-12-27-2) is here, a
 
 ## What is missing
 
-**`OK` does not mean yet that a second server has the write.** Redis, Valkey and Dragonfly answer before a copy exists, and
-when the server dies in that moment, a write you were told about is gone. Densor does the same today. Three servers of
-which two must have the write before the answer goes out are what we build next. Until then, keep nothing in Densor that
-you cannot load again from somewhere else.
+**Nobody from outside has looked at it yet.** The code has had no audit, and nobody we know of runs Densor in production.
 
-- A cluster over several machines. Today it is one server with replicas, and Sentinel for the failover. Clients in cluster
-  mode find all slots in that one server (`cluster-enabled yes`).
+- A cluster over several machines that divide the data. Every server has all of it. Clients in cluster mode find all slots in
+  one server (`cluster-enabled yes`).
 - 21 of the 425 commands of Valkey 9.2.2, twelve of them for its path hash type.
 - Modules, search, vectors, time series, commands for JSON documents.
 - Scripts on several cores at once.
 - Packages, container images, and a test on ARM64.
-- An audit by somebody else, and experience in production.
 
 ## Start it
 

@@ -28,6 +28,28 @@ primaryauth a-long-password
 
 Three servers can lose one, five can lose two.
 
+## Bring a running server along
+
+A group cannot follow another server yet. So one Densor follows the old server first, and becomes a group after that:
+
+```sh
+# On 10.0.0.1. It copies the old server, 10.0.0.5, and keeps up with it.
+densor-server --replicaof "10.0.0.5 6379" --save "3600 1"
+
+# The old server hands the writes over once Densor has all of them, and follows Densor from then on.
+valkey-cli -h 10.0.0.5 failover to 10.0.0.1 6379 timeout 5000
+
+# On 10.0.0.2 and 10.0.0.3. They wait for the first one.
+densor-server --group "10.0.0.1:6379 10.0.0.2:6379 10.0.0.3:6379"
+
+# On 10.0.0.1: end it with SIGTERM, which writes all data into a file, and start it again with the same list.
+densor-server --group "10.0.0.1:6379 10.0.0.2:6379 10.0.0.3:6379" --save "3600 1"
+```
+
+Writers wait for this one restart. Tried with Valkey 9.2.2 and four clients that wrote all the time, also while the first
+leader was killed afterwards: 145,000 answered writes, none lost, none twice. [SWITCHING.md](SWITCHING.md) has the first two
+steps for other servers.
+
 ## What it promises
 
 - A change counts once more than half of the servers have it. The answer waits for that, and nobody sees the change before.

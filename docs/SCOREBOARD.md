@@ -187,6 +187,10 @@ Less is better.
 |---|---|
 | Every write that was answered is there after `kill -9`, with the log written once a second | `answered_writes_survive_a_kill` |
 | Primary and replica swap their roles under load, and nothing that was answered is lost | `a_planned_failover_loses_nothing` |
+| A group of three loses nothing that it answered while its leader is killed again and again | `a_group_keeps_what_it_answered` |
+| A leader that stood still while another one took its place gives no old answer | `a_leader_that_stood_still_says_nothing_old` |
+| Clients find the leader with the words of Sentinel and of clusters, through planned changes and the end of a leader | `every_server_tells_where_the_leader_is`, `clients_of_a_cluster_find_the_leader` |
+| Two of three servers with a log on the disk are enough after all three were killed | `two_servers_know_what_all_three_had` |
 | A replica whose connection was cut ten times goes on without a new full copy, and holds the same data | `a_replica_goes_on_after_cuts` |
 | Counters move to another server with `MIGRATE` while clients count them up, without a wrong number | `keys_that_change_move_whole` |
 | The log can be switched on under load, and the file then holds what the memory holds | `log_begins_under_load` |
@@ -212,7 +216,8 @@ In this order. These have no test for both sides yet, or no result that may be c
 - Cluster: joining a cluster of Redis or Valkey, and leaving it again.
 - Speed, memory and behaviour against Aerospike, Hazelcast, Apache Ignite and ScyllaDB.
 - Hit rate with the requests of real caches and the same limit for memory.
-- Time until a replica takes over when its primary dies, and writes that are lost then.
+- Time until another server takes over when the leader dies, and writes that are lost then. The test is there for Densor,
+  Valkey and Redis (`bench/faults.sh`), its numbers come with the next run on the rented machine.
 - Scripts that run on many cores at once.
 - The load on another machine, over a real network.
 - 72 hours of load with failures on purpose.

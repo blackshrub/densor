@@ -39,7 +39,13 @@ Also missing are modules, the debugger for scripts (`SCRIPT DEBUG`), the setting
 `MOVED`. Commands, transactions and scripts may use keys of several slots, so there is no `CROSSSLOT` error. `CLUSTER FAILOVER`,
 `CLUSTER REPLICATE`, `FAILOVER` and `REPLICAOF` change the roles. Subcommands that divide slots between servers, such as
 `ADDSLOTS`, `SETSLOT` and `MEET`, answer with an error. There is no `nodes.conf`: `CONFIG REWRITE` on both servers keeps the
-roles for the next start. When a primary dies, nobody votes: `CLUSTER FAILOVER FORCE` at a replica makes it the primary.
+roles for the next start. When a primary dies, the servers of a [group](GROUP.md) choose another one. Without a group nobody
+votes: `CLUSTER FAILOVER FORCE` at a replica makes it the primary.
+
+**Sentinel words in a group.** Every server of a group answers what clients ask a Sentinel: `GET-MASTER-ADDR-BY-NAME`,
+`MASTER`, `MASTERS`, `REPLICAS`, `SENTINELS`, `CKQUORUM`, `FAILOVER` and `MYID`, also under their newer names. It sends
+`+switch-master`, `+sdown` and `-sdown`. The words that change what Sentinels watch, such as `MONITOR` and `SET`, answer with
+an error, because the setting `group` says that.
 
 **Order between connections.** Several threads run commands at the same time. A connection gets its replies in order, as
 always. Between two connections there is an order only when one of them has its reply before the other one sends.

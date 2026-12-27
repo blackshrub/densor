@@ -34,7 +34,7 @@ export const paid: { what: string; who: [name: string, link: string, more?: stri
   {
     what: 'A confirmed write survives the loss of a server',
     who: [['Aerospike', aerospike], ['Hazelcast', hazelcast], ['AWS', `${aws}memorydb/latest/devguide/what-is-memorydb.html`]],
-    state: 'next',
+    state: 'live',
   },
   {
     what: 'Several data centres that all accept writes',

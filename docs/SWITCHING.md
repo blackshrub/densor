@@ -12,8 +12,8 @@ bench/switch.py "valkey-server" "densor-server"
 
 The list of commands and the differences are in [COMPATIBILITY.md](COMPATIBILITY.md).
 
-> An OK of Densor does not yet mean that a second server has your write. Until that is built, keep nothing in it that you
-> cannot load again from somewhere else.
+> Densor is new, and nobody from outside has audited it. Keep the way back open until you trust it: your old server can
+> follow Densor. In a [group of three](GROUP.md) an `OK` means that a second server has the write.
 
 | You run | The way over | Who stands still | The way back |
 |---|---|---|---|
@@ -37,11 +37,11 @@ densor-server --check 10.0.0.5:6379                # --user NAME, --pass and --t
 This connects to the server you have, reads for some seconds and changes nothing there. From a trial with Valkey 9.2.2:
 
 ```
-Valkey 9.2.2 at 10.0.0.5:6379, 252,401 keys
+Valkey 9.2.2 at 10.0.0.5:6379, 315,501 keys
 
-Commands   20 different ones used since its start, 2 missing
-           here: readonly (1 call), hotkeys|get (1 call)
-Data       string 78%, hash 15%, list 1%, zset 1%, set 1%,
+Commands   18 different ones used since its start, 1 missing
+           here: hotkeys|get (1 call)
+Data       string 79%, hash 15%, list 1%, set 1%, zset 1%,
            stream under 1%, all of the 20,001 tried can move
 Memory     …
 Functions  1 library, it loads
@@ -138,7 +138,9 @@ nothing about it, they leave and ask again. Densor notices and writes the next c
 file of Redis 8.12, and cannot follow it either. Densor reads the files of both, and both can follow it.
 
 **Sentinel** goes on as it is. Densor answers as Redis does, and Sentinels of Valkey 7.2 put a replica in the place of a
-dead primary in all 221 checks of their own test suite.
+dead primary in all 221 checks of their own test suite. A [group of three](GROUP.md) needs no Sentinels: its servers answer
+the same questions, so clients that know Sentinel stay as they are. [How a running server becomes a
+group](GROUP.md#bring-a-running-server-along).
 
 **Files work too.** Densor starts with the `dump.rdb` or the `appendonlydir` of your server in its folder, and writes both
 in the same form.

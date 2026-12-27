@@ -5,10 +5,9 @@ Apache-2.0, without a licence key and without a limit on cores, memory, servers 
 
 **Next, in this order**
 
-1. A confirmed write that survives the loss of a server. Densor is not announced as ready for production before this works.
-2. A replica that follows all primaries of a running cluster at once. Clients in cluster mode work already.
-3. Scripts on all cores.
-4. The rest of the list below, starting with what most makers sell.
+1. A replica that follows all primaries of a running cluster at once. Clients in cluster mode work already.
+2. Scripts on all cores.
+3. The rest of the list below, starting with what most makers sell.
 
 ## Coming from another server
 
@@ -17,7 +16,7 @@ Apache-2.0, without a licence key and without a limit on cores, memory, servers 
 - `--takeover` for clusters and for Garnet, which does not know `DUMP`, and a trial with the managed services. It works with
   single servers of Valkey, Redis and Dragonfly.
 - an old server that stays complete while Densor stands in front of it
-- a replica that follows all primaries of a cluster at once
+- a replica that follows all primaries of a cluster at once, and a [group](GROUP.md) that follows a running server
 - the text protocol of Memcached
 
 ## What others keep for a paid edition
@@ -32,7 +31,7 @@ Read on 27 December 2026 on the pages of the makers. The names lead to the page 
 | All cores, all memory | [Dragonfly][d] above 100 vCPU, [Redis Software][rk] by shard, [Aerospike][al] above 8 servers | **works**, no limit |
 | Upgrade without an error | [Redis][ro], [Aerospike][a], [Hazelcast][h], [GridGain][g] | **works** with a replica; with one server: [10](#10-back-at-once-after-a-restart) |
 | A copy in another data centre | [Aerospike][a], [Hazelcast][h], [GridGain][g], [AWS][wg] | **works** over TLS; packed on the way: [3](#3-a-copy-in-another-data-centre) |
-| A confirmed write survives the loss of a server | [Aerospike][a], [Hazelcast][h], [AWS MemoryDB][wm] | next, [1](#1-a-confirmed-write-survives-the-loss-of-a-server) |
+| A confirmed write survives the loss of a server | [Aerospike][a], [Hazelcast][h], [AWS MemoryDB][wm] | **works**, [1](#1-a-confirmed-write-survives-the-loss-of-a-server) |
 | Several data centres that all accept writes | [Redis][ro], [Aerospike][ax], [Hazelcast][h], [AWS MemoryDB][wr] | planned, [2](#2-several-data-centres-that-all-accept-writes) |
 | Backups to object storage on a schedule | [Redis][rb], [Hazelcast][h], [GridGain][g] | planned, [4](#4-any-moment-of-the-past) |
 | Return to any moment | [GridGain][g] | planned, [4](#4-any-moment-of-the-past) |
@@ -56,14 +55,16 @@ without a second process.
 
 ### 1. A confirmed write survives the loss of a server
 
-Three servers form a group. `OK` leaves the server when two of them hold the change, and nobody reads a change before
-that. All keys share one stream of changes, so a group needs a single agreement, where a cluster needs one for each shard.
-`MULTI` and scripts are covered, whatever keys they use. Clients find the new primary through the support for Sentinel or
-clusters that they already have.
+**This works.** Three servers form a group. `OK` leaves the server when two of them hold the change, and nobody reads a
+change before that. All keys share one stream of changes, so a group needs a single agreement, where a cluster needs one for
+each shard. `MULTI` and scripts are covered, whatever keys they use. Clients find the new leader through the support for
+Sentinel or clusters that they already have. [GROUP.md](GROUP.md) is the guide.
 
-Two tests decide whether it is finished. A simulation loses messages, servers and disks in every order and checks each
-answer. A second test takes servers away under load and counts answered writes that are gone, for Densor and for every
-server on the [scoreboard](SCOREBOARD.md).
+Two tests look for a lost answer. A simulation loses messages, servers and disks in every order and checks each answer. A
+second test takes real servers away under load and counts answered writes that are gone, for Densor and for others.
+
+Next: the numbers of that test for every server on the [scoreboard](SCOREBOARD.md), a follower that passes requests on to
+the leader, so that any address works for any client, and members that come and go without a restart.
 
 ### 2. Several data centres that all accept writes
 
