@@ -50,6 +50,7 @@ function put(r: { cut: string[]; packed: number }, whose: string) {
   whole.replaceChildren(...pieces(r.cut).map(span))
   left.replaceChildren(...rest(r.cut).map(span))
   const bytes = new TextEncoder().encode(r.cut.join('')).length
+  one('[data-out=freed]').textContent = r.packed < bytes ? `${(bytes - r.packed).toLocaleString('en')} bytes back` : ''
   one('[data-out=fold]').textContent =
     r.packed < bytes
       ? `Bold is what only this record has. The rest is in a dictionary that was learned from ${whose}: ${bytes.toLocaleString('en')} bytes of text become ${r.packed.toLocaleString('en')}.`

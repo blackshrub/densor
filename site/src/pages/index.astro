@@ -12,22 +12,17 @@ import Waits from '../components/Waits.astro'
 import Word from '../components/Word.astro'
 import Words from '../components/Words.astro'
 import Base from '../layouts/Base.astro'
-import { day, groups, line, machine } from '../lib/numbers'
+import { day, groups, line, machine, versions } from '../lib/numbers'
 
 const all = groups.flatMap((g) => g.lines)
 const count = (s: string) => all.filter((l) => l.state === s).length
 // Runs of versions before the change that lets a thread go on in the middle of a long request do not belong here.
 const waits = line('Longest wait of other clients, milliseconds', '`KEYS` over 5 million keys').values.densor! < 25
 const repo = 'https://github.com/blackshrub/densor'
-const look = `$ densor-server --check 10.0.0.5:6379
-Valkey 9.2.2 at 10.0.0.5:6379, 252,401 keys
-
-Commands   20 different ones used since its start,
-           2 missing here: readonly, hotkeys|get
-Data       all of the 20,001 tried can move
-Functions  1 library, it loads
-
-Next: densor-server --port 6380 --replicaof 10.0.0.5 6379`
+const get = `cargo install --locked --git ${repo} densor-server`
+/** From astro.config.mjs: the code that this page was built from. */
+declare const __CODE__: [string, string]
+const [commit, date] = __CODE__
 ---
 
 <Base title="Densor: put your cluster back into one server" description="An open source in-memory data store for the applications you already run on Redis or Valkey. Every core works on every key, records that look alike share what they have in common, and switching costs one address.">
@@ -39,7 +34,8 @@ Next: densor-server --port 6380 --replicaof 10.0.0.5 6379`
         <a href="#switch">Switching</a>
         <a href="#same-key">Why</a>
         <a href="#scoreboard">Scoreboard</a>
-        <a href="#start">Start it</a>
+        <a href={`${repo}/tree/main/docs`}>Docs</a>
+        <a href="#start">Install</a>
         <a href={repo}>GitHub</a>
       </nav>
     </div>
@@ -49,8 +45,8 @@ Next: densor-server --port 6380 --replicaof 10.0.0.5 6379`
       <div class="wide top">
         <h1>Put your cluster back into one server.</h1>
         <div>
-          <p>Redis, Valkey and Dragonfly cut your data into pieces, because each piece belongs to one thread. Densor leaves it whole: every core works on every key, and records that look alike share what they have in common.</p>
-          <p class="act"><a class="solid" href="#switch">Move over from your server</a></p>
+          <p>Densor is an in-memory data store that speaks the protocol of Redis, so your client library stays. Redis, Valkey and Dragonfly cut your data into pieces, because each piece belongs to one thread. Densor leaves it whole: every core works on every key, and records that look alike share what they have in common.</p>
+          <p class="act"><a class="solid" href="#switch">See how to switch</a></p>
           <p class="small soft">Early: it passes 3,291 of 3,363 tests from the suite of Valkey 7.2, and <a href="#missing">nobody runs it in production yet</a>.</p>
         </div>
       </div>
@@ -61,17 +57,7 @@ Next: densor-server --port 6380 --replicaof 10.0.0.5 6379`
       <div class="wide">
         <div class="intro">
           <h2>Switching costs one address</h2>
-          <p class="lead">Your client library, your commands and your data stay. Densor runs beside the server you have, and nothing depends on it until you say so. The way back stays open.</p>
-        </div>
-        <div class="ask-first">
-          <div>
-            <h3>Ask your server first</h3>
-            <p>One command looks at the server you have and changes nothing there. It tells you which of the commands your applications really use are missing here, which data cannot move, and how much memory yours would need.</p>
-          </div>
-          <div>
-            <Terminal label="Look at the server you have" text={look} />
-            <p class="small soft">From a trial with Valkey 9.2.2, shortened.</p>
-          </div>
+          <p class="lead">Your client library, your commands and your data stay. Densor runs beside the server you have, one command moves the writes, and the same command moves them back.</p>
         </div>
         <Switch />
       </div>
@@ -116,15 +102,15 @@ Next: densor-server --port 6380 --replicaof 10.0.0.5 6379`
           <p class="lead">The pieces were a good idea. A thread that shares nothing never waits for a lock. Cluster clients, modules, tools and price lists have been built on that for fifteen years, and taking it back means building the store again.</p>
         </div>
         <Words />
-        <p class="lead fair">Garnet, Memcached and Pogocache do not give keys to threads either. They are in every comparison on this page, and some lines are theirs.</p>
+        <p class="lead fair">Garnet, Memcached and Pogocache do not give keys to threads either. They are in every comparison on this page, and they win some of the rows.</p>
       </div>
     </section>
 
     <section id="free" class="dark">
       <div class="wide">
         <div class="intro">
-          <h2>What others charge for is free here</h2>
-          <p class="lead">There is one edition. It has no licence key and no limit on cores, memory, servers or data centres. Whatever other makers keep for their paid editions belongs in it.</p>
+          <h2>One edition, nothing held back</h2>
+          <p class="lead">Densor has no licence key and no limit on cores, memory, servers or data centres. What other makers keep for their paid editions belongs in the one that everybody gets.</p>
         </div>
         <Free />
       </div>
@@ -150,9 +136,9 @@ Next: densor-server --port 6380 --replicaof 10.0.0.5 6379`
     <section id="scoreboard">
       <div class="wide">
         <div class="intro">
-          <h2>{count('ahead')} ahead, {count('tie')} level, {count('behind')} behind</h2>
+          <h2>{count('ahead')}&nbsp;ahead, {count('tie')}&nbsp;level, {count('behind')}&nbsp;behind</h2>
           <div>
-            <p class="lead">Every line that was measured, with the ones that others win. A difference under 5% counts as level. All servers had 8 threads on 8 cores of the same rented machine, an {machine.processor}, and the load came from other cores of it. Measured on {day}.</p>
+            <p class="lead">Every line that was measured, with the ones that others win. A difference under 5% counts as level, and so do two thousandths of a millisecond. "16 at once" is a pipeline of 16 requests on each connection. All servers had 8 threads on 8 cores of the same rented machine, an {machine.processor}, and the load came from other cores of it. Measured on {day}.</p>
             <p class="lead"><a href={`${repo}/tree/main/bench`}>The scripts</a> fetch every server, run every line again and write this table.</p>
           </div>
         </div>
@@ -163,15 +149,21 @@ Next: densor-server --port 6380 --replicaof 10.0.0.5 6379`
     <section id="start" class="dark">
       <div class="wide start">
         <div>
-          <h2>Start it</h2>
+          <h2>Get Densor</h2>
           <p class="lead">You need Linux on x86-64, a current <a href="https://rustup.rs">Rust toolchain</a>, a C compiler and CMake. Then use the client you already have.</p>
           <p class="links"><a class="solid" href={repo}>Read the code</a> <a href={`${repo}/issues`}>Tell us what broke</a></p>
         </div>
-        <Terminal label="Build and start Densor" text={`$ git clone ${repo}\n$ cd densor && cargo build --release\n$ ./target/release/densor-server --port 6380\n\n$ valkey-cli -p 6380 set greeting hello\nOK`} />
+        <div class="two">
+          <h3>Build and start</h3>
+          <Terminal label="Build and start Densor" text={`$ ${get}\n$ densor-server --port 6380`} />
+          <h3>In a second window</h3>
+          <Terminal label="Write and read a first value" text={`$ valkey-cli -p 6380 set greeting hello\nOK\n$ valkey-cli -p 6380 get greeting\n"hello"`} />
+        </div>
       </div>
     </section>
   </main>
   <footer class="wide small soft">
+    <p>Densor {versions.densor}, code of {date}, <a href={`${repo}/commit/${commit}`}>{commit}</a>. <a href={`${repo}/tree/main/docs`}>Documentation</a>, <a href={`${repo}/issues`}>questions and faults</a>.</p>
     <p>Densor is open source under the <a href={`${repo}/blob/main/LICENSE`}>Apache License 2.0</a>. Report security problems <a href={`${repo}/security/advisories/new`}>in private</a>.</p>
     <p>Redis is a registered trademark of Redis Ltd. Valkey is a trademark of LF Projects, LLC. Dragonfly, KeyDB, Garnet, Redict, Kvrocks, Memcached and Pogocache are names of their owners. They stand here only to say what was compared. Densor belongs to none of them.</p>
   </footer>
@@ -308,29 +300,18 @@ Next: densor-server --port 6380 --replicaof 10.0.0.5 6379`
     }
   }
   @media (max-width: 599px) {
-    nav a:nth-child(-n + 3) {
+    nav a:nth-child(-n + 4) {
       display: none;
     }
     header > div {
       min-height: 60px;
     }
   }
-  .ask-first {
+  .two {
     display: grid;
-    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
-    gap: 18px clamp(24px, 4vw, 64px);
-    align-items: start;
-    margin-top: clamp(26px, 3.4vw, 46px);
+    gap: 10px;
   }
-  .ask-first h3 {
-    margin-bottom: 8px;
-  }
-  .ask-first .small {
-    margin-top: 8px;
-  }
-  @media (max-width: 860px) {
-    .ask-first {
-      grid-template-columns: minmax(0, 1fr);
-    }
+  .two h3 + :global(.with-copy) + h3 {
+    margin-top: 16px;
   }
 </style>

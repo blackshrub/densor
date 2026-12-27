@@ -3,6 +3,7 @@ import { pieces, rest } from '../lib/record'
 import records from '../data/records.json'
 
 const { cut, packed, mean } = records.events
+const back = (cut.join('').length - packed).toLocaleString('en')
 ---
 
 <div id="fold" data-records={JSON.stringify(records)} data-mean={mean}>
@@ -10,6 +11,7 @@ const { cut, packed, mean } = records.events
     <div class="sheet">
       <div class="record whole">{pieces(cut).map((p) => <span class={p.own ? 'own' : 'shared'}>{p.text}</span>)}</div>
       <div class="record rest" aria-hidden="true">{rest(cut).map((p) => (p ? <span class="own">{p.text}</span> : <i />))}</div>
+      <b class="freed num" aria-hidden="true" data-out="freed">{back} bytes back</b>
     </div>
     <figcaption>
       <button type="button" class="turn needs-js" aria-pressed="false">Fold the shared parts away</button>
@@ -18,7 +20,7 @@ const { cut, packed, mean } = records.events
   </figure>
 
   <form id="own" class="needs-js">
-    <label for="text"><b>Try your own.</b> Paste some hundred records, one on each line, or a JSON array.</label>
+    <label for="text"><b>Try your own.</b> Paste a few hundred records, one on each line, or a JSON array.</label>
     <textarea id="text" rows="6" spellcheck="false" autocomplete="off" placeholder={'{"id":1,"user":"rina","cart":[{"sku":"A-114","n":2}]}\n{"id":2,"user":"budi","cart":[]}'}></textarea>
     <div class="end">
       <button class="solid">Weigh them</button>
@@ -81,6 +83,23 @@ const { cut, packed, mean } = records.events
   }
   .fold[data-state='folded'] .sheet::before {
     transform: none;
+  }
+  .freed {
+    position: absolute;
+    right: clamp(10px, 1.6vw, 24px);
+    bottom: clamp(8px, 1vw, 14px);
+    color: #0e151c;
+    font-size: clamp(1.25rem, 2.7vw, 2.4rem);
+    font-stretch: 90%;
+    font-weight: 740;
+    letter-spacing: -0.012em;
+    line-height: 1;
+    opacity: 0;
+    transition: opacity 0.16s;
+  }
+  .fold[data-state='folded'] .freed {
+    opacity: 1;
+    transition: opacity 0.3s 0.4s;
   }
   .record {
     position: relative;

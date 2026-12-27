@@ -18,6 +18,21 @@ for (const b of document.querySelectorAll<HTMLButtonElement>('[data-copy]')) {
     }, 1800)
   })
 }
+// What somebody runs today stands in the address, so that a link to it shows the same way over.
+const picked = () => document.querySelector<HTMLInputElement>(`#picker input[id="${location.hash.slice(1).replace(/[^\w-]/g, '')}"]`)
+const pick = () => {
+  const p = picked()
+  if (!p) return
+  p.checked = true
+  p.dispatchEvent(new Event('change', { bubbles: true }))
+  document.getElementById('switch')!.scrollIntoView()
+}
+addEventListener('hashchange', pick)
+pick()
+document.getElementById('picker')?.addEventListener('change', (e) => {
+  const id = (e.target as HTMLElement).id
+  if (id.startsWith('from-') && location.hash.slice(1) !== id) history.replaceState(history.state, '', `#${id}`)
+})
 if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
   const seen = new IntersectionObserver(
     (list, me) => {

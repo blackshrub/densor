@@ -21,40 +21,58 @@ records that look alike share what they have in common. One process then holds w
 
 ## Switching costs one address
 
-Your client library, your commands and your data stay. Ask the server you have first. This reads, changes nothing, and tells
-you which of the commands your applications really use are missing here, which data cannot move, and how much memory yours
-would need:
-
-```sh
-densor-server --check 10.0.0.5:6379
-```
-
-Then start Densor beside it. It copies everything while that server runs, and follows every change:
+Your client library, your commands and your data stay. Start Densor beside the server you have. It copies everything while
+that server runs, and follows every change:
 
 ```sh
 densor-server --port 6380 --replicaof 10.0.0.5 6379
 ```
 
-Look at it as long as you like. Your server has not changed, and nothing depends on Densor yet. When you want to use it,
-let it take over, and let the old server follow. Then you can return at any time:
+Look at it as long as you like, nothing depends on it yet. Then one command to your old server moves the writes:
 
 ```sh
-valkey-cli -p 6380 replicaof no one                    # now your application uses port 6380
-valkey-cli -h 10.0.0.5 replicaof 10.0.0.6 6380         # the old server stays up to date
+valkey-cli -h 10.0.0.5 failover to 10.0.0.6 6380 timeout 5000
+```
+
+The old server holds them for a moment, hands over what is missing and becomes the replica. If Densor does not catch up within
+five seconds, everything stays as it was. Now change the address in your application. A write that still goes to the old one
+gets an error, so none is lost unseen. The same command brings you back whenever you want, because the old server follows
+Densor and stays complete:
+
+```sh
+valkey-cli -h 10.0.0.6 -p 6380 failover to 10.0.0.5 6379 timeout 5000
+```
+
+We did this with the real servers while eight clients wrote without a pause:
+
+| You run | Answered writes, there and back | Lost | Keys that differ |
+|---|---|---|---|
+| Redis 6.2, 7.0, 7.4 and 8.12 | 229,672 | 0 | 0 |
+| Valkey 8.1 and 9.2 | 92,991 | 0 | 0 |
+| Redict 7.3 | 54,736 | 0 | 0 |
+| KeyDB 6.3 | 42,922 | 0 | 0 |
+
+[`bench/switch.py`](bench/switch.py) repeats it with the server you have.
+
+Not sure whether your applications fit? This reads from your server for some seconds and changes nothing there. It tells you
+which of the commands you really use are missing here, which data cannot move, and how much memory yours would need:
+
+```sh
+densor-server --check 10.0.0.5:6379
 ```
 
 | You run | To Densor | Back again |
 |---|---|---|
-| Redis 5.0 to 8.12, Valkey 8.1 and 9.2, Redict 7.3, KeyDB 6.3 | **while it runs** | **while it runs** |
-| Dragonfly 2.2 | with a file, writes wait meanwhile | **while it runs** |
+| Redis 6.2 to 8.12, Valkey 8.1 and 9.2, Redict 7.3, KeyDB 6.3 | **while it runs, one command** | **the same command** |
+| Redis 5.0 and 6.0 | while it runs, four commands | the same four |
+| Dragonfly 2.2 | with a file, writes wait meanwhile | while it runs |
 | ElastiCache, Redis Cloud | with an exported `.rdb` file | with a file |
 | A cluster, Garnet, Kvrocks, any other server with the Redis protocol | next: the address first, the data follows | next |
 | Memcached | planned: its own protocol | planned |
 | Hazelcast, Ignite, Aerospike, ScyllaDB | planned, and the application changes | |
 
-We tried the first two lines with the real servers: all types of data, compared key by key after the copy, after more
-writes, and after the way back. [SWITCHING.md](docs/SWITCHING.md) has the steps for each of them, and what does not come
-over.
+[SWITCHING.md](docs/SWITCHING.md) has the steps for each of them, and what does not come over. An OK of Densor does not yet
+mean that a second server has your write. Until that is built, keep nothing in it that you cannot load again.
 
 The Sentinels you have can watch Densor too. When a primary dies, they put a replica in its place.
 
@@ -166,7 +184,7 @@ A data store stays for ten or twenty years.
 </picture>
 
 We measured 41 things against Redis, Valkey, Dragonfly, KeyDB, Garnet, Redict, Kvrocks, Memcached and Pogocache. Densor is
-ahead in 23, level in 6 and behind in 12, and [the scoreboard](docs/SCOREBOARD.md) shows every one of them with all
+ahead in 19, level in 10 and behind in 12, and [the scoreboard](docs/SCOREBOARD.md) shows every one of them with all
 numbers. Behind are, among others, the slowest requests at a million a second, the memory of a connection that does
 nothing, and how long others wait during `KEYS`, `SMEMBERS` or a long script. Some of the 12 have been repaired since. They
 count when they have been measured again.

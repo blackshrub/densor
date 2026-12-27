@@ -944,7 +944,12 @@ pub fn load_last(t: &mut Thread) -> Result<Option<Last>, String> {
             log::note(&format!("DB loaded from disk: {:.3} seconds", (clock::mono_ms() - from) as f64 / 1000.0));
             Ok(Some(Last { past: l.past.take() }))
         }
-        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Whoever brings a file from another server sees here that it lies in another place.
+            let folder = std::env::current_dir().unwrap_or_default();
+            log::note(&format!("There is no {}, so the server starts without data.", folder.join(&path).display()));
+            Ok(None)
+        }
         Err(e @ (Error::Io(_) | Error::Sink(_))) => {
             Err(format!("Fatal error loading the DB, check server logs. {}: {e}. Exiting.", path.display()))
         }

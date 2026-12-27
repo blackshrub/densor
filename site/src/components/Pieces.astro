@@ -1,59 +1,75 @@
 ---
-// The memory that the same records need: one block for each piece, with the threads that may work on it.
+// The memory that the same records need: one block for each piece, with the threads that may work on it. The visitor says
+// which server runs today, and what comes back is counted against that one.
 import { names } from '../lib/numbers'
-import { cases, COUNT, form, lines, MOST, pieces, room, SHOWN, THREADS } from '../lib/weight'
+import { cases, COUNT, form, lines, MOST, PRICE, pieces, room, SHOWN, THREADS } from '../lib/weight'
 
 const first = cases[0]!
 const most = Math.max(...Object.values(first.weights))
 const bytes = (s: (typeof SHOWN)[number]) => first.weights[s] * COUNT * 1e6
-const each = SHOWN.map((s) => Math.round(first.weights[s])).join(', ').replace(/, (\d+)$/, ' and $1')
+const each = SHOWN.map((s) => `${names[s]} ${Math.round(first.weights[s])}`).join(', ')
+const [today] = SHOWN
+const freed = bytes(today) - bytes('densor')
 ---
 
 <div id="pieces" class="wide" data-cases={JSON.stringify(cases)} data-lines={JSON.stringify(lines)}>
-  <form class="ask">
-    <p class="many">
-      <label><span class="hide">Millions of records</span><input id="count" type="text" inputmode="decimal" value={COUNT} autocomplete="off" /></label> million
-    </p>
-    <div class="choice" role="group" aria-label="What is stored">
-      {cases.map((c, i) => <button type="button" data-case={c.id} aria-pressed={i === 0 ? 'true' : 'false'}>{c.name}</button>)}
-      <button type="button" data-case="own" aria-pressed="false" class="needs-js">Your own records</button>
+  <form>
+    <div class="ask">
+      <p class="many">
+        <label><span class="hide">Millions of records</span><input id="count" type="text" inputmode="decimal" value={COUNT} autocomplete="off" /></label> million
+      </p>
+      <div class="choice" role="group" aria-label="What is stored">
+        {cases.map((c, i) => <button type="button" data-case={c.id} aria-pressed={i === 0 ? 'true' : 'false'}>{c.name}</button>)}
+        <button type="button" data-case="own" aria-pressed="false" class="needs-js" hidden>Your own records</button>
+      </div>
+    </div>
+    <fieldset>
+      <legend class="small needs-js">Choose the one you run today:</legend>
+      <ul class="rows">
+        {
+          SHOWN.map((s, i) => {
+            const n = pieces(s, bytes(s))
+            const kind = <span class="form num">{`${form(s, n)}, ${room(bytes(s))}`}</span>
+            return (
+              <li data-server={s} style={`--part:${((first.weights[s] / most) * 100).toFixed(2)}%;--from:${(most / first.weights[s]).toFixed(3)}`}>
+                {s === 'densor' ? (
+                  <p class="who">
+                    <b>{names[s]}</b>
+                    {kind}
+                  </p>
+                ) : (
+                  <label class="who">
+                    <input type="radio" name="today" value={s} checked={i === 0} />
+                    <b>{names[s]}</b>
+                    {kind}
+                  </label>
+                )}
+                <div class="mass" aria-hidden="true">
+                  <div class="blocks">{Array.from({ length: Math.min(n, MOST) }, () => <i />)}</div>
+                  {s === 'densor' && (
+                    <>
+                      <div class="threads">{Array.from({ length: THREADS }, () => <u />)}</div>
+                      <div class="back" style={`--freed:${((freed / (most * COUNT * 1e6)) * 100).toFixed(2)}%`}><b class="num">{room(freed)} back</b></div>
+                    </>
+                  )}
+                </div>
+              </li>
+            )
+          })
+        }
+      </ul>
+    </fieldset>
+    <div class="bill">
+      <p>
+        At $<label><span class="hide">Price of one GiB for a month in dollars</span><input id="price" type="text" inputmode="decimal" value={PRICE.toFixed(2)} autocomplete="off" /></label> for a GiB each month, <span data-out="verdict" aria-live="polite"><b class="kept num">${Math.round((freed * PRICE) / 2 ** 30).toLocaleString('en')}</b> stays with you every month when you leave {names[today]}, and as much again for each replica.</span>
+      </p>
+      <p class="needs-js"><a class="own" href="#own">Weigh your own records</a></p>
     </div>
   </form>
-  <ul class="rows">
-    {
-      SHOWN.map((s) => {
-        const part = first.weights[s] / most
-        const n = pieces(s, bytes(s))
-        return (
-          <li data-server={s} style={`--part:${(part * 100).toFixed(2)}%;--from:${(1 / part).toFixed(3)}`}>
-            <p class="who">
-              <b>{names[s]}</b>
-              <span class="form num">{`${form(s, n)}, ${room(bytes(s))}`}</span>
-            </p>
-            <div class="mass" aria-hidden="true">
-              <div class="blocks">{Array.from({ length: Math.min(n, MOST) }, () => <i />)}</div>
-              {s === 'densor' && (
-                <>
-                  <div class="threads">{Array.from({ length: THREADS }, () => <u />)}</div>
-                  <div class="back"><b class="num">{room(most * COUNT * 1e6 - bytes(s))} back</b></div>
-                </>
-              )}
-            </div>
-          </li>
-        )
-      })
-    }
-  </ul>
-  <p class="small soft about">
-    <span class="sign" aria-hidden="true"></span>One square is one thread. In the grey blocks it is the only one that may touch the keys, and <a href="https://redis.io/blog/redis-architecture-13-years-later/">Redis does not let a process grow beyond 25 GB</a>.{' '}
-    <span data-out="about" aria-live="polite">Memory for {COUNT} million {first.about}, counted up from what one million take: {each} bytes for each.</span>
-  </p>
-  <div class="bill">
-    <p>
-      At $<label><span class="hide">Price of one GiB for a month in dollars</span><input id="price" type="text" inputmode="decimal" value="9.79" autocomplete="off" /></label> for a GiB each month, <b class="kept num" data-out="money"
-        >${Math.round(((first.weights.valkey - first.weights.densor) * COUNT * 1e6 * 9.79) / 2 ** 30).toLocaleString('en')}</b> stays with you every month, and as much again for each replica.
-    </p>
-    <p class="small soft">$9.79 is what <a href="https://aws.amazon.com/elasticache/pricing/">Amazon ElastiCache for Valkey</a> costs on a cache.r7g.large node in Northern Virginia: $0.1752 an hour for 13.07 GiB, price list of 24 December 2026. Compared with Valkey. Put in what you pay.</p>
+  <div class="small soft about">
+    <p><span data-out="about">Memory for {COUNT} million {first.about}. Measured with one million and multiplied. Bytes for each record: {each}.</span></p>
+    <p><span class="sign" aria-hidden="true"></span>One square is one thread. In the grey blocks it is the only one that may touch the keys. Redis and Valkey are drawn as processes of 25 GB, which is <a href="https://redis.io/blog/redis-architecture-13-years-later/">the most that Redis Ltd. allows on its own platform</a>.</p>
+    <p>${PRICE.toFixed(2)} is what <a href="https://aws.amazon.com/elasticache/pricing/">Amazon ElastiCache for Valkey</a> costs on a cache.r7g.large node in Northern Virginia: $0.1752 an hour for 13.07 GiB, price list of 24 December 2026. Put in what you pay.</p>
   </div>
 </div>
 
@@ -64,9 +80,21 @@ const each = SHOWN.map((s) => Math.round(first.weights[s])).join(', ').replace(/
 <style>
   .ask {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 0 18px;
-    margin-bottom: 18px;
+    margin-bottom: 14px;
+  }
+  fieldset {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    min-width: 0;
+  }
+  legend {
+    padding: 0;
+    margin-bottom: 8px;
+    color: var(--soft);
   }
   .many {
     flex: none;
@@ -89,6 +117,7 @@ const each = SHOWN.map((s) => Math.round(first.weights[s])).join(', ').replace(/
     font-size: 1.2rem;
   }
   .choice {
+    flex-wrap: wrap;
     margin-inline: 0;
     padding-inline: 0;
   }
@@ -97,10 +126,62 @@ const each = SHOWN.map((s) => Math.round(first.weights[s])).join(', ').replace(/
     gap: clamp(10px, 1.1vw, 16px);
   }
   li {
+    position: relative;
     display: grid;
-    grid-template-columns: 12.4rem minmax(0, 1fr);
+    grid-template-columns: 14rem minmax(0, 1fr);
     align-items: center;
     gap: 0 20px;
+  }
+  .who {
+    display: grid;
+    grid-template-columns: 26px minmax(0, 1fr);
+    align-items: center;
+  }
+  .who b,
+  .form {
+    grid-column: 2;
+  }
+  label.who {
+    cursor: pointer;
+  }
+  /* The whole row answers. */
+  label.who::after {
+    content: '';
+    position: absolute;
+    inset: -4px 0;
+    z-index: 1;
+  }
+  .who input {
+    grid-row: 1;
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    border: 2px solid var(--soft);
+    border-radius: 50%;
+    cursor: pointer;
+    transition: border-color var(--quick), box-shadow var(--quick);
+  }
+  li:hover .who input {
+    border-color: var(--ink);
+  }
+  .who input:checked {
+    border-color: var(--ink);
+    box-shadow: inset 0 0 0 2.5px var(--ground), inset 0 0 0 8px var(--ink);
+  }
+  li:has(input:focus-visible) {
+    outline: 3px solid var(--ink);
+    outline-offset: 5px;
+  }
+  /* The pair that is compared stands out. */
+  li .mass {
+    transition: opacity 0.24s;
+  }
+  li:has(input:not(:checked)) .mass {
+    opacity: 0.5;
+  }
+  li:has(input:not(:checked)):hover .mass {
+    opacity: 0.8;
   }
   .who b {
     display: block;
@@ -167,16 +248,16 @@ const each = SHOWN.map((s) => Math.round(first.weights[s])).join(', ').replace(/
     background: var(--ground);
   }
   .back {
-    flex: 1;
-    min-width: 0;
-    margin-left: clamp(3px, 0.42vw, 6px);
+    --apart: clamp(3px, 0.42vw, 6px);
+    flex: none;
+    width: max(0px, var(--freed) - var(--apart));
+    margin-left: var(--apart);
     border-radius: 3px;
     background: var(--back);
     color: #0e151c;
     display: flex;
     align-items: center;
     justify-content: end;
-    padding-inline: clamp(8px, 1.3vw, 20px);
     font-size: clamp(1.25rem, 2.7vw, 2.4rem);
     font-stretch: 90%;
     letter-spacing: -0.012em;
@@ -187,6 +268,7 @@ const each = SHOWN.map((s) => Math.round(first.weights[s])).join(', ').replace(/
   }
   .back b {
     font-weight: 740;
+    padding-inline: clamp(8px, 1.3vw, 20px);
   }
   /* At the first look the block of Densor closes up from the full width and sets free what is behind it. */
   @keyframes close-up {
@@ -200,9 +282,16 @@ const each = SHOWN.map((s) => Math.round(first.weights[s])).join(', ').replace(/
     }
   }
   .about {
-    margin-top: 18px;
-    min-height: 2.9em;
-    max-width: 118ch;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px clamp(24px, 3vw, 48px);
+    margin-top: clamp(24px, 3vw, 44px);
+    padding-top: 14px;
+    border-top: 1px solid var(--line);
+  }
+  .about p {
+    margin: 0;
+    max-width: none;
   }
   .sign {
     display: inline-block;
@@ -212,35 +301,40 @@ const each = SHOWN.map((s) => Math.round(first.weights[s])).join(', ').replace(/
     background: var(--soft);
   }
   .bill {
-    margin-top: clamp(36px, 4.6vw, 72px);
-    display: grid;
-    grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+    margin-top: clamp(24px, 2.8vw, 44px);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
     gap: 14px clamp(24px, 5vw, 88px);
     align-items: end;
+  }
+  .own {
+    display: inline-block;
+    padding-block: 10px;
+    font-weight: 600;
   }
   .bill > p:first-child {
     font-size: clamp(1.3rem, 2.3vw, 2.1rem);
     font-weight: 540;
     line-height: 1.36;
     letter-spacing: -0.01em;
-    max-width: 40ch;
+    max-width: 44ch;
+    min-height: 4.08em;
   }
-  .kept {
+  .bill :global(.num) {
+    white-space: nowrap;
+  }
+  .bill :global(.kept) {
     background: var(--back);
     color: #0e151c;
     padding: 0.04em 0.28em;
-    white-space: nowrap;
   }
   @media (max-width: 859px) {
-    .ask {
-      margin-inline: calc(var(--side) * -1);
-      padding-inline: var(--side);
-      margin-bottom: 14px;
-      overflow-x: auto;
-      scrollbar-width: none;
-    }
     .choice {
-      overflow: visible;
+      gap: 0 18px;
+    }
+    .choice button {
+      padding-inline: 0;
     }
     li {
       grid-template-columns: minmax(0, 1fr);
@@ -251,9 +345,11 @@ const each = SHOWN.map((s) => Math.round(first.weights[s])).join(', ').replace(/
     }
     .who {
       display: flex;
-      justify-content: space-between;
-      align-items: baseline;
-      gap: 12px;
+      align-items: center;
+      gap: 8px;
+    }
+    .form {
+      margin-left: auto;
     }
     .who b {
       font-size: 1.12rem;
@@ -280,7 +376,7 @@ const each = SHOWN.map((s) => Math.round(first.weights[s])).join(', ').replace(/
       left: 7px;
       gap: 4px;
     }
-    .bill {
+    .about {
       grid-template-columns: minmax(0, 1fr);
     }
   }

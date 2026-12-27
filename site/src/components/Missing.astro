@@ -1,5 +1,19 @@
 ---
+import { line, names, show } from '../lib/numbers'
+
+const fast = line('Milliseconds for a request at an even rate', '1,000,000 requests a second, p99')
+const at = (s: 'densor' | typeof fast.best) => show(fast.values[s], 'ms')
+/** Only as long as the measured numbers say so. */
+const slow = fast.values.densor! > 5 * fast.values[fast.best]!
 const others = [
+  ...(slow
+    ? [
+        [
+          'Even answers at one million requests a second',
+          `One answer in a hundred took ${at('densor')} ms or more, with ${names[fast.best]} ${at(fast.best)} ms. At 300,000 a second there is no such gap. Two threads shared a core while another core was free. The code has a repair for that since, and the next run will show what it is worth.`,
+        ],
+      ]
+    : []),
   ['A cluster over several machines', 'Today it is one server with replicas. Sentinel chooses a new primary when the old one is gone.'],
   ['57 of the 425 commands of Valkey 9.2', 'Most of them belong to the cluster. The rest answers, and is tested with the test suite of Valkey itself.'],
   ['Modules', 'No search, no vectors and no commands for JSON documents. A JSON text is a value like any other.'],
@@ -9,7 +23,7 @@ const others = [
 ---
 
 <div class="first">
-  <h3>OK does not mean yet that a second server has it</h3>
+  <h3>An OK does not yet mean that a second server has your write</h3>
   <div>
     <p>Redis, Valkey and Dragonfly answer OK before a copy exists. When the server dies in that moment, a write you were told about is gone. Densor does the same today.</p>
     <p>It is what we build next: three servers of which two must have the write before the answer goes out, and a test that kills them in the middle of it. Until that is there, keep nothing in Densor that you cannot load again from somewhere else.</p>

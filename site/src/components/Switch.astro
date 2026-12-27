@@ -7,7 +7,7 @@ import Terminal from './Terminal.astro'
 const shown = from.map((f) => `#picker:has(#from-${f.id}:checked) [data-from='${f.id}']`).join(',')
 ---
 
-<style is:inline set:html={`#picker [data-from]{display:none}${shown}{display:block}`}></style>
+<style is:inline set:html={`#picker [data-from]{display:none}${shown}{display:block}#picker:has(#from-memcached:checked,#from-grids:checked) .look{display:none}`}></style>
 <div id="picker">
   <fieldset>
     <legend>What do you run today?</legend>
@@ -29,6 +29,9 @@ const shown = from.map((f) => `#picker:has(#from-${f.id}:checked) [data-from='${
       <span class="next"><i /> being built or planned</span>
     </p>
   </fieldset>
+  <p class="care">
+    <b>Before you move:</b> Densor is new. An OK does not yet mean that a second server has your write, so keep nothing in it that you cannot load again from somewhere else. <a href="#missing">What is missing</a>
+  </p>
   {
     from.map((f) => (
       <div data-from={f.id} class:list={['way-over', f.state]}>
@@ -44,13 +47,41 @@ const shown = from.map((f) => `#picker:has(#from-${f.id}:checked) [data-from='${
             </li>
           ))}
         </ol>
-        <p class="proof">
-          <b>{{ live: 'Works today.', file: 'Works today, with a file.', next: 'Not built yet.', planned: 'Not built yet.' }[f.state]}</b> {f.proof}
-        </p>
+        <dl>
+          <div>
+            <dt>{{ live: 'Works today', file: 'Works today, with a file', next: 'Not built yet', planned: 'Not built yet' }[f.state]}</dt>
+            <dd>{f.proof}</dd>
+          </div>
+          {f.apart && (
+            <div>
+              <dt>What does not come over</dt>
+              <dd>{f.apart}</dd>
+            </div>
+          )}
+        </dl>
       </div>
     ))
   }
-  <p class="small soft">Tried on {day}. <a href="https://github.com/blackshrub/densor/blob/main/docs/SWITCHING.md">All steps, with passwords, encryption and what does not come over</a>.</p>
+  <div class="look">
+    <div>
+      <h3>Ask your server first</h3>
+      <p>One command looks at the server you have and changes nothing there. It tells you which commands your applications really use and Densor does not have, which data cannot move, and how much memory your own keys take here and there.</p>
+      <p><a href="#start">Get densor-server</a></p>
+    </div>
+    <div>
+      <Terminal label="Look at the server you have" text="$ densor-server --check 10.0.0.5:6379" />
+      <div class="command says" role="region" aria-label="What it answers">
+        <p>Valkey 9.2.2 at 10.0.0.5:6379, 252,401 keys</p>
+        <dl>
+          <div><dt>Commands</dt><dd>20 different ones used since its start, 2 missing here: readonly, hotkeys|get</dd></div>
+          <div><dt>Data</dt><dd>all of the 20,001 tried can move</dd></div>
+          <div><dt>Functions</dt><dd>1 library, it loads</dd></div>
+        </dl>
+      </div>
+      <p class="small soft">From a trial with Valkey 9.2.2. The line about memory is left out here, because every number of ours on this page comes from the rented machine.</p>
+    </div>
+  </div>
+  <p class="small soft">Tried on {day}. <a href="https://github.com/blackshrub/densor/blob/main/docs/SWITCHING.md">All steps, with passwords and encryption</a>.</p>
 </div>
 
 <style>
@@ -169,17 +200,65 @@ const shown = from.map((f) => `#picker:has(#from-${f.id}:checked) [data-from='${
     margin-top: 16px;
     align-self: start;
   }
-  .proof {
+  .care {
+    margin-top: clamp(20px, 2.4vw, 30px);
+    padding: 13px 16px 14px;
+    max-width: none;
+    /* Not there yet: only an outline, as in the part on what is missing. */
+    outline: 2px dashed var(--ink);
+    outline-offset: -2px;
+  }
+  .way-over > dl {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+    gap: 18px clamp(28px, 3vw, 48px);
     margin-top: clamp(20px, 2.4vw, 32px);
     padding-top: 16px;
     border-top: 2px solid var(--ink);
-    max-width: none;
   }
-  .way-over + p {
+  .way-over dt {
+    font-weight: 660;
+  }
+  .way-over dd {
+    margin: 2px 0 0;
+    max-width: 74ch;
+  }
+  .look {
+    display: grid;
+    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+    gap: 18px clamp(24px, 4vw, 64px);
+    margin-top: clamp(36px, 4.4vw, 64px);
+  }
+  .look h3 {
+    margin: 0 0 8px;
+  }
+  .look p + p {
+    margin-top: 10px;
+  }
+  .look .small {
     margin-top: 8px;
+  }
+  /* What the command answers: each part keeps its own column, however narrow the screen is. */
+  .says {
+    margin-top: 2px;
+    color: #b9c4cd;
+    font-family: 'Chivo Mono', ui-monospace, 'DejaVu Sans Mono', monospace;
+  }
+  .says dl {
+    margin-top: 10px;
+  }
+  .says dl > div {
+    display: grid;
+    grid-template-columns: 11ch minmax(0, 1fr);
+  }
+  .says dt {
+    color: #e3e9ee;
+  }
+  .says dd {
+    margin: 0;
   }
   #picker > p:last-child {
-    margin-top: 8px;
+    margin-top: 22px;
   }
   @media (max-width: 899px) {
     ol {
@@ -191,6 +270,9 @@ const shown = from.map((f) => `#picker:has(#from-${f.id}:checked) [data-from='${
     }
     li :global(svg) {
       max-width: 420px;
+    }
+    .look {
+      grid-template-columns: minmax(0, 1fr);
     }
   }
 </style>

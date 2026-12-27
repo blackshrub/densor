@@ -233,6 +233,11 @@ section {
   line-height: 1.65;
   tab-size: 2;
 }
+/* Only a word that is longer than the line breaks. */
+.command .word {
+  display: inline-block;
+  max-width: 100%;
+}
 .command .out {
   color: #93a1ad;
 }

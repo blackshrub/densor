@@ -15,7 +15,7 @@ aspect. Aerospike, Hazelcast, Apache Ignite and ScyllaDB follow.
 `bench/setup.sh` and `bench/all.sh` repeat all of it on a fresh machine, see [bench/README.md](../bench/README.md).
 
 <!-- measured -->
-Of 41 lines Densor is ahead in 23, level in 6 and behind in 12.
+Of 41 lines Densor is ahead in 19, level in 10 and behind in 12.
 
 ### Requests per second, values of 100 bytes
 
@@ -46,14 +46,14 @@ Less is better.
 | | Against the best | Densor | Redis | Valkey | Dragonfly | KeyDB | Garnet | Redict | Kvrocks | Memcached | Pogocache |
 |---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
 | 100,000 requests a second, median | tie | 0.013 | 0.024 | 0.017 | 0.022 | 0.018 | 0.015 | 0.016 | 0.024 | 0.014 | 0.014 |
-| 100,000 requests a second, 99% took less | **ahead** 1.06x | **0.018** | 0.034 | 0.027 | 0.030 | 0.024 | 0.022 | 0.030 | 0.044 | 0.018 | 0.018 |
-| 100,000 requests a second, 99.9% took less | **ahead** 1.05x | **0.019** | 0.040 | 0.195 | 0.037 | 0.101 | 0.026 | 0.170 | 0.057 | 0.021 | 0.020 |
-| 300,000 requests a second, median | **ahead** 1.08x | **0.013** | 0.026 | 0.019 | 0.024 | 0.035 | 0.015 | 0.087 | 0.033 | 0.014 | 0.014 |
-| 300,000 requests a second, 99% took less | tie | 0.019 | 0.045 | 0.042 | 0.040 | 831 | 0.021 | 0.154 | 0.077 | 0.021 | 0.019 |
-| 300,000 requests a second, 99.9% took less | tie | 0.022 | 0.059 | 0.209 | 0.052 | 847 | 0.028 | 0.299 | 0.120 | 0.024 | 0.022 |
-| 1,000,000 requests a second, median | **ahead** 1.09x | **0.017** | 0.097 |  |  |  | 56 |  |  | 0.018 | 0.019 |
-| 1,000,000 requests a second, 99% took less | behind 797x | 31 | 0.225 |  |  |  | 98 |  |  | 0.274 | **0.038** |
-| 1,000,000 requests a second, 99.9% took less | behind 1705x | 81 | 0.441 |  |  |  | 113 |  |  | 0.426 | **0.048** |
+| 100,000 requests a second, p99 | tie | 0.018 | 0.034 | 0.027 | 0.030 | 0.024 | 0.022 | 0.030 | 0.044 | 0.018 | 0.018 |
+| 100,000 requests a second, p99.9 | tie | 0.019 | 0.040 | 0.195 | 0.037 | 0.101 | 0.026 | 0.170 | 0.057 | 0.021 | 0.020 |
+| 300,000 requests a second, median | tie | 0.013 | 0.026 | 0.019 | 0.024 | 0.035 | 0.015 | 0.087 | 0.033 | 0.014 | 0.014 |
+| 300,000 requests a second, p99 | tie | 0.019 | 0.045 | 0.042 | 0.040 | 831 | 0.021 | 0.154 | 0.077 | 0.021 | 0.019 |
+| 300,000 requests a second, p99.9 | tie | 0.022 | 0.059 | 0.209 | 0.052 | 847 | 0.028 | 0.299 | 0.120 | 0.024 | 0.022 |
+| 1,000,000 requests a second, median | tie | 0.017 | 0.097 |  |  |  | 56 |  |  | 0.018 | 0.019 |
+| 1,000,000 requests a second, p99 | behind 797x | 31 | 0.225 |  |  |  | 98 |  |  | 0.274 | **0.038** |
+| 1,000,000 requests a second, p99.9 | behind 1705x | 81 | 0.441 |  |  |  | 113 |  |  | 0.426 | **0.048** |
 
 ### Processor time for a request, microseconds
 
