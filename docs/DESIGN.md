@@ -127,6 +127,24 @@ locked when nobody else has it, otherwise all other threads stop until the scrip
 time today. When a script takes longer than `lua-time-limit`, a second loop on the same thread serves its other clients,
 so `SCRIPT KILL` always gets through. The interpreter is our own, in safe Rust, with limits on memory and depth.
 
+## Encryption (`tls`, `certs`)
+
+TLS runs on the threads that serve the clients, with [rustls](https://github.com/rustls/rustls) and the cryptography of
+[aws-lc](https://github.com/aws/aws-lc-rs). OpenSSL is not part of the server.
+
+- rustls has no buffers of its own here. A connection keeps only the bytes of a record that has not come whole. A quiet
+  one costs 8 KB.
+- Replies are encrypted right before they are sent, at most 256 KB at once, so a large value is not there twice.
+- What a client sends counts as a request only after its certificate was checked.
+- The server looks at the certificate files as often as `tls-auto-reload-interval` says. If new ones cannot be used, the
+  log says why and the old ones stay. Connections that are open go on with what they agreed on.
+- To another server it checks who signed the certificate and until when it is valid, but not the name in it. Valkey
+  does the same, because replicas and clusters often know only an address.
+
+What differs from Valkey: TLS 1.0 and 1.1, ciphers without forward secrecy and certificates of X.509 version 1 are
+refused. `tls-dh-params-file`, `tls-session-cache-timeout` and `max-new-tls-connections-per-cycle` are accepted and have
+no effect.
+
 ## Clients that keep copies (`tracking`)
 
 The server notes which client read which key before it reads the value. A change looks for notes after it is made. With

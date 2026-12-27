@@ -6,7 +6,8 @@ use crate::exec::{Nil, Thread, request};
 use crate::resp::{self, Limits, Out, Parsed};
 use crate::ring::{self, Event, Ring, Wait};
 use crate::server::{gate, helper, srv};
-use crate::{clock, config, feed, memory, repl, text};
+use crate::tls::{PIECE, Session};
+use crate::{clock, config, feed, log, memory, repl, text};
 use densor_store::db::give_back;
 use densor_store::index::{Bucket, prefetch};
 use densor_store::tidy::Help;
@@ -227,6 +228,8 @@ pub struct Worker {
     events: Vec<libc::epoll_event>,
     conns: Rc<RefCell<Conns>>,
     buf: Vec<u8>,
+    /// What was in an encrypted record.
+    plain: Vec<u8>,
     args: Vec<&'static [u8]>,
     batch: Vec<Request>,
     /// Room for replies. It goes from client to client: one that has nothing left to send keeps none.
@@ -306,6 +309,7 @@ impl Worker {
             events: vec![libc::epoll_event { events: 0, u64: 0 }; events],
             conns,
             buf: vec![],
+            plain: vec![],
             args: vec![],
             batch: vec![],
             pages: vec![],
@@ -729,7 +733,7 @@ impl Worker {
         }
     }
     fn keep_or_close(&mut self, s: u32, mut c: Box<Client>) {
-        let more = c.out.b.len() > c.net.written || c.net.flies != 0;
+        let more = c.out.b.len() > c.net.written || c.net.flies != 0 || c.net.sealed();
         if c.flags & state::CLOSING != 0 && !(c.net.closing && more) {
             return self.close(s, c);
         }
@@ -811,6 +815,12 @@ impl Worker {
         if c.info.addr.starts_with('/') {
             c.flags |= state::UNIX;
         }
+        if c.info.tls {
+            c.net.tls = Session::accept().map(Box::new);
+            if c.net.tls.is_none() {
+                c.flags |= state::CLOSING;
+            }
+        }
         let s = self.place(&c);
         sv.clients[self.t.id].lock().unwrap().insert(c.id, c.info.clone());
         self.keep(s, c);
@@ -862,6 +872,11 @@ impl Worker {
         if c.net.polls_write {
             // The system may still have its output, but not for long.
             self.t.st.away.add(c.net.fly_room as u64);
+        }
+        if c.net.flies == 0
+            && let Some(t) = &mut c.net.tls
+        {
+            t.bye(c.net.fd);
         }
         let mut l = self.conns();
         if self.rings {
@@ -917,7 +932,7 @@ impl Worker {
         }
     }
     /// Bytes from a client, or an end.
-    fn heard(&mut self, s: u32, age: u32, n: i32, b: Vec<u8>, more: bool) {
+    fn heard(&mut self, s: u32, age: u32, n: i32, mut b: Vec<u8>, more: bool) {
         let over = !more && n <= 0 && !matches!(-n, libc::ENOBUFS | libc::ECANCELED);
         {
             let mut l = self.conns();
@@ -942,7 +957,7 @@ impl Worker {
             x.fed |= n > 0;
         }
         if !b.is_empty() {
-            self.arrives(s, &b);
+            self.arrives(s, &mut b);
         }
         self.conns().ring().give(b);
         if !more {
@@ -977,7 +992,7 @@ impl Worker {
             self.keep(s, c);
         }
     }
-    fn arrives(&mut self, s: u32, b: &[u8]) {
+    fn arrives(&mut self, s: u32, b: &mut [u8]) {
         let (c, leaves) = {
             let mut l = self.conns();
             (l.take(s), l.slots[s as usize].leaves)
@@ -985,11 +1000,21 @@ impl Worker {
         let Some(mut c) = c else { return };
         if leaves {
             // Its next worker reads this.
-            c.net.rest.extend_from_slice(b);
+            match &mut c.net.tls {
+                None => c.net.rest.extend_from_slice(b),
+                Some(t) => {
+                    if t.open(b, &mut c.net.rest).is_err() || t.over {
+                        c.flags |= state::CLOSING;
+                    }
+                }
+            }
             return self.keep(s, c);
         }
         let id = c.id;
-        let waits = self.arrived(s, &mut c, b.len(), Some(b));
+        let waits = match c.net.tls {
+            None => self.arrived(s, &mut c, b.len(), Some(b)),
+            Some(_) => self.opened(s, &mut c, b),
+        };
         self.keep(s, c);
         if waits {
             self.after_mail(id);
@@ -1013,10 +1038,13 @@ impl Worker {
             if n > 0 {
                 f.at += n as usize;
                 st.writes.add(1);
-                st.net_out.add(n as u64);
+                // What was sealed is counted already.
+                let n = n as usize;
+                let plain = if c.as_ref().is_some_and(|c| c.net.tls.is_some()) { 0 } else { n as u64 };
+                st.net_out.add(plain);
                 if let Some(c) = &mut c {
-                    c.info.net_out.add(n as u64);
-                    c.net.flies -= n as usize;
+                    c.info.net_out.add(plain);
+                    c.net.flies -= n;
                     if c.net.flies > 0 {
                         c.show_output();
                         return r.go_on(i);
@@ -1054,12 +1082,12 @@ impl Worker {
             let x = &mut l.slots[s as usize];
             if x.age == age && x.c.is_some() { x.late.take() } else { None }
         };
-        let Some(x) = x else { return };
+        let Some(mut x) = x else { return };
         if let Some((flight, n)) = x.sent {
             self.landed(flight, n);
         }
         if !x.b.is_empty() && self.conns().fits(s, age) {
-            self.arrives(s, &x.b);
+            self.arrives(s, &mut x.b);
         }
         let ended = {
             let l = self.conns();
@@ -1097,7 +1125,7 @@ impl Worker {
             // Only the second worker gets here, and only when a script takes long.
             self.buf = vec![0; READ_FIRST];
         }
-        let direct = c.net.need > rest + self.buf.len();
+        let direct = c.net.need > rest + self.buf.len() && c.net.tls.is_none();
         let mut buf = std::mem::take(&mut self.buf);
         let (p, room) = if direct {
             c.net.rest.reserve(c.net.need - rest);
@@ -1106,12 +1134,8 @@ impl Worker {
         } else {
             (buf.as_mut_ptr(), buf.len())
         };
-        let n = match &mut c.net.tls {
-            // SAFETY: the buffer has `room` bytes.
-            None => unsafe { libc::recv(c.net.fd, p as *mut _, room, 0) },
-            // SAFETY: as above.
-            Some(t) => t.read(c.net.fd, unsafe { std::slice::from_raw_parts_mut(p, room) }),
-        };
+        // SAFETY: the buffer has `room` bytes.
+        let n = unsafe { libc::recv(c.net.fd, p as *mut _, room, 0) };
         let e = std::io::Error::last_os_error().raw_os_error();
         let mut waits = false;
         if n > 0 {
@@ -1120,7 +1144,10 @@ impl Worker {
                 // SAFETY: the system filled this many bytes.
                 unsafe { c.net.rest.set_len(rest + n) };
             }
-            waits = self.arrived(s, c, n, if direct { None } else { Some(&buf[..n]) });
+            waits = match c.net.tls {
+                None => self.arrived(s, c, n, if direct { None } else { Some(&buf[..n]) }),
+                Some(_) => self.opened(s, c, &mut buf[..n]),
+            };
         } else if n == 0 || !matches!(e, Some(libc::EAGAIN | libc::EINTR)) {
             c.flags |= state::CLOSING;
             c.net.closing = false;
@@ -1128,6 +1155,40 @@ impl Worker {
         self.buf = buf;
         if !direct {
             self.fit(n.max(0) as usize);
+        }
+        waits
+    }
+    /// The same for bytes of an encrypted connection.
+    fn opened(&mut self, s: u32, c: &mut Client, b: &mut [u8]) -> bool {
+        let mut plain = std::mem::take(&mut self.plain);
+        let t = c.net.tls.as_mut().unwrap();
+        let was = t.ready;
+        let r = t.open(b, &mut plain);
+        let (new, over) = (t.ready && !was, t.over);
+        if new {
+            greet(c, self.t.now);
+        }
+        let mut waits = false;
+        if plain.is_empty() {
+            c.info.last.store(self.t.now, Relaxed);
+            self.write(s, c);
+        } else {
+            waits = self.arrived(s, c, plain.len(), Some(&plain));
+        }
+        if let Err(e) = r {
+            log::verbose(&format!(
+                "Error accepting a client connection: {e} (addr={} laddr={})",
+                c.info.addr, c.info.laddr
+            ));
+            // It still hears why.
+            self.end_after_reply(c);
+        } else if over {
+            c.flags |= state::CLOSING;
+            c.net.closing = false;
+        }
+        plain.clear();
+        if plain.capacity() <= 2 * self.most() {
+            self.plain = plain;
         }
         waits
     }
@@ -1421,7 +1482,7 @@ impl Worker {
             crate::tracking::broadcast(&mut self.t);
         }
         let copies = self.copies && c.copy.is_some();
-        if c.net.tls.as_ref().is_some_and(|t| t.waits_to_write()) || copies {
+        if c.net.sealed() || copies {
             // Handshakes and alerts go out even without a reply, and replicas get more than replies.
         } else if c.out.b.len() == c.net.written {
             return;
@@ -1442,13 +1503,19 @@ impl Worker {
             return self.limit(c);
         }
         let go = self.may_go(s, c).max(c.net.written);
+        if self.rings && c.net.tls.is_some() {
+            if c.net.written < go || c.net.sealed() {
+                self.fly_sealed(s, c, go);
+            }
+            return self.limit(c);
+        }
         if self.rings && go < DIRECT {
             if go > 0 {
                 self.fly(s, c, go);
             }
             return self.limit(c);
         }
-        while c.net.written < go || c.net.tls.as_ref().is_some_and(|t| t.waits_to_write()) {
+        while c.net.written < go || c.net.sealed() {
             let from = c.net.written;
             let Some(n) = send(&mut c.net, &c.out.b[from..go]) else {
                 c.flags |= state::CLOSING;
@@ -1463,10 +1530,10 @@ impl Worker {
             c.info.net_out.add(n as u64);
             c.net.written += n;
         }
-        let mut left = c.net.written < go || c.net.tls.as_ref().is_some_and(|t| t.waits_to_write());
+        let mut left = c.net.written < go || c.net.sealed();
         if copies && !left {
             match repl::pour(c) {
-                repl::Pour::Done => {}
+                repl::Pour::Done => left = c.net.sealed(),
                 repl::Pour::More => self.more = true,
                 repl::Pour::Full => left = true,
                 repl::Pour::Gone => {
@@ -1527,8 +1594,33 @@ impl Worker {
             b
         };
         c.net.hold.drop_front(if all { usize::MAX } else { go });
+        self.launch(s, c, b, at);
+    }
+    /// The same for an encrypted connection, a piece at a time. What is sealed is not needed any more.
+    fn fly_sealed(&mut self, s: u32, c: &mut Client, go: usize) {
+        let from = c.net.written;
+        let to = go.min(from + PIECE);
+        let mut b = self.page();
+        c.net.tls.as_mut().unwrap().seal(&c.out.b[from..to], &mut b);
+        self.t.st.net_out.add((to - from) as u64);
+        c.info.net_out.add((to - from) as u64);
+        c.net.written = to;
+        if to == c.out.b.len() {
+            c.net.hold.drop_front(usize::MAX);
+            c.net.written = 0;
+            let old = std::mem::take(&mut c.out.b);
+            self.keep_page(old);
+        } else if to > (1 << 20).max(c.out.b.len() / 2) {
+            c.net.hold.drop_front(to);
+            c.out.b.drain(..to);
+            c.net.written = 0;
+        }
+        self.launch(s, c, b, 0);
+    }
+    /// Gives `b` to the system, from byte `at` on.
+    fn launch(&mut self, s: u32, c: &mut Client, b: Vec<u8>, at: usize) {
         crate::tracking::sent(&mut c.net.hold);
-        (c.net.flies, c.net.fly_room) = (go - at, b.capacity());
+        (c.net.flies, c.net.fly_room) = (b.len() - at, b.capacity());
         self.t.st.away.add(b.capacity() as u64);
         let began = self.began;
         let mut l = self.conns();
@@ -1649,6 +1741,28 @@ impl Worker {
         }
     }
 }
+/// A client showed its certificate. Its name can be that of a user, who then needs no password.
+#[cold]
+fn greet(c: &mut Client, now: u64) {
+    let (sv, by) = (srv(), srv().config.text("tls-auth-clients-user"));
+    if by == "off" {
+        return;
+    }
+    let Some(p) = c.net.tls.as_ref().and_then(|t| t.peer()) else { return };
+    let names = if by == "CN" { p.name.into_iter().collect() } else { p.uris };
+    let user = |n: &Vec<u8>| sv.acl.user(n).filter(|u| u.is_on());
+    if let Some(u) = names.iter().find_map(user) {
+        log::verbose(&format!("TLS: Auto-authenticated client as {}", text::quoted(&u.name)));
+        return c.login(u);
+    }
+    match names.last() {
+        Some(n) => {
+            log::verbose(&format!("TLS: No matching user found for certificate {by} {}", text::quoted(n)));
+            crate::acl::no_user(now, c, n);
+        }
+        None => log::debug(&format!("TLS: The certificate has no {by}")),
+    }
+}
 /// The largest reply buffer that a worker keeps.
 fn most_kept() -> usize {
     crate::evict::room().min(64 << 10) as usize
@@ -1760,7 +1874,8 @@ pub fn relisten() -> Result<(), String> {
     // SAFETY: the sockets are ours, and the main thread uses them only with the lock.
     let close = |l: &[Listener]| {
         for x in l {
-            unsafe { libc::close(x.fd) };
+            // The main thread may wait at the socket, which keeps it open after `close`: the port has to be free now.
+            unsafe { (libc::shutdown(x.fd, libc::SHUT_RDWR), libc::close(x.fd)) };
         }
     };
     close(&gone);
@@ -1955,9 +2070,11 @@ pub fn take_new(l: &Listener) {
             names(fd)
         };
         let refuse = |s: &str| {
+            // Nobody could read this before the handshake of an encrypted connection.
+            let n = if l.tls { 0 } else { s.len() };
             // SAFETY: a new descriptor that nobody else knows.
             unsafe {
-                libc::send(fd, s.as_ptr() as *const _, s.len(), libc::MSG_NOSIGNAL);
+                libc::send(fd, s.as_ptr() as *const _, n, libc::MSG_NOSIGNAL);
                 libc::close(fd);
             }
             sv.refused.fetch_add(1, Relaxed);

@@ -180,8 +180,7 @@ pub const LIST: List = &[
         }
         let n = (bits as usize).div_ceil(4);
         let mut b = vec![0; n.div_ceil(2)];
-        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b)
-            .map_err(|_| "ERR The system could not supply random bytes")?;
+        aws_lc_rs::rand::fill(&mut b).map_err(|_| "ERR The system could not supply random bytes")?;
         c.out.text(&text::hex(&b)[..n]);
         Ok(())
     }),

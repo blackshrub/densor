@@ -339,7 +339,7 @@ pub struct Server {
     pub link: link::Link,
     pub failover: crate::failover::Failover,
     /// Refused by the access rules: logins, commands, keys, channels.
-    pub denied: [AtomicU64; 5],
+    pub denied: [AtomicU64; 6],
     pub errors: Mutex<BTreeMap<String, u64>>,
     pub error_count: AtomicU64,
     pub us_per_tick: f64,

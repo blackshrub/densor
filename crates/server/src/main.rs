@@ -1,6 +1,7 @@
 //! The server.
 mod acl;
 mod aof;
+mod certs;
 mod client;
 mod clock;
 mod cluster;
@@ -260,6 +261,9 @@ fn run(c: config::Config) {
         sv.adjust();
     }
     net::read_output_limits();
+    if !tls::configure() {
+        end("Failed to configure TLS. Check logs for more info.".into());
+    }
     if let Err(e) = net::relisten() {
         end(format!("Failed listening on port {} (tcp), aborting. {e}", c.num("port")));
     }

@@ -4,7 +4,7 @@ An in-memory data store that speaks the Redis protocol. It packs your values by 
 and is Apache-2.0.
 
 **Status: early.** The commands below answer today. Densor writes an append-only file and snapshots, and it replicates
-with other Densor servers, Valkey and Redis, in both directions. TLS and the cluster are missing, and nobody has run it in
+with other Densor servers, Valkey and Redis, in both directions. The cluster is missing, and nobody has run it in
 production. Do not keep anything in it that you cannot load again from somewhere else.
 
 ## Why
@@ -46,13 +46,31 @@ As long as no password is set, only clients on the same machine are served.
 | `MULTI` with the conditions of Valkey 9.2, blocking commands, publish and subscribe | |
 | A limit for memory with the policies of Redis, limits for clients, client side caching | |
 | Lua scripts and functions, with slow scripts that can always be stopped | Scripts on many cores at once |
-| Users, roles, rights on keys, channels and databases | TLS |
+| Users, roles, rights on keys, channels and databases | |
+| TLS 1.2 and 1.3 for clients, replicas and `MIGRATE`, login with a certificate, new certificates without a restart | |
 | Append-only file and snapshots in the formats of Redis 7 and Valkey, `DUMP`, `RESTORE` and `MIGRATE` | |
 | Replicas, also of and for a Valkey or Redis server, `WAIT`, `WAITAOF`, planned `FAILOVER` | Cluster, failover without an operator |
 | `INFO`, `CONFIG`, `CLIENT`, `MONITOR`, slow log, latency monitor, `MEMORY` | `HOTKEYS` |
 
-That is 368 of the 425 commands and subcommands of Valkey 9.2.2. Most of the missing ones belong to the cluster. TLS comes
-first, then the cluster.
+That is 368 of the 425 commands and subcommands of Valkey 9.2.2. Most of the missing ones belong to the cluster, which
+comes next.
+
+## Encrypted connections
+
+The settings have the names that Redis and Valkey use:
+
+```sh
+./target/release/densor-server --port 0 --tls-port 6379 \
+  --tls-cert-file server.crt --tls-key-file server.key --tls-ca-cert-file ca.crt
+```
+
+Clients have to show a certificate that `ca.crt` signed, unless `tls-auth-clients` is `no`. With
+`tls-auth-clients-user CN` the name in the certificate is the user, and no password is needed. `tls-replication yes`
+encrypts the connection to a primary, `tls-cluster yes` the one of `MIGRATE`. With `tls-auto-reload-interval 60` the
+server looks every minute whether the files have changed.
+
+Clients that can do it agree on their keys with X25519MLKEM768, so that nobody who records a connection today can read it
+with a quantum computer later. TLS 1.0 and 1.1 and ciphers without forward secrecy are not offered.
 
 ## Moving from Redis or Valkey
 

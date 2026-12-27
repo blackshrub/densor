@@ -208,8 +208,9 @@ const DEFAULT: [&str; 11] = [
     "cluster",
     "keyspace",
 ];
-const ALL: [&str; 13] = [
+const ALL: [&str; 14] = [
     "server",
+    "tls",
     "clients",
     "memory",
     "persistence",
@@ -247,13 +248,19 @@ pub fn info(c: &Ctx, words: &[&[u8]]) -> String {
 fn section(c: &Ctx, name: &str, p: &mut Page) {
     let mut title = name[..1].to_uppercase() + &name[1..];
     title = match name {
-        "cpu" => "CPU".into(),
+        "cpu" | "tls" => name.to_uppercase(),
         "module_list" => "Modules".into(),
         _ => title,
     };
     let _ = write!(p.0, "# {title}\r\n");
     match name {
         "server" => about_server(p),
+        "tls" => {
+            for (what, serial, secs) in crate::tls::facts() {
+                p.put(&format!("tls_{what}_serial"), serial);
+                p.put(&format!("tls_{what}_expires_in_seconds"), secs);
+            }
+        }
         "clients" => about_clients(p),
         "memory" => about_memory(p),
         "persistence" => about_disk(p),
@@ -586,7 +593,7 @@ fn about_work(p: &mut Page) {
     p.put("eventloop_duration_cmd_sum", clock::to_us(ticks));
     p.put("instantaneous_eventloop_cycles_per_sec", r[5].ceil() as u64);
     p.put("instantaneous_eventloop_duration_usec", busy / turns.max(1));
-    for (k, n) in ["auth", "cmd", "key", "channel", "db"].iter().zip(&sv.denied) {
+    for (k, n) in ["auth", "cmd", "key", "channel", "db", "tls_cert"].iter().zip(&sv.denied) {
         p.put(&format!("acl_access_denied_{k}"), n.load(Relaxed));
     }
 }

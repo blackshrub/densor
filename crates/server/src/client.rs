@@ -37,7 +37,6 @@ pub mod state {
     pub const REPLY_SKIP: u32 = 1 << 20;
     pub const SCRIPT: u32 = 1 << 21;
     pub const REDIRECT: u32 = 1 << 22;
-    pub const TLS: u32 = 1 << 23;
     pub const IMPORT: u32 = 1 << 24;
     /// The request that came last waits until a pause is over.
     pub const PAUSED: u32 = 1 << 25;
@@ -232,6 +231,10 @@ pub struct Net {
     pub tls: Option<Box<crate::tls::Session>>,
 }
 impl Net {
+    /// Something encrypted waits to go out, a part of the handshake for example.
+    pub fn sealed(&self) -> bool {
+        self.tls.as_ref().is_some_and(|t| t.waits_to_write())
+    }
     /// Bytes that wait because the client does not take them, when there is output up to `end`.
     pub fn waits(&self, end: usize) -> usize {
         end - self.written + if self.polls_write { self.flies } else { 0 }

@@ -153,6 +153,7 @@ fn work() {
     memory::used();
     sv.pause.end(now, None);
     save::cron();
+    crate::tls::look_again();
     sv.log.cron();
     repl::cron();
     sv.tracking.rest();

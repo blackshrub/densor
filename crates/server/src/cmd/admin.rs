@@ -232,7 +232,17 @@ fn config_set(c: &mut Ctx, a: Args) -> Res {
 fn apply(c: &mut Ctx, name: &str) -> Result<(), String> {
     let sv = c.sv;
     match name {
-        "port" | "tls-port" => net::relisten().map_err(|_| "Unable to listen on this port. Check server logs.".into()),
+        "port" => net::relisten().map_err(|_| "Unable to listen on this port. Check server logs.".into()),
+        "tls-auto-reload-interval" => Ok(()),
+        n if n.starts_with("tls-") => {
+            if !crate::tls::configure() {
+                return Err("Unable to update TLS configuration. Check server logs.".into());
+            }
+            match n {
+                "tls-port" => net::relisten().map_err(|_| "Unable to listen on this port. Check server logs.".into()),
+                _ => Ok(()),
+            }
+        }
         "bind" => net::relisten().map_err(|_| "Failed to bind to specified addresses.".into()),
         "dir" => enter_dir(),
         "tracking-table-max-keys" => {

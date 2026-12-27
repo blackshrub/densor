@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::thread::{scope, sleep};
 use std::time::{Duration, Instant};
 
+#[path = "server/tls.rs"]
+mod tls;
+
 struct Server {
     p: Child,
     dir: PathBuf,
@@ -84,8 +87,8 @@ impl Drop for Server {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
-struct Client(BufReader<UnixStream>);
-impl Client {
+struct Client<S = UnixStream>(BufReader<S>);
+impl<S: Read + Write> Client<S> {
     /// False when the server is gone.
     fn send(&mut self, words: &[&str]) -> bool {
         let mut b = format!("*{}\r\n", words.len());

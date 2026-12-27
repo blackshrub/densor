@@ -9,10 +9,11 @@ use crate::repl::{self, Past};
 use crate::replay::Runner;
 use crate::resp::{Limits, Parsed, encode, parse};
 use crate::server::{gate, helper, random_name, srv};
+use crate::tls::Session;
 use crate::{clock, config, cron, feed, log, memory, save, script, text};
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Error, Read, Write};
+use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, Once};
@@ -411,6 +412,9 @@ fn attempt(r: &mut Runner, version: u64, host: &str, port: u16) -> Stop {
         log::note("Non blocking connect for SYNC fired the event.");
         link.set(version, HANDSHAKE)?;
         let mut w = Wire::new(fd, version, r);
+        if srv().config.on("tls-replication") {
+            w.encrypt(host)?;
+        }
         w.hello()?;
         match w.begin(r)? {
             Start::GoOn => {}
@@ -432,9 +436,6 @@ fn connect(host: &str, port: u16, version: u64) -> Result<OwnedFd, Stop> {
     let sv = srv();
     let mail = &sv.mail[sv.workers + helper::REPLICA];
     let no = |e: &dyn std::fmt::Display| Stop::Lost(format!("Unable to connect to MASTER: {e}"));
-    if sv.config.on("tls-replication") {
-        return lost("Unable to connect to MASTER: this server cannot use TLS yet");
-    }
     let list = (host, port).to_socket_addrs().map_err(|e| no(&text::os(&e)))?;
     let from = sv.config.text("bind-source-addr");
     let mut last = Stop::Lost("Unable to connect to MASTER: the name has no address".into());
@@ -489,6 +490,7 @@ const WAITS: usize = 256 << 20;
 /// The connection to a primary.
 struct Wire {
     fd: OwnedFd,
+    tls: Option<Session>,
     version: u64,
     /// Our number among the clients.
     id: u64,
@@ -542,7 +544,58 @@ impl Wire {
         sv.link.heard.store(now, SeqCst);
         sv.link.id.store(id, SeqCst);
         let info = r.me.info.clone();
-        Wire { fd, version, id, b: vec![], at: 0, places: vec![], told: now, old: false, why: None, info }
+        Wire { fd, tls: None, version, id, b: vec![], at: 0, places: vec![], told: now, old: false, why: None, info }
+    }
+    /// From here on nobody else can read what goes over the connection, or change it.
+    fn encrypt(&mut self, host: &str) -> Result<(), Stop> {
+        let no = |e: String| Stop::Lost(format!("Unable to connect to MASTER: {e}"));
+        let (mut t, fd) = (Session::connect(host).map_err(no)?, self.fd.as_raw_fd());
+        let end = clock::now_ms() + timeout();
+        loop {
+            t.flush(fd);
+            if t.ready && !t.waits_to_write() {
+                self.tls = Some(t);
+                return Ok(());
+            }
+            match t.recv(fd, &mut self.b) {
+                Ok(_) if t.over => return Err(Stop::Closed),
+                Ok(_) => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(e) => return Err(no(e.to_string())),
+            }
+            self.look()?;
+            let now = clock::now_ms();
+            if now >= end {
+                return Err(Stop::Late);
+            }
+            if !t.ready || t.waits_to_write() {
+                let more = if t.waits_to_write() { libc::POLLOUT } else { 0 };
+                self.wait(libc::POLLIN | more, end - now);
+            }
+        }
+    }
+    /// Reads what is there into `b`. Tells how much came, 0 at the end.
+    fn recv(&mut self) -> std::io::Result<usize> {
+        if let Some(t) = &mut self.tls {
+            return t.recv(self.fd.as_raw_fd(), &mut self.b);
+        }
+        let spare = self.b.spare_capacity_mut();
+        // SAFETY: the system writes into memory that belongs to the buffer.
+        let n = unsafe { libc::recv(self.fd.as_raw_fd(), spare.as_mut_ptr() as *mut _, spare.len(), 0) };
+        let n = usize::try_from(n).map_err(|_| Error::last_os_error())?;
+        // SAFETY: so many bytes were written.
+        unsafe { self.b.set_len(self.b.len() + n) };
+        Ok(n)
+    }
+    /// Hands bytes to the connection. Tells how many it took.
+    fn push(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        let fd = self.fd.as_raw_fd();
+        let n = match &mut self.tls {
+            Some(t) => t.write(fd, b),
+            // SAFETY: the bytes stay where they are during the call.
+            None => unsafe { libc::send(fd, b.as_ptr() as *const _, b.len(), libc::MSG_NOSIGNAL) },
+        };
+        usize::try_from(n).map_err(|_| Error::last_os_error())
     }
     /// Whether anybody still wants this link.
     fn look(&self) -> Result<(), Stop> {
@@ -580,23 +633,17 @@ impl Wire {
                 self.look()?;
                 break;
             }
-            let spare = self.b.spare_capacity_mut();
-            // SAFETY: the system writes into memory that belongs to the buffer.
-            let n = unsafe { libc::recv(self.fd.as_raw_fd(), spare.as_mut_ptr() as *mut _, spare.len(), 0) };
-            if n > 0 {
-                // SAFETY: so many bytes were written.
-                unsafe { self.b.set_len(self.b.len() + n as usize) };
-                sv.link.heard.store(clock::now_ms(), Relaxed);
-                sv.repl.bytes_in.fetch_add(n as u64, Relaxed);
-                return Ok(n as usize);
-            }
-            if n == 0 {
-                return Err(Stop::Closed);
-            }
-            let e = Error::last_os_error();
-            match e.kind() {
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted => {}
-                _ => return Err(Stop::Closed),
+            match self.recv() {
+                Ok(0) => return Err(Stop::Closed),
+                Ok(n) => {
+                    sv.link.heard.store(clock::now_ms(), Relaxed);
+                    sv.repl.bytes_in.fetch_add(n as u64, Relaxed);
+                    return Ok(n);
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                // The other side told why it does not want to talk to us.
+                Err(e) if self.tls.is_some() && e.kind() == ErrorKind::InvalidData => return lost(&e.to_string()),
+                Err(_) => return Err(Stop::Closed),
             }
             self.look()?;
             let now = clock::now_ms();
@@ -626,17 +673,15 @@ impl Wire {
     }
     fn send(&mut self, mut b: &[u8]) -> Result<(), Stop> {
         let end = clock::now_ms() + timeout();
-        while !b.is_empty() {
-            // SAFETY: the bytes stay where they are during the call.
-            let n = unsafe { libc::send(self.fd.as_raw_fd(), b.as_ptr() as *const _, b.len(), libc::MSG_NOSIGNAL) };
-            if n >= 0 {
-                b = &b[n as usize..];
-                continue;
-            }
-            match Error::last_os_error().kind() {
-                std::io::ErrorKind::WouldBlock => {}
-                std::io::ErrorKind::Interrupted => continue,
-                _ => return Err(Stop::Closed),
+        while !b.is_empty() || self.tls.as_ref().is_some_and(|t| t.waits_to_write()) {
+            match self.push(b) {
+                Ok(n) => {
+                    b = &b[n..];
+                    continue;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return Err(Stop::Closed),
             }
             self.look()?;
             let now = clock::now_ms();
@@ -675,8 +720,7 @@ impl Wire {
         let now = clock::now_ms();
         if now >= self.told + 1000 {
             self.told = now;
-            // SAFETY: one byte that stays where it is.
-            unsafe { libc::send(self.fd.as_raw_fd(), b"\n".as_ptr() as *const _, 1, libc::MSG_NOSIGNAL) };
+            let _ = self.push(b"\n");
         }
     }
 

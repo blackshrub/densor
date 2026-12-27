@@ -374,7 +374,7 @@ fn populate(c: &mut Ctx, a: Args) -> Res {
 
 type Sum = [u8; 20];
 fn sha(b: &[u8]) -> Sum {
-    ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, b).as_ref().try_into().unwrap()
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, b).as_ref().try_into().unwrap()
 }
 /// Adds something whose place among others does not count.
 fn join(h: &mut Sum, b: &[u8]) {

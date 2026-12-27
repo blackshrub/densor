@@ -6,11 +6,15 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 densor-store = { path = "../store" }
 densor-lua = { path = "../lua" }
 densor-rdb = { path = "../rdb" }
 io-uring = "0.7"
 libc = "0.2"
-ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
 tikv-jemallocator = { version = "0.6", features = ["stats", "unprefixed_malloc_on_supported_platforms"] }
 tikv-jemalloc-sys = { version = "0.6", features = ["stats", "unprefixed_malloc_on_supported_platforms"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

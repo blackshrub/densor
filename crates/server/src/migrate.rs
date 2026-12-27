@@ -5,6 +5,7 @@ use crate::exec::{self, Args, Ctx, NOT_INT, Res, SYNTAX, Thread};
 use crate::interest::Waiter;
 use crate::resp::{Out, encode};
 use crate::server::{gate, helper, srv};
+use crate::tls::Stream;
 use crate::{clock, cmd, config, memory, net, notify, repl, text};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Error, ErrorKind, Read, Write};
@@ -74,7 +75,7 @@ pub fn plan<'a>(a: Args<'a>) -> Res<Plan<'a>> {
 // ---- the other server
 
 struct Wire {
-    s: TcpStream,
+    s: Stream,
     /// The database that is selected there.
     db: Option<i64>,
     b: Vec<u8>,
@@ -92,9 +93,14 @@ impl Wire {
         let go = || {
             let s = TcpStream::connect_timeout(&net::resolve(&p.host, p.port)?, p.wait)?;
             s.set_nodelay(true)?;
+            let _ = (s.set_read_timeout(Some(p.wait)), s.set_write_timeout(Some(p.wait)));
+            let s = Stream::new(s, srv().config.on("tls-cluster").then_some(&p.host))?;
             Ok::<_, Error>(Wire { s, db: None, b: vec![], at: 0, used: 0 })
         };
-        go().map_err(|_| "IOERR error or timeout connecting to the client".into())
+        go().map_err(|e| {
+            crate::log::warn(&format!("MIGRATE cannot reach {}:{}: {e}", p.host, p.port));
+            "IOERR error or timeout connecting to the client".into()
+        })
     }
     /// What has to go before the keys, and how many answers that gives.
     fn hello(&self, p: &Plan) -> (Vec<u8>, usize) {
@@ -130,7 +136,7 @@ impl Wire {
     fn ask(&mut self, b: &[&[u8]], n: usize) -> (Vec<Vec<u8>>, Option<(bool, Error)>) {
         (self.b.clear(), self.at = 0);
         for b in b {
-            if let Err(e) = self.s.write_all(b) {
+            if let Err(e) = self.s.write_all(b).and_then(|_| self.s.flush()) {
                 return (vec![], Some((true, e)));
             }
         }
@@ -162,7 +168,7 @@ fn hand_over(p: &Plan, from: &mut dyn Source) -> Result<usize, String> {
     let old = IDLE.lock().unwrap().remove(&name);
     let mut w = old.map_or_else(|| Wire::open(p), Ok)?;
     let set = |w: &Wire| {
-        let _ = (w.s.set_read_timeout(Some(p.wait)), w.s.set_write_timeout(Some(p.wait)));
+        let _ = (w.s.to.set_read_timeout(Some(p.wait)), w.s.to.set_write_timeout(Some(p.wait)));
     };
     set(&w);
     let restore: &[u8] = if srv().has(gate::CLUSTER) { b"RESTORE-ASKING" } else { b"RESTORE" };

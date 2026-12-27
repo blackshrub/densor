@@ -35,8 +35,6 @@ pub mod flag {
     pub const QUICK: u64 = 1 << 37;
     /// Has one key, its first argument, never waits, and lets others go on.
     pub const ONE: u64 = 1 << 36;
-    /// Not shown by COMMAND INFO.
-    pub const HIDDEN: u64 = NO_MANDATORY_KEYS | PROTECTED | u64::MAX << 32;
 }
 /// Categories of commands, for access rules.
 pub mod category {

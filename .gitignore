@@ -1,3 +1,4 @@
 /target
 *.rdb
 *.aof
+/bench/servers

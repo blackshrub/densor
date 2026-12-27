@@ -715,7 +715,7 @@ fn raise(vm: &mut Vm, h: &mut dyn Host, msg: &str) -> LuaError {
     LuaError { value: fault(vm, &n, msg.as_bytes(), false), fatal: false }
 }
 pub fn sha1(b: &[u8]) -> [u8; 40] {
-    let d = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, b);
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, b);
     let mut s = [0; 40];
     for (i, x) in d.as_ref().iter().enumerate() {
         s[2 * i] = b"0123456789abcdef"[(x >> 4) as usize];

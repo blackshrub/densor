@@ -498,9 +498,6 @@ impl Ctx<'_> {
         self.s.unlock_all(&seg, true, false);
         r
     }
-    pub fn small_error(&mut self, e: Fail) {
-        self.out.error(&e.0);
-    }
     /// An event and a mark for a key of another database.
     pub fn changed_in(&mut self, db: usize, class: i64, event: &str, key: &[u8]) {
         self.dirty += 1;

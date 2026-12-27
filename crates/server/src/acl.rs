@@ -602,6 +602,9 @@ impl User {
     pub fn may_all(&self) -> bool {
         self.may_all
     }
+    pub fn is_on(&self) -> bool {
+        self.on
+    }
     /// New connections belong to this user without a login.
     pub fn logs_in_alone(&self) -> bool {
         self.on && self.no_pass
@@ -674,7 +677,7 @@ fn show_all(l: &[Rules], o: &mut Vec<u8>) {
     }
 }
 fn sha(p: &[u8]) -> String {
-    text::hex(ring::digest::digest(&ring::digest::SHA256, p).as_ref())
+    text::hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, p).as_ref())
 }
 
 /// All users and roles.
@@ -945,7 +948,7 @@ impl Acl {
     pub fn digest(&self) -> String {
         let mut d = [0u8; 32];
         for l in self.lines() {
-            let x = ring::digest::digest(&ring::digest::SHA256, &l);
+            let x = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &l);
             d.iter_mut().zip(x.as_ref()).for_each(|(a, b)| *a ^= b);
         }
         text::hex(&d)
@@ -1131,7 +1134,7 @@ fn show_more(l: &[Rules], o: &mut Out) {
     }
 }
 /// In the order of the counters in INFO.
-const REASONS: [&str; 5] = ["auth", "command", "key", "channel", "database"];
+const REASONS: [&str; 6] = ["auth", "command", "key", "channel", "database", "tls-cert"];
 
 pub fn check(me: &Client, cmd: &Command, a: Args) -> Result<(), Denied> {
     // In a transaction an earlier SELECT may have changed the database. The conditions of EXEC come before that.
@@ -1168,6 +1171,10 @@ pub fn denied(now: u64, me: &Client, cmd: &Command, a: Args, e: Denied, context:
 pub fn refused(now: u64, me: &Client, word: &[u8], user: &[u8]) {
     let context = if me.multi.is_some() { "multi" } else { "toplevel" };
     srv().acl.note(now, me, 0, context, word, user);
+}
+/// A client showed a certificate, and there is no user of that name who may log in.
+pub fn no_user(now: u64, me: &Client, name: &[u8]) {
+    srv().acl.note(now, me, 5, "toplevel", b"", name);
 }
 #[inline(always)]
 pub fn outdated(me: &Client) -> bool {
