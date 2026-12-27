@@ -158,7 +158,7 @@ impl Thread {
             now: clock::now_ms(),
             at: 0,
             until: 0,
-            mark: (clock::now_ms(), clock::ticks()),
+            mark: (clock::now_us(), clock::ticks()),
             st: &sv.stats[id],
             fx: Effects::default(),
             feeding: false,
