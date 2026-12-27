@@ -1,0 +1,116 @@
+# Compatibility
+
+Densor speaks the protocol of Redis (RESP2 and RESP3), and its commands follow Redis 7.2 and Valkey 9.2. Where the two
+differ, Redis 7.2 decides. This page lists what is missing, what is different, and which tests fail.
+
+## What was checked, and how
+
+| | Result |
+|---|---|
+| Test suite of Valkey 7.2.17 with Densor in place of the server, 80 files, 27 December 2026 | 3,291 pass, 72 fail |
+| Its file for encrypted connections, run with TLS | 6 pass, 3 fail |
+| Its tests for Sentinel, with five Densor servers and five Sentinels of Valkey | 221 of 221 pass |
+| Replication with Redis 8.12.2 and Valkey 9.2.2, in both directions | the same `DEBUG DIGEST` on both sides |
+| `dump.rdb` and `appendonlydir` of Redis 8.12.2 and Valkey 9.2.2, read by Densor, and the other way | the same `DEBUG DIGEST` |
+
+Two parts of the suite are not in the number. The tests for the cluster (`unit/cluster`) need the cluster, which Densor does not
+have yet, and `unit/violations` needs far more memory than the other tests. Some tests do random things, so the number of checks
+differs a little from run to run.
+
+`INFO` says `redis_version:7.2.4` for clients that look at the version, `server_name:densor`, and the real version in
+`densor_version`.
+
+## Missing
+
+57 of the 425 commands and subcommands of Valkey 9.2.2:
+
+- **Cluster:** `CLUSTER` with its 36 subcommands, `ASKING`, `READONLY`, `READWRITE`, `CLUSTERSCAN`
+- **The path hash type of Valkey 9.2:** `PHSET`, `PHGET`, `PHMSET`, `PHMGET`, `PHGETALL`, `PHDEL`, `PHSCAN`, `PHPREFIXES`,
+  `PHPATHCOUNT`, `PHPATHDEL`, `PHPATHEXISTS`, `PHPATHSCAN`
+- **Others:** `HOTKEYS` with 3 subcommands, `CLIENT IMPORT-SOURCE`, `CONFIG INFO`
+
+Also missing are modules, the debugger for scripts (`SCRIPT DEBUG`), the setting `lua-enable-insecure-api`, and `DEBUG MALLCTL`.
+
+## Different
+
+**Order between connections.** Several threads run commands at the same time. A connection gets its replies in order, as
+always. Between two connections there is an order only when one of them has its reply before the other one sends.
+
+**Memory.** Densor packs values before it evicts anything. The limit holds for the whole server, and under load it can be
+exceeded by about 1% for a moment. `OBJECT ENCODING` names the encoding that Redis would use for a value of that size, the
+data itself is stored in another way.
+
+**Eviction.** All policies of Redis exist, and which keys go first is an estimate. `OBJECT IDLETIME` is coarse.
+`OBJECT FREQ` answers 5, 6, 8 or 12. `RESTORE` accepts `IDLETIME` and `FREQ` and does not keep them.
+
+**Files.** The log of changes keeps the layout of Redis 7, with a base and parts. When it is switched on and only a `dump.rdb`
+exists, the server loads that file, where Redis starts empty. With `appendfsync everysec` the log is written before the
+replies go out, so a killed process loses no answered write. A power cut can still cost the last second.
+
+**Replication.** `redis.set_repl` cannot send a change only to the log or only to the replicas, because both read the same
+stream. What a client writes on a replica with `replica-read-only no` does not go into that replica's log.
+
+**Access rules.** Rules follow Valkey 7.2, with the roles and database rights of 9.2. A file of users without the user
+`default` leaves `requirepass` as it is. `ACL LOAD` keeps the connections of users that remain.
+
+**Encrypted connections.** TLS 1.0 and 1.1, ciphers without forward secrecy and certificates of version 1 are refused, because
+none of them protects a connection today. `tls-dh-params-file`, `tls-session-cache-timeout` and
+`max-new-tls-connections-per-cycle` are accepted and change nothing.
+
+**Settings without an effect so far:** `server-cpulist`, `bio-cpulist`, `aof-rewrite-cpulist`, `bgsave-cpulist`,
+`availability-zone`.
+
+**Processes.** Snapshots and rewrites run in threads. There is no child process that a tool could look for, no second set of
+memory pages, and `oom-score-adj` sets the value of the one process.
+
+## The tests that fail
+
+Names as in the suite, with what the test expected to see.
+
+| File | Test | What it wanted |
+|---|---|---|
+| `unit/scripting` | CLUSTER RESET can not be invoke from within a script (4 times) | the message "command is not allowed", `CLUSTER` is unknown here |
+| | Test selective replication of certain Redis commands from Lua (4 times) | changes that go only to the replicas |
+| | Dynamic reset of lua engine with insecure API config change (3 forms) | `getfenv` in scripts |
+| | The debugger for scripts is not available, and the end of the file after it (2 lines) | `SCRIPT DEBUG` |
+| `unit/type/set` | SRANDMEMBER with a dict containing long chain | a hash table in the middle of being rebuilt |
+| | SMOVE: 6 tests after it | another value of a setting that the test before leaves behind when it stops |
+| `integration/replication` | diskless fast replicas drop during rdb pipe, diskless timeout replicas drop during rdb pipe, diskless replication child being killed is collected, diskless replication read pipe cleanup | log lines and a child process of the original |
+| | replica can handle EINTR if use diskless load | the software watchdog |
+| | diskless loading short read | passes on most runs |
+| `integration/corrupt-dump` | valid zipped hash header, dup records; hash empty zipmap; string length overflows the allocation size; LZF string length overflows the allocation size | other words in the log. The damaged data is refused |
+| | Can't start src/valkey-server | a start with a damaged file, which Densor refuses |
+| `integration/shutdown` | Shutting down master waits for replica then aborted | an order between three connections. Passes on most runs |
+| `integration/rdb` | Test child sending info | a child process that reports |
+| `integration/logging` | Server is able to generate a stack trace on selected systems | the name of a C function |
+| `integration/valkey-cli` | Test command-line hinting, latest server | the options of 7.2 for `ZRANGE`. `XX` came with Valkey 9.2 |
+| `unit/acl` | ACL requires explicit permission for scripting for EVAL_RO, EVALSHA_RO and FCALL_RO | the command `READONLY` |
+| | ACL load and save; ACL load and save with restricted channels | connections that `ACL LOAD` closes. Densor keeps them, see "Access rules" |
+| `unit/bitops` | BITCOUNT syntax error #1 | an error for `BITCOUNT key start`, which Valkey 9.2 allows |
+| `unit/client-eviction` | avoid client eviction when client is freed by output buffer limit | a client that is gone before the next command runs |
+| | BLMPOP + maxmemory-clients: eviction during ready-key reexec does not free the executing client | a client that is closed for its memory. None was |
+| `unit/dump` | RESTORE can set LRU; RESTORE can set LFU | see "Eviction" |
+| `unit/geo` | GEOSEARCH BYRADIUS and BYBOX one must exist | the text of 7.2, ours names `BYPOLYGON` too, as 9.2 does |
+| `unit/hyperloglog` | PFADD propagates elements applied before a corrupted sparse HLL error | half a command in the stream of changes. Here a command that fails changes nothing |
+| `unit/introspection` | CLIENT LIST; CLIENT INFO | the fields of 7.2. The field `watch` came later |
+| | CONFIG sanity | changes to a setting that is fixed at the start here |
+| `unit/introspection-2` | Operations in no-touch mode do not alter the last access time of a key | an exact access time |
+| | COMMAND LIST FILTERBY PATTERN | the command `CLUSTER HELP` |
+| `unit/latency-monitor` | LATENCY of expire events are correctly collected | the event `expire-cycle`, which did not come up |
+| `unit/lazyfree` | UNLINK can reclaim memory in background; FLUSHDB ASYNC can reclaim memory in background | more memory for the test data than Densor needs |
+| `unit/maxmemory` | slave buffer are counted correctly; replica buffer don't induce eviction | memory that stays the same. Here it went down in the meantime |
+| `unit/memefficiency` | DEBUG MALLCTL, and the end of the file after it (2 lines) | a command of the memory allocator |
+| `unit/obuf-limits` | No response for single command if client output buffer hard limit is enforced; No response for multi commands in pipeline if client output buffer limit is enforced | sizes of the original's buffers |
+| `unit/oom-score-adj` | CONFIG SET oom-score-adj works as expected; CONFIG SET oom score restored on disable | a child process with a value of its own, and the setting that the first test leaves behind |
+| `unit/other` | Don't rehash if redis has child process | the hash tables of the original |
+| | Process title set as expected | a title for the process, not built yet |
+| `unit/querybuf` | query buffer resized correctly; the same when not idle; the same with fat argv | the input buffer of the original |
+| `unit/replybufsize` | verify reply buffer limits | the reply buffer of the original |
+| `unit/shutdown` | Temp rdb will be deleted if we use bg_unlink when shutdown; Temp rdb will be deleted in signal handle | a file with the name of a child process |
+| `unit/type/hash` | Hash ziplist of various encodings; the same with sanitize dump | the order of the fields inside a value |
+| `unit/wait` | WAITAOF local wait and then stop aof | an order between two connections |
+| `unit/tls` | Verify tls-ciphers behaves as expected; Verify tls-prefer-server-ciphers behaves as expected | ciphers without forward secrecy |
+| | connTLSWritev stack overflow crash reproduction | replies that pile up in the original's buffers |
+
+Found another difference? Please open an [issue](https://github.com/blackshrub/densor/issues) with the commands that lead to
+it and the reply of Redis or Valkey.

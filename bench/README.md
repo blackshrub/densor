@@ -1,6 +1,6 @@
 # densor-bench
 
-A load generator and a trace player for servers that speak the protocol of Redis or the text protocol of memcached.
+A load generator and a trace player for servers that speak the protocol of Redis or the text protocol of Memcached.
 It has no dependency besides `libc`, and it works the same way for every server, so that the numbers can be compared.
 
     cargo build --release -p densor-bench
@@ -55,7 +55,7 @@ Two commands repeat all measurements, as root on a machine with Ubuntu 24.04 tha
     SERVER_CORES=0-7 LOAD_CORES=8-23 bench/race.sh 5 "densor valkey" race.tsv
     bench/table.py race.tsv
 
-- `servers.sh` knows how to start Densor, Redis, Valkey, Redict, KeyDB, Dragonfly, Garnet, memcached, Pogocache and Kvrocks,
+- `servers.sh` knows how to start Densor, Redis, Valkey, Redict, KeyDB, Dragonfly, Garnet, Memcached, Pogocache and Kvrocks,
   and holds the settings that each of them gets. Please open an issue when one of them could be set up better.
 - Everything runs in a network of its own (`unshare -n`), over the loopback device of the machine.
 - Three of the tests use [memtier_benchmark](https://github.com/RedisLabs/memtier_benchmark), so that not all of the

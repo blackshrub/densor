@@ -1,15 +1,34 @@
 # Product
 
-**For** teams that run Redis, Valkey, Memcached or a compatible service and pay for memory they mostly fill with similar records.
+**For** teams that run Redis, Valkey or a compatible service, split their data over a cluster because one thread is no longer
+enough, and pay for memory that mostly holds records which look alike.
 
-**Job.** Take the place of that service without a change in the application, need half the memory or less for real data such as JSON
-records, use every core, and never lose a write that was answered as durable.
+**Job.** Take the place of that service without a change in the application, and take away what their cluster was built around.
 
-**Three promises**, in this order. A change that breaks one of them is not merged.
+## What it answers
 
-1. *Memory.* Values, keys and collections are compressed by the server itself. Nobody trains a dictionary, sets a flag or changes a client.
-2. *Cores.* Every thread runs commands on the same data. No thread owns a key, so one busy key does not wait for one core.
-3. *Open.* Apache-2.0, no contributor agreement that would let anyone change the licence of the code later.
+Each of these lies in the design of the servers people use today, and changing it would mean starting over for them.
+
+| | Elsewhere | Densor | State |
+|---|---|---|---|
+| 1 | A key belongs to one thread, so data is cut into pieces | One index for all threads. No thread owns a key | works, scripts with writes still take turns |
+| 2 | A value is a lump of bytes that is kept in full | The server learns what records have in common and keeps it once | works |
+| 3 | `OK` goes out before a second server has the write | Two of three servers hold it before the answer | next |
+| 4 | Hundreds of thousands of lines of C between a client and the memory of the server | Rust. Parsers and scripts without `unsafe` | works, audit from outside missing |
+| 5 | The parts that a company needs are sold as another edition | One edition. All of it is open | parts of it, see the [roadmap](docs/ROADMAP.md) |
+
+Speed, memory and reliability are the proof of these answers. They stand on the [scoreboard](docs/SCOREBOARD.md), with the lines
+where somebody else is better.
+
+## Rules
+
+A change that breaks one of them is not merged.
+
+1. *Memory.* Values, keys and collections are packed by the server itself. Nobody trains a dictionary, sets a flag or changes a client.
+2. *Cores.* Every thread runs commands on the same data.
+3. *Open.* Apache-2.0, no contributor agreement that would let anyone change the licence later, and no second edition.
+4. *Way out.* Files and replication stay readable for Redis and Valkey, so leaving is as easy as coming.
+5. *Honest.* A claim needs a test that anybody can run again. What is not built is called not built.
 
 **Out of scope for now.** Vector search, full text search, time series, a module API in C.
 
@@ -31,3 +50,6 @@ records, use every core, and never lose a write that was answered as durable.
 - 2026-12-26: Rust. Shared index instead of data divided between threads. Compatible with the protocol, commands and files of Redis 7.2.
 - 2026-12-26: Apache-2.0.
 - 2026-12-26: Lua is our own interpreter in safe Rust. The C interpreter was the way into Redis, Valkey and Dragonfly more than once.
+- 2026-12-27: The project starts from what is wrong in the design of the others. A feature comes first when it removes such a weakness.
+- 2026-12-27: Whatever others sell in a paid edition is part of this one edition.
+- 2026-12-27: Cryptography that withstands quantum computers is on by default, and every algorithm can be changed while the server runs.

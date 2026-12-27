@@ -12,7 +12,7 @@ import statistics
 import sys
 
 NAMES = {"densor": "Densor", "redis": "Redis", "valkey": "Valkey", "dragonfly": "Dragonfly", "keydb": "KeyDB", "garnet": "Garnet",
-         "redict": "Redict", "kvrocks": "Kvrocks", "memcached": "memcached", "pogocache": "Pogocache"}
+         "redict": "Redict", "kvrocks": "Kvrocks", "memcached": "Memcached", "pogocache": "Pogocache"}
 RACE = {"p1": "one at a time", "p16": "16 at once", "p16w": "16 at once, only writes", "zipf": "16 at once, some keys much more often",
         "hot": "16 at once, all read one key", "hotw": "16 at once, one key, half of them writes", "p1w": "one at a time, only writes",
         "j1": "one at a time", "j16": "16 at once", "m1": "one at a time", "m16": "16 at once", "shake": "a new connection for each request"}
@@ -52,7 +52,7 @@ def judge(what, got, better):
     # Nothing to divide by: as good as it gets, for one of them or for both.
     ratio = 1 if a == b else a / b if b else 1e9
     state = "ahead" if ratio > 1.05 else "behind" if ratio < 1 / 1.05 else "tie"
-    return {"what": what, "state": state, "ratio": round(ratio, 3), "best": best, "values": got}
+    return {"what": what, "state": state, "ratio": float(f"{ratio:.4g}"), "best": best, "values": got}
 
 
 def medians(data, value, keep=lambda r: True):
@@ -121,7 +121,8 @@ def show(v, unit):
 def words(l):
     # How many times better or worse than the best of the others.
     r = l["ratio"]
-    return {"ahead": "**ahead**" if r > 1e6 else f"**ahead** {r:.2f}x", "tie": "tie", "behind": f"behind {1 / r:.2f}x" if r else "behind"}[l["state"]]
+    times = lambda x: f"{x:.2f}x" if x < 10 else f"{x:.0f}x"
+    return {"ahead": "**ahead**" if r > 1e6 else f"**ahead** {times(r)}", "tie": "tie", "behind": f"behind {times(1 / r)}" if r else "behind"}[l["state"]]
 
 
 if "--json" in sys.argv:

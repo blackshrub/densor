@@ -1,0 +1,5 @@
+server	case	records	bytes	rss0	used0	rss1	used1	seconds
+pogocache	small	2000000	160000000	8437760	0	274976768	0	3
+pogocache	events	1000000	488258617	8409088	0	582295552	0	5
+pogocache	commits	400000	65125153	8388608	0	98377728	0	3
+pogocache	idle	5000	0	8544256	0	8912896	0	66

@@ -1,35 +1,180 @@
+<a href="https://densor.io"><picture>
+  <source media="(max-width: 600px)" srcset="docs/pictures/pieces-phone.svg">
+  <img width="100%" src="docs/pictures/pieces.svg" alt="Put your cluster back into one server. Memory for 500 million JSON events: Redis 273 GiB in 12 processes, Valkey 271 GiB in 12 processes, Dragonfly 244 GiB in 8 pieces, Densor 70 GiB in one process. That gives 203 GiB back.">
+</picture></a>
+
 # Densor
 
-An in-memory data store that speaks the Redis protocol. It packs your values by itself, runs commands on every core,
-and is Apache-2.0.
+**An in-memory data store for the applications you already run on Redis or Valkey.**
 
-**Status: early.** The commands below answer today. Densor writes an append-only file and snapshots, and it replicates
-with other Densor servers, Valkey and Redis, in both directions. Sentinel can watch it and choose a new primary. The
-cluster is missing, and nobody has run it in production. Do not keep anything in it that you cannot load again from
-somewhere else.
+Your clients, commands and files stay as they are. Your data stays in one piece: every core works on all of it, and
+records that look alike share what they have in common. One process then holds what takes a cluster elsewhere.
 
-## Why
+[densor.io](https://densor.io) · [Start it](#start-it) · [Scoreboard](docs/SCOREBOARD.md) ·
+[How it works](docs/DESIGN.md) · [Roadmap](docs/ROADMAP.md) · [What is missing](#what-is-missing)
 
-**Memory.** Most of what fills a store such as Redis or Valkey is thousands of records that look alike: sessions,
-profiles, carts, events, usually as JSON. Densor learns which parts repeat and packs the values with a dictionary that it
-builds from your data. There is nothing to train, no setting to find and no change in the application.
+> **Early.** Densor passes 3,291 of 3,363 tests from the suite of Valkey 7.2, and nobody has run it in production yet.
+> Start it as a replica beside the server you have and compare. Nothing changes for your application until you point it
+> there.
 
-**Cores.** All threads work on one shared index. No thread owns a key, so a busy key does not wait for one core, and one
-process uses the whole machine.
+## Why you have a cluster
 
-**Licence.** Apache-2.0, without a contributor agreement. Contributed code stays under that licence, because nobody
-holds the right to change it.
+In Redis, Valkey and Dragonfly a key belongs to one thread, and a thread is one core. More load means more pieces. From
+then on your team looks after slots, resharding, `CROSSSLOT` errors, and the one key that everybody wants, which no
+additional server makes faster.
 
-## Try it
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/one-key-phone-dark.svg">
+  <source media="(max-width: 600px)" srcset="docs/pictures/one-key-phone-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/one-key-dark.svg">
+  <img width="100%" src="docs/pictures/one-key-light.svg" alt="Elsewhere a key belongs to one thread, and all clients that want it queue there. In Densor every thread works on every key. When all clients read the same key, Densor answers 18.9 million requests a second on 8 cores, Redis 2.9 million, Valkey 2.2 million, Dragonfly 1.6 million.">
+</picture>
 
-You need Linux and a current Rust toolchain.
+They say themselves that this stays:
+
+- Redis: "But for the foreseeable future, we will not abandon the basic principle of a shared-nothing, multi-process
+  architecture that Redis provides." ([2022](https://redis.io/blog/redis-architecture-13-years-later/))
+- Valkey, about running commands on several threads: "we think it will involve a lot of complexity and some coupling
+  which is not ideal for maintainability. [...] We're not sure if we will commit to this or not."
+  ([a contributor, May 2026](https://github.com/valkey-io/valkey/issues/2022#issuecomment-4546668314))
+- Dragonfly: "Each database shard is owned and accessed by a single thread."
+  ([documentation](https://github.com/dragonflydb/dragonfly/blob/main/docs/df-share-nothing.md))
+
+Densor has one index for all threads. A read takes no lock, a write locks a small part of the index, and `MGET`, `MULTI`
+and scripts may use any keys together, because there are no slots between them.
+
+Garnet, Memcached and Pogocache also let every thread work on every key. They come closest to Densor in the
+[speed test](#speed).
+
+## Most of your memory says the same thing
+
+Sessions, profiles, carts, events: thousands of records with the same field names and often the same values. Most stores
+keep each of them in full. Densor looks at your data while it runs, learns what repeats, and keeps that part once. You
+have nothing to train, to set or to change in the application.
+
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/memory-phone-dark.svg">
+  <source media="(max-width: 600px)" srcset="docs/pictures/memory-phone-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/memory-dark.svg">
+  <img width="100%" src="docs/pictures/memory-light.svg" alt="Memory for one record, compared with Redis 8.12: JSON events 151 instead of 587 bytes, 74% less. JSON events in a list 136 instead of 499, 73% less. Hashes with 8 fields 103 instead of 253, 59% less. Names in a set 41 instead of 58, 30% less. Members of a sorted set 31 instead of 42, 25% less. Random bytes 112 instead of 140, 20% less. Short JSON records 203 instead of 237, 14% less.">
+</picture>
+
+The JSON events are real: what happened on GitHub in four hours, from [GH Archive](https://www.gharchive.org). At the
+[price of ElastiCache](https://aws.amazon.com/elasticache/pricing/) for Valkey, $9.79 for one GiB and month
+(cache.r7g.large, on demand, us-east-1), 500 million of them cost about $1,970 a month less. Each replica saves the same
+amount again.
+
+Two servers need less in one of these cases: Kvrocks for random bytes, because it keeps its data on disk, and Dragonfly
+for the short JSON records.
+
+## Move over while it runs, and back
+
+Densor follows your running server as a replica, and your old server can follow Densor afterwards. So the way back stays
+open:
 
 ```sh
+densor-server --port 6380 --replicaof 127.0.0.1 6379     # copies everything, then follows every change
+valkey-cli -p 6380 info replication                      # wait for master_link_status:up
+valkey-cli -p 6380 replicaof no one                      # Densor takes writes, send your application to port 6380
+valkey-cli -p 6379 replicaof 127.0.0.1 6380              # the old server follows, in case you want to return
+```
+
+Tested in both directions with Redis 8.12.2 and Valkey 9.2.2, until both sides had the same digest over all their data.
+Densor reads and writes their `dump.rdb` and append-only files as well, and the Sentinels you have can watch it: when a
+primary dies, they put a replica in its place.
+
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/tests-phone-dark.svg">
+  <source media="(max-width: 600px)" srcset="docs/pictures/tests-phone-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/tests-dark.svg">
+  <img width="100%" src="docs/pictures/tests-light.svg" alt="One square for each test from the suite of Valkey 7.2: 3,291 pass, 72 fail.">
+</picture>
+
+[COMPATIBILITY.md](docs/COMPATIBILITY.md) names the tests that fail, the commands that are missing and everything that
+Densor does differently.
+
+## What others charge for is free here
+
+There is one edition. It has no licence key and no limit on cores, memory, servers or data centres. Whatever other makers
+keep for their paid editions belongs in it, and [the roadmap](docs/ROADMAP.md) says for each part how it will be better
+than the original.
+
+| | Others keep it for a paid edition or service | Densor |
+|---|---|---|
+| All cores, all memory | [Dragonfly][d] above 100 vCPU, [Redis Software][rk] by shard, [Aerospike][al] above 8 servers | **works** |
+| Encryption, login with a certificate | [Aerospike][a], [Hazelcast][h] | **works** |
+| Users, roles and rights | [Aerospike][a], [Hazelcast][h] | **works** |
+| A copy in another data centre | [Redis][rr], [Aerospike][a], [Hazelcast][h], [GridGain][g], [AWS][wg] | **works** |
+| A confirmed write survives the loss of a server | [Aerospike][a], [Hazelcast][h], [AWS][wm] | next |
+| Several data centres that all accept writes | [Redis][ro], [Aerospike][ax], [Hazelcast][h], [AWS][wr] | planned |
+| Backups to object storage, return to any moment | [Redis][rb], [Hazelcast][h], [GridGain][g] | planned |
+| Encrypted files | [Aerospike][a] | planned |
+| Audit record, single sign-on | [Redis][ra], [Aerospike][aa], [Hazelcast][h] | planned |
+| More data than memory | [Redis][rc], [AWS][wt] | planned |
+| Kubernetes operator, metrics, console | [Redis][rm], [Aerospike][a], [Hazelcast][h], [GridGain][g] | planned |
+
+Read on their pages on 27 December 2026. Some of it is free elsewhere too, and the roadmap says where.
+
+## Built to last
+
+A data store stays for ten or twenty years.
+
+- **Quantum computers.** Connections agree on their keys with X25519 and ML-KEM together, so what somebody records today
+  is meant to stay closed later. Certificates can be signed with ML-DSA (FIPS 204), for servers, clients and replicas,
+  and clients that do not know it yet get a second certificate. Checked with OpenSSL 3.5.9.
+- **New algorithms.** Certificates, ciphers and key exchange change while the server runs.
+- **More cores.** Up to 1,024 threads work on the same data, and a new machine needs no new division of the keys.
+- **Your way out.** The files keep the formats of Redis, and a Redis or Valkey server can take everything over while
+  Densor runs.
+- **The licence.** Apache-2.0 without a contributor agreement. Nobody holds the right to close the code later, and that
+  includes us.
+
+[What comes next](docs/ROADMAP.md#built-to-last) for encrypted files, ARM64 and signed releases is in the roadmap.
+
+## Speed
+
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/speed-phone-dark.svg">
+  <source media="(max-width: 600px)" srcset="docs/pictures/speed-phone-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/speed-dark.svg">
+  <img width="100%" src="docs/pictures/speed-light.svg" alt="Requests per second on 8 cores, Densor and nine other servers, with 16 requests at once on each connection: reads and writes 15.0 million, next Pogocache with 10.3. Only writes 14.0 million, next Pogocache with 9.2. Some keys more often 16.1 million, next Pogocache with 11.6. All read one key 18.9 million, next Garnet with 8.5. All change one key 4.0 million, next Garnet with 3.6. JSON values 9.8 million, next Pogocache with 8.5. One request at a time 1.63 million, Pogocache 1.65. JSON values one at a time 1.38 million, Pogocache 1.59.">
+</picture>
+
+We measured 41 things against Redis, Valkey, Dragonfly, KeyDB, Garnet, Redict, Kvrocks, Memcached and Pogocache. Densor is
+ahead in 23, level in 6 and behind in 12, and [the scoreboard](docs/SCOREBOARD.md) shows every one of them with all
+numbers. Behind are, among others, the slowest requests at a million a second, the memory of a connection that does
+nothing, and how long others wait during `KEYS`, `SMEMBERS` or a long script. Some of the 12 have been repaired since. They
+count when they have been measured again.
+
+The machine was rented for the purpose and did nothing else: Xeon Gold 6336Y, 8 cores for the server, the load on other
+cores of the same machine. [The raw data](bench/results/2026-12-27) is here, and `bench/setup.sh` followed by
+`bench/all.sh` repeats all of it on a machine of yours.
+
+## What is missing
+
+**`OK` does not mean yet that a second server has the write.** Redis, Valkey and Dragonfly answer before a copy exists, and
+when the server dies in that moment, a write you were told about is gone. Densor does the same today. Three servers of
+which two must have the write before the answer goes out are what we build next. Until then, keep nothing in Densor that
+you cannot load again from somewhere else.
+
+- A cluster over several machines. Today it is one server with replicas, and Sentinel for the failover.
+- 57 of the 425 commands of Valkey 9.2.2, most of them for the cluster.
+- Modules, search, vectors, time series, commands for JSON documents.
+- Scripts on several cores at once.
+- Packages, container images, and a test on ARM64.
+- An audit by somebody else, and experience in production.
+
+## Start it
+
+You need Linux on x86-64, a current [Rust toolchain](https://rustup.rs), a C compiler and CMake.
+
+```sh
+git clone https://github.com/blackshrub/densor && cd densor
 cargo build --release
 ./target/release/densor-server --port 6379
 ```
 
-Then use the client you already have:
+Then use the client you have:
 
 ```sh
 redis-cli set greeting hello
@@ -39,98 +184,74 @@ redis-cli zadd scores 42 Rina
 
 As long as no password is set, only clients on the same machine are served.
 
-## What answers today
-
-| Works | Missing |
-|---|---|
-| Strings, bitmaps, hashes (with expiry for single fields), lists, sets, sorted sets, streams with consumer groups, HyperLogLog, geo, `SORT` | The path hash type of Valkey 9.2 |
-| `MULTI` with the conditions of Valkey 9.2, blocking commands, publish and subscribe | |
-| A limit for memory with the policies of Redis, limits for clients, client side caching | |
-| Lua scripts and functions, with slow scripts that can always be stopped | Scripts on many cores at once |
-| Users, roles, rights on keys, channels and databases | |
-| TLS 1.2 and 1.3 for clients, replicas and `MIGRATE`, login with a certificate, new certificates without a restart | |
-| Append-only file and snapshots in the formats of Redis 7 and Valkey, `DUMP`, `RESTORE` and `MIGRATE` | |
-| Replicas, also of and for a Valkey or Redis server, `WAIT`, `WAITAOF`, planned `FAILOVER`, failover without an operator by Sentinel | Cluster |
-| `INFO`, `CONFIG`, `CLIENT`, `MONITOR`, slow log, latency monitor, `MEMORY` | `HOTKEYS` |
-
-That is 368 of the 425 commands and subcommands of Valkey 9.2.2. Most of the missing ones belong to the cluster, which
-comes next.
-
-## Encrypted connections
+<details>
+<summary><b>Encrypted connections</b></summary>
 
 The settings have the names that Redis and Valkey use:
 
 ```sh
-./target/release/densor-server --port 0 --tls-port 6379 \
+densor-server --port 0 --tls-port 6379 \
   --tls-cert-file server.crt --tls-key-file server.key --tls-ca-cert-file ca.crt
 ```
 
-Clients have to show a certificate that `ca.crt` signed, unless `tls-auth-clients` is `no`. With
-`tls-auth-clients-user CN` the name in the certificate is the user, and no password is needed. `tls-replication yes`
-encrypts the connection to a primary, `tls-cluster yes` the one of `MIGRATE`. With `tls-auto-reload-interval 60` the
-server looks every minute whether the files have changed.
+- Clients have to show a certificate that `ca.crt` signed, unless `tls-auth-clients` is `no`. With
+  `tls-auth-clients-user CN` the name in the certificate is the user, and no password is needed.
+- `tls-replication yes` encrypts the connection to a primary, `tls-cluster yes` the one of `MIGRATE`.
+- With `tls-auto-reload-interval 60` the server looks every minute whether the files have changed.
+- `tls-cert-file` takes ML-DSA certificates. `tls-alt-cert-file` and `tls-alt-key-file` hold the one for older clients.
+- `tls-protocols TLSv1.3` and `tls-groups X25519MLKEM768:SecP384r1MLKEM1024:MLKEM1024` let only connections in that
+  use post-quantum keys.
+- TLS 1.0 and 1.1 and ciphers without forward secrecy are not offered.
 
-Clients that can do it agree on their keys with X25519MLKEM768, so that nobody who records a connection today can read it
-with a quantum computer later. TLS 1.0 and 1.1 and ciphers without forward secrecy are not offered.
-
-## Moving from Redis or Valkey
-
-Start Densor as a replica of the server you have, wait for `master_link_status:up` in `INFO replication`, and point the
-clients to it. The other way works too, so you can go back:
-
-```sh
-redis-cli -p 6380 replicaof 127.0.0.1 6379
-redis-cli -p 6380 info replication
-redis-cli -p 6380 replicaof no one
-```
-
-Replication was tested in both directions with Valkey 9.2.2 and Redis 8.12.2: `DEBUG DIGEST` gives the same number on
-both sides, also after the connection was cut again and again. Valkey and Densor also read the `dump.rdb` and the
-`appendonlydir` of each other.
-
-## Measured so far
-
-The store without a server around it, on 8 threads of a Xeon Gold 6138 (2.0 GHz) in a virtual machine:
-
-| | |
-|---|---|
-| 10 million keys of 16 bytes with values of 64 bytes | 96 to 98 bytes of memory for each key |
-| Reads, writes | 24 to 27 million, 23 to 25 million a second |
-| 120,000 generated JSON profiles, 24.7 MB of text | 26.8 MB when written, 6.5 MB after 2.5 seconds of packing in the background |
-
-Run it yourself:
-
-```sh
-cargo run --release -p densor-store --features jemalloc --example speed 10000000 8
-RUST_TEST_NOCAPTURE=1 cargo test --release -p densor-store packs_by_itself
-```
-
-What happens to answered writes is a test too. `cargo test --release -p densor-server --test server` kills a server that
-eight clients write to, moves counters to another server while they are being changed, cuts the connection of a replica
-ten times, switches primary and replica, and starts the log, all under load. After each of these every number a client was
-told has to be there, and both sides, or the memory and the file, have to hold the same data.
-
-Comparisons with other servers will be published here together with the scripts that produce them, once Densor passes
-the test suite of Valkey. That includes the ones where another server is faster.
+</details>
 
 ## How it is built
 
 | Crate | Job |
 |---|---|
-| `densor-store` | Index, records, packing, large collections, snapshots without a fork |
-| `densor-server` | Network, commands, transactions, settings |
-| `densor-rdb` | Reads and writes RDB files and `DUMP` payloads of Redis and Valkey |
-| `densor-lua` | Lua 5.1 with the libraries scripts expect, in safe Rust |
+| `densor-store` | Index, records, packing, large collections, snapshots without a second process |
+| `densor-server` | Network, commands, transactions, replication, settings |
+| `densor-rdb` | Reads and writes the files and `DUMP` payloads of Redis and Valkey |
+| `densor-lua` | Lua 5.1 with the libraries that scripts expect |
 
-[docs/DESIGN.md](docs/DESIGN.md) explains the choices, [PRODUCT.md](PRODUCT.md) says what the project is for and what it
-leaves out.
+All of it is Rust. The parsers for foreign files and the script engine forbid `unsafe` code. The index and the network
+use it in about 240 places, each marked, and nobody from outside has audited them yet. For comparison: 12 of the
+[17 advisories](https://github.com/valkey-io/valkey/security/advisories) that Valkey published in 2026 are about memory,
+such as a pointer that is used after it was freed.
+
+What happens to answered writes is a test too. `cargo test --release -p densor-server --test server` kills a server that
+eight clients write to, cuts the connection of a replica ten times, switches primary and replica, and starts the log, all
+under load. After each of these, every number a client was told has to be there.
+
+[docs/DESIGN.md](docs/DESIGN.md) explains the choices, [PRODUCT.md](PRODUCT.md) what the project is for.
 
 ## Taking part
 
-Bug reports are most useful as the commands that lead to a wrong answer and the answer Redis or Valkey gives. Report
-security problems in private, with "Report a vulnerability" under the Security tab.
+Bug reports are most useful as the commands that lead to a wrong answer and the answer that Redis or Valkey gives. If a
+rival could be set up better in our comparison, tell us how. Report security problems in private, with "Report a
+vulnerability" under the Security tab.
 
 ## Licence
 
 Apache-2.0, see [LICENSE](LICENSE). [NOTICE](NOTICE) names the works that parts of Densor follow. Redis is a registered
-trademark of Redis Ltd. Valkey is a trademark of LF Projects, LLC. Densor belongs to neither of them.
+trademark of Redis Ltd. Valkey is a trademark of LF Projects, LLC. The other names belong to their owners. They stand here
+only to say what was compared, and Densor belongs to none of them.
+
+[a]: https://aerospike.com/products/features-and-editions/
+[aa]: https://aerospike.com/docs/database/manage/security/audit-trail/
+[al]: https://aerospike.com/docs/database/reference/limitations/
+[ax]: https://aerospike.com/docs/database/learn/architecture/xdr/
+[d]: https://www.dragonflydb.io/blog/introducing-dragonfly-enterprise
+[g]: https://www.gridgain.com/products/gridgain-platform
+[h]: https://docs.hazelcast.com/hazelcast/latest/getting-started/editions
+[ra]: https://redis.io/docs/latest/operate/rs/security/audit-events/
+[rb]: https://redis.io/docs/latest/operate/rs/databases/import-export/schedule-backups/
+[rc]: https://redis.io/compare/open-source/
+[rk]: https://redis.io/docs/latest/operate/rs/clusters/configure/license-keys/
+[rm]: https://redis.io/docs/latest/operate/rs/monitoring/metrics_stream_engine/
+[ro]: https://redis.io/docs/latest/operate/
+[rr]: https://redis.io/docs/latest/operate/rs/databases/import-export/replica-of/
+[wg]: https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Redis-Global-Datastore.html
+[wm]: https://docs.aws.amazon.com/memorydb/latest/devguide/what-is-memorydb.html
+[wr]: https://docs.aws.amazon.com/memorydb/latest/devguide/multi-region.html
+[wt]: https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/data-tiering.html

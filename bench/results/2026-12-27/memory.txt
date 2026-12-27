@@ -1,0 +1,96 @@
+
+small
+  server         RSS each   counts each   data each     empty, MB
+  kvrocks            85.6           0.0        80.0          47.0
+  densor            111.8          87.6        80.0          10.6
+  valkey            117.8         113.5        80.0          15.9
+  dragonfly         131.3         130.1        80.0          21.5
+  pogocache         133.3           0.0        80.0           8.4
+  redis             140.2         134.1        80.0          14.2
+  redict            157.7         152.4        80.0          11.8
+  memcached         161.3         139.0        80.0           5.3
+  keydb             181.7         172.6        80.0          24.8
+  garnet            641.0           0.0        80.0          80.8
+
+events
+  server         RSS each   counts each   data each     empty, MB
+  densor            150.8         122.0       488.3          10.5
+  kvrocks           191.6           0.0       488.3          47.0
+  dragonfly         525.0         517.2       488.3          21.5
+  pogocache         573.9           0.0       488.3           8.4
+  valkey            583.0         573.7       488.3          16.0
+  redis             586.6         570.3       488.3          14.3
+  redict            600.7         588.6       488.3          11.9
+  keydb             620.2         604.6       488.3          24.7
+  memcached         639.5         547.3       488.3           5.4
+  garnet          1,575.0           0.0       488.3          80.5
+
+commits
+  server         RSS each   counts each   data each     empty, MB
+  dragonfly         182.3         172.7       162.8          21.6
+  densor            203.3         131.9       162.8          10.4
+  kvrocks           216.2           0.0       162.8          46.9
+  valkey            220.4         216.0       162.8          15.9
+  pogocache         225.0           0.0       162.8           8.4
+  redis             237.3         220.1       162.8          14.1
+  redict            248.9         239.3       162.8          11.9
+  keydb             279.1         255.2       162.8          24.5
+  memcached         280.2         221.8       162.8           5.4
+  garnet          2,529.0           0.0       162.8          80.6
+
+hash
+  server         RSS each   counts each   data each     empty, MB
+  densor            102.8          91.8       159.5          10.6
+  kvrocks           123.4           0.0       159.5          46.9
+  redis             252.6         242.5       159.5          14.3
+  valkey            252.7         247.0       159.5          16.0
+  dragonfly         257.8         254.7       159.5          21.5
+  redict            270.5         262.4       159.5          11.9
+  keydb             302.5         282.9       159.5          24.9
+  garnet          2,753.3           0.0       159.5          80.3
+
+zset
+  server         RSS each   counts each   data each     empty, MB
+  densor             31.5          25.0        24.9          10.3
+  redis              42.2          36.1        24.9          14.0
+  valkey             51.4          49.0        24.9          16.0
+  dragonfly          57.5          47.3        24.9          21.6
+  redict             72.1          69.9        24.9          11.8
+  keydb              74.6          70.9        24.9          24.7
+  kvrocks           103.5           0.0        24.9          46.9
+  garnet            400.0           0.0        24.9          80.6
+
+set
+  server         RSS each   counts each   data each     empty, MB
+  densor             40.7          24.3        32.2          10.6
+  redis              58.0          52.5        32.2          14.0
+  redict             60.0          52.5        32.2          11.8
+  kvrocks            61.3           0.0        32.2          47.0
+  valkey             62.8          65.3        32.2          15.9
+  dragonfly          67.0          45.9        32.2          21.6
+  keydb              78.4          70.7        32.2          24.7
+  garnet            114.2           0.0        32.2          80.5
+
+list
+  server         RSS each   counts each   data each     empty, MB
+  densor            136.4          85.5       466.6          10.4
+  kvrocks           250.2           0.0       466.6          46.9
+  valkey            497.4         488.2       466.6          15.8
+  redict            498.2         488.2       466.6          11.8
+  redis             498.7         488.2       466.6          14.3
+  keydb             499.8         490.3       466.6          24.7
+  dragonfly         576.3         488.5       466.6          21.6
+  garnet            608.0           0.0       466.6          80.6
+
+idle
+  server         RSS each   counts each   data each     empty, MB
+  pogocache          73.7           0.0         0.0           8.5
+  memcached         681.6           0.0         0.0           5.4
+  densor          1,200.9       1,020.2         0.0          10.5
+  valkey          1,364.0       1,831.0         0.0          15.9
+  redict          2,043.1       2,367.0         0.0          11.9
+  kvrocks         3,561.9           0.0         0.0          46.9
+  redis           3,683.9       3,762.3         0.0          14.3
+  keydb          13,694.6      33,753.8         0.0          24.6
+  dragonfly      16,078.4           0.0         0.0          21.6
+  garnet         33,823.1           0.0         0.0          80.6
