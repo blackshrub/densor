@@ -87,7 +87,11 @@ pub(crate) struct Dead {
 struct Open {
     db: u32,
     kept: u32,
+    /// It is for records that this thread moves, not for what is new.
+    moved: bool,
     block: u32,
+    /// The number that the block got when this thread opened it.
+    seq: u64,
     at: usize,
     end: usize,
 }
@@ -108,6 +112,8 @@ pub struct Local {
     pub born: u64,
     /// The block whose records are being moved: whether an eviction has seen them, and their age.
     pub(crate) moving: Option<(u32, u64)>,
+    /// Work on a block that this thread does in between, a few records at a time.
+    pub(crate) task: Option<crate::tidy::Task>,
 }
 /// Frees most of the room of a list that was long for once.
 pub fn give_back<T>(v: &mut Vec<T>) {
@@ -179,6 +185,7 @@ impl Store {
             grown: Default::default(),
             born: 0,
             moving: None,
+            task: None,
         }
     }
     #[inline(always)]
@@ -343,17 +350,17 @@ impl Store {
         due: u64,
     ) -> u64 {
         let n = room(code, exp != 0, val.iter().map(|v| v.len()).sum());
-        let (kept, age) = l.moving.unwrap_or((0, l.now));
-        let i = match l.open.iter().position(|o| o.db == db.id && o.kept == kept) {
+        let (moved, (kept, age)) = (l.moving.is_some(), l.moving.unwrap_or((0, l.now)));
+        let i = match l.open.iter().position(|o| o.db == db.id && o.kept == kept && o.moved == moved) {
             Some(i) => i,
             None => {
                 l.open.retain(|o| self.owner(o.db).is_some());
-                l.open.push(Open { db: db.id, kept, block: 0, at: 0, end: 0 });
+                l.open.push(Open { db: db.id, kept, moved, block: 0, seq: 0, at: 0, end: 0 });
                 l.open.len() - 1
             }
         };
         let o = &mut l.open[i];
-        if o.at + n > o.end || self.arena.meta(o.block).closed.load(Relaxed) != 0 {
+        if o.at + n > o.end || !self.is_open(o) {
             self.next_block(o, age);
         }
         let m = self.arena.meta(o.block);
@@ -361,7 +368,7 @@ impl Store {
         let w = unsafe { write(self.arena.at(o.at), flag, code, key, exp, val) };
         debug_assert_eq!(w, n);
         let loc = (o.at / 2) as u64;
-        let age = if l.moving.is_none() {
+        let age = if !moved {
             age
         } else {
             // What comes from several blocks has an age between theirs.
@@ -383,15 +390,31 @@ impl Store {
         db.counts[l.id].live.fetch_add(n as i64, Relaxed);
         loc
     }
+    /// False when the background pass has taken the block, which may even belong to another thread by now. Until the end
+    /// of the turn it stays as it is.
+    #[inline(always)]
+    fn is_open(&self, o: &Open) -> bool {
+        let m = self.arena.meta(o.block);
+        m.closed.load(Acquire) == 0 && m.seq.load(Relaxed) == o.seq
+    }
     fn next_block(&self, o: &mut Open, age: u64) {
-        if o.end != 0 {
-            self.arena.meta(o.block).closed.store(2, Release);
+        let more = o.end != 0;
+        if more && self.is_open(o) {
+            // The pass may ask for it in this moment: then it closes the block itself.
+            let _ = self.arena.meta(o.block).closed.compare_exchange(0, 2, AcqRel, Relaxed);
+            self.tidy.note();
             self.tidy.wake();
         }
-        o.block = self.arena.alloc(o.db);
+        o.block = self.arena.alloc(o.db, more);
         let m = self.arena.meta(o.block);
+        o.seq = m.seq.load(Relaxed);
         m.kept.store(o.kept, Relaxed);
         m.age.store(age, Relaxed);
+        if o.moved {
+            // What comes here was looked at, or `renew` says that it was not.
+            m.looked.store(self.tidy.version(), Relaxed);
+            m.raw.store(0, Relaxed);
+        }
         o.at = o.block as usize * BLOCK + 2;
         o.end = (o.block as usize + 1) * BLOCK;
     }

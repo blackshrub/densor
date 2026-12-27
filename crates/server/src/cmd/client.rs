@@ -633,6 +633,9 @@ impl Filter {
 /// Ends the connection of another client. From now on nobody finds it any more.
 pub fn end(t: &mut Thread, i: &Info) {
     i.dead.store(true, SeqCst);
+    if i.flags.load(Relaxed) & state::PRIMARY != 0 {
+        srv().link.ended.store(i.id, SeqCst);
+    }
     i.hang_up();
     srv().clients[i.thread()].lock().unwrap().remove(&i.id);
     if let Some(w) = i.waiter.lock().unwrap().clone() {

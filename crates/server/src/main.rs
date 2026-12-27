@@ -291,12 +291,21 @@ fn run(c: config::Config) {
         });
     }
     let _ = sv.store.tidy.hook.set(Box::new(exec::gone));
+    memory::thread("blocks", move || {
+        crash::enter();
+        loop {
+            sv.store.arena.prepare();
+        }
+    });
     memory::thread("tidy", move || {
         let mut t = exec::Thread::new(sv.workers + server::helper::TIDY);
         let mut quiet = 0;
-        memory::enter_background();
+        let mut load = Load::default();
         crash::enter();
         loop {
+            // When the workers need all cores, this thread gives each of them back after a moment.
+            let pause = if load.is_high(sv) && !sv.store.tidy.hurries(clock::now_ms()) { 50 } else { 0 };
+            sv.store.tidy.pause.store(pause, std::sync::atomic::Ordering::Relaxed);
             let more = evict::behind(&mut t) | sv.store.tidy(&mut t.l, clock::now_ms());
             sv.link.expire_own(&mut t);
             sv.failover.look(&mut t);
@@ -341,6 +350,26 @@ fn run(c: config::Config) {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     cron::run()
+}
+/// How busy the workers are.
+#[derive(Default)]
+struct Load {
+    at: u64,
+    busy: u64,
+    high: bool,
+}
+impl Load {
+    /// Whether they were at work for more than a quarter of the time, judged about 20 times a second.
+    fn is_high(&mut self, sv: &server::Server) -> bool {
+        let (now, n) = (clock::ticks(), sv.workers);
+        let took = now.wrapping_sub(self.at);
+        if clock::to_us(took) >= 50_000 {
+            let busy = sv.stats[..n].iter().map(|s| s.busy.get()).sum::<u64>();
+            self.high = busy.saturating_sub(self.busy) > took / 4 * n as u64;
+            (self.at, self.busy) = (now, busy);
+        }
+        self.high
+    }
 }
 /// Reads what the disk holds.
 fn load(sv: &'static server::Server) {

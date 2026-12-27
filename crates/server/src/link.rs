@@ -33,6 +33,9 @@ pub struct Link {
     /// Raised whenever that changes. What an old link still brings counts for nothing.
     version: AtomicU64,
     state: AtomicU8,
+    /// The number of its connection among the clients, and of the one that somebody ended here.
+    id: AtomicU64,
+    pub ended: AtomicU64,
     /// Our data is the one of our history at our place in it, so a primary may let us go on from there.
     known: AtomicBool,
     /// The database of the last change.
@@ -106,6 +109,13 @@ impl Link {
         let at = self.owes.load(SeqCst);
         if at != 0 && at <= to {
             call();
+        }
+    }
+    /// The state as others see it. A connection that somebody ended is down, also before its thread knows it.
+    fn now(&self) -> u8 {
+        match self.state.load(SeqCst) {
+            UP if self.ended.load(SeqCst) == self.id.load(SeqCst) => CONNECT,
+            s => s,
         }
     }
     /// False when this link is not wanted any more.
@@ -264,7 +274,7 @@ pub struct Upstream {
 pub fn upstream() -> Option<Upstream> {
     let l = &srv().link;
     let (host, port) = l.to.lock().unwrap().clone()?;
-    let state = match l.state.load(SeqCst) {
+    let state = match l.now() {
         NONE => "none",
         CONNECT => "connect",
         CONNECTING => "connecting",
@@ -276,13 +286,13 @@ pub fn upstream() -> Option<Upstream> {
 }
 /// Changes of the primary arrive.
 pub fn linked() -> bool {
-    srv().link.state.load(SeqCst) == UP
+    srv().link.now() == UP
 }
 /// The first fields of INFO about replication.
 pub fn info(f: &mut dyn FnMut(&str, String)) {
     let (sv, l, now) = (srv(), &srv().link, clock::now_ms());
     let Some((host, port)) = l.to.lock().unwrap().clone() else { return f("role", "master".into()) };
-    let s = l.state.load(SeqCst);
+    let s = l.now();
     let known = s == UP || l.known.load(SeqCst);
     let at = if known { sv.feed.position() } else { 1 };
     let since = |t: &AtomicU64| (now.saturating_sub(t.load(SeqCst)) / 1000) as i64;
@@ -528,6 +538,7 @@ impl Wire {
         r.me.show();
         sv.clients[me].lock().unwrap().insert(id, r.me.info.clone());
         sv.link.heard.store(now, SeqCst);
+        sv.link.id.store(id, SeqCst);
         let info = r.me.info.clone();
         Wire { fd, version, id, b: vec![], at: 0, places: vec![], told: now, old: false, why: None, info }
     }

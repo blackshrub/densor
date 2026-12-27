@@ -8,8 +8,8 @@ use densor_store::db::{Db, Local};
 use densor_store::pack;
 use std::cell::Cell;
 use std::ptr::null_mut;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::*};
-use std::sync::{Mutex, OnceLock};
 use tikv_jemalloc_sys as je;
 
 /// Bytes that one thread took from the allocator and gave back to it.
@@ -30,11 +30,6 @@ static THREADS: Mutex<Vec<Counter>> = Mutex::new(vec![]);
 static ENDED: AtomicI64 = AtomicI64::new(0);
 static PEAK: AtomicU64 = AtomicU64::new(0);
 static START: AtomicU64 = AtomicU64::new(0);
-/// The background thread. It takes memory to pack and to learn, and gives it back.
-static TIDY: OnceLock<Counter> = OnceLock::new();
-/// What it used without `pack::WORK` when it began to take memory for a moment only, or NONE.
-static SINCE: AtomicI64 = AtomicI64::new(NONE);
-const NONE: i64 = i64::MIN;
 
 /// Asks the allocator. The name ends with a zero byte.
 fn ask<T: Copy>(name: &[u8], none: T) -> T {
@@ -104,14 +99,6 @@ pub fn real(bytes: usize) -> usize {
     // SAFETY: a plain question, and the size is not zero.
     if bytes == 0 { 0 } else { unsafe { je::nallocx(bytes, 0) } }
 }
-/// The calling thread is the one that packs and learns.
-pub fn enter_background() {
-    let _ = TIDY.set(OWN.get().expect("its memory counts"));
-    let _ = pack::BRIEFLY.set(|on| {
-        let c = TIDY.get().expect("set before");
-        SINCE.store(if on { c.net() - pack::WORK.load(Relaxed) as i64 } else { NONE }, Release);
-    });
-}
 /// The calling thread has just counted what its clients cost. With a limit for clients, what they take from now on is
 /// not known until the next time: they may have to go for it, and then no key has to.
 pub fn settle() {
@@ -126,6 +113,14 @@ pub fn settle() {
     OWN.set(Some(c));
     at.store(c.net(), Relaxed);
 }
+/// What `f` takes or frees has nothing to do with the clients of this thread.
+pub fn apart<T>(f: impl FnOnce() -> T) -> T {
+    let Some((c, at)) = OWN.get().and_then(|c| c.settled.map(|s| (c, s))) else { return f() };
+    let before = c.net();
+    let r = f();
+    at.fetch_add(c.net() - before, Relaxed);
+    r
+}
 /// What clients of other threads took in this moment.
 fn unsettled() -> u64 {
     let me = OWN.get();
@@ -137,26 +132,18 @@ fn unsettled() -> u64 {
 pub fn used() -> u64 {
     sum().0
 }
-/// The same, and how many of them the background thread works with: they are no data.
+/// The same, and how many of them are only there to pack values and to learn: they are no data.
 fn sum() -> (u64, u64) {
-    let (tidy, since) = (TIDY.get().map(|c| c.took.as_ptr()), SINCE.load(Acquire));
-    let mut work = if since == NONE { pack::WORK.load(Relaxed) as i64 } else { 0 };
-    let mut heap = ENDED.load(Relaxed);
-    for c in THREADS.lock().unwrap().iter() {
-        let n = c.net();
-        heap += n;
-        if since != NONE && Some(c.took.as_ptr()) == tidy {
-            work = n - since;
-        }
-    }
+    let heap = ENDED.load(Relaxed) + THREADS.lock().unwrap().iter().map(|c| c.net()).sum::<i64>();
     let n = heap.max(0) as u64 + srv().store.live() + srv().store.touched();
     if n > PEAK.load(Relaxed) {
         PEAK.fetch_max(n, Relaxed);
     }
-    (n, work.max(0) as u64)
+    (n, pack::WORK.load(Relaxed))
 }
 /// The server is ready: what it uses now is not data.
 pub fn started() {
+    let _ = pack::TAKEN.set(|| OWN.get().map_or(0, |c| c.net()));
     START.store(used(), Relaxed);
 }
 pub fn forget_peak() {

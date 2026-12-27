@@ -4,7 +4,6 @@ use crate::arena::BLOCK;
 use crate::chunk::{COOL, Chunk, DENSE, PACKED as PACKED_PIECE};
 use crate::db::{Db, Dead, Key, Local, Store};
 use crate::dict::{Dict, Shape};
-use crate::epoch::wait;
 use crate::index::prefetch;
 use crate::list::List;
 use crate::map::{Hash, Map};
@@ -19,20 +18,33 @@ use std::collections::{HashMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// A block that holds only few keys to expire waits at most this many milliseconds.
 pub(crate) const LATE: u64 = 60_000;
 const BATCH: usize = 64;
+/// The longest that a step of the background work takes, before others get their turn.
+const STEP: Duration = Duration::from_micros(100);
 /// Values shorter than this stay as they are.
 const SHORT: usize = 32;
 /// Milliseconds between two looks at all blocks, and before a new block or a changed large value is packed.
 const PLAN: u64 = 50;
 const COOLING: u64 = 300;
 const COOLING_LARGE: u64 = 1000;
+/// What was written within this time is not packed when it moves: it may soon be written again.
+const FRESH: u64 = 2000;
 const CLASSES: usize = 256 * 8;
 /// The first dictionary of a class is made from this many bytes, later ones each time from 8 times as many.
 const FIRST: u64 = 2 << 20;
+/// The largest dictionary.
+const LARGEST: usize = 112 << 10;
+/// So many bytes of a large value are packed at a time: its lock is held.
+const VISIT: isize = 48 << 10;
+/// An open block with this many bytes is taken from its thread when most of them are dead, or when they could be packed
+/// and nothing was added for so many milliseconds.
+const STALE: u64 = 64 << 10;
+const QUIET: u64 = 5000;
 
 /// What the background pass removed. Called while the lock of the key is held.
 pub enum Gone<'a> {
@@ -103,20 +115,91 @@ impl Learn {
     }
 }
 enum Job {
-    Look(u32),
-    Clean(u32),
     Expire(u32),
+    Clean(u32),
+    Look(u32),
+}
+/// Blocks with work, each list with the most urgent one at its end.
+#[derive(Default)]
+struct Jobs {
+    due: Vec<u32>,
+    clean: Vec<u32>,
+    /// What is in them was not packed yet.
+    new: Vec<u32>,
+    /// They may get smaller with what was learned since the last look.
+    again: Vec<u32>,
+}
+impl Jobs {
+    /// `expire`: also what only the background thread does.
+    fn next(&mut self, expire: bool, what: Help) -> Option<Job> {
+        let pop = |on: bool, v: &mut Vec<u32>| if on { v.pop() } else { None };
+        let clean =
+            pop(expire, &mut self.due).map(Job::Expire).or_else(|| pop(what.clean, &mut self.clean).map(Job::Clean));
+        clean.or_else(|| pop(what.pack, &mut self.new).or_else(|| pop(what.again, &mut self.again)).map(Job::Look))
+    }
+}
+/// What a thread that serves clients can do for the background thread.
+#[derive(Clone, Copy)]
+pub struct Help {
+    clean: bool,
+    pack: bool,
+    again: bool,
+    /// Without waiting whether something changes again soon.
+    now: bool,
+}
+impl Help {
+    /// Clear dead records away.
+    pub const CLEAN: Help = Help { clean: true, pack: false, again: false, now: false };
+    /// Pack what was not packed yet.
+    pub const PACK: Help = Help { clean: false, pack: true, again: false, now: false };
+    /// Whatever may give some room.
+    pub const PACK_ALL: Help = Help { clean: false, pack: true, again: true, now: true };
+    pub const ALL: Help = Help { clean: true, pack: true, again: true, now: false };
+}
+/// What a dictionary is made from: samples that lie one after the other, and their sizes. `out` has room for it.
+struct Samples {
+    all: Vec<u8>,
+    sizes: Vec<usize>,
+    volume: u64,
+    out: Vec<u8>,
+}
+/// A dictionary that is being made, for the values of this class. The thread that does it gives all memory back to
+/// the one that took it.
+struct Lesson {
+    class: u16,
+    /// Nothing can be packed before, and how many lessons there were before this one.
+    first: bool,
+    no: u32,
+    /// The end: whether values that are packed already get much smaller with it.
+    thread: JoinHandle<(Samples, bool)>,
+    _work: pack::Work,
 }
 pub struct State {
-    jobs: Mutex<Vec<Job>>,
+    jobs: Mutex<Jobs>,
+    lessons: Mutex<Vec<Lesson>>,
+    /// How much of their time threads that serve clients should clean, in thousandths.
+    pub press: AtomicU32,
+    /// Microseconds that the background thread sleeps between two steps, so that others get its core.
+    pub pause: AtomicU32,
     planned: AtomicU64,
+    /// Held by the thread that makes a plan.
+    planning: Mutex<()>,
     /// So many blocks have expired records that the exact moment does not matter.
     many_due: AtomicBool,
     learn: Mutex<Learn>,
     /// Goes up with every new prefix or dictionary: older blocks may profit from it.
     version: AtomicU32,
+    /// There is a dictionary.
+    taught: AtomicBool,
+    /// So many lessons have begun.
+    begun: AtomicU32,
+    /// The newest dictionary of each class, and the one that all values were last packed with.
     dicts: Box<[AtomicU32]>,
+    bases: Box<[AtomicU32]>,
+    /// Large values that changed: the time to look at them, database, hash of the key, and how far the last look got.
     objects: Mutex<VecDeque<(u64, u32, u64, usize)>>,
+    /// The first of these times.
+    due: AtomicU64,
     bell: Mutex<bool>,
     ring: Condvar,
     /// A replica: its primary tells it what expired.
@@ -127,21 +210,46 @@ pub struct State {
     /// Bytes in blocks, and those of them that no key refers to any more, when all blocks were last looked at.
     pub used: AtomicU64,
     pub dead: AtomicU64,
-    /// Blocks that wait to be packed.
+    /// Blocks that wait to be packed, and those of them that were not packed yet.
     pub waiting: AtomicU32,
+    new: AtomicU32,
+    /// How many of a thousand blocks that were not packed yet got smaller, the last ones above all.
+    gain: AtomicU32,
+    /// So many jobs were taken and are not done yet, and when somebody last went on with one.
+    tasks: AtomicU32,
+    worked: AtomicU64,
+    /// Goes up whenever a plan may find something that it did not find before, and what it was when the last one began.
+    /// `seen` is set when the jobs of that plan can be taken.
+    news: AtomicU64,
+    seen: AtomicU64,
+    /// When open blocks were last asked for, to pack what is in them, and whether some of them are not ready yet.
+    asked: AtomicU64,
+    asking: AtomicBool,
+    /// Bytes in blocks that nobody has looked at yet to find out whether they get smaller.
+    fresh: AtomicU64,
+    /// Until this moment room is short: blocks are packed as soon as they are full.
+    hurry: AtomicU64,
     pub expired: AtomicU64,
     pub expired_fields: AtomicU64,
 }
 impl Default for State {
     fn default() -> Self {
         State {
-            jobs: Mutex::new(vec![]),
+            jobs: Default::default(),
+            lessons: Default::default(),
+            press: AtomicU32::new(0),
+            pause: AtomicU32::new(0),
             planned: AtomicU64::new(0),
+            planning: Mutex::new(()),
             many_due: AtomicBool::new(false),
             learn: Default::default(),
             version: AtomicU32::new(1),
+            taught: AtomicBool::new(false),
+            begun: AtomicU32::new(0),
             dicts: (0..CLASSES).map(|_| AtomicU32::new(0)).collect(),
+            bases: (0..CLASSES).map(|_| AtomicU32::new(0)).collect(),
             objects: Mutex::new(VecDeque::new()),
+            due: AtomicU64::new(u64::MAX),
             bell: Mutex::new(false),
             ring: Condvar::new(),
             passive: AtomicBool::new(false),
@@ -150,12 +258,26 @@ impl Default for State {
             used: AtomicU64::new(0),
             dead: AtomicU64::new(0),
             waiting: AtomicU32::new(0),
+            new: AtomicU32::new(0),
+            gain: AtomicU32::new(1000),
+            tasks: AtomicU32::new(0),
+            worked: AtomicU64::new(0),
+            news: AtomicU64::new(0),
+            seen: AtomicU64::new(0),
+            asked: AtomicU64::new(0),
+            asking: AtomicBool::new(false),
+            fresh: AtomicU64::new(0),
+            hurry: AtomicU64::new(0),
             expired: AtomicU64::new(0),
             expired_fields: AtomicU64::new(0),
         }
     }
 }
 impl State {
+    /// There is something new for the next plan. To be called after that has happened.
+    pub(crate) fn note(&self) {
+        self.news.fetch_add(1, AcqRel);
+    }
     pub fn wake(&self) {
         *self.bell.lock().unwrap() = true;
         self.ring.notify_one();
@@ -171,6 +293,34 @@ impl State {
         }
         let mut q = self.objects.lock().unwrap();
         q.extend(asked.drain(..).map(|(db, h)| (due + COOLING_LARGE, db, h, 0)));
+        self.due.store(q.front().map_or(u64::MAX, |x| x.0), Relaxed);
+    }
+    /// There is no room left right now.
+    pub fn hurry(&self, now: u64) {
+        let begins = !self.hurries(now);
+        self.hurry.store(now + 100, Relaxed);
+        if begins {
+            self.note();
+        }
+    }
+    pub fn hurries(&self, now: u64) -> bool {
+        let until = self.hurry.load(Relaxed);
+        // Others may have read the clock a little later. Much later means that it was set back.
+        now < until && until < now + 1000
+    }
+    /// It is time to look at a large value.
+    fn is_due(&self, now: u64) -> bool {
+        self.due.load(Relaxed) <= now + if self.hurries(now) { COOLING_LARGE * 9 / 10 } else { 0 }
+    }
+    /// Between two steps of the background thread, where it holds no lock.
+    fn breathe(&self) {
+        let n = self.pause.load(Relaxed);
+        if n != 0 {
+            std::thread::sleep(Duration::from_micros(n as u64));
+        }
+    }
+    pub(crate) fn version(&self) -> u32 {
+        self.version.load(Acquire)
     }
     fn dict(&self, class: u16) -> usize {
         self.dicts[class as usize].load(Acquire) as usize
@@ -194,6 +344,326 @@ struct Spot {
     h: u64,
     key: (usize, usize),
 }
+/// Goes through the records of a block in short steps. The block has to be claimed.
+struct Walk {
+    b: u32,
+    at: usize,
+    end: usize,
+    keys: Vec<u8>,
+    spots: Vec<Spot>,
+    /// So many of them are done.
+    done: usize,
+    /// The database is no more.
+    gone: bool,
+}
+impl Walk {
+    fn new(s: &Store, b: u32) -> Walk {
+        let end = s.arena.meta(b).used.load(Acquire) as usize;
+        Walk { b, at: 2, end, keys: vec![], spots: Vec::with_capacity(BATCH), done: 0, gone: false }
+    }
+    /// Calls `f` for some records that `want` picks. False at the end.
+    fn step(
+        &mut self,
+        s: &Store,
+        l: &mut Local,
+        want: impl Fn(&Rec) -> bool,
+        mut f: impl FnMut(&mut Local, &Db, &Spot, &[u8]),
+    ) -> bool {
+        let since = Instant::now();
+        let _turn = s.epochs.turn(l.id);
+        let Some(db) = s.owner(s.arena.meta(self.b).store.load(Acquire)) else {
+            self.gone = true;
+            return false;
+        };
+        let start = self.b as usize * BLOCK;
+        if self.done == self.spots.len() {
+            self.keys.clear();
+            self.spots.clear();
+            self.done = 0;
+            while self.at < self.end && self.spots.len() < BATCH {
+                let p = s.arena.at(start + self.at);
+                prefetch(p.wrapping_add(320));
+                // SAFETY: records below `used` are complete, and the block is not released while it is claimed.
+                let r = unsafe { Rec::read(p) };
+                if want(&r) {
+                    let from = self.keys.len();
+                    r.put_key(&mut self.keys);
+                    let h = s.key(&self.keys[from..]).h;
+                    db.seg(h).prefetch_bucket(h);
+                    self.spots.push(Spot { loc: ((start + self.at) / 2) as u64, h, key: (from, self.keys.len()) });
+                }
+                self.at += r.size();
+            }
+        }
+        while let Some(x) = self.spots.get(self.done) {
+            f(l, db, x, &self.keys[x.key.0..x.key.1]);
+            self.done += 1;
+            if self.done.is_multiple_of(4) && since.elapsed() > STEP {
+                break;
+            }
+        }
+        self.done < self.spots.len() || self.at < self.end
+    }
+}
+/// Work on a block that has begun. It goes on in short steps, so that whoever does it can do other things in between.
+/// The block is claimed until the end.
+pub(crate) enum Task {
+    Look(Box<Looking>),
+    Empty(Box<Emptying>),
+}
+impl Task {
+    /// Begins a job: claims the block to clear dead records away, or to look whether it gets smaller. None when there is
+    /// nothing to do any more. `expire`: what is over goes as well. Otherwise it is left to the background thread.
+    fn new(s: &Store, b: u32, look: bool, now: u64, expire: bool) -> Option<Task> {
+        let m = s.arena.meta(b);
+        let mine = s.claim(b);
+        if !mine || m.closed.load(Acquire) != 2 || m.seq.load(Acquire) == 0 {
+            if mine {
+                s.unclaim(b);
+            }
+            s.tidy.tasks.fetch_sub(1, Release);
+            return None;
+        }
+        Some(match look {
+            true => Task::Look(Box::new(Looking::new(s, b, expire))),
+            false => Task::Empty(Box::new(Emptying::new(s, b, now.saturating_sub(FRESH), expire))),
+        })
+    }
+    /// False when it is done.
+    fn step(&mut self, s: &Store, l: &mut Local, now: u64) -> bool {
+        s.tidy.worked.store(now, Relaxed);
+        let more = match self {
+            Task::Empty(x) => x.step(s, l, now),
+            Task::Look(x) => match x.step(s, l) {
+                Next::Go => true,
+                Next::End => false,
+                Next::Empty => {
+                    // All of it is packed, however fresh it is.
+                    let next = Emptying::new(s, x.walk.b, u64::MAX, x.expire);
+                    *self = Task::Empty(Box::new(next));
+                    true
+                }
+            },
+        };
+        if !more {
+            s.tidy.tasks.fetch_sub(1, Release);
+        }
+        more
+    }
+}
+/// Moves the live records of a block elsewhere, in the best form known, and then frees the block.
+pub(crate) struct Emptying {
+    walk: Walk,
+    /// Records with so many reads are not packed. 0: none is.
+    hot: u8,
+    /// Class by class, when there are very many, so that each dictionary is made ready only once. Then all others.
+    classes: Vec<u16>,
+    pass: usize,
+    expire: bool,
+    tmp: Vec<u8>,
+    out: Vec<u8>,
+}
+impl Emptying {
+    /// What changed after `before` is not packed.
+    fn new(s: &Store, b: u32, before: u64, expire: bool) -> Emptying {
+        let m = s.arena.meta(b);
+        let mut walk = Walk::new(s, b);
+        let (mut hot, mut classes) = (0, vec![]);
+        if m.live.load(Acquire) == 0 {
+            walk.at = walk.end;
+        } else if m.age.load(Relaxed) <= before {
+            (hot, classes) = s.weigh(b);
+        }
+        if classes.len() <= pack::READY {
+            classes.clear();
+        }
+        Emptying { walk, hot, classes, pass: 0, expire, tmp: vec![], out: vec![] }
+    }
+    fn step(&mut self, s: &Store, l: &mut Local, now: u64) -> bool {
+        let m = s.arena.meta(self.walk.b);
+        l.moving = Some((m.kept.load(Relaxed), m.age.load(Relaxed)));
+        let (classes, pass) = (&self.classes, self.pass);
+        let want = |r: &Rec| match classes.get(pass) {
+            _ if classes.is_empty() => true,
+            Some(&c) => old_class(r) == c,
+            None => !classes.contains(&old_class(r)),
+        };
+        let how = &mut Renewal { hot: self.hot, expire: self.expire, tmp: &mut self.tmp, out: &mut self.out };
+        let more = self.walk.step(s, l, want, |l, db, x, key| s.renew(l, db, x, key, now, how));
+        l.moving = None;
+        if more {
+            return true;
+        }
+        if self.walk.gone {
+            s.unclaim(self.walk.b);
+            return false;
+        }
+        if self.pass < self.classes.len() {
+            self.pass += 1;
+            self.walk.at = 2;
+            return true;
+        }
+        debug_assert_eq!(m.live.load(Acquire), 0);
+        m.store.store(u32::MAX, Release);
+        l.blocks.push((s.epochs.retire(), self.walk.b));
+        false
+    }
+}
+/// What comes after a step of `Looking`.
+enum Next {
+    Go,
+    End,
+    Empty,
+}
+/// Finds out what the keys and values of a block that was filled have in common, and whether it would get smaller.
+pub(crate) struct Looking {
+    walk: Walk,
+    expire: bool,
+    /// What was known when it began.
+    version: u32,
+    prefixes: usize,
+    x: Seen,
+    n: u32,
+    /// Some records from everywhere in the block, with their classes, that are packed for a try, and where the next one
+    /// may lie.
+    tries: Vec<(u16, u64, KeyCode)>,
+    from: u64,
+    /// So many of them are done.
+    done: usize,
+    buf: Vec<u8>,
+    tmp: Vec<u8>,
+    out: Vec<u8>,
+    /// Its memory: samples above all.
+    work: pack::Work,
+}
+impl Looking {
+    fn new(s: &Store, b: u32, expire: bool) -> Looking {
+        let version = s.tidy.version();
+        let every = s.tidy.learn.lock().unwrap().classes.iter().map(|(c, x)| (*c, x.every())).collect();
+        Looking {
+            walk: Walk::new(s, b),
+            expire,
+            version,
+            prefixes: prefixes(),
+            x: Seen { every, ..Default::default() },
+            n: 0,
+            tries: vec![],
+            from: 0,
+            done: 0,
+            buf: vec![],
+            tmp: vec![],
+            out: vec![],
+            work: pack::Work::new(),
+        }
+    }
+    fn step(&mut self, s: &Store, l: &mut Local) -> Next {
+        let before = pack::taken();
+        let next = self.go(s, l);
+        self.work.add(pack::taken() - before);
+        next
+    }
+    fn go(&mut self, s: &Store, l: &mut Local) -> Next {
+        if self.done == 0 {
+            if self.collect(s, l) {
+                return Next::Go;
+            }
+            // Class by class, so that each dictionary is made ready only once.
+            self.tries.sort_unstable_by_key(|x| x.0);
+        }
+        let (b, x) = (self.walk.b, &mut self.x);
+        if self.walk.gone {
+            s.unclaim(b);
+            return Next::End;
+        }
+        let (since, turn) = (Instant::now(), s.epochs.turn(l.id));
+        while let Some((class, loc, code)) = self.tries.get(self.done) {
+            let (r, d) = (s.rec(*loc), s.tidy.dict_for(*class));
+            copy(&r, &mut self.buf);
+            let new = if r.has(PACKED) { pack::dict_of(&self.buf) != d } else { r.vlen >= SHORT };
+            let better = new && better(&r, &self.buf, d, &mut self.tmp, &mut self.out);
+            x.was += r.size();
+            x.could += room(code, r.exp != 0, if better { self.out.len() } else { r.vlen });
+            self.done += 1;
+            if since.elapsed() > STEP {
+                break;
+            }
+        }
+        drop(turn);
+        if self.done < self.tries.len() {
+            return Next::Go;
+        }
+        l.asked.append(&mut x.objects);
+        if s.learn_prefixes(x) || prefixes() != self.prefixes {
+            // The classes are others now: look again.
+            s.unclaim(b);
+            return Next::End;
+        }
+        s.learn_classes(x);
+        // Worth it when the block gets a tenth smaller, together with its dead records.
+        let m = s.arena.meta(b);
+        let (used, live) = (m.used.load(Relaxed) as usize, m.live.load(Relaxed) as usize);
+        let after = live as f64 * x.could as f64 / x.was.max(1) as f64;
+        let smaller = after < used as f64 * 0.9;
+        let sum = |f: &dyn Fn(u16) -> bool| x.volume.iter().filter(|x| f(*x.0)).map(|x| x.1).sum::<u64>();
+        if m.raw.load(Relaxed) != 0 && (smaller || sum(&|c| s.tidy.dict(c) != 0) * 2 >= sum(&|_| true)) {
+            // There are dictionaries for most of it. Without them nobody can know.
+            m.raw.store(0, Relaxed);
+            let gain = s.tidy.gain.load(Relaxed);
+            s.tidy.gain.store(gain - gain / 8 + smaller as u32 * 125, Relaxed);
+        }
+        if smaller && !s.snaps.active() {
+            return Next::Empty;
+        }
+        m.looked.store(self.version, Relaxed);
+        s.unclaim(b);
+        Next::End
+    }
+    /// Goes through the block. False at its end.
+    fn collect(&mut self, s: &Store, l: &mut Local) -> bool {
+        let counting = prefixes() < 255;
+        let Looking { walk, x, n, tries, from, .. } = self;
+        walk.step(
+            s,
+            l,
+            |_| true,
+            |l, db, spot, key| {
+                let r = s.rec(spot.loc);
+                *n += 1;
+                if counting && n.is_multiple_of(8) {
+                    let (c, many) = cuts(key);
+                    c[..many].iter().for_each(|&c| *x.cuts.entry(key[..c as usize].into()).or_default() += 1);
+                    x.keys += 1;
+                }
+                let class = class_of(key, r.kind());
+                if r.has(HEAP) {
+                    return x.objects.push((db.id, spot.h));
+                }
+                let raw = !r.has(PACKED) && r.vlen >= SHORT;
+                let sample = raw && {
+                    *x.volume.entry(class).or_default() += r.vlen as u64;
+                    let every = x.every.get(&class).copied().unwrap_or(4);
+                    every != 0 && l.rng.below(every) == 0
+                };
+                if sample {
+                    let mut v = vec![];
+                    copy(&r, &mut v);
+                    x.samples.push((class, v));
+                }
+                if spot.loc >= *from {
+                    *from = spot.loc + BLOCK as u64 / 128;
+                    tries.push((class, spot.loc, KeyCode::new(key)));
+                }
+            },
+        )
+    }
+}
+/// How records are written again.
+struct Renewal<'a> {
+    hot: u8,
+    expire: bool,
+    tmp: &'a mut Vec<u8>,
+    out: &'a mut Vec<u8>,
+}
 /// What one look at a block found out.
 #[derive(Default)]
 struct Seen {
@@ -213,16 +683,116 @@ impl Store {
         l.now = now;
         self.collect(l, now);
         let mut did = self.free_some(l, usize::MAX);
-        self.plan(now);
-        let job = self.tidy.jobs.lock().unwrap().pop();
+        did |= self.end_lessons();
+        if let Some(t) = l.task.take() {
+            // It was begun in `help`.
+            self.finish(l, t, now);
+            did = true;
+        }
+        self.plan(l.id, now, PLAN);
+        let job = self.next_job(now, true, Help::ALL);
         did |= job.is_some();
         match job {
-            Some(Job::Expire(b)) => self.expire(l, b, now),
-            Some(Job::Clean(b)) => self.clean(l, b, now),
-            Some(Job::Look(b)) => self.look(l, b, now),
+            Some(Job::Expire(b)) => {
+                self.expire(l, b, now);
+                self.tidy.tasks.fetch_sub(1, Release);
+            }
+            Some(Job::Clean(b)) => self.work(l, b, false, now),
+            Some(Job::Look(b)) => self.work(l, b, true, now),
             None => {}
         }
-        did | self.next_object(l, now)
+        self.tidy.breathe();
+        did |= self.next_object(l, now, VISIT, false);
+        if !did && !self.tidy.lessons.lock().unwrap().is_empty() {
+            // There will be work soon.
+            std::thread::sleep(Duration::from_millis(1));
+            did = true;
+        }
+        did
+    }
+    fn work(&self, l: &mut Local, b: u32, look: bool, now: u64) {
+        if let Some(t) = Task::new(self, b, look, now, true) {
+            self.finish(l, t, now);
+        }
+    }
+    fn finish(&self, l: &mut Local, mut t: Task, now: u64) {
+        while t.step(self, l, now) {
+            self.tidy.breathe();
+        }
+    }
+    /// Whether the thread has begun with a block, see `help`.
+    pub fn is_helping(&self, l: &Local) -> bool {
+        l.task.is_some()
+    }
+    /// Does some of the background work for a short time, for a thread that serves clients and holds no lock. False when
+    /// there is nothing to do right now.
+    pub fn help(&self, l: &mut Local, now: u64, what: Help) -> bool {
+        l.now = now;
+        // The background thread plans much earlier, unless it gets no core.
+        self.plan(l.id, now, 2 * PLAN);
+        let mut t = match l.task.take() {
+            Some(t) => t,
+            None => {
+                let mut job = self.next_job(now, false, what);
+                if job.is_none() && what.pack && !what.clean {
+                    // There may be new blocks since the last plan, which takes longer the more blocks there are.
+                    self.plan(l.id, now, 1 + self.arena.top() as u64 / 1000);
+                    job = self.next_job(now, false, what);
+                }
+                let (b, look) = match job {
+                    Some(Job::Clean(b)) => (b, false),
+                    Some(Job::Look(b)) => (b, true),
+                    _ => return what.pack && self.next_object(l, now, VISIT / 4, what.now),
+                };
+                let Some(t) = Task::new(self, b, look, now, false) else { return true };
+                t
+            }
+        };
+        if t.step(self, l, now) {
+            l.task = Some(t);
+        }
+        true
+    }
+    fn next_job(&self, now: u64, expire: bool, what: Help) -> Option<Job> {
+        let t = &self.tidy;
+        let mut jobs = t.jobs.lock().unwrap();
+        let job = jobs.next(expire, what);
+        if job.is_some() {
+            // Whoever sees that nothing is left sees that somebody is at it.
+            t.tasks.fetch_add(1, Relaxed);
+            t.worked.store(now, Relaxed);
+            t.new.store(jobs.new.len() as u32, Release);
+        }
+        job
+    }
+    /// Whether most of what came lately got smaller.
+    pub fn packing_pays(&self) -> bool {
+        self.tidy.gain.load(Relaxed) >= 500
+    }
+    /// Whether a good part of the data may still get smaller.
+    pub fn packs_much(&self) -> bool {
+        let n = self.tidy.fresh.load(Relaxed);
+        n >= 2 * BLOCK as u64 && n * 16 >= self.tidy.used.load(Relaxed)
+    }
+    /// Whether `help` may find something to pack.
+    pub fn may_pack(&self, l: &Local, now: u64) -> bool {
+        let t = &self.tidy;
+        l.task.is_some() || t.is_due(now) || self.packs_soon(now, false)
+    }
+    /// Whether there will be something to pack in a moment, or room that others make, although `help` finds nothing right
+    /// now. `all`: also when it is only what others are at.
+    pub fn packs_soon(&self, now: u64, all: bool) -> bool {
+        let t = &self.tidy;
+        let lately = |x: &AtomicU64| now < x.load(Relaxed) + if all { 100 } else { 20 };
+        // This comes before the news that the end of a lesson brings.
+        let first = !t.taught.load(Acquire) || all;
+        first && t.lessons.lock().unwrap().iter().any(|x| x.first && (all || x.no < 4))
+            || t.seen.load(Acquire) != t.news.load(Acquire)
+            || t.new.load(Acquire) != 0
+            || t.asking.load(Relaxed) && lately(&t.asked)
+            || all && t.tasks.load(Acquire) != 0 && lately(&t.worked)
+            // It ended in this moment and left something.
+            || all && t.seen.load(Acquire) != t.news.load(Acquire)
     }
     /// Frees some of what is dead: a value that was put aside or a part of a database that was emptied. False when
     /// nothing can go right now. Any thread that holds no reference may help. `most`: the pieces a value may have.
@@ -267,23 +837,19 @@ impl Store {
             return true;
         }
         // That was the last part.
-        self.release_all(db);
+        self.release_all(l, db);
         self.flushed.lock().unwrap().retain(|d| d.no != dead.no);
         true
     }
     /// Gives back the blocks of a database that is gone.
-    fn release_all(&self, db: &Db) {
+    fn release_all(&self, l: &Local, db: &Db) {
+        // Until the turn ends, no block is given back and used again by another database.
+        let _turn = self.epochs.turn(l.id);
         for b in 0..self.arena.top() {
             let m = self.arena.meta(b);
-            let mine = || m.seq.load(Acquire) != 0 && m.store.load(Acquire) == db.id;
-            let mut n = 0;
-            while mine() && !self.claim(b) {
-                wait(&mut n);
-            }
-            if n == 0 && !mine() {
-                continue;
-            }
-            if mine() {
+            let mine = m.seq.load(Acquire) != 0 && m.store.load(Acquire) == db.id;
+            // Whoever works with a block right now gives it back afterwards.
+            if mine && m.claim.swap(2, AcqRel) == 0 {
                 self.arena.release(b);
             }
         }
@@ -291,20 +857,47 @@ impl Store {
     pub(crate) fn claim(&self, b: u32) -> bool {
         self.arena.meta(b).claim.compare_exchange(0, 1, AcqRel, Relaxed).is_ok()
     }
+    /// The end of the work with a block. Its database may be gone meanwhile, and then the block goes too.
     pub(crate) fn unclaim(&self, b: u32) {
-        self.arena.meta(b).claim.store(0, Release);
+        if self.arena.meta(b).claim.compare_exchange(1, 0, AcqRel, Relaxed).is_err() {
+            self.arena.release(b);
+        }
+        self.tidy.note();
+    }
+    /// Asks for an open block, so that others can work with what is in it.
+    fn ask_for(&self, b: u32) {
+        let m = self.arena.meta(b);
+        if m.closed.compare_exchange(0, 1, AcqRel, Relaxed).is_ok() {
+            m.since.store(self.epochs.retire(), Relaxed);
+        }
     }
     /// Looks at the counters of all blocks and decides what to do next.
-    fn plan(&self, now: u64) {
+    fn plan(&self, me: usize, now: u64, every: u64) {
         let t = &self.tidy;
-        let last = t.planned.load(Relaxed);
-        if (now >= last && now < last + PLAN) || t.planned.compare_exchange(last, now, AcqRel, Relaxed).is_err() {
+        // The clocks of two threads may differ a little. A plan far ahead is one from before the clock was set back.
+        let early = || {
+            let last = t.planned.load(Relaxed);
+            now < last + every && last < now + 1000
+        };
+        if early() {
             return;
         }
-        let (mut looks, mut cleans, mut due) = (vec![], vec![], vec![]);
-        let (mut used, mut dead) = (0, 0);
-        let (version, still) = (t.version.load(Acquire), self.snaps.active());
+        let Ok(_one) = t.planning.try_lock() else { return };
+        if early() {
+            return;
+        }
+        t.planned.store(now, Relaxed);
+        let (mut new, mut again, mut cleans, mut due) = (vec![], vec![], vec![], vec![]);
+        // `old`: dead bytes that can be cleared away.
+        let (mut used, mut dead, mut old, mut fresh) = (0, 0, 0, 0);
+        // First of all: what comes while this looks around is news for the next plan.
+        let news = t.news.load(Acquire);
+        let (version, still) = (t.version(), self.snaps.active());
         let (passive, plain) = (t.passive.load(Relaxed), t.plain.load(Relaxed));
+        let hurries = t.hurries(now);
+        let (mut open, mut opened, mut asked) = (vec![], 0, false);
+        // The first dictionary is wanted as soon as possible.
+        let cooling = if hurries || !t.taught.load(Relaxed) { 0 } else { COOLING };
         for b in 0..self.arena.top() {
             let m = self.arena.meta(b);
             if m.seq.load(Acquire) == 0 {
@@ -314,32 +907,70 @@ impl Store {
             let d = u.saturating_sub(m.live.load(Relaxed) as u64);
             used += u;
             dead += d;
+            let raw = !plain && m.raw.load(Relaxed) != 0;
+            fresh += if raw && m.looked.load(Relaxed) < version { u } else { 0 };
             if m.claim.load(Relaxed) != 0 {
                 continue;
             }
             if m.min_exp.load(Relaxed) <= now && !passive {
-                due.push(Job::Expire(b));
+                due.push(b);
             }
-            if m.closed.load(Acquire) != 2 || still {
-                continue;
+            match m.closed.load(Acquire) {
+                _ if still => continue,
+                0 => {
+                    if u >= STALE && (d * 2 >= u || raw && now > m.age.load(Relaxed) + QUIET) {
+                        // Its thread may not write for a long time.
+                        self.ask_for(b);
+                    } else if u >= STALE && hurries && raw {
+                        open.push(b);
+                        opened += u;
+                    }
+                    continue;
+                }
+                // Until every thread has started a new turn, its own may still write to it.
+                1 if m.since.load(Relaxed) >= self.epochs.safe(me, false) => {
+                    asked = true;
+                    continue;
+                }
+                1 => {
+                    m.since.store(0, Relaxed);
+                    m.closed.store(2, Release);
+                }
+                _ => {}
             }
+            old += d;
             cleans.push((d * 1000 / u.max(1), d, b));
             let since = m.since.load(Relaxed);
             if since == 0 {
                 m.since.store(now, Relaxed);
-            } else if !plain && m.looked.load(Relaxed) < version && now >= since + COOLING {
-                looks.push((m.seq.load(Relaxed), b));
+            }
+            let cool = cooling == 0 || since != 0 && now >= since + cooling;
+            if !plain && m.looked.load(Relaxed) < version && cool {
+                (if raw { &mut new } else { &mut again }).push((m.age.load(Relaxed), b));
             }
         }
+        if new.is_empty() && !asked && opened * 32 > used {
+            // Much of the room that is short lies in blocks that are not full yet.
+            open.iter().for_each(|&b| self.ask_for(b));
+            t.asked.store(now, Relaxed);
+            asked = true;
+        }
+        t.asking.store(asked, Relaxed);
+        t.fresh.store(fresh, Relaxed);
         t.used.store(used, Relaxed);
         t.dead.store(dead, Relaxed);
-        t.waiting.store(looks.len() as u32, Relaxed);
+        t.waiting.store((new.len() + again.len()) as u32, Relaxed);
         t.many_due.store(due.len() > 64, Relaxed);
-        // The oldest block is looked at first: jobs are taken from the end.
-        looks.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
-        let mut jobs: Vec<Job> = looks.into_iter().map(|x| Job::Look(x.1)).collect();
+        // More than a sixth of all bytes: garbage comes faster than one thread clears it.
+        let more = old.saturating_sub(used / 6 + 8 * BLOCK as u64);
+        t.press.store(if more == 0 { 0 } else { 20 + (more * 3000 / used).min(480) as u32 }, Relaxed);
+        // The block that was written longest ago is looked at first: jobs are taken from the end.
+        let sorted = |mut v: Vec<(u64, u32)>| {
+            v.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
+            v.into_iter().map(|x| x.1).collect()
+        };
         // Blocks with the most dead bytes give the most room for the least copying. A tenth may stay.
-        let mut over = dead.saturating_sub(used / 10 + 2 * BLOCK as u64);
+        let mut over = old.saturating_sub(used / 10 + 2 * BLOCK as u64);
         cleans.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
         let mut chosen = vec![];
         for (share, d, b) in cleans {
@@ -347,12 +978,14 @@ impl Store {
                 break;
             }
             over = over.saturating_sub(d);
-            chosen.push(Job::Clean(b));
+            chosen.push(b);
         }
         chosen.reverse();
-        jobs.append(&mut chosen);
-        jobs.append(&mut due);
-        *t.jobs.lock().unwrap() = jobs;
+        let mut jobs = t.jobs.lock().unwrap();
+        t.new.store(new.len() as u32, Release);
+        *jobs = Jobs { due, clean: chosen, new: sorted(new), again: sorted(again) };
+        drop(jobs);
+        t.seen.store(news, Release);
     }
     /// Calls `f` for the records of a block that `want` picks, a few in each turn. False: the database is gone.
     fn walk(
@@ -362,37 +995,11 @@ impl Store {
         want: impl Fn(&Rec) -> bool,
         mut f: impl FnMut(&mut Local, &Db, &Spot, &[u8]),
     ) -> bool {
-        let m = self.arena.meta(b);
-        let (start, end) = (b as usize * BLOCK, m.used.load(Acquire) as usize);
-        let (mut at, mut keys, mut spots) = (2, Vec::with_capacity(4096), Vec::with_capacity(BATCH));
-        while at < end {
-            self.epochs.enter(l.id);
-            let Some(db) = self.owner(m.store.load(Acquire)) else {
-                self.epochs.leave(l.id);
-                return false;
-            };
-            keys.clear();
-            spots.clear();
-            while at < end && spots.len() < BATCH {
-                let p = self.arena.at(start + at);
-                prefetch(p.wrapping_add(320));
-                // SAFETY: records below `used` are complete, and the block is not released while we claim it.
-                let r = unsafe { Rec::read(p) };
-                if want(&r) {
-                    let from = keys.len();
-                    r.put_key(&mut keys);
-                    let h = self.key(&keys[from..]).h;
-                    db.seg(h).prefetch_bucket(h);
-                    spots.push(Spot { loc: ((start + at) / 2) as u64, h, key: (from, keys.len()) });
-                }
-                at += r.size();
-            }
-            for s in &spots {
-                f(l, db, s, &keys[s.key.0..s.key.1]);
-            }
-            self.epochs.leave(l.id);
+        let mut w = Walk::new(self, b);
+        while w.step(self, l, &want, &mut f) {
+            self.tidy.breathe();
         }
-        true
+        !w.gone
     }
     fn rec(&self, loc: u64) -> Rec {
         // SAFETY: callers hold the claim of the block or the lock of the key, inside a turn.
@@ -488,39 +1095,6 @@ impl Store {
 
     // ---- cleaning and packing
 
-    /// Moves the live records of a block elsewhere, in the best form known, and frees the block.
-    fn clean(&self, l: &mut Local, b: u32, now: u64) {
-        if self.claim(b) && !self.empty(l, b, now) {
-            self.unclaim(b);
-        }
-    }
-    fn empty(&self, l: &mut Local, b: u32, now: u64) -> bool {
-        let m = self.arena.meta(b);
-        if m.closed.load(Acquire) != 2 || m.seq.load(Acquire) == 0 {
-            return false;
-        }
-        let (mut tmp, mut out) = (vec![], vec![]);
-        let none = m.live.load(Acquire) == 0;
-        let (hot, classes) = if none { (0, vec![]) } else { self.weigh(b) };
-        l.moving = Some((m.kept.load(Relaxed), m.age.load(Relaxed)));
-        let mut go = |want: &dyn Fn(&Rec) -> bool| {
-            self.walk(l, b, want, |l, db, s, key| self.renew(l, db, s, key, now, hot, &mut tmp, &mut out))
-        };
-        let all = none
-            || if classes.len() <= pack::READY {
-                go(&|_| true)
-            } else {
-                // Class by class, so that each dictionary is made ready only once.
-                classes.iter().all(|&c| go(&|r| old_class(r) == c)) && go(&|r| !classes.contains(&old_class(r)))
-            };
-        l.moving = None;
-        if all {
-            debug_assert_eq!(m.live.load(Acquire), 0);
-            m.store.store(u32::MAX, Release);
-            l.blocks.push((self.epochs.retire(), b));
-        }
-        all
-    }
     /// Values with at least this many reads stay unpacked: the busiest ones, as long as they are few. With the classes
     /// that have a dictionary.
     fn weigh(&self, b: u32) -> (u8, Vec<u16>) {
@@ -545,23 +1119,12 @@ impl Store {
         let is_seen = |c: &u16| seen[*c as usize / 64] >> (c % 64) & 1 != 0;
         (hot, (0..CLASSES as u16).filter(is_seen).filter(|&c| self.tidy.dict_for(c) != 0).collect())
     }
-    #[allow(clippy::too_many_arguments)]
-    fn renew(
-        &self,
-        l: &mut Local,
-        db: &Db,
-        s: &Spot,
-        key: &[u8],
-        now: u64,
-        hot: u8,
-        tmp: &mut Vec<u8>,
-        out: &mut Vec<u8>,
-    ) {
+    fn renew(&self, l: &mut Local, db: &Db, s: &Spot, key: &[u8], now: u64, how: &mut Renewal) {
         let seg = db.seg_of(s.h);
         db.lock(self, seg, false);
         if let Some(hit) = db.segments()[seg].find_loc(&self.arena, s.h, s.loc) {
             let r = hit.rec;
-            if r.expired(now) && !self.tidy.passive.load(Relaxed) {
+            if how.expire && r.expired(now) && !self.tidy.passive.load(Relaxed) {
                 db.drop_hit(self, l, s.h, &hit);
                 self.tidy.expired.fetch_add(1, Relaxed);
                 self.tell(db, Gone::Expired(key));
@@ -580,14 +1143,20 @@ impl Store {
                 let less = if self.evict.on.load(Relaxed) { 0 } else { SEEN_ONE };
                 let mut flag = r.flags & !(SEEN | EXP) | (r.flags & SEEN).saturating_sub(less);
                 let mut val = r.val();
-                if due == u64::MAX && (r.reads() < hot || r.has(PACKED)) {
+                if due == u64::MAX && (r.reads() < how.hot || r.has(PACKED)) {
                     let d = self.tidy.dict_for(class_of(key, r.kind()));
-                    if better(&r, val, d, tmp, out) {
+                    if better(&r, val, d, how.tmp, how.out) {
                         flag |= PACKED;
-                        val = out;
+                        val = how.out;
                     }
                 }
                 let loc = self.rewrite(l, db, &r, key, flag, val, due);
+                if how.hot == 0 && r.flags & (PACKED | HEAP) == 0 && r.vlen >= SHORT {
+                    // Nobody has tried to pack it.
+                    let m = self.arena.meta((loc as usize * 2 / BLOCK) as u32);
+                    m.looked.store(0, Relaxed);
+                    m.raw.store(1, Relaxed);
+                }
                 hit.set(loc, r.has(HEAP));
                 self.unlink(l, db, &r);
             }
@@ -597,85 +1166,6 @@ impl Store {
 
     // ---- learning
 
-    /// Looks at a block that was filled: what do its keys and values have in common, and would it get smaller?
-    fn look(&self, l: &mut Local, b: u32, now: u64) {
-        if !self.claim(b) {
-            return;
-        }
-        let m = self.arena.meta(b);
-        let version = self.tidy.version.load(Acquire);
-        // Samples, and what it takes to learn from them. Dropped after all of that.
-        let _brief = pack::Brief::new();
-        let mut x = Seen::default();
-        x.every = self.tidy.learn.lock().unwrap().classes.iter().map(|(c, x)| (*c, x.every())).collect();
-        let (mut n, mut at, mut judged) = (0u32, 0, vec![]);
-        let counting = prefixes() < 255;
-        let ok = m.closed.load(Acquire) == 2
-            && m.seq.load(Acquire) != 0
-            && self.walk(
-                l,
-                b,
-                |_| true,
-                |l, db, s, key| {
-                    let r = self.rec(s.loc);
-                    n += 1;
-                    if counting && n.is_multiple_of(8) {
-                        let (c, many) = cuts(key);
-                        c[..many].iter().for_each(|&c| *x.cuts.entry(key[..c as usize].into()).or_default() += 1);
-                        x.keys += 1;
-                    }
-                    let class = class_of(key, r.kind());
-                    if r.has(HEAP) {
-                        return x.objects.push((db.id, s.h));
-                    }
-                    let raw = !r.has(PACKED) && r.vlen >= SHORT;
-                    let sample = raw && {
-                        *x.volume.entry(class).or_default() += r.vlen as u64;
-                        let every = x.every.get(&class).copied().unwrap_or(4);
-                        every != 0 && l.rng.below(every) == 0
-                    };
-                    if sample {
-                        let mut v = vec![];
-                        copy(&r, &mut v);
-                        x.samples.push((class, v));
-                    }
-                    if s.loc >= at {
-                        at = s.loc + BLOCK as u64 / 128;
-                        judged.push((class, s.loc, KeyCode::new(key)));
-                    }
-                },
-            );
-        if !ok {
-            return self.unclaim(b);
-        }
-        // Class by class, so that each dictionary is made ready only once.
-        judged.sort_unstable_by_key(|x| x.0);
-        let (mut buf, mut tmp, mut out) = (vec![], vec![], vec![]);
-        self.epochs.enter(l.id);
-        for (class, loc, code) in judged {
-            let (r, d) = (self.rec(loc), self.tidy.dict_for(class));
-            copy(&r, &mut buf);
-            let new = if r.has(PACKED) { pack::dict_of(&buf) != d } else { r.vlen >= SHORT };
-            let better = new && better(&r, &buf, d, &mut tmp, &mut out);
-            x.was += r.size();
-            x.could += room(&code, r.exp != 0, if better { out.len() } else { r.vlen });
-        }
-        self.epochs.leave(l.id);
-        l.asked.append(&mut x.objects);
-        if self.learn_prefixes(&mut x) {
-            // The classes are others now: look again.
-            return self.unclaim(b);
-        }
-        self.learn_classes(&mut x);
-        // Worth it when the block gets a tenth smaller, together with its dead records.
-        let (used, live) = (m.used.load(Relaxed) as usize, m.live.load(Relaxed) as usize);
-        let after = live as f64 * x.could as f64 / x.was.max(1) as f64;
-        if after < used as f64 * 0.9 && !self.snaps.active() && self.empty(l, b, now) {
-            return;
-        }
-        m.looked.store(version, Relaxed);
-        self.unclaim(b);
-    }
     /// Finds the prefixes that at least one in a hundred keys has. True when there is a new one.
     fn learn_prefixes(&self, x: &mut Seen) -> bool {
         let mut learn = self.tidy.learn.lock().unwrap();
@@ -705,6 +1195,7 @@ impl Store {
         }
         if new {
             self.tidy.version.fetch_add(1, AcqRel);
+            self.tidy.note();
         }
         new
     }
@@ -729,64 +1220,66 @@ impl Store {
                 let c = learn.classes.entry(class).or_default();
                 c.fresh += v;
                 if c.is_ready() {
-                    ready.push((class, std::mem::take(&mut c.samples), std::mem::take(&mut c.sizes), c.goal));
+                    let (all, sizes) = (std::mem::take(&mut c.samples), std::mem::take(&mut c.sizes));
+                    ready.push((class, Samples { all, sizes, volume: c.goal, out: Vec::with_capacity(LARGEST) }));
                     c.goal *= 8;
                     c.fresh = 0;
                 }
             }
             learn.choose((self.tidy.used.load(Relaxed) as usize / 64).clamp(1 << 20, 32 << 20));
         }
-        for (class, all, sizes, volume) in ready {
-            self.teach(class, &all, &sizes, volume);
+        for (class, mut x) in ready {
+            let mut work = pack::Work::new();
+            work.set(x.all.capacity() + x.sizes.capacity() * size_of::<usize>() + x.out.capacity());
+            let (old, base) = (self.tidy.dict(class), self.tidy.bases[class as usize].load(Relaxed) as usize);
+            let thread = pack::aside("learn", move || {
+                let much = x.teach(old, base);
+                (x, much)
+            });
+            let no = self.tidy.begun.fetch_add(1, Relaxed);
+            self.tidy.lessons.lock().unwrap().push(Lesson { class, first: old == 0, no, thread, _work: work });
         }
     }
-    /// Makes dictionaries for a class, and uses the best if it beats the one in use on samples that it has not seen.
-    fn teach(&self, class: u16, all: &[u8], sizes: &[usize], volume: u64) {
-        let known = sizes.len() - sizes.len() / 10;
-        let split = sizes[..known].iter().sum();
-        let size = (volume as usize / 100).min(split / 8).clamp(4 << 10, 112 << 10);
-        let mut out = vec![];
-        let mut total = |id: usize| {
-            let (mut at, mut sum) = (split, 0);
-            for n in &sizes[known..] {
-                out.clear();
-                sum += if pack::pack(id, &all[at..at + n], &mut out) { out.len() } else { *n };
-                at += n;
+    /// Uses the dictionaries that are ready.
+    fn end_lessons(&self) -> bool {
+        let mut l = self.tidy.lessons.lock().unwrap();
+        let n = l.len();
+        while let Some(i) = l.iter().position(|x| x.thread.is_finished()) {
+            let x = l.swap_remove(i);
+            let (out, much) = x.thread.join().map_or((vec![], false), |(s, much)| (s.out, much));
+            if let Some(id) = Some(out[..].to_vec()).filter(|o| !o.is_empty()).and_then(pack::add_dict) {
+                self.tidy.dicts[x.class as usize].store(id as u32, Release);
+                if much {
+                    self.tidy.bases[x.class as usize].store(id as u32, Relaxed);
+                    self.tidy.version.fetch_add(1, AcqRel);
+                }
+                self.tidy.taught.store(true, Release);
+                self.tidy.note();
             }
-            sum
-        };
-        let mut best = (total(self.tidy.dict(class)) * 97 / 100, None);
-        for k in [300, 1000, 100, 2000].into_iter().take(if all.len() > 1 << 20 { 4 } else { 2 }) {
-            let Some(id) = pack::train(&all[..split], &sizes[..known], size, k).and_then(pack::add_dict) else {
-                continue;
-            };
-            let n = total(id);
-            let worse = if n < best.0 { std::mem::replace(&mut best, (n, Some(id))).1 } else { Some(id) };
-            worse.into_iter().for_each(pack::drop_dict);
         }
-        if let Some(id) = best.1 {
-            self.tidy.dicts[class as usize].store(id as u32, Release);
-            self.tidy.version.fetch_add(1, AcqRel);
-        }
+        l.len() < n
     }
-
     // ---- large values
 
-    /// Packs the pieces of a large value that did not change since the last visit.
-    fn next_object(&self, l: &mut Local, now: u64) -> bool {
+    /// Packs the pieces of a large value that did not change since the last visit. `at_once`: also those that did, and
+    /// without waiting for the time to look at it.
+    fn next_object(&self, l: &mut Local, now: u64, most: isize, at_once: bool) -> bool {
+        let t = &self.tidy;
+        let first = |q: &VecDeque<(u64, u32, u64, usize)>| q.front().map_or(u64::MAX, |x| x.0);
         let (id, h, from) = {
-            let mut q = self.tidy.objects.lock().unwrap();
-            if self.tidy.plain.load(Relaxed) {
+            let mut q = t.objects.lock().unwrap();
+            if t.plain.load(Relaxed) {
                 q.clear();
             }
-            match q.front() {
-                Some(x) if x.0 <= now => q.pop_front().map(|x| (x.1, x.2, x.3)).unwrap(),
-                _ => return false,
-            }
+            let ready = t.is_due(now) || at_once && !self.snaps.active();
+            let next = if ready { q.pop_front() } else { None };
+            t.due.store(first(&q), Relaxed);
+            let Some(x) = next else { return false };
+            (x.1, x.2, x.3)
         };
-        let _brief = pack::Brief::new();
-        let mut v = Visit { dict: 0, from, left: 48 << 10, next: None, again: false, x: Seen::default() };
-        self.epochs.enter(l.id);
+        let (work, x) = (pack::Work::new(), Seen::default());
+        let mut v = Visit { dict: 0, from, at_once, left: most, next: None, again: false, x, work };
+        let turn = self.epochs.turn(l.id);
         if let Some(db) = self.owner(id) {
             if self.snaps.active() {
                 v.again = true;
@@ -819,16 +1312,51 @@ impl Store {
                 db.unlock(seg, false);
             }
         }
-        self.epochs.leave(l.id);
+        drop(turn);
         if v.next.is_some() || v.again {
-            let mut q = self.tidy.objects.lock().unwrap();
+            let mut q = t.objects.lock().unwrap();
             match v.next {
                 Some(n) => q.push_front((now, id, h, n)),
                 None => q.push_back((now + COOLING_LARGE, id, h, 0)),
             }
+            t.due.store(first(&q), Relaxed);
         }
         self.learn_classes(&mut v.x);
         true
+    }
+}
+impl Samples {
+    /// Makes dictionaries, and puts the best into `out` if it beats the one in use on samples that it has not seen. True
+    /// when it is so much better than `base` that values packed with that one are worth the work again.
+    fn teach(&mut self, old: usize, base: usize) -> bool {
+        let Samples { all, sizes, volume, out: result } = self;
+        let known = sizes.len() - sizes.len() / 10;
+        let split = sizes[..known].iter().sum();
+        let size = (*volume as usize / 100).min(split / 8).clamp(4 << 10, LARGEST);
+        let mut out = vec![];
+        let mut total = |id: usize| {
+            let (mut at, mut sum) = (split, 0);
+            for n in &sizes[known..] {
+                out.clear();
+                // Without a dictionary nothing is packed.
+                sum += if id != 0 && pack::pack(id, &all[at..at + n], &mut out) { out.len() } else { *n };
+                at += n;
+            }
+            sum
+        };
+        let (mut best, much) = (total(old) * 97 / 100, total(base) * 9 / 10);
+        for k in [300, 1000, 100, 2000].into_iter().take(if all.len() > 1 << 20 { 4 } else { 2 }) {
+            let Some(d) = pack::train(&all[..split], &sizes[..known], size, k) else { continue };
+            let Some(id) = pack::add_dict(d) else { continue };
+            let n = total(id);
+            if n < best {
+                best = n;
+                result.clear();
+                result.extend_from_slice(pack::raw(id));
+            }
+            pack::drop_dict(id);
+        }
+        !result.is_empty() && best < much
     }
 }
 /// Copies the value of a record that a command may write right now. A mix of both does no harm to the caller.
@@ -861,11 +1389,14 @@ fn better(r: &Rec, val: &[u8], dict: usize, tmp: &mut Vec<u8>, out: &mut Vec<u8>
 struct Visit {
     dict: usize,
     from: usize,
+    at_once: bool,
     /// Bytes to pack in this visit: the lock is held.
     left: isize,
     next: Option<usize>,
     again: bool,
     x: Seen,
+    /// Counts the samples.
+    work: pack::Work,
 }
 impl Visit {
     fn value(&mut self, v: &mut Value, class: u16) {
@@ -896,13 +1427,15 @@ impl Visit {
         if c.has(PACKED_PIECE | DENSE) || c.len() < 64 {
             return None;
         }
-        if !c.has(COOL) {
+        if !c.has(COOL) && (!self.at_once || self.dict == 0) {
             c.mark(COOL, true);
             self.again = true;
             let v = self.x.volume.entry(class).or_default();
             *v += c.len() as u64;
             if self.x.samples.len() < 64 && self.x.every.get(&class) != Some(&0) {
-                self.x.samples.push((class, c.raw()[..c.len().min(16 << 10)].to_vec()));
+                let v = c.raw()[..c.len().min(16 << 10)].to_vec();
+                self.work.add(v.len() as i64);
+                self.x.samples.push((class, v));
             }
             return None;
         }

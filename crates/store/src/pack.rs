@@ -1,9 +1,10 @@
 //! Compression of small values against dictionaries that the server learned from its own data (zstd).
 //! A packed value: number of the dictionary, original length, frame. Dictionary 0 stands for none.
 use crate::bytes::{get_var, put_var};
-use std::cell::RefCell;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering::*};
-use std::sync::{Mutex, OnceLock};
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use zstd_safe::{CCtx, CDict, CParameter, DCtx, DDict, DParameter, FrameFormat, zstd_sys as sys};
 
 const MOST: usize = 4096;
@@ -13,30 +14,34 @@ pub const READY: usize = 16;
 
 /// Memory that packing and learning take while they are at work. It is no data, and goes back when they are done.
 pub static WORK: AtomicU64 = AtomicU64::new(0);
-/// Told when the calling thread begins (true) to take memory for a moment only, and when all of it is given back.
-pub static BRIEFLY: OnceLock<fn(bool)> = OnceLock::new();
-/// While it lives, what the thread takes is for a moment only.
-pub struct Brief(());
-impl Brief {
-    pub fn new() -> Brief {
-        BRIEFLY.get().inspect(|f| f(true));
-        Brief(())
-    }
+/// Tells how much memory the calling thread has taken, less what it gave back.
+pub static TAKEN: OnceLock<fn() -> i64> = OnceLock::new();
+pub(crate) fn taken() -> i64 {
+    TAKEN.get().map_or(0, |f| f())
 }
-impl Drop for Brief {
-    fn drop(&mut self) {
-        BRIEFLY.get().inspect(|f| f(false));
-    }
+thread_local! {
+    /// Nobody counts what this thread takes.
+    static UNCOUNTED: Cell<bool> = const { Cell::new(false) };
 }
 /// Counts some of the memory for work until it is dropped.
-#[derive(Default)]
 pub struct Work(u64);
 impl Work {
+    pub const fn new() -> Work {
+        Work(0)
+    }
     pub fn set(&mut self, n: usize) {
-        if n as u64 != self.0 {
+        if n as u64 != self.0 && !UNCOUNTED.get() {
             WORK.fetch_add((n as u64).wrapping_sub(self.0), Relaxed);
             self.0 = n as u64;
         }
+    }
+    pub fn add(&mut self, n: i64) {
+        self.set((self.0 as i64 + n).max(0) as usize);
+    }
+}
+impl Default for Work {
+    fn default() -> Self {
+        Self::new()
     }
 }
 impl Drop for Work {
@@ -69,8 +74,8 @@ pub fn add_dict(raw: Vec<u8>) -> Option<usize> {
     DICTS[id].store(Box::into_raw(Box::new(Dictionary { id, d, raw })), Release);
     Some(id)
 }
-/// Removes a dictionary that no value was ever stored with.
-pub fn drop_dict(id: usize) {
+/// Removes a dictionary that only this thread knows, which runs in `aside`.
+pub(crate) fn drop_dict(id: usize) {
     PACKER.with_borrow_mut(|t| {
         if let Some(t) = t {
             t.forget(id);
@@ -79,6 +84,21 @@ pub fn drop_dict(id: usize) {
     let p = DICTS[id].swap(std::ptr::null_mut(), AcqRel);
     // SAFETY: made by `add_dict`. Only the thread that tried it had it, and that uses it no longer.
     drop(unsafe { Box::from_raw(p) });
+}
+/// Runs `f` in a thread of its own that lets others go first. Nobody counts the memory it takes, so all of it has to
+/// be given back in the end, and what comes from another thread has to be given back there.
+pub(crate) fn aside<T: Send + 'static>(name: &str, f: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
+    let run = move || {
+        UNCOUNTED.set(true);
+        // SAFETY: a plain call for this thread alone.
+        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
+        f()
+    };
+    std::thread::Builder::new().name(name.into()).spawn(run).expect("the system gives no more threads")
+}
+/// The bytes a dictionary was made from.
+pub(crate) fn raw(id: usize) -> &'static [u8] {
+    dict(id).map_or(&[], |d| &d.raw)
 }
 /// Learns a dictionary from samples that lie one after the other in `all`. `k`: the length of the parts that are chosen.
 pub fn train(all: &[u8], sizes: &[usize], size: usize, k: u32) -> Option<Vec<u8>> {
@@ -111,29 +131,86 @@ pub fn train(all: &[u8], sizes: &[usize], size: usize, k: u32) -> Option<Vec<u8>
     Some(d)
 }
 
+/// Dictionaries that threads pack with, the one used last at the end. All threads share them, because each of them
+/// takes up to 400 KB.
+struct Pool {
+    /// With the bytes that each of them takes.
+    all: Vec<(usize, Ready, usize)>,
+    work: Work,
+}
+type Ready = Arc<CDict<'static>>;
+static POOL: Mutex<Pool> = Mutex::new(Pool { all: vec![], work: Work::new() });
+/// Changes when a dictionary leaves the pool.
+static ERA: AtomicU64 = AtomicU64::new(0);
+impl Pool {
+    fn find(&mut self, id: usize) -> Option<Ready> {
+        let i = self.all.iter().position(|x| x.0 == id)?;
+        self.all[i..].rotate_left(1);
+        self.all.last().map(|x| x.1.clone())
+    }
+    fn count(&mut self) {
+        self.work.set(self.all.iter().map(|x| x.2).sum());
+    }
+}
+fn ready(id: usize) -> Option<Ready> {
+    if !UNCOUNTED.get()
+        && let Some(d) = POOL.lock().unwrap().find(id)
+    {
+        return Some(d);
+    }
+    let before = taken();
+    let new = Arc::new(CDict::create_by_reference(&dict(id)?.raw, LEVEL));
+    let took = (taken() - before).max(0) as usize;
+    if !UNCOUNTED.get() {
+        let mut p = POOL.lock().unwrap();
+        if let Some(d) = p.find(id) {
+            return Some(d);
+        }
+        if p.all.len() == READY {
+            p.all.remove(0);
+            ERA.fetch_add(1, Relaxed);
+        }
+        p.all.push((id, new.clone(), took));
+        p.count();
+    }
+    Some(new)
+}
 /// What a thread needs to pack values.
 struct Packer {
     c: CCtx<'static>,
-    /// The dictionary in use.
+    /// The dictionary in use, and others that were. They go after what uses them.
     id: usize,
-    /// Dictionaries to pack with, the one used last at the end. After what uses them.
-    ready: Vec<(usize, Box<CDict<'static>>)>,
+    near: Vec<(usize, Ready)>,
+    era: u64,
     buf: Vec<u8>,
+    /// Bytes that all this takes, except the dictionaries.
+    took: i64,
     work: Work,
 }
+/// What the last new one took.
+static USUAL: AtomicUsize = AtomicUsize::new(640 << 10);
 /// What a thread needs to read them.
 struct Reader {
     d: DCtx<'static>,
     id: usize,
+    _work: Work,
 }
 thread_local! {
     static PACKER: RefCell<Option<Packer>> = const { RefCell::new(None) };
     static READER: RefCell<Option<Reader>> = const { RefCell::new(None) };
 }
-/// Gives back the memory that this thread works with. It takes it again when it needs it.
+/// Gives back the memory that this thread and the pool work with. They take it again when they need it.
 pub fn rest() {
     PACKER.set(None);
     READER.set(None);
+    let mut p = POOL.lock().unwrap();
+    p.all.clear();
+    p.count();
+    ERA.fetch_add(1, Relaxed);
+}
+/// The same for a thread that still reads values, but packs none any more.
+pub fn rest_packing() {
+    PACKER.set(None);
 }
 
 impl Packer {
@@ -149,7 +226,7 @@ impl Packer {
         for p in plain {
             let _ = c.set_parameter(p);
         }
-        Packer { c, id: 0, ready: vec![], buf: vec![], work: Work::default() }
+        Packer { c, id: 0, near: vec![], era: 0, buf: vec![], took: 0, work: Work::new() }
     }
     /// Uses a dictionary from now on. False when there is none with this number.
     fn take(&mut self, id: usize) -> bool {
@@ -160,54 +237,58 @@ impl Packer {
         if self.c.disable_dictionary().is_err() {
             return false;
         }
+        let era = ERA.load(Relaxed);
+        if self.era != era {
+            self.near.clear();
+            self.era = era;
+        }
         if id == 0 {
             return true;
         }
-        let i = self.ready.iter().position(|x| x.0 == id);
-        let Some(new) = i.map(|i| self.ready.remove(i)).or_else(|| {
-            let d = dict(id)?;
-            if self.ready.len() == READY {
-                self.ready.remove(0);
+        let d = match self.near.iter().find(|x| x.0 == id) {
+            Some(x) => &x.1,
+            None => {
+                let Some(new) = ready(id) else { return false };
+                &self.near.push_mut((id, new)).1
             }
-            Some((id, Box::new(CDict::create_by_reference(&d.raw, LEVEL))))
-        }) else {
-            return false;
         };
-        // SAFETY: the box stays where it is, and the context lets go of it before it is dropped.
-        let c: &'static CDict<'static> = unsafe { &*(&*new.1 as *const _) };
-        self.ready.push(new);
-        if self.c.ref_cdict(c).is_err() {
+        // SAFETY: it stays where it is, and `near` changes only after the context has let go of it.
+        let d: &'static CDict<'static> = unsafe { &*Arc::as_ptr(d) };
+        if self.c.ref_cdict(d).is_err() {
             return false;
         }
         self.id = id;
         true
     }
     fn forget(&mut self, id: usize) {
-        if self.id == id {
-            self.take(0);
-        }
-        self.ready.retain(|x| x.0 != id);
-    }
-    fn size(&self) -> usize {
-        self.c.sizeof() + self.ready.iter().map(|x| x.1.sizeof()).sum::<usize>() + self.buf.capacity()
+        self.take(0);
+        self.near.retain(|x| x.0 != id);
     }
 }
 
 /// Appends the packed form of `v` to `out`. Leaves `out` alone and says false when that would save less than an eighth.
 pub fn pack(id: usize, v: &[u8], out: &mut Vec<u8>) -> bool {
     PACKER.with_borrow_mut(|t| {
+        let (new, start) = (t.is_none(), taken());
         let t = t.get_or_insert_with(Packer::new);
-        let new = t.id != id;
+        if new {
+            // Before it takes it: another thread may look at the sum in between, and let keys go for it.
+            t.work.set(USUAL.load(Relaxed));
+        }
+        t.took += taken() - start;
         if !t.take(id) {
             return false;
         }
+        let start = taken();
         let room = zstd_safe::compress_bound(v.len());
         if t.buf.len() < room {
             t.buf.resize(room, 0);
         }
         let done = t.c.compress2(&mut t.buf[..], v);
-        if new || v.len() > 1024 {
-            t.work.set(t.size());
+        t.took += taken() - start;
+        t.work.set(t.took.max(0) as usize);
+        if new {
+            USUAL.store(t.took.max(0) as usize, Relaxed);
         }
         let Ok(n) = done else { return false };
         if (n + 3) * 8 > v.len() * 7 {
@@ -237,9 +318,13 @@ pub fn unpack(b: &[u8], out: &mut Vec<u8>) {
     let n = get_var(b, &mut at) as usize;
     READER.with_borrow_mut(|t| {
         let t = t.get_or_insert_with(|| {
+            // As for a packer: it counts before it is there.
+            let (mut work, start) = (Work::new(), taken());
+            work.set(96 << 10);
             let mut d = DCtx::create();
             let _ = d.set_parameter(DParameter::Format(FrameFormat::Magicless));
-            Reader { d, id: 0 }
+            work.set((taken() - start).max(0) as usize);
+            Reader { d, id: 0, _work: work }
         });
         if t.id != id {
             match dict(id) {

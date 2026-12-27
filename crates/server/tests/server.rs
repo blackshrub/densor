@@ -347,6 +347,54 @@ fn memory_stays_below_the_limit() {
     same(&s, &r);
     assert_eq!(r.info("evicted_keys"), "0");
 }
+/// Data that is larger than the limit, but not when it is packed, comes in at full speed: no write is refused, and no
+/// key goes.
+#[test]
+fn what_fits_packed_stays() {
+    const KEYS: usize = 60_000;
+    for policy in ["noeviction", "allkeys-lru"] {
+        let s = Server::start(&["--maxmemory", "14mb", "--maxmemory-policy", policy]);
+        scope(|t| {
+            for part in 0..4 {
+                let mut c = s.client();
+                t.spawn(move || {
+                    let mut x = part as u64 + 1;
+                    let mut any = |n: u64| {
+                        (x ^= x << 13, x ^= x >> 7, x ^= x << 17);
+                        x % n
+                    };
+                    let mine: Vec<usize> = (0..KEYS).filter(|i| i % 4 == part).collect();
+                    for l in mine.chunks(32) {
+                        for i in l {
+                            let v = format!(
+                                r#"{{"id":{i},"customer":{{"name":"Customer {}","email":"user{}@example.com","active":{}}},"#,
+                                any(100_000),
+                                any(1_000_000),
+                                any(2) == 0,
+                            ) + &format!(
+                                r#""address":{{"street":"{} Main Street","city":"City {}","country":"Country {}"}},"#,
+                                any(1000),
+                                any(500),
+                                any(100),
+                            ) + &format!(
+                                r#""order":{{"status":"delivered","currency":"EUR","total":{}.{:02},"items":{}}},"#,
+                                any(5000),
+                                any(100),
+                                any(20),
+                            ) + r#""tags":["online","returning"],"note":"Leave the parcel at the front desk, please","#
+                                + r#""history":[{"event":"created"},{"event":"paid"},{"event":"shipped"}]}"#;
+                            c.send(&["set", &format!("order:{i}"), &v]);
+                        }
+                        l.iter().for_each(|_| assert_eq!(c.answer().unwrap(), "OK", "{policy}"));
+                    }
+                });
+            }
+        });
+        let size: usize = s.client().ask(&["strlen", "order:1"]).parse().unwrap();
+        assert!(size * KEYS > 21 << 20, "{size} bytes for each are not more than fit");
+        assert_eq!((s.client().ask(&["dbsize"]), s.info("evicted_keys")), (KEYS.to_string(), "0".into()), "{policy}");
+    }
+}
 /// FLUSHALL SYNC answers when the memory is free, and other clients are served all the time.
 #[test]
 fn an_emptied_server_has_its_memory_back() {

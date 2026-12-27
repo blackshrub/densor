@@ -8,6 +8,7 @@ use crate::server::{gate, helper, srv};
 use crate::{clock, config, feed, memory, repl, text};
 use densor_store::db::give_back;
 use densor_store::index::{Segment, prefetch};
+use densor_store::tidy::Help;
 use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
@@ -181,6 +182,11 @@ pub struct Worker {
     more: bool,
     /// Up to where all of them got the stream.
     passed: u64,
+    /// Ticks that turns took since it last cleaned, and how many of them it still has to give to that.
+    worked: u64,
+    debt: i64,
+    /// There may be more to clean.
+    cleans: bool,
     pub stop: bool,
 }
 thread_local! {
@@ -234,6 +240,9 @@ impl Worker {
             copies: id == srv().workers + helper::COPY,
             more: false,
             passed: 0,
+            worked: 0,
+            debt: 0,
+            cleans: false,
             stop: false,
         }
     }
@@ -283,6 +292,9 @@ impl Worker {
         }
         if self.copies {
             self.pass_on();
+        }
+        if !self.t.aside {
+            self.clean(n == 0, now);
         }
     }
     /// Sends every replica what is new for it.
@@ -364,12 +376,41 @@ impl Worker {
         let most = self.conns().ends.first().map_or(most, |e| e.0.saturating_sub(clock::now_ms()).min(most)) as i32;
         mb.sleeps.store(true, SeqCst);
         let news = || self.more || repl::is_hungry() && srv().feed.done() != self.passed;
-        let news = mb.full.load(SeqCst) || (self.copies && news());
+        let news = mb.full.load(SeqCst) || self.cleans || (self.copies && news());
         let most = if news { 0 } else { most };
         // SAFETY: the buffer has room for this many events.
         let n = unsafe { libc::epoll_wait(self.poll, events.as_mut_ptr(), events.len() as i32, most) };
         mb.sleeps.store(false, SeqCst);
         n.max(0) as usize
+    }
+    /// Clears dead records away when the background thread alone is too slow for that: the more of them there are, the
+    /// more of its time a worker gives. When it has nothing else to do, it packs values as well.
+    fn clean(&mut self, idle: bool, now: u64) {
+        /// So many blocks the background thread packs alone.
+        const FEW: u32 = 8;
+        let s = &srv().store;
+        let (worked, press) = (std::mem::take(&mut self.worked), s.tidy.press.load(Relaxed));
+        let must = press != 0 || s.is_helping(&self.t.l);
+        if !must && s.tidy.waiting.load(Relaxed) <= FEW {
+            if self.cleans {
+                self.cleans = false;
+                densor_store::pack::rest_packing();
+            }
+            self.debt = 0;
+            return;
+        }
+        // Without other work it looks for some of this next.
+        self.cleans = true;
+        let least = if s.tidy.hurries(now) { 300 } else { 50 };
+        let share = if must { press.max(least) as u64 } else { 0 };
+        self.debt = if idle { 1 } else { self.debt + (worked * share / 1000) as i64 };
+        while self.debt > 0 {
+            let start = clock::ticks();
+            let what = if idle { Help::ALL } else { Help::CLEAN };
+            self.cleans = memory::apart(|| s.help(&mut self.t.l, now, what));
+            self.debt = if self.cleans { self.debt - clock::ticks().wrapping_sub(start) as i64 } else { 0 };
+        }
+        s.collect(&mut self.t.l, now);
     }
     /// One turn: memory that `f` finds stays valid until the end, and nobody stops the world meanwhile.
     fn turn(&mut self, f: impl FnOnce(&mut Worker)) {
@@ -397,6 +438,7 @@ impl Worker {
             repl::wake();
         }
         let (st, took) = (self.t.st, clock::ticks().wrapping_sub(start));
+        self.worked += took;
         st.turns.add(1);
         st.busy.add(took);
         st.longest.most(took);

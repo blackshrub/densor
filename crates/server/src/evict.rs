@@ -4,7 +4,7 @@
 //! others wait for, and memory stays below the limit instead of being brought back after it was passed.
 //!
 //! Clients can have a limit of their own, `maxmemory-clients`. Above it those that cost the most are ended.
-use crate::client::{Info, state};
+use crate::client::{Client, Info, state};
 use crate::cmd::client;
 use crate::exec::{self, Thread, Why};
 use crate::interest::Waiter;
@@ -12,8 +12,10 @@ use crate::server::{gate, srv};
 use crate::{clock, config, latency, log, memory, net};
 use densor_store::epoch::wait_aside;
 use densor_store::evict::Rule;
+use densor_store::tidy::Help;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Milliseconds after which a command goes on although memory is still over the limit, if something was removed.
 const SLICE: u64 = 1;
@@ -21,6 +23,8 @@ const SLICE: u64 = 1;
 static BEHIND: AtomicBool = AtomicBool::new(false);
 /// Bytes that threads are about to free. Two that look at the same time do not both make good all that is too much.
 static GOING: AtomicI64 = AtomicI64::new(0);
+/// Keys went since memory was last well below the limit: the data is larger than that, also when it is packed.
+static TOO_MUCH: AtomicBool = AtomicBool::new(false);
 /// Since when memory has been over the limit, and for how long before that.
 static OVER_SINCE: AtomicU64 = AtomicU64::new(0);
 static OVER_FOR: AtomicU64 = AtomicU64::new(0);
@@ -42,6 +46,7 @@ pub fn adjust() {
     let s = &srv().store;
     s.evict.on.store(config::MAX_MEMORY.on() && rule().is_some(), Relaxed);
     s.evict.forget();
+    TOO_MUCH.store(false, Relaxed);
     ROOM.store(0, SeqCst);
     if config::MAX_MEMORY.on() {
         BEHIND.store(true, Relaxed);
@@ -57,15 +62,16 @@ const NO_LIMIT: u64 = 1 << 62;
 fn step(limit: u64) -> u64 {
     (limit / 512 / srv().workers as u64).clamp(2 << 10, 1 << 20)
 }
-/// Makes sure that a command has room. False when memory is over the limit and nothing may go.
+/// Makes sure that a command of `me` has room. False when memory is over the limit and nothing may go. This client may
+/// be one that has to.
 #[inline(always)]
-pub fn make_room(t: &mut Thread) -> bool {
-    has_room(t) || look(t, true)
+pub fn make_room(t: &mut Thread, me: &Client) -> bool {
+    has_room(t) || look(t, Some(me))
 }
 /// The same at the end of a turn, for what the replies took.
 #[inline(always)]
 pub fn make_good(t: &mut Thread) {
-    let _ = has_room(t) || look(t, false);
+    let _ = has_room(t) || look(t, None);
 }
 #[inline(always)]
 fn has_room(t: &Thread) -> bool {
@@ -78,9 +84,9 @@ pub fn room() -> u64 {
     ROOM.load(Relaxed)
 }
 #[cold]
-fn look(t: &mut Thread, next: bool) -> bool {
+fn look(t: &mut Thread, me: Option<&Client>) -> bool {
     let limit = config::MAX_MEMORY.size() as u64;
-    let (ok, room) = look_for(t, limit, next);
+    let (ok, room) = look_for(t, limit, me);
     t.looked = memory::own(&t.l);
     if room == 0 {
         // This thread looks again before its next command.
@@ -94,8 +100,8 @@ fn look(t: &mut Thread, next: bool) -> bool {
     ok
 }
 /// Makes room if it has to. Tells whether there is some, and how much each thread may take before it looks again.
-/// `next`: this thread is about to run a command.
-fn look_for(t: &mut Thread, limit: u64, next: bool) -> (bool, u64) {
+/// `me`: the client whose command this thread is about to run.
+fn look_for(t: &mut Thread, limit: u64, me: Option<&Client>) -> (bool, u64) {
     let sv = srv();
     if limit == 0 {
         return (true, NO_LIMIT);
@@ -108,7 +114,7 @@ fn look_for(t: &mut Thread, limit: u64, next: bool) -> (bool, u64) {
     let want = if rule.is_some() { step } else { 0 };
     let mut used = memory::counted();
     if used + want > limit && sv.store.is_freeing() {
-        used = help(t, limit - want);
+        used = memory::apart(|| help(t, limit - want));
         if used + want > limit && sv.store.is_freeing() {
             // The rest will be free soon. No key has to go for it.
             sv.store.tidy.wake();
@@ -116,25 +122,47 @@ fn look_for(t: &mut Thread, limit: u64, next: bool) -> (bool, u64) {
         }
     }
     if used + want > limit && config::CLIENT_MEMORY.on() {
-        // Clients that have to go come first. What they take is no longer counted then.
+        // Clients that have to go come first. What they take is no longer counted then. The replies of the one at work
+        // were not counted yet.
+        if let Some(c) = me {
+            c.show_output();
+            c.info.count(cost(&c.info));
+        }
         end_clients(t);
         used = memory::counted();
     }
+    // Before a write is refused all that may get smaller does, and most of it before the first key goes. A cache that lets
+    // keys go all the time does not wait for that.
+    let all = rule.is_none() || !TOO_MUCH.load(Relaxed) && sv.store.packs_much();
+    if used + want > limit && (all || sv.store.packing_pays()) {
+        sv.store.tidy.hurry(t.now);
+        if all || sv.store.may_pack(&t.l, t.now) {
+            // It was written faster than it is packed. No key has to go for that.
+            let more;
+            (used, more) = memory::apart(|| pack(t, limit - want, all));
+            if used + want > limit && more {
+                return (true, 0);
+            }
+        }
+    }
     if used + want <= limit {
         settled();
+        if used < limit - limit / 8 && TOO_MUCH.load(Relaxed) {
+            TOO_MUCH.store(false, Relaxed);
+        }
         // In steps of two, so that the number does not change all the time for all threads.
         let most = (limit - used) / sv.workers as u64 / 2;
         return (true, (step << (most / step).max(1).ilog2()).min(1 << 20));
     }
     // Others may be at it, but every thread makes room for its own command.
-    let least = if next { step } else { 0 };
+    let least = if me.is_some() { step } else { 0 };
     let need = (used + want - limit).saturating_sub(GOING.load(Relaxed).max(0) as u64).max(least);
     if need == 0 {
         return (true, 0);
     }
     // Now and then it looks again whether that much has to go, if it is a lot.
     let looks = if need > 4 * step { need / 4 } else { need };
-    let ok = rule.is_some_and(|r| free(t, r, (need, looks), (used, limit - want))) || used <= limit;
+    let ok = rule.is_some_and(|r| memory::apart(|| free(t, r, (need, looks), (used, limit - want)))) || used <= limit;
     if ok && !BEHIND.load(Relaxed) {
         return (true, step);
     }
@@ -152,6 +180,7 @@ fn help(t: &mut Thread, most: u64) -> u64 {
     let s = &srv().store;
     let (begin, mut n) = (clock::mono_ms(), 0);
     loop {
+        s.epochs.renew(t.id);
         if !s.free_some(&t.l, QUICK) {
             // Another thread is at it, or was in the middle of its work when the memory became free.
             wait_aside(&mut n);
@@ -159,6 +188,26 @@ fn help(t: &mut Thread, most: u64) -> u64 {
         let used = memory::counted();
         if used <= most || !s.is_freeing() || clock::mono_ms() - begin > SLICE {
             return used;
+        }
+    }
+}
+/// Packs values until no more than `most` is in use or for as long as one command may take. Gives what is in use then,
+/// and whether there will be more room soon. `all`: it does everything that may help, and waits for what others are at.
+fn pack(t: &mut Thread, most: u64, all: bool) -> (u64, bool) {
+    let (s, begin) = (&srv().store, clock::mono_ms());
+    loop {
+        // A turn with many commands would take long now, and others wait for its end. This thread looks at nothing.
+        s.epochs.renew(t.id);
+        let now = clock::now_ms();
+        s.collect(&mut t.l, now);
+        let mut more = s.help(&mut t.l, now, if all { Help::PACK_ALL } else { Help::PACK });
+        if !more && s.packs_soon(now, all) {
+            std::thread::sleep(Duration::from_micros(100));
+            more = true;
+        }
+        let used = memory::counted();
+        if !more || used <= most || clock::mono_ms() - begin > SLICE {
+            return (used, more);
         }
     }
 }
@@ -240,6 +289,9 @@ fn free(t: &mut Thread, (rule, timed): (Rule, bool), (want, looks): (u64, u64), 
         exec::serve(t);
     }
     latency::add("eviction-cycle", clock::mono_ms() - begin);
+    if freed > 0 && !TOO_MUCH.load(Relaxed) {
+        TOO_MUCH.store(true, Relaxed);
+    }
     if !done {
         BEHIND.store(true, Relaxed);
         s.tidy.wake();
@@ -255,8 +307,12 @@ pub fn behind(t: &mut Thread) -> bool {
     s.epochs.enter(t.id);
     t.sync_clock();
     let limit = config::MAX_MEMORY.size() as u64;
-    let more = look(t, false) && BEHIND.load(Relaxed) && limit != 0;
+    let more = look(t, None) && BEHIND.load(Relaxed) && limit != 0;
     s.epochs.leave(t.id);
+    if std::mem::take(&mut t.pushed) {
+        // Replicas hear of the keys that went.
+        crate::repl::wake();
+    }
     if !more {
         BEHIND.store(false, Relaxed);
     }

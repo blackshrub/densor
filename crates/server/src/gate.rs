@@ -98,8 +98,13 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
         return false;
     }
     if gates & gate::MEMORY != 0 && !obeyed {
-        let full = !crate::evict::make_room(t);
+        let full = !crate::evict::make_room(t, me);
         t.full = full;
+        if me.info.dead.load(Relaxed) {
+            // It was one of those that had to go.
+            me.flags |= state::CLOSING;
+            return false;
+        }
         if full && no_oom {
             reject(t, me, Some(cmd), OOM);
             return false;

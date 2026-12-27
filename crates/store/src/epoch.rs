@@ -30,6 +30,14 @@ thread_local! {
 pub fn meanwhile(f: fn()) {
     MEANWHILE.set(Some(f))
 }
+pub struct Turn<'a>(Option<(&'a Epochs, usize)>);
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        if let Some((e, id)) = self.0 {
+            e.leave(id);
+        }
+    }
+}
 pub struct Stopped<'a> {
     e: &'a Epochs,
     _g: MutexGuard<'a, ()>,
@@ -71,6 +79,19 @@ impl Epochs {
     pub fn leave(&self, id: usize) {
         self.marks[id].0.store(AWAY, Release);
         TURN.set((std::ptr::null(), 0));
+    }
+    /// The turn that this thread is in already, or a new one until the guard is dropped.
+    pub fn turn(&self, id: usize) -> Turn<'_> {
+        let new = TURN.get().0.is_null();
+        if new {
+            self.enter(id);
+        }
+        Turn(new.then_some((self, id)))
+    }
+    /// As if this thread had ended its turn and started a new one. It holds no lock and keeps no reference into the store.
+    pub fn renew(&self, id: usize) {
+        self.marks[id].0.store(self.now.load(SeqCst), SeqCst);
+        self.step_aside(id);
     }
     #[inline(always)]
     pub fn stopping(&self) -> bool {
