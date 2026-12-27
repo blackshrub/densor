@@ -7,6 +7,7 @@ mod cluster;
 mod cmd;
 mod command;
 mod config;
+mod crash;
 mod cron;
 mod digits;
 mod evict;
@@ -40,10 +41,11 @@ static MEMORY: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 /// No large pages here: where memory is in many pieces, the system stops the thread that asks for one until it has moved
 /// others out of the way. That took a second at each start.
 #[allow(non_upper_case_globals)]
-#[unsafe(export_name = "_rjem_malloc_conf")]
+#[unsafe(export_name = "malloc_conf")]
 pub static malloc_conf: &[u8] = b"thp:default,metadata_thp:disabled\0";
 
 fn main() {
+    crash::watch();
     memory::enter();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|a| &a[..]) {
@@ -95,12 +97,21 @@ fn read_args(c: &config::Config, args: &[String]) -> Result<(), String> {
     read_lines(c, &from_input, 0)?;
     let mut i = 0;
     while i < rest.len() {
-        let mut w = vec![rest[i].trim_start_matches("--").to_string()];
+        // The name of a setting. Its value may be in the same argument, as in "--port 6380".
+        let name = rest[i].strip_prefix("--").unwrap_or(&rest[i]);
+        let parts = text::words(name.as_bytes()).unwrap_or_default();
+        let mut w: Vec<String> = parts.iter().map(|x| text::lossy(x)).collect();
+        if w.is_empty() {
+            w.push(name.into());
+        }
         let several = c.find(&w[0]).is_some_and(|x| x.has('A') || x.name == "save");
         i += 1;
         // The first word after a setting is its value, whatever it looks like. More of them end at the next setting.
-        while i < rest.len() && (!rest[i].starts_with("--") || (w.len() == 1 && !c.names(&rest[i][2..]))) {
+        // Only `--save` alone means an empty value.
+        let mut open = w.len() == 1 && w[0] != "save";
+        while i < rest.len() && (open || !rest[i].starts_with("--")) {
             w.push(rest[i].clone());
+            open = false;
             i += 1;
         }
         // Several values may come as one word.
@@ -274,13 +285,17 @@ fn run(c: config::Config) {
     evict::adjust();
     sv.store.tidy.plain.store(!config::PACK_VALUES.on(), std::sync::atomic::Ordering::Relaxed);
     for id in 0..sv.workers {
-        memory::thread(&format!("work-{id}"), move || net::Worker::new(id).run());
+        memory::thread(&format!("work-{id}"), move || {
+            crash::enter();
+            net::Worker::new(id).run()
+        });
     }
     let _ = sv.store.tidy.hook.set(Box::new(exec::gone));
     memory::thread("tidy", move || {
         let mut t = exec::Thread::new(sv.workers + server::helper::TIDY);
         let mut quiet = 0;
         memory::enter_background();
+        crash::enter();
         loop {
             let more = evict::behind(&mut t) | sv.store.tidy(&mut t.l, clock::now_ms());
             sv.link.expire_own(&mut t);

@@ -1007,7 +1007,7 @@ pub fn request(t: &mut Thread, me: &mut Client, cmd: Option<&'static Command>, a
             }
         }
     }
-    if gated(me, sv) || t.aside {
+    if gated(me, sv) || t.aside || cmd.has(flag::PROTECTED) {
         if !crate::gate::pass(t, me, cmd, a) {
             return;
         }

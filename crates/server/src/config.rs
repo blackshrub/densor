@@ -125,7 +125,10 @@ impl Item {
             Kind::Bool => (s == "yes") as i64,
             Kind::Int if self.has('O') => i64::from_str_radix(s, 8).unwrap_or(0),
             Kind::Int | Kind::Memory => {
-                s.trim_end_matches('%').parse().map_or(0, |n: i64| if s.ends_with('%') { -n } else { n })
+                // No number is above the largest one that counts here.
+                let n =
+                    s.trim_end_matches('%').parse().map_or(0, |n: i128| n.clamp(i64::MIN as i128, i64::MAX as i128));
+                if s.ends_with('%') { -(n as i64) } else { n as i64 }
             }
             Kind::Choice => self.choices.iter().position(|c| *c == s).unwrap_or(0) as i64,
             Kind::Text if self.name == "notify-keyspace-events" => crate::notify::classes(s).unwrap_or(0),
@@ -157,8 +160,13 @@ impl Item {
             Kind::Choice => {
                 let l = v.to_ascii_lowercase();
                 if self.has('A') {
-                    let bad = v.split_whitespace().find(|w| !self.choices.iter().any(|c| c.eq_ignore_ascii_case(w)));
-                    return if bad.is_some() || v.trim().is_empty() { Err(self.one_of()) } else { Ok(l) };
+                    let known = |w: &str| self.choices.contains(&w);
+                    if l.trim().is_empty() || !l.split_whitespace().all(known) {
+                        return Err(self.one_of());
+                    }
+                    // Always in the same order, whatever the order they came in.
+                    let given = |c: &&&str| l.split_whitespace().any(|w| w == **c);
+                    return Ok(self.choices.iter().filter(given).copied().collect::<Vec<_>>().join(" "));
                 }
                 self.choices.iter().find(|c| c.eq_ignore_ascii_case(v)).map(|c| c.to_string()).ok_or(self.one_of())
             }
@@ -187,7 +195,7 @@ impl Item {
                 if n < 0 {
                     return Err(format!("argument must be a {kind} value"));
                 }
-                within(n)?;
+                within(n.min(i64::MAX as i128) as i64)?;
                 Ok(n.to_string())
             }
             Kind::Text if self.name == "notify-keyspace-events" => crate::notify::classes(v)
@@ -197,8 +205,7 @@ impl Item {
         }
     }
     fn one_of(&self) -> String {
-        let what = if self.has('A') { "argument(s)" } else { "argument" };
-        format!("{what} must be one of the following: {}", self.choices.join(", "))
+        format!("argument(s) must be one of the following: {}", self.choices.join(", "))
     }
     /// Stores a value that went through `check`.
     pub fn put(&self, v: &str) {
@@ -279,10 +286,6 @@ impl Config {
         self.num(name) != 0
     }
     /// Reads one line of a file or of the command line.
-    /// Whether a word is the name of a setting or of a line of the file.
-    pub fn names(&self, w: &str) -> bool {
-        self.find(w).is_some() || LINES.iter().any(|l| l.eq_ignore_ascii_case(w))
-    }
     pub fn line(&self, words: &[String]) -> Result<(), String> {
         let name = words[0].to_ascii_lowercase();
         if LINES.contains(&&name[..]) {
@@ -292,7 +295,10 @@ impl Config {
         let x = self.find(&name).ok_or("Bad directive or wrong number of arguments")?;
         let value = words[1..].join(" ");
         // A `save` without a value turns snapshots off.
-        if words.len() == 1 && !x.has('A') || (words.len() > 2 && !(x.kind == Kind::Text || x.has('A'))) {
+        if x.name == "replicaof" && words.len() != 3
+            || words.len() == 1 && !x.has('A')
+            || (words.len() > 2 && !(x.kind == Kind::Text || x.has('A')))
+        {
             return Err("wrong number of arguments".into());
         }
         let mut new = x.check(&value)?;
@@ -331,6 +337,12 @@ fn rules(name: &str, old: &str, v: String) -> Result<String, String> {
             let l: Vec<String> = n.iter().map(|x| text::lossy(&text::show_text(*x))).collect();
             Ok(l.join(" "))
         }
+        "replicaof" => match v.rsplit_once(' ') {
+            Some((_, port)) if port.parse::<u16>().is_err() && !v.eq_ignore_ascii_case("no one") => {
+                Err("Invalid master port".into())
+            }
+            _ => Ok(v),
+        },
         "oom-score-adj-values" => {
             if w.len() != 3 {
                 return Err("wrong number of arguments".into());
@@ -362,7 +374,7 @@ pub fn limits(old: &str, new: &str) -> Result<String, String> {
             "pubsub" => 2,
             _ => return Err("Invalid client class specified in buffer limit configuration.".into()),
         };
-        let size = |s: &str| text::memory(s.as_bytes()).filter(|n| *n >= 0);
+        let size = |s: &str| text::memory(s.as_bytes()).filter(|n| *n >= 0).and_then(|n| i64::try_from(n).ok());
         let (Some(hard), Some(soft), Some(secs)) = (size(c[1]), size(c[2]), size(c[3])) else {
             return Err("Error in hard, soft or soft_seconds setting in buffer limit configuration.".into());
         };

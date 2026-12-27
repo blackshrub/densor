@@ -104,7 +104,7 @@ pub fn human(v: f64) -> Vec<u8> {
 }
 
 /// A size such as `100mb`.
-pub fn memory(b: &[u8]) -> Option<i64> {
+pub fn memory(b: &[u8]) -> Option<i128> {
     let s = std::str::from_utf8(b).ok()?.trim();
     let cut = s.find(|c: char| !c.is_ascii_digit() && c != '-').unwrap_or(s.len());
     let unit = match s[cut..].to_ascii_lowercase().as_str() {
@@ -119,8 +119,8 @@ pub fn memory(b: &[u8]) -> Option<i64> {
         "tb" => 1i64 << 40,
         _ => return None,
     };
-    let n: i128 = s[..cut].parse().ok()?;
-    i64::try_from(n * unit as i128).ok()
+    let n = s[..cut].parse::<i128>().ok()?.checked_mul(unit as i128)?;
+    (n.abs() <= u64::MAX as i128).then_some(n)
 }
 pub fn human_size(n: u64) -> String {
     let f = n as f64;

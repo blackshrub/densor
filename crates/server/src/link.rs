@@ -227,17 +227,13 @@ pub fn catch_up(t: &Thread, at: u64) {
 pub fn at_start() -> Result<(), String> {
     let sv = srv();
     let v = sv.config.text("replicaof");
-    let w: Vec<&str> = v.split_whitespace().collect();
-    match w[..] {
-        [] => return Ok(()),
-        [a, b] if a.eq_ignore_ascii_case("no") && b.eq_ignore_ascii_case("one") => return Ok(()),
-        [host, port] => {
-            let port = port.parse().map_err(|_| "Invalid master port")?;
-            go_to(Some((host.into(), port)), CONNECT);
-            sv.gate(gate::REPLICA, true);
-        }
-        _ => return Err("wrong number of arguments for 'replicaof'".into()),
+    if v.is_empty() || v.eq_ignore_ascii_case("no one") {
+        return Ok(());
     }
+    let (host, port) = v.rsplit_once(' ').ok_or("wrong number of arguments for 'replicaof'")?;
+    let port = port.parse().map_err(|_| "Invalid master port")?;
+    go_to(Some((host.into(), port)), CONNECT);
+    sv.gate(gate::REPLICA, true);
     Ok(())
 }
 /// The data came from the disk, and with it perhaps its place in the history. All other threads are stopped.

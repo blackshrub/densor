@@ -84,10 +84,11 @@ impl Drop for Server {
 }
 struct Client(BufReader<UnixStream>);
 impl Client {
-    fn send(&mut self, words: &[&str]) {
+    /// False when the server is gone.
+    fn send(&mut self, words: &[&str]) -> bool {
         let mut b = format!("*{}\r\n", words.len());
         words.iter().for_each(|w| b.push_str(&format!("${}\r\n{w}\r\n", w.len())));
-        self.0.get_mut().write_all(b.as_bytes()).unwrap();
+        self.0.get_mut().write_all(b.as_bytes()).is_ok()
     }
     /// The answer as text. Nothing when the server is gone.
     fn answer(&mut self) -> Option<String> {
@@ -109,8 +110,7 @@ impl Client {
         })
     }
     fn try_ask(&mut self, words: &[&str]) -> Option<String> {
-        self.send(words);
-        self.answer()
+        if self.send(words) { self.answer() } else { None }
     }
     fn ask(&mut self, words: &[&str]) -> String {
         self.try_ask(words).expect("an answer")
@@ -382,4 +382,61 @@ fn an_emptied_server_has_its_memory_back() {
         assert!(begin.elapsed() < Duration::from_secs(5), "{} bytes stay, {empty} at the start", number("used_memory"));
         sleep(Duration::from_millis(100));
     }
+}
+#[test]
+fn only_who_may_ends_the_server() {
+    let open = ["--enable-debug-command", "no", "--slowlog-log-slower-than", "0"];
+    let mut s = Server::start(&open);
+    let mut c = s.client();
+    for words in [&["debug", "help"][..], &["debug", "segfault"], &["debug", "panic"]] {
+        assert!(c.ask(words).starts_with("ERR DEBUG command not allowed."), "{words:?} ran");
+    }
+    // The password in a command that was slow stays out of the list.
+    c.ask(&["migrate", "127.0.0.1", "1", "missing", "0", "1000", "auth", "secret"]);
+    let list = c.ask(&["slowlog", "get"]);
+    assert!(list.contains("migrate 127.0.0.1") && !list.contains("secret"), "{list}");
+    assert!(s.p.try_wait().unwrap().is_none(), "the server is gone");
+    drop(s);
+
+    // A thread that fails ends the server with a report, instead of leaving the others to wait for it.
+    let mut s = Server::start(&[]);
+    s.client().try_ask(&["debug", "panic"]);
+    until("the server ends", || s.p.try_wait().unwrap().is_some());
+    let log = std::fs::read_to_string(s.dir.join("log")).unwrap();
+    assert!(log.contains("BUG REPORT START") && log.contains("STACK TRACE"), "{log}");
+}
+#[test]
+fn a_rewritten_file_says_the_same() {
+    let dir = std::env::temp_dir().join(format!("densor-conf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("conf").to_string_lossy().into_owned();
+    std::fs::write(&file, "# a comment\nmaxmemory 1gb\n").unwrap();
+    // The name of the file comes first, as for everybody who starts the server by hand.
+    let dirs = dir.to_string_lossy().into_owned();
+    let start = |more: &[&str]| {
+        let mut p = Command::new(env!("CARGO_BIN_EXE_densor-server"));
+        p.arg(&file).args(["--port", "0", "--unixsocket", "socket", "--threads", "2", "--dir", &dirs]).args(more);
+        let log = std::fs::File::options().create(true).append(true).open(dir.join("log")).unwrap();
+        Server { p: p.current_dir(&dir).stdout(log).spawn().unwrap(), dir: dir.clone(), port: 0, args: vec![] }
+    };
+    let host = "127.0.0.1 1\nmaxmemory 5\n#";
+    let mut s = start(&["--maxmemory-policy allkeys-lru", "--shutdown-on-sigterm", "force now nosave"]);
+    assert!(s.answers());
+    let mut c = s.client();
+    let ask = |c: &mut Client, name: &str| c.ask(&["config", "get", name]);
+    assert_eq!(ask(&mut c, "maxmemory-policy"), "maxmemory-policy allkeys-lru");
+    assert_eq!(ask(&mut c, "shutdown-on-sigterm"), "shutdown-on-sigterm nosave now force");
+    c.ask(&["config", "set", "maxmemory", "18446744073709551615"]);
+    c.ask(&["replicaof", host, "1"]);
+    assert_eq!(c.ask(&["config", "rewrite"]), "OK");
+    c.try_ask(&["shutdown", "nosave"]);
+    s.p.wait().unwrap();
+    std::mem::forget(s);
+    let mut s = start(&[]);
+    assert!(s.answers());
+    let mut c = s.client();
+    assert_eq!(ask(&mut c, "maxmemory"), "maxmemory 18446744073709551615");
+    assert_eq!(ask(&mut c, "maxmemory-policy"), "maxmemory-policy allkeys-lru");
+    assert_eq!(ask(&mut c, "replicaof"), format!("replicaof {host} 1"));
+    assert!(std::fs::read_to_string(&file).unwrap().starts_with("# a comment"));
 }
