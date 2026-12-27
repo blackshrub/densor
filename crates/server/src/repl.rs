@@ -1159,6 +1159,10 @@ pub fn info(f: &mut dyn FnMut(&str, String)) {
         let (ip, port, state, ack) = (r.ip(), r.port, r.word(), r.ack.load(SeqCst));
         f(&format!("slave{i}"), format!("ip={ip},port={port},state={state},offset={ack},lag={lag}"));
     }
+    if let Some((state, keys)) = crate::takeover::info() {
+        f("takeover_state", state.into());
+        f("takeover_keys", keys.to_string());
+    }
     f("master_failover_state", sv.failover.word().into());
     let n = sv.repl.names.lock().unwrap().clone();
     f("master_replid", n.id);

@@ -104,6 +104,9 @@ fn replicaof(c: &mut Ctx, a: Args) -> Res {
     if config::CLUSTER.on() {
         return Err("ERR REPLICAOF not allowed in cluster mode.".into());
     }
+    if c.sv.has(gate::TAKEOVER) {
+        return Err("ERR REPLICAOF not allowed while data comes from another server.".into());
+    }
     if c.sv.failover.runs() {
         return Err("ERR REPLICAOF not allowed while failing over.".into());
     }

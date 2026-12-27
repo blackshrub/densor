@@ -74,10 +74,20 @@ pub fn plan<'a>(a: Args<'a>) -> Res<Plan<'a>> {
 
 // ---- the other server
 
-struct Wire {
+/// One answer of another server.
+pub(crate) enum Answer {
+    Nil,
+    Line,
+    Int(i64),
+    Bulk(Vec<u8>),
+    List(Vec<Answer>),
+    Error(String),
+}
+
+pub(crate) struct Wire {
     s: Stream,
     /// The database that is selected there.
-    db: Option<i64>,
+    pub db: Option<i64>,
     b: Vec<u8>,
     at: usize,
     used: u64,
@@ -90,17 +100,52 @@ pub fn idle() -> usize {
 }
 impl Wire {
     fn open(p: &Plan) -> Result<Wire, String> {
-        let go = || {
-            let s = TcpStream::connect_timeout(&net::resolve(&p.host, p.port)?, p.wait)?;
-            s.set_nodelay(true)?;
-            let _ = (s.set_read_timeout(Some(p.wait)), s.set_write_timeout(Some(p.wait)));
-            let s = Stream::new(s, srv().config.on("tls-cluster").then_some(&p.host))?;
-            Ok::<_, Error>(Wire { s, db: None, b: vec![], at: 0, used: 0 })
-        };
-        go().map_err(|e| {
+        Wire::to(&p.host, p.port, p.wait, srv().config.on("tls-cluster")).map_err(|e| {
             crate::log::warn(&format!("MIGRATE cannot reach {}:{}: {e}", p.host, p.port));
             "IOERR error or timeout connecting to the client".into()
         })
+    }
+    pub(crate) fn to(host: &str, port: u16, wait: Duration, tls: bool) -> Result<Wire, Error> {
+        let s = TcpStream::connect_timeout(&net::resolve(host, port)?, wait)?;
+        s.set_nodelay(true)?;
+        let _ = (s.set_read_timeout(Some(wait)), s.set_write_timeout(Some(wait)));
+        let s = Stream::new(s, tls.then(|| host.to_string()).as_ref())?;
+        Ok(Wire { s, db: None, b: vec![], at: 0, used: 0 })
+    }
+    /// Sends commands. Their answers are read one by one.
+    pub(crate) fn send(&mut self, b: &[u8], wait: Duration) -> Result<(), Error> {
+        (self.b.clear(), self.at = 0);
+        let _ = (self.s.to.set_read_timeout(Some(wait)), self.s.to.set_write_timeout(Some(wait)));
+        self.s.write_all(b)?;
+        self.s.flush()
+    }
+    /// More of an answer is here already.
+    pub(crate) fn more(&self) -> bool {
+        self.at < self.b.len()
+    }
+    pub(crate) fn answer(&mut self) -> Result<Answer, Error> {
+        let l = self.line()?;
+        let n = text::int(l.get(1..).unwrap_or_default());
+        Ok(match (l.first(), n) {
+            (Some(b'$' | b'*'), None) | (None, _) => return Err(ErrorKind::InvalidData.into()),
+            (Some(b'$'), Some(n)) if n >= 0 => Answer::Bulk(self.bytes(n as usize)?),
+            (Some(b'*'), Some(n)) if n >= 0 => Answer::List((0..n).map(|_| self.answer()).collect::<Result<_, _>>()?),
+            (Some(b'$' | b'*' | b'_'), _) => Answer::Nil,
+            (Some(b':'), Some(n)) => Answer::Int(n),
+            (Some(b'-'), _) => Answer::Error(text::lossy(&l[1..])),
+            _ => Answer::Line,
+        })
+    }
+    fn bytes(&mut self, n: usize) -> Result<Vec<u8>, Error> {
+        let to = self.b.len().min(self.at + n + 2);
+        let mut v = self.b[self.at..to].to_vec();
+        self.at = to;
+        let left = (n + 2 - v.len()) as u64;
+        if (&mut self.s).take(left).read_to_end(&mut v)? as u64 != left {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        v.truncate(n);
+        Ok(v)
     }
     /// What has to go before the keys, and how many answers that gives.
     fn hello(&self, p: &Plan) -> (Vec<u8>, usize) {
@@ -294,6 +339,34 @@ pub fn now(c: &mut Ctx, p: &Plan) -> Res {
 
 // ---- the thread
 
+/// Takes the locks of some keys, inside of a turn. Not while clients that write are paused.
+pub(crate) fn lock(t: &mut Thread, db: usize, keys: &[&[u8]]) -> Vec<(u32, u32)> {
+    let (sv, s) = (srv(), &srv().store);
+    loop {
+        s.epochs.enter(t.id);
+        let seg = |k: &&[u8]| (db as u32, s.db(db).seg_of(s.key(k).h) as u32);
+        let mut l: Vec<_> = keys.iter().map(seg).collect();
+        l.sort();
+        l.dedup();
+        s.lock_all(t.id, &l, true, l.len() > 1);
+        if !sv.has(gate::PAUSED) {
+            t.sync_clock();
+            t.look_at_feed();
+            return l;
+        }
+        unlock(t, &l);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+pub(crate) fn unlock(t: &mut Thread, l: &[(u32, u32)]) {
+    let s = &srv().store;
+    s.unlock_all(l, true, l.len() > 1);
+    exec::serve(t);
+    s.epochs.leave(t.id);
+    if std::mem::take(&mut t.pushed) {
+        repl::wake();
+    }
+}
 /// A thread without any lock.
 struct Far<'a> {
     t: &'a mut Thread,
@@ -305,33 +378,11 @@ struct Far<'a> {
     sent: u64,
 }
 impl Far<'_> {
-    /// Takes the locks of some keys, inside of a turn. Not while clients that write are paused.
     fn lock(&mut self, keys: &[&[u8]]) -> Vec<(u32, u32)> {
-        let (sv, s) = (srv(), &srv().store);
-        loop {
-            s.epochs.enter(self.t.id);
-            let seg = |k: &&[u8]| (self.db as u32, s.db(self.db).seg_of(s.key(k).h) as u32);
-            let mut l: Vec<_> = keys.iter().map(seg).collect();
-            l.sort();
-            l.dedup();
-            s.lock_all(self.t.id, &l, true, l.len() > 1);
-            if !sv.has(gate::PAUSED) {
-                self.t.sync_clock();
-                self.t.look_at_feed();
-                return l;
-            }
-            self.unlock(&l);
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        lock(self.t, self.db, keys)
     }
     fn unlock(&mut self, l: &[(u32, u32)]) {
-        let s = &srv().store;
-        s.unlock_all(l, true, l.len() > 1);
-        exec::serve(self.t);
-        s.epochs.leave(self.t.id);
-        if std::mem::take(&mut self.t.pushed) {
-            repl::wake();
-        }
+        unlock(self.t, l)
     }
     fn unmark(&mut self, key: &[u8]) -> bool {
         self.marks.remove(key).is_some_and(|m| {
