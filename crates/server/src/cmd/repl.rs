@@ -1,6 +1,7 @@
 //! What replicas send, and commands that wait for replicas.
 use super::{List, is};
 use crate::client::state;
+use crate::cluster::Address;
 use crate::exec::{Args, Ctx, NOT_INT, Res, SYNTAX};
 use crate::server::gate;
 use crate::{clock, config, link, log, repl, text};
@@ -151,7 +152,8 @@ fn tell(c: &mut Ctx, a: Args) -> Res {
         if is(what, "getack") {
             return Ok(());
         }
-        if c.me.flags & state::REPLICA != 0 {
+        let streams = c.me.flags & state::REPLICA != 0;
+        if streams && !is(what, "densor-address") {
             continue;
         }
         let side = c.me.copy.get_or_insert_default();
@@ -172,6 +174,21 @@ fn tell(c: &mut Ctx, a: Args) -> Res {
             }
             // Which version the replica has. Who says it reads the files of today.
             _ if is(what, "version") => side.known = true,
+            // Where clients find it, and in return where they find this server.
+            _ if is(what, "densor-address") => {
+                let told = Address::read(v);
+                if let (true, Some(r)) = (streams, &side.copy) {
+                    // It gets no answers any more, only changes.
+                    *r.address.lock().unwrap() = told;
+                    return Ok(());
+                }
+                if told.is_none() {
+                    return Err("ERR Invalid address in REPLCONF densor-address".into());
+                }
+                (side.address, side.told) = (told, Address::own().line());
+                c.out.status(&format!("OK {}", side.told));
+                return Ok(());
+            }
             _ if is(what, "rdb-only") => match number()? {
                 n @ (0 | 1) => side.copy_only = n == 1,
                 _ => return Err("ERR value is out of range, value must between 0 and 1".into()),

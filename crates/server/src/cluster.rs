@@ -25,9 +25,9 @@ pub struct Node {
     linked: bool,
 }
 impl Node {
-    /// The port for a client that comes the same way as the one that asks.
+    /// The port for a client that comes the same way as the one that asks. 0: none that is known here.
     pub fn port(&self, tls: bool) -> u16 {
-        if tls && self.tls != 0 || self.plain == 0 { self.tls } else { self.plain }
+        if tls { self.tls } else { self.plain }
     }
     /// Where clients shall go. None: to the address they used already.
     pub fn endpoint(&self) -> Option<&str> {
@@ -61,6 +61,78 @@ impl Node {
         )
     }
 }
+/// What a server tells the one at the other end of the link about itself, for the clients that ask there.
+#[derive(Clone, Default)]
+pub struct Address {
+    /// The name of this run. A server knows itself by it.
+    run: String,
+    plain: u16,
+    tls: u16,
+    /// For clients that come over IPv4, over IPv6, and for all of them.
+    ips: [String; 3],
+    name: String,
+    /// The server that this one follows: where it is, and its run.
+    of: Option<(String, u16, String)>,
+}
+impl Address {
+    pub fn own() -> Address {
+        let (sv, c) = (srv(), &srv().config);
+        let port = |l: [&str; 3]| l.iter().map(|n| c.num(n) as u16).find(|n| *n != 0).unwrap_or(0);
+        let ips = ["cluster-announce-client-ipv4", "cluster-announce-client-ipv6", "cluster-announce-ip"];
+        // While the roles change nobody shall go to a server that does not lead yet.
+        let up = if sv.failover.goes() { None } else { link::upstream() };
+        Address {
+            run: sv.run_id.clone(),
+            plain: port(["cluster-announce-client-port", "cluster-announce-port", "port"]),
+            tls: port(["cluster-announce-client-tls-port", "cluster-announce-tls-port", "tls-port"]),
+            ips: ips.map(|n| c.text(n)),
+            name: c.text("cluster-announce-hostname"),
+            of: up.and_then(|u| Some((u.host, u.port, link::told()?.run))),
+        }
+    }
+    /// The same for the primary, which knows that it is followed.
+    pub fn for_primary() -> String {
+        Address { of: None, ..Address::own() }.line()
+    }
+    pub fn line(&self) -> String {
+        let mut l = format!("{} {} {}", self.run, self.plain, self.tls);
+        for x in self.ips.iter().chain([&self.name]) {
+            l.push(' ');
+            l.push_str(if x.is_empty() { "-" } else { x });
+        }
+        if let Some((host, port, run)) = &self.of {
+            l.push_str(&format!(" of {host} {port} {run}"));
+        }
+        l
+    }
+    /// It ends up in what other clients get to read, so nothing is taken that cannot be part of an address.
+    pub fn read(l: &[u8]) -> Option<Address> {
+        let fine = |b: &u8| b.is_ascii_alphanumeric() || b" .:_%-".contains(b);
+        let l = std::str::from_utf8(l).ok().filter(|l| l.len() <= 1024 && l.bytes().all(|b| fine(&b)))?;
+        let w: Vec<&str> = l.split(' ').collect();
+        let text = |i: usize| if w[i] == "-" { String::new() } else { w[i].to_string() };
+        let of = match w.len() {
+            7 => None,
+            11 if w[7] == "of" => Some((text(8), w[9].parse().ok()?, text(10))),
+            _ => return None,
+        };
+        let (plain, tls) = (w[1].parse().ok()?, w[2].parse().ok()?);
+        Some(Address { run: text(0), plain, tls, ips: [text(3), text(4), text(5)], name: text(6), of })
+    }
+    fn ip(&self, v6: bool) -> Option<&String> {
+        [&self.ips[v6 as usize], &self.ips[2]].into_iter().find(|x| !x.is_empty())
+    }
+    /// Where the primary is, when this is the address of a server that follows one. Two that follow each other stay
+    /// where they are until one of them leads.
+    pub fn primary(&self) -> Option<(String, u16)> {
+        let sv = srv();
+        let (host, port, run) = self.of.as_ref()?;
+        (*run != sv.run_id && !sv.failover.goes()).then(|| (host.clone(), *port))
+    }
+}
+pub fn is_here(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(|i| i.is_loopback())
+}
 /// The name of a replica. Both sides can work it out, so nobody has to store or send it.
 fn id_of(ip: &str, port: u16) -> String {
     let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, format!("{ip}:{port}").as_bytes());
@@ -68,11 +140,10 @@ fn id_of(ip: &str, port: u16) -> String {
 }
 /// All servers that are known here, the primary first.
 pub fn nodes(client: &Info) -> Vec<Node> {
-    let (sv, c) = (srv(), &srv().config);
-    let port = |l: [&str; 3]| l.iter().map(|n| c.num(n) as u16).find(|n| *n != 0).unwrap_or(0);
+    let (sv, own) = (srv(), Address::own());
     let here = client.laddr.rsplit_once(':').and_then(|x| x.0.trim_matches(['[', ']']).parse::<IpAddr>().ok());
-    let family = if here.is_some_and(|i| i.is_ipv6()) { "ipv6" } else { "ipv4" };
-    let told = [&format!("cluster-announce-client-{family}"), "cluster-announce-ip"].map(|n| c.text(n));
+    let v6 = here.is_some_and(|i| i.is_ipv6());
+    let here = here.map(|i| i.to_string());
     let (up, first) = (link::upstream(), sv.repl.names.lock().unwrap().id.clone());
     let at = sv.feed.position() as i64;
     let me = Node {
@@ -80,31 +151,37 @@ pub fn nodes(client: &Info) -> Vec<Node> {
             Some(_) => link::known_as(|ip, port| id_of(ip, port)),
             None => first.clone(),
         },
-        ip: told.into_iter().find(|x| !x.is_empty()).or(here.map(|i| i.to_string())).unwrap_or_default(),
-        name: c.text("cluster-announce-hostname"),
-        plain: port(["cluster-announce-client-port", "cluster-announce-port", "port"]),
-        tls: port(["cluster-announce-client-tls-port", "cluster-announce-tls-port", "tls-port"]),
+        ip: own.ip(v6).or(here.as_ref()).cloned().unwrap_or_default(),
+        name: own.name,
+        plain: own.plain,
+        tls: own.tls,
         at,
         primary: up.is_none(),
         me: true,
         linked: true,
     };
-    // Only the port that replication uses is known of another server. Those that belong together mostly listen on the
-    // same ports, so the other one is taken to be ours.
-    let other = |id: String, ip: String, port: u16, by_tls: bool, at: i64| {
-        let name = if ip.parse::<IpAddr>().is_ok() { String::new() } else { ip.clone() };
-        let (plain, tls) = if by_tls { (c.num("port") as u16, port) } else { (port, c.num("tls-port") as u16) };
-        Node { id, ip, name, plain, tls, at, primary: false, me: false, linked: true }
+    let other = |id: String, ip: String, port: u16, by_tls: bool, told: Option<Address>, at: i64| {
+        // Of a server that tells nothing only the port that replication uses is known.
+        let (plain, tls) = if by_tls { (0, port) } else { (port, 0) };
+        let mut a = told.unwrap_or(Address { plain, tls, ..Default::default() });
+        // The other server is on this machine, and the client knows how to get here.
+        let ip = if is_here(&ip) { here.clone().unwrap_or(ip) } else { ip };
+        if a.name.is_empty() && ip.parse::<IpAddr>().is_err() {
+            a.name = ip.clone();
+        }
+        let ip = a.ip(v6).cloned().unwrap_or(ip);
+        Node { id, ip, name: a.name, plain: a.plain, tls: a.tls, at, primary: false, me: false, linked: true }
     };
     let mut l = vec![];
     if let Some(u) = up {
         let linked = u.state == "connected";
-        l.push(Node { primary: true, linked, ..other(first, u.host, u.port, c.on("tls-replication"), at) });
+        let by_tls = sv.config.on("tls-replication");
+        l.push(Node { primary: true, linked, ..other(first, u.host, u.port, by_tls, link::told(), at) });
     }
     l.push(me);
     // Tools that only read the stream have no port. Nobody can ask them anything.
     for r in repl::replicas().into_iter().filter(|r| r.online && r.port != 0) {
-        l.push(other(id_of(&r.ip, r.port), r.ip, r.port, r.tls, r.offset as i64));
+        l.push(other(id_of(&r.ip, r.port), r.ip, r.port, r.tls, r.address, r.offset as i64));
     }
     l
 }

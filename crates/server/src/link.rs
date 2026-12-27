@@ -3,6 +3,7 @@
 //! One thread does all of that. The stream of this server is the one of its primary then, byte for byte, so its own
 //! replicas can go on with another server of the family, and a restart goes on where the disk ends.
 use crate::client::{Client, Info, state};
+use crate::cluster::{self, Address};
 use crate::exec::{self, Thread, Why};
 use crate::net::{self, Mail};
 use crate::repl::{self, Past};
@@ -55,6 +56,8 @@ pub struct Link {
     /// tells that they are over.
     own: Mutex<BTreeSet<(u64, usize, Box<[u8]>)>>,
     has_own: AtomicBool,
+    /// What the primary tells its replicas in cluster mode about itself. None: it does not know these words.
+    told: Mutex<Option<Address>>,
 }
 impl Link {
     /// A client wrote a key while this server follows another one.
@@ -206,6 +209,7 @@ fn go_to(to: Option<(String, u16)>, s: u8) {
     link.version.fetch_add(1, SeqCst);
     link.state.store(s, SeqCst);
     link.owes.store(0, SeqCst);
+    *link.told.lock().unwrap() = None;
 }
 fn changed(setting: &str) {
     srv().config.find("replicaof").expect("a known setting").put(setting);
@@ -305,6 +309,9 @@ pub fn upstream() -> Option<Upstream> {
     };
     Some(Upstream { host, port, state, offset: if linked() { srv().feed.position() as i64 } else { -1 } })
 }
+pub fn told() -> Option<Address> {
+    srv().link.told.lock().unwrap().clone()
+}
 /// Changes of the primary arrive.
 pub fn linked() -> bool {
     srv().link.now() == UP
@@ -356,6 +363,8 @@ enum Stop {
     Closed,
     /// Nothing came for too long.
     Late,
+    /// The other side follows this server.
+    Elsewhere(String, u16),
     Lost(String),
 }
 fn lost<T>(e: impl Into<String>) -> Result<T, Stop> {
@@ -393,6 +402,19 @@ fn work() {
         }
         match (stop, was) {
             (Stop::Changed, _) => {}
+            // It brings the same changes without a detour, and it is the one that clients have to know.
+            (Stop::Elsewhere(at, port), _) => {
+                // Its own machine, seen from there.
+                let at = if cluster::is_here(&at) { host.clone() } else { at };
+                log::note(&format!("The server at {host} is a replica itself. Following its primary {at}:{port}"));
+                let mut to = link.to.lock().unwrap();
+                if link.version.load(SeqCst) == version {
+                    *to = Some((at.clone(), port));
+                    *link.told.lock().unwrap() = None;
+                    drop(to);
+                    changed(&format!("{at} {port}"));
+                }
+            }
             (Stop::Late, UP) => log::warn("MASTER timeout: no data nor PING received..."),
             (Stop::Late, SYNC) => log::warn(
                 "Timeout receiving bulk data from MASTER... If the problem persists try to set the 'repl-timeout' \
@@ -529,6 +551,8 @@ struct Wire {
     why: Option<Stop>,
     /// What others see of this connection.
     info: Arc<Info>,
+    /// What the primary heard about our address. Empty: it does not want to know.
+    mine: String,
 }
 impl Drop for Wire {
     fn drop(&mut self) {
@@ -566,7 +590,20 @@ impl Wire {
         sv.link.heard.store(now, SeqCst);
         sv.link.id.store(id, SeqCst);
         let info = r.me.info.clone();
-        Wire { fd, tls: None, version, id, b: vec![], at: 0, places: vec![], told: now, old: false, why: None, info }
+        Wire {
+            fd,
+            tls: None,
+            version,
+            id,
+            b: vec![],
+            at: 0,
+            places: vec![],
+            told: now,
+            old: false,
+            why: None,
+            info,
+            mine: String::new(),
+        }
     }
     /// From here on nobody else can read what goes over the connection, or change it.
     fn encrypt(&mut self, host: &str) -> Result<(), Stop> {
@@ -774,6 +811,10 @@ impl Wire {
         }
         encode(&mut all, &[b"REPLCONF", b"capa", b"eof", b"capa", b"psync2"]);
         encode(&mut all, &[b"REPLCONF", b"version", crate::cmd::info::VERSION.as_bytes()]);
+        let mine = if config::CLUSTER.on() { Address::for_primary() } else { String::new() };
+        if !mine.is_empty() {
+            encode(&mut all, &[b"REPLCONF", b"densor-address", mine.as_bytes()]);
+        }
         self.send(&all)?;
         if !password.is_empty() {
             let l = self.line()?;
@@ -781,13 +822,24 @@ impl Wire {
                 return lost(format!("Unable to AUTH to MASTER: -{e}"));
             }
         }
-        for what in ["listening-port", "ip-address", "capa", "version"] {
-            if what != "ip-address" || !ip.is_empty() {
-                let l = self.line()?;
-                if l.starts_with('-') {
-                    log::note(&format!("(Non critical) Master does not understand REPLCONF {what}: {l}"));
-                }
+        let mut l = String::new();
+        for what in ["listening-port", "ip-address", "capa", "version", "densor-address"] {
+            if what == "ip-address" && ip.is_empty() || what == "densor-address" && mine.is_empty() {
+                continue;
             }
+            l = self.line()?;
+            if l.starts_with('-') {
+                log::note(&format!("(Non critical) Master does not understand REPLCONF {what}: {l}"));
+            }
+        }
+        let Some(a) = l.strip_prefix("+OK ").and_then(|l| Address::read(l.as_bytes())) else { return Ok(()) };
+        if let Some((host, port)) = a.primary() {
+            return Err(Stop::Elsewhere(host, port));
+        }
+        self.mine = mine;
+        let _to = sv.link.to.lock().unwrap();
+        if sv.link.version.load(SeqCst) == self.version {
+            *sv.link.told.lock().unwrap() = Some(a);
         }
         Ok(())
     }
@@ -1162,6 +1214,12 @@ impl Wire {
                 r.me.info.last.store(now, Relaxed);
                 self.ack(r)?;
                 next = now + 1000;
+                // The settings may be others now.
+                let mine = if self.mine.is_empty() { String::new() } else { Address::for_primary() };
+                if mine != self.mine {
+                    self.ask(&[b"REPLCONF", b"densor-address", mine.as_bytes()])?;
+                    self.mine = mine;
+                }
             }
             if need == 0 {
                 self.look()?;
