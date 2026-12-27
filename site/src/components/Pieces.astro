@@ -1,0 +1,293 @@
+---
+// The memory that the same records need: one block for each piece, with the threads that may work on it.
+import { names } from '../lib/numbers'
+import { cases, COUNT, form, lines, MOST, pieces, room, SHOWN, THREADS } from '../lib/weight'
+
+const first = cases[0]!
+const most = Math.max(...Object.values(first.weights))
+const bytes = (s: (typeof SHOWN)[number]) => first.weights[s] * COUNT * 1e6
+const each = SHOWN.map((s) => Math.round(first.weights[s])).join(', ').replace(/, (\d+)$/, ' and $1')
+---
+
+<div id="pieces" class="wide" data-cases={JSON.stringify(cases)} data-lines={JSON.stringify(lines)}>
+  <form class="ask">
+    <p class="many">
+      <label><span class="hide">Millions of records</span><input id="count" type="text" inputmode="decimal" value={COUNT} autocomplete="off" /></label> million
+    </p>
+    <div class="choice" role="group" aria-label="What is stored">
+      {cases.map((c, i) => <button type="button" data-case={c.id} aria-pressed={i === 0 ? 'true' : 'false'}>{c.name}</button>)}
+      <button type="button" data-case="own" aria-pressed="false" class="needs-js">Your own records</button>
+    </div>
+  </form>
+  <ul class="rows">
+    {
+      SHOWN.map((s) => {
+        const part = first.weights[s] / most
+        const n = pieces(s, bytes(s))
+        return (
+          <li data-server={s} style={`--part:${(part * 100).toFixed(2)}%;--from:${(1 / part).toFixed(3)}`}>
+            <p class="who">
+              <b>{names[s]}</b>
+              <span class="form num">{`${form(s, n)}, ${room(bytes(s))}`}</span>
+            </p>
+            <div class="mass" aria-hidden="true">
+              <div class="blocks">{Array.from({ length: Math.min(n, MOST) }, () => <i />)}</div>
+              {s === 'densor' && (
+                <>
+                  <div class="threads">{Array.from({ length: THREADS }, () => <u />)}</div>
+                  <div class="back"><b class="num">{room(most * COUNT * 1e6 - bytes(s))} back</b></div>
+                </>
+              )}
+            </div>
+          </li>
+        )
+      })
+    }
+  </ul>
+  <p class="small soft about">
+    <span class="sign" aria-hidden="true"></span>One square is one thread. In the grey blocks it is the only one that may touch the keys, and <a href="https://redis.io/blog/redis-architecture-13-years-later/">Redis does not let a process grow beyond 25 GB</a>.{' '}
+    <span data-out="about" aria-live="polite">Memory for {COUNT} million {first.about}, counted up from what one million take: {each} bytes for each.</span>
+  </p>
+  <div class="bill">
+    <p>
+      At $<label><span class="hide">Price of one GiB for a month in dollars</span><input id="price" type="text" inputmode="decimal" value="9.79" autocomplete="off" /></label> for a GiB each month, <b class="kept num" data-out="money"
+        >${Math.round(((first.weights.valkey - first.weights.densor) * COUNT * 1e6 * 9.79) / 2 ** 30).toLocaleString('en')}</b> stays with you every month, and as much again for each replica.
+    </p>
+    <p class="small soft">$9.79 is what <a href="https://aws.amazon.com/elasticache/pricing/">Amazon ElastiCache for Valkey</a> costs on a cache.r7g.large node in Northern Virginia: $0.1752 an hour for 13.07 GiB, price list of 24 December 2026. Compared with Valkey. Put in what you pay.</p>
+  </div>
+</div>
+
+<script>
+  import '../scripts/pieces'
+</script>
+
+<style>
+  .ask {
+    display: flex;
+    align-items: center;
+    gap: 0 18px;
+    margin-bottom: 18px;
+  }
+  .many {
+    flex: none;
+    font-weight: 640;
+    font-size: 1.06rem;
+  }
+  #pieces :global(input[type='text']) {
+    width: calc(var(--n, 3) * 0.62em + 0.7em);
+    padding: 2px 0.25em;
+    border: 0;
+    border-bottom: 2px solid var(--ink);
+    border-radius: 0;
+    background: var(--field);
+    font-weight: 700;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+  }
+  .many input {
+    min-height: 40px;
+    font-size: 1.2rem;
+  }
+  .choice {
+    margin-inline: 0;
+    padding-inline: 0;
+  }
+  .rows {
+    display: grid;
+    gap: clamp(10px, 1.1vw, 16px);
+  }
+  li {
+    display: grid;
+    grid-template-columns: 12.4rem minmax(0, 1fr);
+    align-items: center;
+    gap: 0 20px;
+  }
+  .who b {
+    display: block;
+    font-size: 1.34rem;
+    font-weight: 660;
+    line-height: 1.15;
+  }
+  .form {
+    font-size: 0.98rem;
+    color: var(--soft);
+    white-space: nowrap;
+  }
+  [data-server='densor'] .form {
+    color: var(--ink);
+    font-weight: 620;
+  }
+  .mass {
+    position: relative;
+    display: flex;
+    height: clamp(44px, 4.1vw, 60px);
+  }
+  .blocks {
+    flex: none;
+    display: flex;
+    gap: var(--gap, clamp(3px, 0.42vw, 6px));
+    width: var(--part);
+  }
+  i {
+    position: relative;
+    flex: 1 1 0;
+    min-width: 0;
+    border-radius: 3px;
+    background: #33414e;
+  }
+  /* The thread that owns the block. */
+  i::after,
+  u {
+    width: var(--square, 8px);
+    height: var(--square, 8px);
+    background: var(--soft);
+  }
+  i::after {
+    content: '';
+    position: absolute;
+    left: min(9px, 50% - var(--square, 8px) / 2);
+    bottom: 9px;
+  }
+  [data-server='densor'] i {
+    background: var(--ink);
+    transform-origin: 0 0;
+    animation: close-up 1.1s cubic-bezier(0.6, 0, 0.1, 1) 0.5s backwards;
+  }
+  [data-server='densor'] i::after {
+    content: none;
+  }
+  .threads {
+    position: absolute;
+    left: 9px;
+    bottom: 9px;
+    display: flex;
+    gap: 5px;
+  }
+  u {
+    background: var(--ground);
+  }
+  .back {
+    flex: 1;
+    min-width: 0;
+    margin-left: clamp(3px, 0.42vw, 6px);
+    border-radius: 3px;
+    background: var(--back);
+    color: #0e151c;
+    display: flex;
+    align-items: center;
+    justify-content: end;
+    padding-inline: clamp(8px, 1.3vw, 20px);
+    font-size: clamp(1.25rem, 2.7vw, 2.4rem);
+    font-stretch: 90%;
+    letter-spacing: -0.012em;
+    line-height: 1;
+    white-space: nowrap;
+    overflow: hidden;
+    animation: show 0.4s 1.2s backwards;
+  }
+  .back b {
+    font-weight: 740;
+  }
+  /* At the first look the block of Densor closes up from the full width and sets free what is behind it. */
+  @keyframes close-up {
+    from {
+      transform: scaleX(var(--from));
+    }
+  }
+  @keyframes show {
+    from {
+      opacity: 0;
+    }
+  }
+  .about {
+    margin-top: 18px;
+    min-height: 2.9em;
+    max-width: 118ch;
+  }
+  .sign {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    margin-right: 8px;
+    background: var(--soft);
+  }
+  .bill {
+    margin-top: clamp(36px, 4.6vw, 72px);
+    display: grid;
+    grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+    gap: 14px clamp(24px, 5vw, 88px);
+    align-items: end;
+  }
+  .bill > p:first-child {
+    font-size: clamp(1.3rem, 2.3vw, 2.1rem);
+    font-weight: 540;
+    line-height: 1.36;
+    letter-spacing: -0.01em;
+    max-width: 40ch;
+  }
+  .kept {
+    background: var(--back);
+    color: #0e151c;
+    padding: 0.04em 0.28em;
+    white-space: nowrap;
+  }
+  @media (max-width: 859px) {
+    .ask {
+      margin-inline: calc(var(--side) * -1);
+      padding-inline: var(--side);
+      margin-bottom: 14px;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .choice {
+      overflow: visible;
+    }
+    li {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 4px;
+    }
+    .rows {
+      gap: 11px;
+    }
+    .who {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 12px;
+    }
+    .who b {
+      font-size: 1.12rem;
+    }
+    .form {
+      font-size: 0.92rem;
+    }
+    .mass {
+      height: 37px;
+    }
+    i::after,
+    .threads {
+      bottom: 7px;
+    }
+    i::after {
+      left: min(6px, 50% - var(--square, 6px) / 2);
+    }
+    i::after,
+    u {
+      width: var(--square, 6px);
+      height: var(--square, 6px);
+    }
+    .threads {
+      left: 7px;
+      gap: 4px;
+    }
+    .bill {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    [data-server='densor'] i,
+    .back {
+      animation: none;
+    }
+  }
+</style>

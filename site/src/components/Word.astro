@@ -1,0 +1,14 @@
+---
+// A word in the block letters of the site.
+import { word } from '../lib/letters'
+interface Props {
+  text: string
+  width: number
+  height: number
+}
+const { text, width, height } = Astro.props
+---
+
+<svg viewBox={`0 0 ${width} ${height}`} width={width} height={height} fill="currentColor" fill-rule="evenodd" role="img" aria-label={text}>
+  {word(text, width, height).map((l) => <path d={l.d} transform={`translate(${l.x} 0)`} />)}
+</svg>

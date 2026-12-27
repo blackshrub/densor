@@ -1,0 +1,34 @@
+---
+// How far something is: a full square works today, half of one works with a file, an empty one is not there yet.
+import type { State } from '../lib/from'
+interface Props {
+  state: State
+}
+const { state } = Astro.props
+---
+
+<span class:list={['state', state]}><i aria-hidden="true"></i><slot /></span>
+
+<style>
+  .state {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+  }
+  i {
+    flex: none;
+    width: 11px;
+    height: 11px;
+    box-shadow: inset 0 0 0 2px currentColor;
+  }
+  .live i {
+    background: currentColor;
+  }
+  .file i {
+    background: linear-gradient(currentColor, currentColor) 0 100% / 100% 50% no-repeat;
+  }
+  .next i,
+  .planned i {
+    opacity: 0.75;
+  }
+</style>

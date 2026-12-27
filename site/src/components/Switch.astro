@@ -1,0 +1,196 @@
+---
+// The way from every product, one step after the other. Works without a script: the choice is a set of radio buttons.
+import { day, from, states } from '../lib/from'
+import Route from './Route.astro'
+import Terminal from './Terminal.astro'
+
+const shown = from.map((f) => `#picker:has(#from-${f.id}:checked) [data-from='${f.id}']`).join(',')
+---
+
+<style is:inline set:html={`#picker [data-from]{display:none}${shown}{display:block}`}></style>
+<div id="picker">
+  <fieldset>
+    <legend>What do you run today?</legend>
+    <div class="from">
+      {
+        from.map((f, i) => (
+          <label class:list={['pick', f.state]}>
+            <input type="radio" name="from" id={`from-${f.id}`} checked={i === 0} />
+            <i aria-hidden="true" />
+            {f.name}
+            <span class="hide">, {states[f.state]}</span>
+          </label>
+        ))
+      }
+    </div>
+    <p class="small soft key" aria-hidden="true">
+      <span class="live"><i /> while it runs</span>
+      <span class="file"><i /> with a file</span>
+      <span class="next"><i /> being built or planned</span>
+    </p>
+  </fieldset>
+  {
+    from.map((f) => (
+      <div data-from={f.id} class:list={['way-over', f.state]}>
+        <ol>
+          {f.steps.map((s, i) => (
+            <li>
+              <Route step={s} old={f.short ?? f.name} />
+              <h3>
+                <span class="num">{i + 1}</span> {s.title}
+              </h3>
+              <p>{s.text}</p>
+              {s.run && <Terminal label={`${s.title}, the command`} text={s.run.split('\n').map((l) => `$ ${l}`).join('\n')} />}
+            </li>
+          ))}
+        </ol>
+        <p class="proof">
+          <b>{{ live: 'Works today.', file: 'Works today, with a file.', next: 'Not built yet.', planned: 'Not built yet.' }[f.state]}</b> {f.proof}
+        </p>
+      </div>
+    ))
+  }
+  <p class="small soft">Tried on {day}. <a href="https://github.com/blackshrub/densor/blob/main/docs/SWITCHING.md">All steps, with passwords, encryption and what does not come over</a>.</p>
+</div>
+
+<style>
+  #picker {
+    margin-top: clamp(26px, 3.4vw, 46px);
+  }
+  fieldset {
+    border: 0;
+    margin: 0;
+    padding: 0;
+    min-width: 0;
+  }
+  legend {
+    padding: 0;
+    font-weight: 640;
+    margin-bottom: 10px;
+  }
+  .from {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .pick {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 46px;
+    padding: 0 16px 0 14px;
+    background: var(--field);
+    box-shadow: inset 0 0 0 1px var(--line);
+    font-weight: 600;
+    cursor: pointer;
+    transition: background var(--quick), color var(--quick), box-shadow var(--quick);
+  }
+  .pick:hover {
+    box-shadow: inset 0 0 0 2px var(--ink);
+  }
+  .pick:active {
+    background: #dfe5ea;
+  }
+  .pick:has(input:checked) {
+    background: var(--ink);
+    color: #fff;
+    box-shadow: none;
+  }
+  .pick:has(input:focus-visible) {
+    outline: 3px solid var(--ink);
+    outline-offset: 3px;
+  }
+  .pick input {
+    position: absolute;
+    opacity: 0;
+    inset: 0;
+    margin: 0;
+    cursor: pointer;
+  }
+  i {
+    flex: none;
+    width: 11px;
+    height: 11px;
+    box-shadow: inset 0 0 0 2px currentColor;
+  }
+  .live > i {
+    background: currentColor;
+  }
+  .file > i {
+    background: linear-gradient(currentColor, currentColor) 0 100% / 100% 50% no-repeat;
+  }
+  .next > i,
+  .planned > i {
+    opacity: 0.75;
+  }
+  .key {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 20px;
+    margin-top: 12px;
+  }
+  .key span {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .way-over {
+    margin-top: clamp(24px, 3vw, 40px);
+  }
+  ol {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: clamp(28px, 3vw, 48px);
+  }
+  li {
+    display: grid;
+    /* The parts of the three steps stand in the same lines. */
+    grid-row: span 4;
+    grid-template-rows: subgrid;
+    row-gap: 0;
+  }
+  h3 {
+    margin-top: 22px;
+    font-size: clamp(1.18rem, 1.7vw, 1.5rem);
+    font-stretch: 94%;
+    letter-spacing: -0.01em;
+  }
+  h3 .num {
+    display: inline-block;
+    min-width: 1.05em;
+    color: var(--soft);
+  }
+  li > p {
+    margin-top: 6px;
+    max-width: 46ch;
+  }
+  li > :global(.with-copy) {
+    margin-top: 16px;
+    align-self: start;
+  }
+  .proof {
+    margin-top: clamp(20px, 2.4vw, 32px);
+    padding-top: 16px;
+    border-top: 2px solid var(--ink);
+    max-width: none;
+  }
+  .way-over + p {
+    margin-top: 8px;
+  }
+  #picker > p:last-child {
+    margin-top: 8px;
+  }
+  @media (max-width: 899px) {
+    ol {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 44px;
+    }
+    li {
+      display: block;
+    }
+    li :global(svg) {
+      max-width: 420px;
+    }
+  }
+</style>

@@ -1,0 +1,58 @@
+---
+// What will happen in the years in which a data store runs, and what Densor has for it.
+const later = [
+  {
+    what: 'Somebody builds a quantum computer.',
+    then: 'What is recorded today is meant to stay closed. Connections agree on their keys with X25519 and <a href="https://csrc.nist.gov/pubs/fips/203/final">ML-KEM</a> together. Certificates can be signed with <a href="https://csrc.nist.gov/pubs/fips/204/final">ML-DSA</a>, for servers, clients and replicas, and a client that does not know it yet gets a second certificate.',
+  },
+  {
+    what: 'An algorithm turns out to be weak.',
+    then: 'Certificates, ciphers and key exchange change while the server runs. No connection has to end for it.',
+  },
+  {
+    what: 'Somebody sends a file that is built to break in.',
+    then: 'Valkey 9.2.2 is 206,000 lines of C and 20,800 more for Lua. Its maintainers published <a href="https://github.com/valkey-io/valkey/security/advisories">17 security advisories</a> in 2026, and twelve are about memory. Densor is written in Rust. The parts that read foreign files and run scripts contain no unsafe code, and the compiler refuses any.',
+  },
+  {
+    what: 'A server has five hundred cores.',
+    then: 'Up to 1,024 threads work on the same data. A bigger machine needs no new division of the keys.',
+  },
+  {
+    what: 'A company changes its mind about the licence.',
+    then: 'Redis left its open licence <a href="https://redis.io/blog/redis-adopts-dual-source-available-licensing/">in 2024</a> and came back with another <a href="https://redis.io/blog/agplv3/">in 2025</a>. Densor is Apache-2.0 without a contributor agreement. Everybody who helps keeps the rights to their part, so nobody can close the whole. That includes us.',
+  },
+  {
+    what: 'You want to leave.',
+    then: 'A Redis or Valkey server can take everything over while Densor runs. Redis 8.12 and Valkey 9.2 no longer read each other\'s files. Densor reads the files of both.',
+  },
+]
+---
+
+<dl>
+  {later.map((l) => (
+    <div>
+      <dt>{l.what}</dt>
+      <dd set:html={l.then} />
+    </div>
+  ))}
+</dl>
+
+<style>
+  div + div {
+    margin-top: clamp(20px, 2.3vw, 32px);
+    padding-top: clamp(20px, 2.3vw, 32px);
+    border-top: 1px solid var(--line);
+  }
+  dt {
+    font-size: clamp(1.4rem, 2.4vw, 2.1rem);
+    font-weight: 640;
+    font-stretch: 93%;
+    line-height: 1.12;
+    letter-spacing: -0.014em;
+    text-wrap: balance;
+  }
+  dd {
+    margin-top: 8px;
+    max-width: 66ch;
+  }
+</style>

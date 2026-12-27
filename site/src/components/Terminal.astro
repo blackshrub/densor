@@ -1,0 +1,17 @@
+---
+// Commands and what they answer. Lines that begin with "$ " can be copied, the others are answers.
+interface Props {
+  text: string
+  label: string
+  /** Shown to be read, not to be run again. */
+  read?: boolean
+}
+const { text, label, read = false } = Astro.props
+const lines = text.trim().split('\n')
+const copy = lines.filter((l) => l.startsWith('$ ')).map((l) => l.slice(2)).join('\n')
+---
+
+<div class="with-copy">
+  <pre class="command" tabindex="0" role="region" aria-label={label}><code>{lines.map((l, i) => <Fragment>{i > 0 && '\n'}{l.startsWith('$ ') ? <span class="in">{l.slice(2)}</span> : <span class="out">{l}</span>}</Fragment>)}</code></pre>
+  {!read && <button type="button" class="copy needs-js" data-copy={copy}>Copy</button>}
+</div>

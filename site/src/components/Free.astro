@@ -1,0 +1,113 @@
+---
+import { paid, read } from '../lib/paid'
+import State from './State.astro'
+const says = { live: 'works', file: 'works', next: 'next', planned: 'planned' }
+---
+
+<table>
+  <caption class="hide">Capabilities that other makers keep for paid editions or services, and their state in Densor</caption>
+  <thead class="small soft">
+    <tr><th scope="col"><span class="hide">Capability</span></th><th scope="col">Others keep it for a paid edition or service</th><th scope="col">In Densor</th></tr>
+  </thead>
+  <tbody>
+    {
+      paid.map((p) => (
+        <tr class={p.state}>
+          <th scope="row">{p.what}</th>
+          <td class="who">
+            {p.who.map(([name, link, more], i) => (
+              <Fragment>
+                {i > 0 && ', '}<a href={link}>{name}</a>{more && ` ${more}`}
+              </Fragment>
+            ))}
+          </td>
+          <td class="ours"><State state={p.state}>{says[p.state]}</State></td>
+        </tr>
+      ))
+    }
+  </tbody>
+</table>
+<p class="small soft">Read on their pages on {read}. Some of it is free elsewhere too, and <a href="https://github.com/blackshrub/densor/blob/main/docs/ROADMAP.md">the roadmap</a> says where, and how each part will be better than the original.</p>
+
+<style>
+  table {
+    width: 100%;
+    margin-top: clamp(28px, 3.6vw, 48px);
+    border-collapse: collapse;
+  }
+  th,
+  td {
+    padding: 13px 24px 13px 0;
+    border-bottom: 1px solid var(--line);
+    text-align: left;
+    vertical-align: baseline;
+    font-weight: inherit;
+  }
+  thead th {
+    padding-block: 0 8px;
+    border-bottom: 2px solid var(--ink);
+  }
+  tbody th {
+    width: 44%;
+    font-size: clamp(1.08rem, 1.5vw, 1.32rem);
+    font-weight: 620;
+    line-height: 1.25;
+    letter-spacing: -0.006em;
+  }
+  .who {
+    color: var(--soft);
+    font-size: 0.94rem;
+  }
+  .who a {
+    text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+  }
+  .ours {
+    width: 8.4em;
+    padding-right: 0;
+    font-weight: 640;
+    white-space: nowrap;
+  }
+  .next .ours,
+  .planned .ours {
+    color: var(--soft);
+    font-weight: 480;
+  }
+  table + p {
+    margin-top: 16px;
+  }
+  @media (max-width: 759px) {
+    thead {
+      display: none;
+    }
+    table {
+      border-top: 2px solid var(--ink);
+    }
+    table,
+    tbody {
+      display: block;
+    }
+    tr {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 2px 16px;
+      padding-block: 13px;
+      border-bottom: 1px solid var(--line);
+    }
+    th,
+    td {
+      padding: 0;
+      border: 0;
+    }
+    tbody th,
+    .ours {
+      width: auto;
+    }
+    .ours {
+      grid-column: 2;
+      grid-row: 1;
+    }
+    .who {
+      grid-column: 1 / -1;
+    }
+  }
+</style>

@@ -1,0 +1,82 @@
+---
+const words = [
+  {
+    who: 'Redis',
+    where: 'Redis Architecture: 13 Years Later',
+    when: '2022',
+    link: 'https://redis.io/blog/redis-architecture-13-years-later/',
+    text: '[…] for the foreseeable future, we will not abandon the basic principle of a shared-nothing, multi-process architecture that Redis provides.',
+  },
+  {
+    who: 'Valkey',
+    where: 'a contributor, asked about running commands on several threads',
+    when: 'May 2026',
+    link: 'https://github.com/valkey-io/valkey/issues/2022#issuecomment-4546668314',
+    text: "[…] we think it will involve a lot of complexity and some coupling which is not ideal for maintainability. […] We're not sure if we will commit to this or not.",
+  },
+  {
+    who: 'Dragonfly',
+    where: 'its documentation of the architecture',
+    when: 'December 2026',
+    link: 'https://github.com/dragonflydb/dragonfly/blob/main/docs/df-share-nothing.md',
+    text: 'Each database shard is owned and accessed by a single thread.',
+  },
+  {
+    who: 'Redis Software',
+    where: 'documentation of the license keys',
+    when: 'December 2026',
+    link: 'https://redis.io/docs/latest/operate/rs/clusters/configure/license-keys/',
+    text: 'As of version 7.2, Redis Software enforces shard limits by shard types, RAM or flash, instead of the total number of shards.',
+  },
+]
+---
+
+<ul>
+  {
+    words.map((w) => (
+      <li>
+        <p class="who">
+          <b>{w.who}</b>
+          <a class="small soft" href={w.link}>
+            {w.where}, {w.when}
+          </a>
+        </p>
+        <blockquote>{w.text}</blockquote>
+      </li>
+    ))
+  }
+</ul>
+
+<style>
+  ul {
+    margin-top: clamp(28px, 4vw, 52px);
+    border-top: 2px solid var(--ink);
+  }
+  li {
+    display: grid;
+    grid-template-columns: minmax(0, 3fr) minmax(0, 9fr);
+    gap: 8px 32px;
+    padding-block: clamp(18px, 2vw, 28px);
+    border-bottom: 1px solid var(--line);
+  }
+  .who {
+    display: grid;
+    gap: 2px;
+    align-content: start;
+  }
+  blockquote {
+    margin: 0;
+    font-size: clamp(1.3rem, 2.35vw, 2.15rem);
+    font-weight: 520;
+    font-stretch: 94%;
+    line-height: 1.28;
+    letter-spacing: -0.01em;
+    max-width: 54ch;
+    text-wrap: pretty;
+  }
+  @media (max-width: 759px) {
+    li {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>

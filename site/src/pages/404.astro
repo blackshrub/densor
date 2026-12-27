@@ -1,0 +1,26 @@
+---
+import Word from '../components/Word.astro'
+import Base from '../layouts/Base.astro'
+---
+
+<Base title="Not here: Densor" description="This page does not exist." index={false}>
+  <main class="wide">
+    <a href="/" aria-label="Densor, to the start"><Word text="densor" width={132} height={22} /></a>
+    <h1>There is no such key.</h1>
+    <p class="lead">This address leads nowhere. <a href="/">Go to the start</a>, or look at <a href="https://github.com/blackshrub/densor">the code</a>.</p>
+  </main>
+</Base>
+
+<style>
+  main {
+    padding-block: 24px 80px;
+  }
+  main > a {
+    display: inline-block;
+    line-height: 0;
+    padding-block: 10px;
+  }
+  h1 {
+    margin-top: 18vh;
+  }
+</style>

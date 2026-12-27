@@ -1,0 +1,88 @@
+---
+import { group, names, show, type Server } from '../lib/numbers'
+
+const all = group('Longest wait of other clients, milliseconds')
+/** The requests that hold up others, in words. */
+const WHAT: Record<string, string> = {
+  '`KEYS` over 5 million keys': 'KEYS over 5 million keys',
+  '`ZUNIONSTORE` of two sets with 500,000 members': 'ZUNIONSTORE of two sets with 500,000 members each',
+  '`SMEMBERS` with 1 million names': 'SMEMBERS of a set with 1 million names',
+  'a Lua script that counts to 100 million': 'A Lua script that counts to 100 million',
+  '`BGSAVE`': 'BGSAVE of 5 million keys',
+}
+const FOUR: Server[] = ['redis', 'valkey', 'dragonfly', 'densor']
+const tests = all.lines.filter((l) => l.what in WHAT)
+// One lane is one second. A stroke is an answer to somebody else, a gap is the time without any.
+const [WIDTH, STEP] = [1000, 8]
+const lane = (ms: number) => {
+  const from = 160
+  let d = ''
+  for (let x = STEP / 2; x < WIDTH; x += STEP) if (x < from || x > from + ms) d += `M${x} 0V18`
+  return d
+}
+---
+
+<div class="waits">
+  {
+    tests.map((t) => (
+      <figure>
+        <figcaption>
+          <b>{WHAT[t.what]}</b>
+        </figcaption>
+        <ul>
+          {FOUR.filter((s) => t.values[s] !== undefined).map((s) => (
+            <li class:list={{ ours: s === 'densor' }}>
+              <span class="name">{names[s]}</span>
+              <svg viewBox={`0 0 ${WIDTH} 18`} preserveAspectRatio="none" aria-hidden="true">
+                <path d={lane(t.values[s]!)} />
+              </svg>
+              <b class="num">{show(t.values[s], 'ms')} ms</b>
+            </li>
+          ))}
+        </ul>
+      </figure>
+    ))
+  }
+</div>
+<p class="small soft note">One lane is one second in which somebody else sends short requests. A stroke is an answer, a gap is the time without one: the longest wait of 1 in 100 requests that met the long one.</p>
+
+<style>
+  .waits {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 480px), 1fr));
+    gap: clamp(28px, 3.4vw, 48px) clamp(28px, 5vw, 80px);
+    margin-top: clamp(28px, 4vw, 48px);
+  }
+  figcaption {
+    margin-bottom: 8px;
+  }
+  li {
+    display: grid;
+    grid-template-columns: 5.6rem 1fr 5.4rem;
+    gap: 12px;
+    align-items: center;
+    min-height: 30px;
+  }
+  li b {
+    text-align: right;
+    font-weight: 560;
+  }
+  .ours .name,
+  .ours b {
+    font-weight: 780;
+  }
+  svg {
+    display: block;
+    width: 100%;
+    height: 18px;
+    stroke: var(--ink);
+    stroke-width: 2px;
+  }
+  path {
+    vector-effect: non-scaling-stroke;
+  }
+  .note {
+    margin-top: 24px;
+    max-width: 78ch;
+  }
+</style>
