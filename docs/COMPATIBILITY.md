@@ -44,6 +44,9 @@ data itself is stored in another way.
 **Eviction.** All policies of Redis exist, and which keys go first is an estimate. `OBJECT IDLETIME` is coarse.
 `OBJECT FREQ` answers 5, 6, 8 or 12. `RESTORE` accepts `IDLETIME` and `FREQ` and does not keep them.
 
+**Time to live.** A key whose end lies after June 2037 ends on a full second, and `PEXPIRETIME` shows that second. Before
+that, and for hash fields always, every millisecond counts.
+
 **Files.** The log of changes keeps the layout of Redis 7, with a base and parts. When it is switched on and only a `dump.rdb`
 exists, the server loads that file, where Redis starts empty. With `appendfsync everysec` the log is written before the
 replies go out, so a killed process loses no answered write. A power cut can still cost the last second.

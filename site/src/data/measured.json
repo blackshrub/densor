@@ -27,7 +27,7 @@
   "garnet": "Garnet",
   "redict": "Redict",
   "kvrocks": "Kvrocks",
-  "memcached": "memcached",
+  "memcached": "Memcached",
   "pogocache": "Pogocache"
  },
  "groups": [
@@ -39,7 +39,7 @@
     {
      "what": "one at a time",
      "state": "tie",
-     "ratio": 0.983,
+     "ratio": 0.9825,
      "best": "pogocache",
      "values": {
       "densor": 1625872,
@@ -154,7 +154,7 @@
     {
      "what": "one at a time",
      "state": "behind",
-     "ratio": 0.867,
+     "ratio": 0.8667,
      "best": "pogocache",
      "values": {
       "densor": 1379328.5,
@@ -318,7 +318,7 @@
     {
      "what": "1,000,000 requests a second, 99% took less",
      "state": "behind",
-     "ratio": 0.001,
+     "ratio": 0.001254,
      "best": "pogocache",
      "values": {
       "densor": 30.6905,
@@ -331,7 +331,7 @@
     {
      "what": "1,000,000 requests a second, 99.9% took less",
      "state": "behind",
-     "ratio": 0.001,
+     "ratio": 0.0005864,
      "best": "pogocache",
      "values": {
       "densor": 81.0025,
@@ -351,7 +351,7 @@
     {
      "what": "one at a time",
      "state": "tie",
-     "ratio": 0.993,
+     "ratio": 0.9931,
      "best": "pogocache",
      "values": {
       "densor": 4.846305670453772,
@@ -441,7 +441,7 @@
     {
      "what": "16 at once, one key, half of them writes",
      "state": "behind",
-     "ratio": 0.726,
+     "ratio": 0.7255,
      "best": "redis",
      "values": {
       "densor": 1.8773999444275986,
@@ -502,7 +502,7 @@
     {
      "what": "JSON record of about 150 bytes",
      "state": "behind",
-     "ratio": 0.897,
+     "ratio": 0.8966,
      "best": "dragonfly",
      "values": {
       "densor": 203.30496,
@@ -584,7 +584,7 @@
     {
      "what": "connection that does nothing",
      "state": "behind",
-     "ratio": 0.061,
+     "ratio": 0.06139,
      "best": "pogocache",
      "values": {
       "densor": 1200.9472,
@@ -625,7 +625,7 @@
     {
      "what": "`KEYS` over 5 million keys",
      "state": "behind",
-     "ratio": 0,
+     "ratio": 0.0003859,
      "best": "garnet",
      "values": {
       "densor": 358.916,
@@ -641,7 +641,7 @@
     {
      "what": "`DEL` of a sorted set with 2 million members",
      "state": "behind",
-     "ratio": 0.89,
+     "ratio": 0.8901,
      "best": "garnet",
      "values": {
       "densor": 0.091,
@@ -657,7 +657,7 @@
     {
      "what": "`ZUNIONSTORE` of two sets with 500,000 members",
      "state": "behind",
-     "ratio": 0.099,
+     "ratio": 0.09944,
      "best": "garnet",
      "values": {
       "densor": 838.688,
@@ -673,7 +673,7 @@
     {
      "what": "`SMEMBERS` with 1 million names",
      "state": "behind",
-     "ratio": 0.012,
+     "ratio": 0.01245,
      "best": "garnet",
      "values": {
       "densor": 50.422,
@@ -720,7 +720,7 @@
     {
      "what": "`BGSAVE`",
      "state": "ahead",
-     "ratio": 11.829,
+     "ratio": 11.83,
      "best": "dragonfly",
      "values": {
       "densor": 0.126,
@@ -734,7 +734,7 @@
     {
      "what": "`BGREWRITEAOF`",
      "state": "ahead",
-     "ratio": 116.242,
+     "ratio": 116.2,
      "best": "redis",
      "values": {
       "densor": 0.128,
