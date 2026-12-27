@@ -152,6 +152,10 @@ fn put_member(m: &[u8], s: f64, lp: &mut Builder) {
     }
 }
 
+thread_local! {
+    /// The table of the last value that was encoded alone. To make a new one takes longer than most values do.
+    static TABLE: std::cell::Cell<Option<Lzf>> = const { std::cell::Cell::new(None) };
+}
 struct Encoder {
     opt: Options,
     lp: Builder,
@@ -168,7 +172,8 @@ fn check(announced: usize, seen: usize) -> Result<(), Error> {
 
 impl Encoder {
     fn new(opt: Options) -> Self {
-        Encoder { opt, lp: Builder::default(), body: vec![], lzf: opt.compress.then(Lzf::new) }
+        let lzf = opt.compress.then(|| TABLE.take().unwrap_or_else(Lzf::new));
+        Encoder { opt, lp: Builder::default(), body: vec![], lzf }
     }
 
     /// Appends type, key (for a file) and value.
@@ -658,9 +663,12 @@ impl Writer {
 
 /// The type byte and the value as they stand in a file, for [`Writer::key_encoded`].
 pub fn encode(v: ValueRef<'_>, opt: Options) -> Result<Vec<u8>, Error> {
-    let mut out = vec![];
-    Encoder::new(opt).put(None, v, &mut out)?;
-    Ok(out)
+    let (mut out, mut e) = (vec![], Encoder::new(opt));
+    let r = e.put(None, v, &mut out);
+    if e.lzf.is_some() {
+        TABLE.set(e.lzf.take());
+    }
+    r.map(|_| out)
 }
 
 /// A DUMP payload, version 11 unless a hash has field expiry or the reader is older.
