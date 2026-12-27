@@ -348,6 +348,9 @@ pub struct Server {
     pub mail: Box<[net::Mailbox]>,
     pub clients: Box<[Mutex<BTreeMap<u64, Arc<Info>>>]>,
     pub client_count: AtomicU32,
+    /// How many of them each thread has, also those that it was not told about yet.
+    pub clients_of: Box<[AtomicU32]>,
+    pub homes: crate::homes::Homes,
     pub next_client: AtomicU64,
     pub pause: Pause,
     pub connections: AtomicU64,
@@ -442,6 +445,8 @@ impl Server {
             mail: (0..threads).map(|_| net::Mailbox::new()).collect(),
             clients: (0..threads).map(|_| Default::default()).collect(),
             client_count: Default::default(),
+            clients_of: (0..threads).map(|_| Default::default()).collect(),
+            homes: crate::homes::Homes::new(),
             next_client: AtomicU64::new(1),
             pause: Default::default(),
             connections: Default::default(),

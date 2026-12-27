@@ -16,6 +16,7 @@ mod exec;
 mod failover;
 mod feed;
 mod gate;
+mod homes;
 mod interest;
 mod json;
 mod latency;

@@ -289,6 +289,9 @@ pub struct Worker {
     patience: u64,
     /// When a read last filled `buf`.
     filled: u64,
+    /// The processor where it lives, and when it looks next whether another worker is there, see `homes`.
+    home: usize,
+    looks: u64,
     /// This one serves the replicas.
     copies: bool,
     /// Some of them did not get everything yet that is there for them.
@@ -441,6 +444,8 @@ impl Worker {
             began: 0,
             patience: (clock::rate() * PATIENCE) as u64,
             filled: 0,
+            home: 0,
+            looks: 0,
             copies: id == srv().workers + helper::COPY,
             more: false,
             passed: 0,
@@ -578,6 +583,12 @@ impl Worker {
             self.reports();
         } else {
             self.events(n);
+        }
+        if self.began > self.looks && !self.t.aside && !self.copies {
+            let at_work = |w: usize| !srv().mail[w].sleeps.load(Relaxed);
+            let moved = srv().homes.look(self.t.id, &mut self.home, at_work);
+            // A move has its price, so there are not more than a few hundred of them in a second.
+            self.looks = self.began + self.patience * if moved { 25 } else { 1 };
         }
         // Without any turn the clock of the thread stands still.
         let now = if turns == self.turns { clock::now_ms() } else { self.t.now };
@@ -1045,6 +1056,8 @@ impl Worker {
         c.info.count(0);
         c.info.thread.store(to, SeqCst);
         sv.clients[self.t.id].lock().unwrap().remove(&c.id);
+        sv.clients_of[to].fetch_add(1, Relaxed);
+        sv.clients_of[self.t.id].fetch_sub(1, Relaxed);
         repl::start_worker();
         sv.mail[to].put(Mail::Adopt(c));
         mail.into_iter().flat_map(|l| *l).for_each(|m| self.deliver(m));
@@ -1142,6 +1155,7 @@ impl Worker {
         c.info.dead.store(true, SeqCst);
         c.info.count(0);
         sv.clients[self.t.id].lock().unwrap().remove(&c.id);
+        sv.clients_of[self.t.id].fetch_sub(1, Relaxed);
         sv.client_count.fetch_sub(1, SeqCst);
         *c.info.given_back.lock().unwrap() = true;
         // What is queued for this descriptor must not meet the next connection, which may get the same number.
@@ -2388,11 +2402,11 @@ pub fn take_new(l: &Listener) {
             );
             continue;
         }
-        let load = |i: usize| sv.clients[i].lock().unwrap().len();
-        let first = sv.connections.fetch_add(1, Relaxed) as usize % sv.workers;
-        // Two candidates by turns and by chance spread clients evenly without a look at every thread.
-        let (a, b) = (first, (first * 7 + 3) % sv.workers);
-        let thread = if load(b) < load(a) { b } else { a };
+        // The thread with the fewest, by turns when several have as few.
+        let first = sv.connections.fetch_add(1, Relaxed) as usize;
+        let by_turns = (0..sv.workers).map(|i| (first + i) % sv.workers);
+        let thread = by_turns.min_by_key(|i| sv.clients_of[*i].load(Relaxed)).unwrap();
+        sv.clients_of[thread].fetch_add(1, Relaxed);
         sv.client_count.fetch_add(1, SeqCst);
         let info = Info {
             id: sv.next_client.fetch_add(1, SeqCst),
