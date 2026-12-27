@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 #[path = "server/check.rs"]
 mod check;
+#[path = "server/cluster.rs"]
+mod cluster;
 #[path = "server/tls.rs"]
 mod tls;
 

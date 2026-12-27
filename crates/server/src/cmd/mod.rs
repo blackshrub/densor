@@ -31,6 +31,7 @@ pub mod acl;
 pub mod admin;
 pub mod bits;
 pub mod client;
+pub mod cluster;
 pub mod debug;
 pub mod dump;
 pub mod geo;
@@ -57,6 +58,7 @@ pub fn handlers() -> HashMap<&'static str, Handler> {
         admin::LIST,
         bits::LIST,
         client::LIST,
+        cluster::LIST,
         debug::LIST,
         dump::LIST,
         geo::LIST,

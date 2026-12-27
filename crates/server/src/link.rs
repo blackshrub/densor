@@ -265,6 +265,26 @@ pub fn start() {
 
 // ---- what others ask
 
+/// The address of our side of the link that was opened last.
+static HERE: Mutex<String> = Mutex::new(String::new());
+/// What a replica tells its primary: its address, empty if the one of the link is right, and its port.
+fn announced() -> (String, u16) {
+    let c = &srv().config;
+    let cluster = crate::config::CLUSTER.on();
+    let of_cluster = |n: &&&str| cluster || !n.starts_with("cluster-");
+    let ip = ["replica-announce-ip", "cluster-announce-ip"];
+    let ports = match c.on("tls-replication") {
+        true => ["replica-announce-port", "cluster-announce-tls-port", "tls-port"],
+        false => ["replica-announce-port", "cluster-announce-port", "port"],
+    };
+    let ip = ip.iter().filter(of_cluster).map(|n| c.text(n)).find(|x| !x.is_empty()).unwrap_or_default();
+    (ip, ports.iter().filter(of_cluster).map(|n| c.num(n) as u16).find(|n| *n != 0).unwrap_or(0))
+}
+/// Hands over the address and the port at which the primary knows this server.
+pub fn known_as<R>(f: impl FnOnce(&str, u16) -> R) -> R {
+    let (ip, port) = announced();
+    if ip.is_empty() { f(&HERE.lock().unwrap(), port) } else { f(&ip, port) }
+}
 /// The server this one copies from.
 pub struct Upstream {
     pub host: String,
@@ -408,7 +428,9 @@ fn attempt(r: &mut Runner, version: u64, host: &str, port: u16) -> Stop {
         link.set(version, CONNECTING)?;
         log::note(&format!("Connecting to MASTER {host}:{port}"));
         log::note("MASTER <-> REPLICA sync started");
-        let fd = connect(host, port, version)?;
+        let s = std::net::TcpStream::from(connect(host, port, version)?);
+        *HERE.lock().unwrap() = s.local_addr().map_or(String::new(), |a| a.ip().to_string());
+        let fd = OwnedFd::from(s);
         log::note("Non blocking connect for SYNC fired the event.");
         link.set(version, HANDSHAKE)?;
         let mut w = Wire::new(fd, version, r);
@@ -737,12 +759,8 @@ impl Wire {
         }
         log::note("Master replied to PING, replication can continue...");
         let c = |name: &str| sv.config.text(name);
-        let (user, password, ip) = (c("primaryuser"), c("primaryauth"), c("replica-announce-ip"));
-        let port = match (sv.config.num("replica-announce-port"), sv.config.on("tls-replication")) {
-            (0, false) => sv.config.num("port"),
-            (0, true) => sv.config.num("tls-port"),
-            (n, _) => n,
-        };
+        let (user, password) = (c("primaryuser"), c("primaryauth"));
+        let (ip, port) = announced();
         let mut all = vec![];
         if !password.is_empty() {
             match user.is_empty() {

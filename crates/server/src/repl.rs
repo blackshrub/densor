@@ -1114,11 +1114,18 @@ pub fn cron() {
 pub struct Replica {
     pub ip: String,
     pub port: u16,
+    pub tls: bool,
     pub offset: u64,
     pub online: bool,
 }
 pub fn replicas() -> Vec<Replica> {
-    let one = |r: &Arc<Copy>| Replica { ip: r.ip(), port: r.port, offset: r.ack.load(SeqCst), online: r.online() };
+    let one = |r: &Arc<Copy>| Replica {
+        ip: r.ip(),
+        port: r.port,
+        tls: r.info.tls,
+        offset: r.ack.load(SeqCst),
+        online: r.online(),
+    };
     all().iter().map(one).collect()
 }
 
