@@ -373,3 +373,188 @@ fn damaged_input() {
     println!("{accepted} of {rounds} damaged payloads were still valid");
     assert!(accepted > 100 && accepted < rounds);
 }
+
+// ---- pieces
+
+/// Keys with their database, and what else a file says.
+#[derive(Default)]
+struct Flat {
+    /// Take pieces, and keep their sizes.
+    cut: bool,
+    sizes: Vec<usize>,
+    db: u32,
+    keys: Vec<(u32, Vec<u8>, Value, Option<u64>, Access)>,
+    other: Vec<Vec<u8>>,
+}
+impl Sink for Flat {
+    fn wants_pieces(&self) -> bool {
+        self.cut
+    }
+    fn piece(&mut self, p: densor_rdb::Piece) -> Result<(), Error> {
+        self.sizes.push(p.size());
+        p.read(self)
+    }
+    fn key(&mut self, k: Vec<u8>, v: Value, e: Option<u64>, a: Access) -> Result<(), Error> {
+        self.keys.push((self.db, k, norm(v), e, a));
+        Ok(())
+    }
+    fn select(&mut self, db: u32) -> Result<(), Error> {
+        self.db = db;
+        Ok(())
+    }
+    fn function(&mut self, c: &[u8]) -> Result<(), Error> {
+        self.other.push(c.to_vec());
+        Ok(())
+    }
+    fn aux(&mut self, k: &[u8], v: &[u8]) -> Result<(), Error> {
+        self.other.push([k, v].concat());
+        Ok(())
+    }
+}
+
+fn string(b: &[u8]) -> Vec<u8> {
+    let n = b.len();
+    let mut s = match n {
+        0..=63 => vec![n as u8],
+        64..=16383 => vec![0x40 | (n >> 8) as u8, n as u8],
+        _ => [&[0x80][..], &(n as u32).to_be_bytes()].concat(),
+    };
+    s.extend_from_slice(b);
+    s
+}
+
+/// The records of a file with keys of all kinds in several databases. Values longer than `most` are left out.
+fn records(r: &mut Rng, opt: Options, n: usize, most: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
+    const LIST: &[u8] = &[17, 0, 0, 0, 13, 0, 0, 0, 2, 0, 0, 1, b'a', 3, 1, b'5', 255];
+    let old: [(u8, Vec<u8>); 11] = [
+        (1, [vec![2], string(b"x"), string(b"x")].concat()),
+        (2, [vec![2], string(b"x"), vec![0xc1, 1, 2]].concat()),
+        (
+            3,
+            [vec![3], string(b"x"), vec![3], b"1.5".to_vec(), string(b"y"), vec![254], string(b"z"), vec![255]]
+                .concat(),
+        ),
+        (4, [vec![1], string(b"f"), string(&[b'v'; 100])].concat()),
+        (5, [vec![1], string(b"m"), 2.5f64.to_le_bytes().to_vec()].concat()),
+        (9, string(&[1, 1, b'k', 1, 0, b'v', 255])),
+        (10, string(LIST)),
+        (11, string(&[2, 0, 0, 0, 1, 0, 0, 0, 7, 0])),
+        (12, string(LIST)),
+        (13, string(LIST)),
+        (14, [vec![2], string(LIST), string(LIST)].concat()),
+    ];
+    let mut out = vec![[vec![250], string(b"redis-ver"), string(b"7.2.0")].concat(), vec![254, 0], vec![251, 60, 9]];
+    let mut version = 0;
+    for i in 0..n {
+        match i % 40 {
+            13 => out.push(vec![254, (i % 16) as u8]),
+            21 => out.push([vec![245], string(format!("code{i}").as_bytes())].concat()),
+            33 => out.push(vec![244, 5, 1, 0]),
+            _ => {}
+        }
+        let mut b = match i % 7 {
+            1 => [vec![252], (i as i64 + (1 << 40)).to_le_bytes().to_vec()].concat(),
+            2 => [vec![253], 2_000_000_000i32.to_le_bytes().to_vec()].concat(),
+            3 => vec![249, 77],
+            4 => vec![248, 0x41, 2],
+            5 => [vec![252], (-1i64).to_le_bytes().to_vec(), vec![249, 3]].concat(),
+            _ => vec![],
+        };
+        let d = r.value(i % 9 % 7, opt.target != Target::Common).with_ref(|v| dump(v, opt)).unwrap();
+        // A value says the first version that knows its type.
+        version = version.max(u16::from_le_bytes([d[d.len() - 10], d[d.len() - 9]]));
+        let (t, body) = match i % 3 {
+            0 => (old[i / 3 % 11].0, &old[i / 3 % 11].1[..]),
+            _ if d.len() > most => continue,
+            _ => (d[0], &d[1..d.len() - 10]),
+        };
+        b.push(t);
+        b.extend(string(format!("key{i}").as_bytes()));
+        b.extend_from_slice(body);
+        out.push(b);
+    }
+    let head = if version >= 80 { format!("VALKEY{version:03}") } else { format!("REDIS{version:04}") };
+    (head.into_bytes(), out)
+}
+
+fn file(head: &[u8], records: &[Vec<u8>]) -> Vec<u8> {
+    let mut b = [head, &records.concat(), &[255]].concat();
+    b.extend(densor_rdb::crc64(0, &b).to_le_bytes());
+    b
+}
+
+/// Reads through an input buffer of `size` bytes.
+fn flat(b: &[u8], size: usize, cut: bool, check: bool) -> (Result<u64, String>, Flat) {
+    let mut f = Flat { cut, ..Flat::default() };
+    let r = read(&mut std::io::BufReader::with_capacity(size, b), &mut f, check);
+    (r.map_err(|e| e.to_string()), f)
+}
+
+const KINDS: [(Target, bool); 3] = [(Target::Redis, false), (Target::Valkey, true), (Target::Common, false)];
+
+#[test]
+fn pieces_hold_the_same() {
+    let mut r = Rng(11);
+    for (target, compress) in KINDS {
+        let (head, mut all) = records(&mut r, Options { target, compress }, 900, usize::MAX);
+        // Longer than a piece, longer than the input buffer, and too long for a piece.
+        for (i, n) in [300_000, 3_000_000, 17 << 20].into_iter().enumerate() {
+            let name = string(format!("long{i}").as_bytes());
+            let when = (1i64 << 41).to_le_bytes();
+            all.insert(100 + i, [&[252][..], &when, &[249, 8, 0], &name, &string(&vec![b'a' + i as u8; n])].concat());
+            let rows = (0..n / 100).flat_map(|k| string(format!("{k:099}").as_bytes()));
+            let count = ((n / 100) as u32).to_be_bytes();
+            let name = string(format!("rows{i}").as_bytes());
+            all.push([&[2][..], &name, &[0x80], &count, &rows.collect::<Vec<u8>>()].concat());
+        }
+        let b = file(&head, &all);
+        let (end, mut want) = flat(&b, 1 << 20, false, true);
+        assert_eq!(end, Ok(b.len() as u64));
+        assert!(want.keys.len() > 600 && want.sizes.is_empty());
+        want.keys.sort_by(|a, b| a.1.cmp(&b.1));
+        for size in [13, 4096, 1 << 20] {
+            let (end, mut got) = flat(&b, size, true, true);
+            assert_eq!(end, Ok(b.len() as u64));
+            assert!(got.sizes.len() > 20 && got.sizes.iter().all(|n| *n < 20 << 20), "{:?}", got.sizes);
+            got.keys.sort_by(|a, b| a.1.cmp(&b.1));
+            assert!(got.keys == want.keys, "input buffer of {size}");
+            assert_eq!(got.other, want.other);
+        }
+    }
+}
+
+#[test]
+fn damaged_pieces_give_the_same_error() {
+    let mut r = Rng(12);
+    let files = KINDS.map(|(target, compress)| {
+        let (head, all) = records(&mut r, Options { target, compress }, 150, 200);
+        file(&head, &all)
+    });
+    let (mut bad, mut good) = (0, 0);
+    for i in 0..12_000 {
+        let mut b = files[i % 3].clone();
+        for _ in 0..1 + r.n(3) {
+            let at = 9 + r.n(b.len() - 9);
+            match r.n(5) {
+                0 => b[at] = [0, 0xff, 0x7f, 0x80, 0x81, 0xc3, 0xfe, 0xfc][r.n(8)],
+                1 => b[at] ^= 1 << r.n(8),
+                2 => b[at] = b[at].wrapping_add(1),
+                3 => b.truncate(at + 1),
+                _ => drop(b.splice(at..at, [r.n(256) as u8])),
+            }
+        }
+        let (check, size) = (i % 4 == 0, [16, 700, 1 << 20][r.n(3)]);
+        let ((want, mut a), (got, mut b)) = (flat(&b, size, false, check), flat(&b, size, true, check));
+        assert_eq!(got, want, "{i}");
+        if want.is_err() {
+            bad += 1;
+            continue;
+        }
+        good += 1;
+        for f in [&mut a, &mut b] {
+            f.keys.sort_by_cached_key(|k| format!("{k:?}"));
+        }
+        assert!(a.keys == b.keys && a.other == b.other, "{i}");
+    }
+    assert!(bad > 1000 && good > 1000, "{bad} {good}");
+}

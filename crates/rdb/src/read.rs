@@ -3,7 +3,7 @@ use crate::listpack::{Item, Iter, parse_score};
 use crate::{Consumer, Error, Group, Pending, Stream, StreamEntry, StreamId, Value, crc64, lzf};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, ErrorKind};
+use std::io::{BufRead, ErrorKind, Read};
 use std::sync::Arc;
 
 /// What the file says about the last use of a key.
@@ -37,6 +37,46 @@ pub trait Sink {
     }
     fn slot(&mut self, _slot: u64, _keys: u64, _expires: u64) -> Result<(), Error> {
         Ok(())
+    }
+    /// Whether keys shall come as pieces that other threads can decode.
+    fn wants_pieces(&self) -> bool {
+        false
+    }
+    /// Takes records of the database that was selected last. What cannot be in a piece comes one by one as without
+    /// them.
+    fn piece(&mut self, piece: Piece) -> Result<(), Error> {
+        piece.read(self)
+    }
+}
+
+/// A piece has about so many bytes, or one longer record.
+const PIECE: usize = 256 << 10;
+/// A record that crosses the end of the input buffer goes into a piece up to this size. It is in memory twice then.
+const LONG: usize = 16 << 20;
+
+/// Whole records of one database as they stand in the file. Any thread can decode them.
+pub struct Piece {
+    b: Vec<u8>,
+    db: u32,
+    version: u32,
+    valkey: bool,
+}
+
+impl Piece {
+    pub fn read<S: Sink + ?Sized>(&self, sink: &mut S) -> Result<(), Error> {
+        sink.select(self.db)?;
+        let mut p = Parser::of_file(self.valkey, self.version);
+        let (mut m, mut next) = (Mem { b: &self.b, pos: 0 }, Next::default());
+        while m.pos < self.b.len() {
+            let e = p.event(&mut m)?;
+            next.apply(e, &mut p, sink)?;
+        }
+        Ok(())
+    }
+
+    /// The bytes of the records.
+    pub fn size(&self) -> usize {
+        self.b.len()
     }
 }
 
@@ -78,15 +118,22 @@ struct Pipe<'a> {
     tmp: Vec<u8>,
     crc: Option<u64>,
     used: u64,
+    /// Everything stays in `tmp`, which may grow to this size.
+    keeps: Option<usize>,
 }
 
 impl Source for Pipe<'_> {
     fn bytes(&mut self, n: usize) -> Result<&[u8], Error> {
-        self.tmp.clear();
-        while self.tmp.len() < n {
+        match self.keeps {
+            None => self.tmp.clear(),
+            Some(most) if n > most.saturating_sub(self.tmp.len()) => return Err(Error::Truncated),
+            Some(_) => {}
+        }
+        let from = self.tmp.len();
+        while self.tmp.len() - from < n {
             wait(self.input)?;
             let b = self.input.fill_buf()?;
-            let b = &b[..b.len().min(n - self.tmp.len())];
+            let b = &b[..b.len().min(from + n - self.tmp.len())];
             if b.is_empty() {
                 return Err(Error::Truncated);
             }
@@ -96,7 +143,7 @@ impl Source for Pipe<'_> {
             self.input.consume(k);
             self.used += k as u64;
         }
-        Ok(&self.tmp)
+        Ok(&self.tmp[from..])
     }
 
     fn vec(&mut self, n: usize) -> Result<Vec<u8>, Error> {
@@ -240,14 +287,39 @@ pub fn read(input: &mut dyn BufRead, sink: &mut dyn Sink, check_crc: bool) -> Re
         return Err(Error::Unsupported(format!("RDB version {version}")));
     }
     sink.version(version)?;
-    let mut p = Parser { valkey, version, max_string: FILE_STRING, templates: HashMap::new() };
-    let mut crc = check_crc.then(|| crc64(0, &head));
-    let (mut used, mut expire, mut access) = (9, None, Access::Unknown);
-    let mut apply = |e: Event, p: &mut Parser| -> Result<bool, Error> {
+    let mut r = Reader {
+        p: Parser::of_file(valkey, version),
+        next: Next::default(),
+        piece: vec![],
+        db: 0,
+        crc: check_crc.then(|| crc64(0, &head)),
+        used: 9,
+    };
+    let end = r.run(input, sink);
+    // Also before an error: an earlier record may be broken, and that is what counts then.
+    r.give(sink)?;
+    end.map(|()| r.used)
+}
+
+/// What the file said about the key that comes next.
+#[derive(Default)]
+struct Next {
+    expire: Option<u64>,
+    access: Access,
+}
+
+impl Next {
+    fn is_empty(&self) -> bool {
+        self.expire.is_none() && self.access == Access::Unknown
+    }
+
+    /// False at the end of the file.
+    #[inline]
+    fn apply<S: Sink + ?Sized>(&mut self, e: Event, p: &mut Parser, sink: &mut S) -> Result<bool, Error> {
         match e {
-            Event::Key(k, v) => sink.key(k, v, expire.take(), std::mem::take(&mut access))?,
-            Event::Expire(at) => expire = at,
-            Event::Access(a) => access = a,
+            Event::Key(k, v) => sink.key(k, v, self.expire.take(), std::mem::take(&mut self.access))?,
+            Event::Expire(at) => self.expire = at,
+            Event::Access(a) => self.access = a,
             Event::Select(db) => sink.select(db)?,
             Event::Resize(n, e) => sink.resize(n, e)?,
             Event::Slot(s, n, e) => sink.slot(s, n, e)?,
@@ -258,40 +330,116 @@ pub fn read(input: &mut dyn BufRead, sink: &mut dyn Sink, check_crc: bool) -> Re
             Event::End => return Ok(false),
         }
         Ok(true)
-    };
-    let mut more = true;
-    while more {
-        wait(input)?;
-        let avail = input.fill_buf()?;
-        let (mut m, mut whole) = (Mem { b: avail, pos: 0 }, 0);
+    }
+}
+
+/// Where the reader of a file is.
+struct Reader {
+    p: Parser,
+    next: Next,
+    /// Records for the next piece, and their database.
+    piece: Vec<u8>,
+    db: u32,
+    crc: Option<u64>,
+    used: u64,
+}
+
+impl Reader {
+    fn run(&mut self, input: &mut dyn BufRead, sink: &mut dyn Sink) -> Result<(), Error> {
+        let pieces = sink.wants_pieces();
+        let mut more = true;
         while more {
-            match p.event(&mut m) {
-                Ok(e) => (more, whole) = (apply(e, &mut p)?, m.pos),
-                Err(Error::Truncated) => break,
-                Err(e) => return Err(e),
+            wait(input)?;
+            let avail = input.fill_buf()?;
+            let (mut m, mut whole) = (Mem { b: avail, pos: 0 }, 0);
+            while more {
+                if pieces && self.next.is_empty() {
+                    let end = self.p.skim(&mut m, PIECE.saturating_sub(self.piece.len()));
+                    self.piece.extend_from_slice(&avail[whole..m.pos]);
+                    whole = m.pos;
+                    if self.piece.len() >= PIECE {
+                        self.give(sink)?;
+                        continue;
+                    }
+                    if matches!(end, Err(Error::Truncated)) {
+                        break;
+                    }
+                }
+                match self.p.event(&mut m) {
+                    Ok(e) => (more, whole) = (self.apply(e, sink)?, m.pos),
+                    Err(Error::Truncated) => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            self.crc = self.crc.map(|c| crc64(c, &avail[..whole]));
+            self.used += whole as u64;
+            input.consume(whole);
+            if more {
+                more = self.crossing(input, sink)?;
             }
         }
-        crc = crc.map(|c| crc64(c, &avail[..whole]));
-        input.consume(whole);
-        used += whole as u64;
-        if more {
-            let mut pipe = Pipe { input: &mut *input, tmp: Vec::new(), crc, used };
-            let e = p.event(&mut pipe)?;
-            (crc, used) = (pipe.crc, pipe.used);
-            more = apply(e, &mut p)?;
+        if self.p.version >= 5 {
+            let mut sum = [0; 8];
+            input.read_exact(&mut sum)?;
+            self.used += 8;
+            let sum = u64::from_le_bytes(sum);
+            // Zero means that the writer had checksums turned off.
+            if sum != 0 && self.crc.is_some_and(|c| c != sum) {
+                return Err(Error::Checksum);
+            }
         }
+        Ok(())
     }
-    if version >= 5 {
-        let mut sum = [0; 8];
-        input.read_exact(&mut sum)?;
-        used += 8;
-        let sum = u64::from_le_bytes(sum);
-        // Zero means that the writer had checksums turned off.
-        if sum != 0 && crc.is_some_and(|c| c != sum) {
-            return Err(Error::Checksum);
+
+    /// Reads one record that is not whole in the input buffer. False at the end of the file.
+    fn crossing(&mut self, input: &mut dyn BufRead, sink: &mut dyn Sink) -> Result<bool, Error> {
+        let mut seen = vec![];
+        if sink.wants_pieces() && self.next.is_empty() {
+            let (from, tmp) = (self.piece.len(), std::mem::take(&mut self.piece));
+            let mut pipe = Pipe { input: &mut *input, tmp, crc: None, used: 0, keeps: Some(from + LONG) };
+            let r = self.p.record(&mut pipe);
+            self.piece = pipe.tmp;
+            if r.is_ok() {
+                self.crc = self.crc.map(|c| crc64(c, &self.piece[from..]));
+                self.used += (self.piece.len() - from) as u64;
+                return Ok(true);
+            }
+            seen = self.piece.split_off(from);
         }
+        // What was taken from the input in vain comes once more.
+        let mut input = (&seen[..]).chain(input);
+        let mut pipe = Pipe { input: &mut input, tmp: vec![], crc: self.crc, used: self.used, keeps: None };
+        let end = self.used + seen.len() as u64;
+        let mut more = true;
+        while more {
+            let e = self.p.event(&mut pipe)?;
+            more = self.apply(e, sink)?;
+            if pipe.used >= end {
+                break;
+            }
+        }
+        (self.crc, self.used) = (pipe.crc, pipe.used);
+        Ok(more)
     }
-    Ok(used)
+
+    fn apply(&mut self, e: Event, sink: &mut dyn Sink) -> Result<bool, Error> {
+        // These change what the sink does with the keys that follow, not with those before.
+        if matches!(e, Event::Select(_) | Event::Aux(..) | Event::Function(_)) {
+            self.give(sink)?;
+        }
+        if let Event::Select(db) = e {
+            self.db = db;
+        }
+        self.next.apply(e, &mut self.p, sink)
+    }
+
+    fn give(&mut self, sink: &mut dyn Sink) -> Result<(), Error> {
+        if self.piece.is_empty() {
+            return Ok(());
+        }
+        let b = std::mem::replace(&mut self.piece, Vec::with_capacity(PIECE + PIECE / 8));
+        sink.piece(Piece { b, db: self.db, version: self.p.version, valkey: self.p.valkey })
+    }
 }
 
 /// Decodes a DUMP payload.
@@ -313,6 +461,83 @@ pub fn restore(payload: &[u8]) -> Result<Value, Error> {
 }
 
 impl Parser {
+    fn of_file(valkey: bool, version: u32) -> Parser {
+        Parser { valkey, version, max_string: FILE_STRING, templates: HashMap::new() }
+    }
+
+    /// Passes over whole records until they have so many bytes. The error tells what came before that: with
+    /// `Truncated` a record that is not whole, else something for `event`. The place is behind the last whole record.
+    fn skim(&self, m: &mut Mem, most: usize) -> Result<(), Error> {
+        let end = m.pos + most;
+        while m.pos < end {
+            let start = m.pos;
+            if let Err(e) = self.record(m) {
+                m.pos = start;
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Passes over a key with its value and what is said about it before, and decodes nothing. An error is no verdict:
+    /// it means that `event` has to look at it.
+    fn record(&self, s: &mut impl Source) -> Result<(), Error> {
+        const OTHER: Error = Error::Corrupt("not for a piece");
+        let t = loop {
+            match byte(s)? {
+                253 => drop(s.bytes(4)?),
+                252 => drop(s.bytes(8)?),
+                249 => drop(byte(s)?),
+                248 => drop(len(s)?),
+                t => break t,
+            }
+        };
+        let timed = t == 22 && self.valkey;
+        if !matches!(t, 0..=5 | 9..=14 | 16..=18 | 20) && !timed {
+            return Err(OTHER);
+        }
+        self.pass(s)?;
+        if matches!(t, 0 | 9..=13 | 16 | 17 | 20) {
+            return self.pass(s);
+        }
+        for _ in 0..len(s)? {
+            if t == 18 {
+                len(s)?;
+            }
+            self.pass(s)?;
+            match t {
+                3 => match byte(s)? {
+                    253..=255 => {}
+                    n => drop(s.bytes(n as usize)?),
+                },
+                4 => self.pass(s)?,
+                5 => drop(s.bytes(8)?),
+                22 => {
+                    self.pass(s)?;
+                    s.bytes(8)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Passes over a string.
+    #[inline]
+    fn pass(&self, s: &mut impl Source) -> Result<(), Error> {
+        let n = match raw_len(s)? {
+            Len::N(n) => n,
+            Len::Enc(e @ 0..=2) => 1 << e,
+            Len::Enc(3) => {
+                let packed = len(s)?;
+                len(s)?;
+                packed
+            }
+            Len::Enc(_) => return Err(Error::Corrupt("Unknown RDB string encoding type")),
+        };
+        s.bytes(usize::try_from(n).map_err(|_| Error::Truncated)?).map(drop)
+    }
+
     #[inline]
     fn event(&mut self, s: &mut impl Source) -> Result<Event, Error> {
         let t = byte(s)?;
