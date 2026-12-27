@@ -1,8 +1,9 @@
 //! The background work that threads take over from the background thread: they do it in short steps, between other
 //! things, and others may change or empty everything in the meantime.
 use densor_store::arena::BLOCK;
-use densor_store::bytes::Rng;
+use densor_store::bytes::{Item, Rng};
 use densor_store::db::{Local, Store};
+use densor_store::map::Set;
 use densor_store::tidy::Help;
 use densor_store::value::View;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
@@ -218,4 +219,60 @@ fn idle_threads_pack() {
         });
     }
     s.epochs.leave(0);
+}
+
+/// The cleaner is in the middle of its work when a snapshot begins, and goes on. Then the large values whose records it
+/// moved change, or go. The snapshot still holds what was there when it began.
+#[test]
+fn a_snapshot_keeps_large_values_whose_records_move() {
+    const LARGE: usize = 200;
+    let s = Store::new(1, 1, 1 << 30, false);
+    let mut l = s.local(0);
+    let name = |i: usize| format!("set:{i}").into_bytes();
+    let grow = |l: &mut Local, i: usize, members: std::ops::Range<usize>| {
+        locked(&s, l, 0, &name(i), |db, l, k| {
+            db.update::<Set, _>(&s, l, k, 0, |t, _| {
+                members.for_each(|m| {
+                    t.add(Item::new(format!("member:{m}").as_bytes()));
+                })
+            })
+            .unwrap()
+        })
+    };
+    let places = |l: &Local| -> Vec<usize> {
+        s.epochs.enter(l.id);
+        let p = (0..LARGE).map(|i| s.db(0).head(&s, &s.key(&name(i)), 0, false).unwrap().p as usize).collect();
+        s.epochs.leave(l.id);
+        p
+    };
+    let moved = |a: &[usize], b: &[usize]| a.iter().zip(b).filter(|(a, b)| a != b).count();
+    // They lie between small records that are all replaced, so that their blocks are worth cleaning.
+    for i in 0..LARGE {
+        grow(&mut l, i, 0..500);
+        (0..400).for_each(|key| write(&s, &mut l, 0, (i * 400 + key) as u64, 0));
+    }
+    (0..LARGE * 400).for_each(|key| write(&s, &mut l, 0, key as u64, 1));
+    let first = places(&l);
+    while moved(&first, &places(&l)) == 0 {
+        s.tidy(&mut l, now());
+    }
+    let before = places(&l);
+    let (snap, _) = s.snapshot(0, || ()).unwrap();
+    clean(&s, &mut l);
+    assert!(moved(&before, &places(&l)) > 0, "no record was moved while the snapshot ran");
+    for i in 0..LARGE {
+        if i % 2 == 0 {
+            grow(&mut l, i, 500..520)
+        } else {
+            assert!(locked(&s, &mut l, 0, &name(i), |db, l, k| db.remove(&s, l, k)));
+        }
+    }
+    let mut sizes = vec![];
+    while snap.next(&s, |_, _, v| {
+        if let View::Set(x) = v {
+            sizes.push(x.len())
+        }
+    }) {}
+    s.end_snapshot(0, snap);
+    assert_eq!(sizes, vec![500; LARGE], "the snapshot holds what came after it");
 }

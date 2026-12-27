@@ -654,6 +654,15 @@ impl Db {
         // SAFETY: the record keeps its own hold.
         if r.has(HEAP) { std::mem::ManuallyDrop::new(unsafe { Value::large(r.kind(), r.heap()) }).hold() } else { None }
     }
+    /// A running snapshot finds a large value through the place its record had when it began. Before a record goes to
+    /// another place, the snapshot gets a hold of its own. The lock is held.
+    pub(crate) fn moves(&self, s: &Store, h: u64, r: &Rec, loc: u64) {
+        if s.snaps.active()
+            && let Some(v) = self.hold(r)
+        {
+            drop(s.snaps.save(self.seg(h), loc, v));
+        }
+    }
     fn read_held<R>(&self, s: &Store, k: &Key, now: u64, f: impl FnOnce(Option<(View, u64)>) -> R) -> R {
         let mut tmp = vec![];
         let Some(r) = self.seg(k.h).find(&s.arena, k.h, k.b).map(|x| x.rec).filter(|r| !r.expired(now)) else {
@@ -915,12 +924,7 @@ impl Db {
         } else {
             u64::MAX
         };
-        if r.has(HEAP) && s.snaps.active() {
-            // The snapshot finds the object through the place of the old record.
-            // SAFETY: the hold of the record is only borrowed.
-            let v = std::mem::ManuallyDrop::new(unsafe { Value::large(r.kind(), r.heap()) });
-            drop(s.snaps.save(self.seg(k.h), loc, v.hold().unwrap()));
-        }
+        self.moves(s, k.h, &r, loc);
         self.replace(s, l, k, Some(h), r.flags & !(EXP | SEEN), exp, r.val(), due, false);
         true
     }

@@ -1142,6 +1142,7 @@ impl Store {
                         val = how.out;
                     }
                 }
+                db.moves(self, s.h, &r, s.loc);
                 let loc = self.rewrite(l, db, &r, key, flag, val, due);
                 if how.hot == 0 && r.flags & (PACKED | HEAP) == 0 && r.vlen >= SHORT {
                     // Nobody has tried to pack it.
