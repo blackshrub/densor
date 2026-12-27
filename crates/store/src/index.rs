@@ -486,6 +486,14 @@ impl Segment {
             all.filter(|v| v & (TAG | ALT | HEAPED) == want | HEAPED).for_each(|v| f(v >> 24));
         }
     }
+    /// The places of all large values. Needs a lock.
+    pub fn large(&self, mut f: impl FnMut(u64)) {
+        let t = self.table();
+        for i in 0..t.n as usize {
+            let all = t.bucket(i).slot.iter().map(|s| s.load(Relaxed));
+            all.filter(|v| v & HEAPED != 0 && v >> 24 != 0).for_each(|v| f(v >> 24));
+        }
+    }
     fn over(&self) -> Option<&BTreeMap<u32, Vec<AtomicU64>>> {
         // SAFETY: only changed under the writer lock, read under either lock.
         unsafe { self.over.load(Relaxed).as_ref() }

@@ -4,11 +4,11 @@
 //! use, is what the server uses.
 use crate::server::srv;
 use crate::{config, script};
-use densor_store::db::{Db, Local};
-use densor_store::pack;
+use densor_store::db::{Db, Local, Store};
+use densor_store::{gather, pack};
 use std::cell::Cell;
-use std::ptr::null_mut;
-use std::sync::Mutex;
+use std::ptr::{NonNull, null_mut};
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::*};
 use tikv_jemalloc_sys as je;
 
@@ -183,13 +183,15 @@ pub struct Report {
     /// Everything that is not data.
     pub overhead: u64,
 }
+/// Brings the numbers of the allocator up to date.
+fn refresh() {
+    let mut epoch = 1u64;
+    // SAFETY: the setting is one number, which is only read during the call.
+    unsafe { je::mallctl(b"epoch\0".as_ptr() as *const _, null_mut(), null_mut(), &mut epoch as *mut u64 as *mut _, 8) };
+}
 pub fn report() -> Report {
     let sv = srv();
-    let mut epoch = 1u64;
-    // SAFETY: refreshes the numbers of the allocator.
-    unsafe {
-        je::mallctl(b"epoch\0".as_ptr() as *const _, null_mut(), null_mut(), &mut epoch as *mut u64 as *mut _, 8);
-    }
+    refresh();
     let blocks = sv.store.arena.in_use.load(Relaxed) as u64 * (2 << 20);
     let live = sv.store.live();
     let (used, work) = sum();
@@ -218,6 +220,99 @@ pub fn report() -> Report {
         backlog,
         log,
         overhead: overhead.min(used),
+    }
+}
+/// Threads of the allocator that give free pages back to the system. Without them a page only goes back when the thread
+/// that took it asks for memory again: what the background pass had freed stayed for good once the clients were quiet.
+pub fn background(mut on: bool) {
+    let name = b"background_thread\0".as_ptr() as *const _;
+    // SAFETY: the setting is one bool, which is only read during the call.
+    let r = unsafe { je::mallctl(name, null_mut(), null_mut(), &mut on as *mut bool as *mut _, size_of::<bool>()) };
+    if r != 0 {
+        crate::log::warn(&format!("The allocator does not change its background threads: {}", crate::text::os(&std::io::Error::from_raw_os_error(r))));
+    }
+}
+/// Room for `bytes` in a better place, if more than an eighth of the run of equal pieces around `p` is not in use.
+fn better_place(p: *const u8, bytes: usize) -> Option<NonNull<u8>> {
+    /// How the allocator answers: the run it fills now, free pieces and all pieces of this run, its bytes, all runs.
+    #[repr(C)]
+    struct Run {
+        filled: usize,
+        free: usize,
+        all: usize,
+        size: usize,
+        others: [usize; 2],
+    }
+    static NAME: OnceLock<[usize; 3]> = OnceLock::new();
+    let name = NAME.get_or_init(|| {
+        let (mut m, mut n) = ([0; 3], 3);
+        // SAFETY: the name ends with a zero and has three parts.
+        unsafe { je::mallctlnametomib(b"experimental.utilization.query\0".as_ptr() as *const _, m.as_mut_ptr(), &mut n) };
+        m
+    });
+    let (mut r, mut n) = (Run { filled: 0, free: 0, all: 0, size: 0, others: [0; 2] }, size_of::<Run>());
+    let mut q = p;
+    let (to, from) = (&mut r as *mut Run as *mut _, &mut q as *mut *const u8 as *mut _);
+    // SAFETY: the answer has the form of `Run`, the question is an address that the allocator gave out.
+    if unsafe { je::mallctlbymib(name.as_ptr(), 3, to, &mut n, from, size_of::<*const u8>()) } != 0 || r.free * 8 <= r.all {
+        return None;
+    }
+    // Not from the store of this thread, where the pieces wait that were just moved away.
+    // SAFETY: a plain request, and `bytes` is not zero.
+    let new = NonNull::new(unsafe { je::mallocx(bytes, je::MALLOCX_TCACHE_NONE) } as *mut u8)?;
+    if (new.as_ptr() as usize).abs_diff(p as usize) < r.size {
+        // The same run: nothing would be won.
+        // SAFETY: nobody has seen it.
+        unsafe { je::dallocx(new.as_ptr() as *mut _, je::MALLOCX_TCACHE_NONE) };
+        return None;
+    }
+    Some(new)
+}
+/// Bytes that the allocator gave out, and room it holds for small pieces that nobody uses.
+fn loose() -> (u64, u64) {
+    refresh();
+    let (given, held) = (ask::<usize>(b"stats.allocated\0", 0) as u64, ask::<usize>(b"stats.active\0", 0) as u64);
+    (given, held.saturating_sub(given))
+}
+/// Moves the pieces of large values together when much room between them is not used, see `densor_store::gather`.
+#[derive(Default)]
+pub struct Gather {
+    pass: Option<gather::Pass>,
+    began: u64,
+    next: u64,
+    /// Room that the last pass could not free.
+    left: u64,
+}
+impl Gather {
+    /// Some of the work. False when there is nothing to do now.
+    pub fn work(&mut self, s: &Store, l: &mut Local, now: u64) -> bool {
+        if self.pass.is_none() {
+            if now < self.next {
+                return false;
+            }
+            self.next = now + 1000;
+            let on = srv().config.on("activedefrag") && !s.snaps.active();
+            let (given, lost) = if on { loose() } else { (0, 0) };
+            self.left = self.left.min(lost);
+            if lost < 4 << 20 || lost < given / 16 || lost < self.left + self.left / 4 + (1 << 20) {
+                return false;
+            }
+            let _ = gather::BETTER.set(better_place);
+            (self.pass, self.began) = (Some(gather::Pass::default()), now);
+            gather::RUNS.store(true, Relaxed);
+        }
+        let p = self.pass.as_mut().unwrap();
+        if s.gather(l, p) {
+            return true;
+        }
+        self.pass = None;
+        gather::RUNS.store(false, Relaxed);
+        // SAFETY: a command without arguments. Pieces that were moved away wait in the store of this thread.
+        unsafe { je::mallctl(b"thread.tcache.flush\0".as_ptr() as *const _, null_mut(), null_mut(), null_mut(), 0) };
+        self.left = loose().1;
+        // It takes a tenth of the time of this thread at most.
+        self.next = now + (10 * (now - self.began)).max(1000);
+        false
     }
 }
 /// Gives pages nobody uses back to the system.

@@ -1,6 +1,6 @@
 //! A shared, growing piece of memory: 16 bytes of header, then the content. Copies are only made when a piece that
 //! somebody else still holds is changed, so a snapshot of a large collection costs one counter for each piece.
-use crate::pack;
+use crate::{gather, pack};
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering::*, fence};
@@ -237,6 +237,18 @@ impl Chunk {
             unsafe { *c.0.as_mut().meta.get_mut() = self.meta() };
             *self = c;
         }
+    }
+    /// A copy without spare room in a better place, if there is one, see `gather`.
+    pub fn moved(&self) -> Option<Chunk> {
+        let cap = good_size(HEAD + self.len()) - HEAD;
+        let p = gather::BETTER.get()?(self.0.as_ptr() as *const u8, layout(cap).size())?.cast::<Head>();
+        let (len, meta) = (self.len() as u32, AtomicU32::new(self.meta()));
+        // SAFETY: nobody else knows the room, and it has the size that `drop` will name.
+        unsafe {
+            p.write(Head { refs: AtomicU32::new(1), len, cap: cap as u32, meta });
+            std::ptr::copy_nonoverlapping(self.data(), p.add(1).as_ptr() as *mut u8, self.len());
+        }
+        Some(Chunk(p))
     }
     /// The packed copy of this piece, or None when that does not pay.
     pub fn packed(&self, dict: usize) -> Option<Chunk> {

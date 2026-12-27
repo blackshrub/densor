@@ -13,7 +13,7 @@ use crate::record::{
 };
 use crate::seq::{Row, Seq};
 use crate::value::{Text, Value, View};
-use crate::zset::ZSet;
+use crate::zset::{Sorted, ZSet};
 use std::collections::{HashMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
@@ -1001,7 +1001,7 @@ impl Store {
         }
         !w.gone
     }
-    fn rec(&self, loc: u64) -> Rec {
+    pub(crate) fn rec(&self, loc: u64) -> Rec {
         // SAFETY: callers hold the claim of the block or the lock of the key, inside a turn.
         unsafe { Rec::read(self.arena.at(loc as usize * 2)) }
     }
@@ -1278,41 +1278,9 @@ impl Store {
             (x.1, x.2, x.3)
         };
         let (work, x) = (pack::Work::new(), Seen::default());
-        let mut v = Visit { dict: 0, from, at_once, left: most, next: None, again: false, x, work };
-        let turn = self.epochs.turn(l.id);
-        if let Some(db) = self.owner(id) {
-            if self.snaps.active() {
-                v.again = true;
-            } else {
-                let (seg, mut key) = (db.seg_of(h), vec![]);
-                db.lock(self, seg, false);
-                // A snapshot may have started while this thread waited.
-                v.again = self.snaps.active();
-                db.segments()[seg].heaped(h, |loc| {
-                    if v.again {
-                        return;
-                    }
-                    let r = self.rec(loc);
-                    key.clear();
-                    r.put_key(&mut key);
-                    let class = class_of(&key, r.kind());
-                    v.dict = self.tidy.dict(class);
-                    let every = self.tidy.learn.lock().unwrap().classes.get(&class).map(|c| c.every());
-                    v.x.every.extend(every.map(|n| (class, n)));
-                    // SAFETY: only borrowed. The record keeps its hold, and gets the pointer back if it changed.
-                    let mut x = ManuallyDrop::new(unsafe { Value::large(r.kind(), r.heap()) });
-                    v.value(&mut x, class);
-                    if let Value::Str(Text::Big(c)) = &*x {
-                        let p = ManuallyDrop::new(unsafe { std::ptr::read(c) });
-                        let p = ManuallyDrop::into_inner(p).into_raw();
-                        // SAFETY: the value of the record has 8 bytes, and we hold the lock.
-                        unsafe { racy_copy(p.to_le_bytes().as_ptr(), r.val_ptr() as *mut u8, 8) }
-                    }
-                });
-                db.unlock(seg, false);
-            }
-        }
-        drop(turn);
+        let mut v = Visit { from, at_once, left: most, x, work, ..Visit::gather(0) };
+        v.gather = false;
+        self.visit(l, id, h, &mut v);
         if v.next.is_some() || v.again {
             let mut q = t.objects.lock().unwrap();
             match v.next {
@@ -1323,6 +1291,43 @@ impl Store {
         }
         self.learn_classes(&mut v.x);
         true
+    }
+    /// Goes on with one large value of a database. Not to be called inside a turn.
+    pub(crate) fn visit(&self, l: &mut Local, id: u32, h: u64, v: &mut Visit) {
+        let _turn = self.epochs.turn(l.id);
+        let Some(db) = self.owner(id) else { return };
+        if self.snaps.active() {
+            v.again = true;
+            return;
+        }
+        let (seg, mut key) = (db.seg_of(h), vec![]);
+        db.lock(self, seg, false);
+        // A snapshot may have started while this thread waited.
+        v.again = self.snaps.active();
+        db.segments()[seg].heaped(h, |loc| {
+            if v.again {
+                return;
+            }
+            let r = self.rec(loc);
+            key.clear();
+            r.put_key(&mut key);
+            let class = class_of(&key, r.kind());
+            if !v.gather {
+                v.dict = self.tidy.dict(class);
+                let every = self.tidy.learn.lock().unwrap().classes.get(&class).map(|c| c.every());
+                v.x.every.extend(every.map(|n| (class, n)));
+            }
+            // SAFETY: only borrowed. The record keeps its hold, and gets the pointer back if it changed.
+            let mut x = ManuallyDrop::new(unsafe { Value::large(r.kind(), r.heap()) });
+            v.value(&mut x, class);
+            if let Value::Str(Text::Big(c)) = &*x {
+                let p = ManuallyDrop::new(unsafe { std::ptr::read(c) });
+                let p = ManuallyDrop::into_inner(p).into_raw();
+                // SAFETY: the value of the record has 8 bytes, and we hold the lock.
+                unsafe { racy_copy(p.to_le_bytes().as_ptr(), r.val_ptr() as *mut u8, 8) }
+            }
+        });
+        db.unlock(seg, false);
     }
 }
 impl Samples {
@@ -1386,19 +1391,27 @@ fn better(r: &Rec, val: &[u8], dict: usize, tmp: &mut Vec<u8>, out: &mut Vec<u8>
     pack::pack(dict, tmp, out) && out.len() < val.len()
 }
 
-struct Visit {
+/// Packs the pieces of a large value, or moves them, see `gather`.
+pub(crate) struct Visit {
+    gather: bool,
+    pub moved: u64,
+    pub left_there: u64,
     dict: usize,
     from: usize,
     at_once: bool,
     /// Bytes to pack in this visit: the lock is held.
     left: isize,
-    next: Option<usize>,
-    again: bool,
+    pub next: Option<usize>,
+    pub again: bool,
     x: Seen,
     /// Counts the samples.
     work: pack::Work,
 }
 impl Visit {
+    pub fn gather(from: usize) -> Visit {
+        let (x, work, left) = (Seen::default(), pack::Work::new(), VISIT);
+        Visit { gather: true, moved: 0, left_there: 0, dict: 0, from, at_once: false, left, next: None, again: false, x, work }
+    }
     fn value(&mut self, v: &mut Value, class: u16) {
         let done = match v {
             Value::Str(Text::Big(c)) => {
@@ -1413,17 +1426,23 @@ impl Visit {
             Value::List(List::Large(a)) => Arc::get_mut(a).map(|s| self.seq(s, class)).is_some(),
             Value::Set(Map::Large(a)) => Arc::get_mut(a).map(|s| self.dict(s, class)).is_some(),
             Value::Hash(Map::Large(a)) => Arc::get_mut(a).map(|s| self.dict(s, class)).is_some(),
-            Value::ZSet(ZSet::Large(a)) => Arc::get_mut(a).map(|s| self.seq(&mut s.seq, class)).is_some(),
+            Value::ZSet(ZSet::Large(a)) => Arc::get_mut(a).map(|s| self.sorted(s, class)).is_some(),
             Value::Stream(a) => Arc::get_mut(a).map(|s| self.seq(&mut s.seq, class)).is_some(),
             _ => true,
         };
         self.again |= !done;
-        if !self.again && self.next.is_none() {
+        if !self.gather && !self.again && self.next.is_none() {
             v.ask(false);
         }
     }
     /// The first visit marks a piece, the second packs it if nobody changed it meanwhile.
     fn piece(&mut self, c: &Chunk, class: u16) -> Option<Chunk> {
+        if self.gather {
+            let new = c.moved();
+            self.left -= if new.is_some() { c.len() as isize } else { 64 };
+            *(if new.is_some() { &mut self.moved } else { &mut self.left_there }) += 1;
+            return new;
+        }
         if c.has(PACKED_PIECE | DENSE) || c.len() < 64 {
             return None;
         }
@@ -1445,6 +1464,18 @@ impl Visit {
             c.mark(DENSE, true);
         }
         p
+    }
+    /// The members lie in the pieces in order. The index from members to scores is never packed, but it may be moved.
+    fn sorted(&mut self, s: &mut Sorted, class: u16) {
+        let n = if self.gather { s.seq.pieces() } else { usize::MAX };
+        if self.from < n {
+            self.seq(&mut s.seq, class);
+        }
+        if self.gather && self.next.is_none() {
+            self.from = self.from.saturating_sub(n);
+            self.dict(&mut s.index, class);
+            self.next = self.next.map(|i| i + n);
+        }
     }
     fn seq<R: Row>(&mut self, s: &mut Seq<R>, class: u16) {
         let (mut i, mut at) = (self.from, s.nth_piece(self.from));

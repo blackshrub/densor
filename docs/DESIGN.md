@@ -89,6 +89,23 @@ the one thread can clear them away, each gives a part of its time that grows wit
 
 This is on from the start and needs no setting. It is the reason the store needs half the memory or less for JSON.
 
+## Memory that goes back to the system (`gather`, `memory`)
+
+What a server counts as used and what its process holds are two numbers, and the bill is for the second one. Three things
+keep the two close together.
+
+- Blocks of records that are empty give their memory back at once. A few stay ready for the next writes, and after five
+  quiet seconds these go back too.
+- Large values lie in memory of the allocator. Its own threads give free pages back within ten seconds
+  (`jemalloc-bg-thread`). Without them a page goes back only when the thread that once took it asks for memory again, and
+  a thread whose clients are quiet does not.
+- The allocator keeps pieces of one size together in runs of pages. When most pieces of a run are gone, because they were
+  packed or their keys deleted, the few that are left still hold all of its pages. When more than a sixteenth of the room
+  is lost in this way, a pass asks for each piece how full its run is, and moves it if more than an eighth is free. One
+  step holds the lock of a segment for at most 48 KB of copies (`activedefrag`, `active_defrag_hits` in `INFO`).
+
+`the_process_gets_smaller_too` checks all three: it fails when the threads or the pass are switched off.
+
 ## A limit for memory (`evict`)
 
 With `maxmemory` set, data is packed before anything has to go. After that, whole blocks are judged, the oldest first.

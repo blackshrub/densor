@@ -287,6 +287,7 @@ fn run(c: config::Config) {
     }
     let _ = cron::oom_score();
     memory::started();
+    memory::background(c.on("jemalloc-bg-thread"));
     evict::adjust();
     sv.store.tidy.plain.store(!config::PACK_VALUES.on(), std::sync::atomic::Ordering::Relaxed);
     for id in 0..sv.workers {
@@ -306,12 +307,14 @@ fn run(c: config::Config) {
         let mut t = exec::Thread::new(sv.workers + server::helper::TIDY);
         let mut quiet = 0;
         let mut load = Load::default();
+        let mut gather = memory::Gather::default();
         crash::enter();
         loop {
             // When the workers need all cores, this thread gives each of them back after a moment.
             let pause = if load.is_high(sv) && !sv.store.tidy.hurries(clock::now_ms()) { 50 } else { 0 };
             sv.store.tidy.pause.store(pause, std::sync::atomic::Ordering::Relaxed);
-            let more = evict::behind(&mut t) | sv.store.tidy(&mut t.l, clock::now_ms());
+            let mut more = evict::behind(&mut t) | sv.store.tidy(&mut t.l, clock::now_ms());
+            more |= !more && gather.work(&sv.store, &mut t.l, clock::now_ms());
             sv.link.expire_own(&mut t);
             sv.failover.look(&mut t);
             exec::after_gone();

@@ -9,6 +9,8 @@ const RESERVE: usize = 1 << 41;
 const SMALL: u32 = 16;
 /// So long the need for blocks is watched before it is judged.
 const WATCH: Duration = Duration::from_millis(50);
+/// So long blocks that nobody uses keep their memory when nobody needs new ones.
+const KEEP: Duration = Duration::from_secs(5);
 
 #[repr(C)]
 pub struct Meta {
@@ -207,10 +209,10 @@ impl Arena {
         (4 + used / 64).max(2 + goal + goal / 2) as usize
     }
     /// Gives the memory of the others back to the system.
-    fn trim(&self) {
+    fn trim(&self, most: usize) {
         let old: Vec<u32> = {
             let mut f = self.free.lock().unwrap();
-            let over = f.warm.len().saturating_sub(self.most());
+            let over = f.warm.len().saturating_sub(most);
             f.warm.drain(..over).collect()
         };
         for b in old {
@@ -228,7 +230,7 @@ impl Arena {
             unsafe { std::ptr::write_bytes(self.at(b as usize * BLOCK + 2), 0xDD, BLOCK - 2) };
         }
         self.free.lock().unwrap().warm.push(b);
-        self.trim();
+        self.trim(self.most());
     }
 
     // ---- blocks that are ready before somebody needs them
@@ -245,6 +247,14 @@ impl Arena {
     pub fn prepare(&self) {
         let quiet = self.taken.load(Relaxed) == 0 && self.goal.load(Relaxed) <= 1 + self.in_use.load(Relaxed) / 64;
         let mut b = self.bell.lock().unwrap();
+        if quiet && !*b {
+            b = self.ring.wait_timeout_while(b, KEEP, |b| !*b).unwrap().0;
+            if !*b {
+                drop(b);
+                self.trim(0);
+                b = self.bell.lock().unwrap();
+            }
+        }
         while quiet && !*b {
             b = self.ring.wait(b).unwrap();
         }
@@ -271,7 +281,7 @@ impl Arena {
             self.fill(b);
             self.free.lock().unwrap().warm.push(b);
         }
-        self.trim();
+        self.trim(self.most());
         let b = self.bell.lock().unwrap();
         // It rings when half of them are gone.
         let _ = self.ring.wait_timeout_while(b, WATCH.saturating_sub(since.elapsed()), |b| !*b);

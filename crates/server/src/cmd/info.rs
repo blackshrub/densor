@@ -5,6 +5,7 @@ use crate::client::state;
 use crate::exec::{Args, Ctx, NOT_INT, Res, SYNTAX};
 use crate::server::{BUCKETS, bucket_top, gate, srv};
 use crate::{clock, config, latency, memory, script, text};
+use densor_store::gather;
 use std::fmt::{Display, Write};
 use std::sync::atomic::Ordering::*;
 
@@ -482,7 +483,7 @@ fn about_memory(p: &mut Page) {
     p.put("mem_cluster_links", 0);
     p.put("mem_aof_buffer", r.log);
     p.put("mem_allocator", "jemalloc-5.3.0");
-    p.put("active_defrag_running", 0);
+    p.put("active_defrag_running", gather::RUNS.load(Relaxed) as u64);
     p.put("lazyfree_pending_objects", sv.store.lazy_count.load(Relaxed));
     p.put("lazyfreed_objects", sv.store.lazy_done.load(Relaxed));
 }
@@ -570,8 +571,8 @@ fn about_work(p: &mut Page) {
     p.put("total_forks", done + sv.save.busy() as u64);
     p.put("migrate_cached_sockets", crate::migrate::idle());
     p.put("slave_expires_tracked_keys", sv.link.own_keys());
-    for k in ["hits", "misses", "key_hits", "key_misses"] {
-        p.put(&format!("active_defrag_{k}"), 0);
+    for (k, n) in [("hits", &gather::MOVED), ("misses", &gather::LEFT), ("key_hits", &gather::KEYS), ("key_misses", &gather::KEYS_LEFT)] {
+        p.put(&format!("active_defrag_{k}"), n.load(Relaxed));
     }
     p.put("total_active_defrag_time", 0);
     p.put("current_active_defrag_time", 0);

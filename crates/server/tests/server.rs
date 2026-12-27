@@ -399,6 +399,36 @@ fn what_fits_packed_stays() {
         assert_eq!((s.client().ask(&["dbsize"]), s.info("evicted_keys")), (KEYS.to_string(), "0".into()), "{policy}");
     }
 }
+/// What packing frees goes back to the system, also when the clients are quiet and only some pieces of a run were freed.
+#[test]
+fn the_process_gets_smaller_too() {
+    let s = Server::start(&[]);
+    let mut c = s.client();
+    let number = |name: &str| s.info(name).parse::<u64>().unwrap();
+    let empty = (number("used_memory"), number("used_memory_rss"));
+    let fill = "for i = KEYS[1] + 0, KEYS[1] + 9999 do local x = redis.sha1hex(i) \
+                redis.call('rpush', 'events', '{\"id\":\"' .. x .. '\",\"type\":\"PushEvent\",\"owner\":\"user-' .. i % 977 .. \
+                '\",\"public\":true,\"created_at\":\"2026-12-27T00:00:00Z\",\"payload\":{\"size\":' .. i % 7 .. ',\"ref\":\"main\"}}') \
+                redis.call('sadd', 'names', x) redis.call('zadd', 'ranks', i * 31 % 100003, x) end";
+    for i in 0..20 {
+        c.ask(&["eval", fill, "1", &(i * 10_000).to_string()]);
+    }
+    let (raw, digest) = (number("used_memory"), c.ask(&["debug", "digest"]));
+    let begin = Instant::now();
+    loop {
+        // What the process holds, and room between pieces in use.
+        let (used, held) = (number("used_memory") - empty.0, number("used_memory_rss") - empty.1);
+        let (loose, moved) = (number("allocator_frag_bytes"), number("active_defrag_hits"));
+        let now = format!("{raw} bytes became {used}, the process has {held}, {loose} are loose, {moved} pieces moved");
+        if used < raw * 3 / 4 && moved > 0 && held < used * 5 / 4 + (12 << 20) && loose < used / 4 + (2 << 20) {
+            println!("{now} after {:.1?}", begin.elapsed());
+            break;
+        }
+        assert!(begin.elapsed() < Duration::from_secs(25), "{now}");
+        sleep(Duration::from_millis(500));
+    }
+    assert_eq!(c.ask(&["debug", "digest"]), digest);
+}
 /// FLUSHALL SYNC answers when the memory is free, and other clients are served all the time.
 #[test]
 fn an_emptied_server_has_its_memory_back() {

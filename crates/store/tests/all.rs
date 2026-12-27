@@ -1,19 +1,34 @@
 //! The whole store: against a model, with many threads at once, and with the background pass and snapshots running.
 use densor_store::bytes::{Item, Rng};
 use densor_store::db::{Local, Store};
+use densor_store::gather::{self, Pass};
 use densor_store::list::List;
 use densor_store::map::{Hash, Set};
 use densor_store::record::{Kind, Rec};
 use densor_store::tidy::Gone;
 use densor_store::value::{Text, Value, View};
 use densor_store::zset::ZSet;
+use std::alloc::{Layout, alloc};
 use std::collections::{BTreeMap, HashMap};
+use std::ptr::NonNull;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::time::{Duration, Instant};
 
 mod common;
 use common::{locked, now};
+
+/// Moves some pieces of large values, over and over again. Here the allocator always knows a better place.
+fn gather(s: &Store, l: &mut Local, p: &mut Pass) {
+    let anywhere = |_: *const u8, n: usize| {
+        // SAFETY: the size is not zero.
+        NonNull::new(unsafe { alloc(Layout::from_size_align(n, 8).unwrap()) })
+    };
+    let _ = gather::BETTER.set(anywhere);
+    if !s.gather(l, p) {
+        *p = Pass::default();
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 enum Model {
@@ -83,7 +98,7 @@ fn against_model(seed: u64, steps: usize) {
     let s = Store::new(2, 4, 1 << 30, seed % 2 == 1);
     let (mut l, mut r) = (s.local(0), Rng::new(seed));
     let mut worlds: Vec<World> = vec![World::new(), World::new()];
-    let (base, mut snap) = (now(), None);
+    let (base, mut snap, mut pass) = (now(), None, Pass::default());
     for step in 0..steps {
         let n = r.below(2) as usize;
         let key = match r.below(3) {
@@ -209,6 +224,7 @@ fn against_model(seed: u64, steps: usize) {
         if step % 5 == 0 {
             // Time runs fast here, so that nothing waits long.
             s.tidy(&mut l, base + step as u64 * 10);
+            gather(&s, &mut l, &mut pass);
         }
         if step % 997 == 0 {
             if let Some((x, copy)) = snap.take() {
@@ -371,9 +387,11 @@ fn many_threads() {
         for id in 5..7usize {
             let (s, stop) = (&s, &stop);
             x.spawn(move || {
-                let mut l = s.local(id);
+                let (mut l, mut pass) = (s.local(id), Pass::default());
                 while !stop.load(Relaxed) {
-                    if !s.tidy(&mut l, now()) {
+                    let more = s.tidy(&mut l, now());
+                    gather(s, &mut l, &mut pass);
+                    if !more {
                         s.tidy.rest(Duration::from_millis(5));
                     }
                 }
@@ -480,9 +498,10 @@ fn transfers() {
         }
         let (s, stop, checked) = (&s, &stop, &checked);
         x.spawn(move || {
-            let mut l = s.local(5);
+            let (mut l, mut pass) = (s.local(5), Pass::default());
             while !stop.load(Relaxed) {
                 s.tidy(&mut l, now());
+                gather(s, &mut l, &mut pass);
             }
         });
         x.spawn(move || {

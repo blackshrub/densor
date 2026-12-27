@@ -102,6 +102,9 @@ impl<R: Row> Seq<R> {
     pub fn slot(&self, at: At) -> &Slot<R> {
         &self.pages[at.0].slots[at.1]
     }
+    pub fn pieces(&self) -> usize {
+        self.pages.iter().map(|p| p.slots.len()).sum()
+    }
     pub fn first(&self) -> Option<At> {
         if self.pages.is_empty() { None } else { Some(At(0, 0)) }
     }
