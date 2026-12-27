@@ -774,20 +774,20 @@ impl Db {
     }
     fn take(&self, s: &Store, l: &mut Local, k: &Key, free: bool) -> bool {
         let Some(h) = self.find(s, k) else { return false };
-        self.cut(s, l, k.h, &h, free);
+        self.cut(s, l, k.h, &h, free, false);
         true
     }
-    /// Removes an entry together with its value.
+    /// Removes an entry together with its value: its time is over, or there is no room for it.
     pub(crate) fn drop_hit(&self, s: &Store, l: &mut Local, h: u64, hit: &Hit) {
-        self.cut(s, l, h, hit, true)
+        self.cut(s, l, h, hit, true, true)
     }
-    fn cut(&self, s: &Store, l: &mut Local, h: u64, hit: &Hit, free: bool) {
+    fn cut(&self, s: &Store, l: &mut Local, h: u64, hit: &Hit, free: bool, last: bool) {
         let (r, loc) = (hit.rec, hit.loc());
         if free {
             self.free(s, h, &r, loc);
         }
         let g = self.seg(h);
-        let t = g.remove(hit);
+        let t = g.remove(hit, last);
         if g.len.load(Relaxed) == 0 {
             self.mark(h, false);
         }
@@ -901,7 +901,7 @@ impl Db {
                 && (live.is_some() || !edit.same)
             {
                 // The object of a live record is in `v`, and goes with it.
-                self.cut(s, l, k.h, h, live.is_none());
+                self.cut(s, l, k.h, h, live.is_none(), false);
             }
             if large && v.is_slow() {
                 s.free_value(v);

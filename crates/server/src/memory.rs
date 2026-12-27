@@ -88,11 +88,15 @@ pub fn at_start() -> u64 {
     START.load(Relaxed)
 }
 /// What counts for the limit: changes that wait to be sent to replicas or written to the log do not, nor do clients
-/// that are being closed, nor what the background thread needs to pack values.
+/// that are being closed, nor what the background thread needs to pack values, nor replies that are gone in a moment.
 pub fn counted() -> u64 {
     let clients = if config::CLIENT_MEMORY.on() { crate::evict::leaving() + unsettled() } else { 0 };
     let (used, work) = sum();
-    used.saturating_sub(srv().feed.bytes() + clients + work + crate::tracking::on_the_way())
+    used.saturating_sub(srv().feed.bytes() + clients + work + crate::tracking::on_the_way() + away())
+}
+/// Room of replies that are gone in a moment.
+pub fn away() -> u64 {
+    srv().sum(|s| &s.away)
 }
 /// What the allocator really gives for so many bytes.
 pub fn real(bytes: usize) -> usize {

@@ -334,7 +334,7 @@ impl Ctx<'_> {
     /// Opens a value for commands with several keys. It must not be used after the key was changed.
     pub fn open(&mut self, key: &[u8]) -> Option<Opened> {
         debug_assert!(self.held || self.t.alone());
-        let k = self.s.key(key);
+        let k = self.key(key);
         let r = self.db.head(self.s, &k, self.at, self.held);
         self.seen(&k, r.is_some());
         let r = r?;
@@ -374,11 +374,11 @@ impl Ctx<'_> {
         self.kind(key).is_some()
     }
     pub fn kind(&mut self, key: &[u8]) -> Option<Kind> {
-        self.db.head(self.s, &self.s.key(key), self.at, self.held).map(|r| r.kind())
+        self.db.head(self.s, &self.key(key), self.at, self.held).map(|r| r.kind())
     }
     /// Expiry of a key in milliseconds since 1970, 0 for none.
     pub fn expiry(&mut self, key: &[u8]) -> Option<u64> {
-        self.db.head(self.s, &self.s.key(key), self.at, self.held).map(|r| r.exp)
+        self.db.head(self.s, &self.key(key), self.at, self.held).map(|r| r.exp)
     }
     /// Err when the key exists and holds another type.
     pub fn check_kind(&mut self, key: &[u8], kind: Kind) -> Res<bool> {
@@ -392,22 +392,20 @@ impl Ctx<'_> {
     #[inline]
     pub fn edit<T: Typed, R>(&mut self, key: &[u8], f: impl FnOnce(&mut Out, &mut T, &mut Edit) -> R) -> Res<R> {
         debug_assert!(self.held || self.t.alone(), "a change needs a lock");
-        let (out, before) = (&mut self.out, self.t.l.born);
-        let r = self
-            .db
-            .update::<T, R>(self.s, &mut self.t.l, &self.s.key(key), self.at, |v, e| f(out, v, e))
-            .or(Err(WRONG_TYPE));
+        let (k, before) = (self.key(key), self.t.l.born);
+        let (out, l) = (&mut self.out, &mut self.t.l);
+        let r = self.db.update::<T, R>(self.s, l, &k, self.at, |v, e| f(out, v, e)).or(Err(WRONG_TYPE));
         self.born(key, before);
         r
     }
     pub fn set(&mut self, key: &[u8], val: &[u8], exp: u64) {
-        let before = self.t.l.born;
-        self.db.set(self.s, &mut self.t.l, &self.s.key(key), val, exp);
+        let (k, before) = (self.key(key), self.t.l.born);
+        self.db.set(self.s, &mut self.t.l, &k, val, exp);
         self.born(key, before);
     }
     pub fn put(&mut self, key: &[u8], v: densor_store::value::Value, exp: u64) {
-        let before = self.t.l.born;
-        self.db.put(self.s, &mut self.t.l, &self.s.key(key), v, exp);
+        let (k, before) = (self.key(key), self.t.l.born);
+        self.db.put(self.s, &mut self.t.l, &k, v, exp);
         self.born(key, before);
     }
     /// Sends the event for a key that was not there before.
@@ -418,7 +416,8 @@ impl Ctx<'_> {
         }
     }
     pub fn remove(&mut self, key: &[u8]) -> bool {
-        self.db.remove(self.s, &mut self.t.l, &self.s.key(key))
+        let k = self.key(key);
+        self.db.remove(self.s, &mut self.t.l, &k)
     }
 
     // ---- what others learn
@@ -487,7 +486,7 @@ impl Ctx<'_> {
         if self.held {
             return f(self);
         }
-        let k = self.s.key(key);
+        let k = self.key(key);
         let seg = [(self.me.db as u32, self.db.seg_of(k.h) as u32)];
         self.s.lock_all(self.t.id, &seg, true, false);
         self.held = true;
@@ -939,7 +938,7 @@ fn run<const ONE: bool>(t: &mut Thread, me: &mut Client, cmd: &'static Command, 
         t.last = end;
     }
     let took = end.wrapping_sub(start);
-    let st = &t.st.per()[cmd.id];
+    let st = t.st.per(cmd.id);
     // A command that waits counts when it is served, with the time it took so far.
     if let Some(w) = &waits {
         w.ticks.fetch_add(took, Relaxed);
@@ -986,7 +985,8 @@ fn purge_all(t: &mut Thread, cmd: &'static Command, a: Args, db: &'static Db, no
     let s = &srv().store;
     if cmd.span == (1, 1, 1) {
         if a.len() > 1 {
-            purge(t, db, &s.key(a[1]), now);
+            let k = t.key(s, a[1]);
+            purge(t, db, &k, now);
         }
         return;
     }
@@ -1045,7 +1045,7 @@ fn serve_one(t: &mut Thread, w: &Arc<Waiter>) -> bool {
     } else {
         call(t, &mut me, w.cmd, &a);
         if me.flags & state::BLOCKED == 0 {
-            t.st.per()[w.cmd.id].ticks.add(w.ticks.load(Relaxed));
+            t.st.per(w.cmd.id).ticks.add(w.ticks.load(Relaxed));
         }
     }
     let done = me.flags & state::BLOCKED == 0;
@@ -1104,7 +1104,7 @@ pub fn reject(t: &mut Thread, me: &mut Client, cmd: Option<&Command>, e: &str) {
         m.broken = true;
     }
     if let Some(c) = cmd {
-        t.st.per()[c.id].rejected.add(1);
+        t.st.per(c.id).rejected.add(1);
         if c.has(flag::EXEC) {
             // An EXEC that cannot run ends its transaction.
             me.end_multi();

@@ -175,7 +175,8 @@ pub fn copy_dbs(a: Args) -> impl Iterator<Item = usize> {
 }
 impl Ctx<'_> {
     pub fn set_expiry(&mut self, key: &[u8], at: u64) {
-        self.db.set_exp(self.s, &mut self.t.l, &self.s.key(key), at);
+        let k = self.key(key);
+        self.db.set_exp(self.s, &mut self.t.l, &k, at);
     }
 }
 fn del(c: &mut Ctx, a: Args) -> Res {

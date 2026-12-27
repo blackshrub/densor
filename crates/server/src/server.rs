@@ -38,6 +38,10 @@ impl Count {
         self.0.store(self.0.load(Relaxed).wrapping_add(n), Relaxed)
     }
     #[inline(always)]
+    pub fn sub(&self, n: u64) {
+        self.add(n.wrapping_neg());
+    }
+    #[inline(always)]
     pub fn most(&self, n: u64) {
         if n > self.0.load(Relaxed) {
             self.0.store(n, Relaxed)
@@ -59,31 +63,51 @@ pub struct PerCommand {
     pub failed: Count,
     pub rejected: Count,
     times: OnceLock<Box<[AtomicU32]>>,
+    /// How often each of them started again at zero.
+    rounds: OnceLock<Box<[AtomicU32]>>,
 }
 impl PerCommand {
     #[inline]
     pub fn note(&self, v: u64) {
-        let h = self.times.get_or_init(|| (0..BUCKETS).map(|_| AtomicU32::new(0)).collect());
         let i = if v < 16 {
             v as usize
         } else {
             let e = 63 - v.leading_zeros() as usize;
             (e - 3) * 16 + (v >> (e - 4) & 15) as usize
         };
-        let c = &h[i.min(BUCKETS - 1)];
-        c.store(c.load(Relaxed).wrapping_add(1), Relaxed);
+        if one_more(&self.times, i) == 0 {
+            one_more(&self.rounds, i);
+        }
     }
     /// Adds the counts to `into`.
     pub fn times(&self, into: &mut [u64]) {
-        if let Some(h) = self.times.get() {
-            h.iter().zip(into).for_each(|(c, o)| *o += c.load(Relaxed) as u64);
+        for (h, shift) in [(&self.times, 0), (&self.rounds, 32)] {
+            if let Some(h) = h.get() {
+                h.iter().zip(into.iter_mut()).for_each(|(c, o)| *o += (c.load(Relaxed) as u64) << shift);
+            }
         }
     }
     pub fn clear(&self) {
         [&self.calls, &self.ticks, &self.failed, &self.rejected].iter().for_each(|c| c.clear());
-        if let Some(h) = self.times.get() {
+        for h in [&self.times, &self.rounds].into_iter().filter_map(|h| h.get()) {
             h.iter().for_each(|c| c.store(0, Relaxed));
         }
+    }
+}
+#[inline(always)]
+fn one_more(h: &OnceLock<Box<[AtomicU32]>>, i: usize) -> u32 {
+    let c = &h.get_or_init(|| (0..BUCKETS).map(|_| AtomicU32::new(0)).collect())[i.min(BUCKETS - 1)];
+    let n = c.load(Relaxed).wrapping_add(1);
+    c.store(n, Relaxed);
+    n
+}
+/// Most commands there can be. Their counters are made in groups, when the first command of a group runs.
+pub const COMMANDS: usize = 640;
+const GROUP: usize = 8;
+struct Groups([OnceLock<Box<[PerCommand; GROUP]>>; COMMANDS / GROUP]);
+impl Default for Groups {
+    fn default() -> Groups {
+        Groups([const { OnceLock::new() }; COMMANDS / GROUP])
     }
 }
 /// The largest number of ticks that falls into a bucket.
@@ -109,6 +133,8 @@ pub struct Stats {
     pub dirty: Count,
     pub net_in: Count,
     pub net_out: Count,
+    /// Room of the replies that are with the system, and that it takes at once.
+    pub away: Count,
     pub reads: Count,
     pub writes: Count,
     pub turns: Count,
@@ -117,18 +143,21 @@ pub struct Stats {
     /// Ticks of the longest turn, and most commands in one.
     pub longest: Count,
     pub fullest: Count,
-    /// Made with the first command of the thread.
-    per: OnceLock<Box<[PerCommand]>>,
+    per: Groups,
 }
 impl Stats {
-    /// The counters of each command.
+    /// The counters of a command.
     #[inline(always)]
-    pub fn per(&self) -> &[PerCommand] {
-        self.per.get_or_init(|| srv().table.all.iter().map(|_| PerCommand::default()).collect())
+    pub fn per(&self, id: usize) -> &PerCommand {
+        &self.per.0[id / GROUP].get_or_init(Box::default)[id % GROUP]
     }
-    /// The same for a look from outside. Empty when the thread did not run any command.
-    pub fn known(&self) -> &[PerCommand] {
-        self.per.get().map_or(&[], |p| p)
+    /// The same for a look from outside, if the thread has them.
+    pub fn known(&self, id: usize) -> Option<&PerCommand> {
+        self.per.0[id / GROUP].get().map(|g| &g[id % GROUP])
+    }
+    /// Those of all commands.
+    pub fn all(&self) -> impl Iterator<Item = &PerCommand> {
+        self.per.0.iter().filter_map(|g| g.get()).flat_map(|g| g.iter())
     }
     /// The number of changes stays, because saves count from there.
     pub fn clear(&self) {
@@ -149,7 +178,7 @@ impl Stats {
         ] {
             c.clear();
         }
-        self.known().iter().for_each(|p| p.clear());
+        self.all().for_each(|p| p.clear());
     }
 }
 
@@ -378,6 +407,7 @@ impl Server {
             .map(|l| (l[1].clone(), l[2].clone()))
             .collect();
         let table = Table::new(&crate::cmd::handlers(), &renamed)?;
+        assert!(table.all.len() <= COMMANDS);
         let limit = config.num("maxmemory");
         let memory = if limit > 0 { limit as u64 } else { machine_memory() };
         let stats = |_| Stats { ..Default::default() };

@@ -93,7 +93,7 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
             me.end_multi();
         }
         // Clients look at the first word of this error, also after EXEC.
-        t.st.per()[cmd.id].rejected.add(1);
+        t.st.per(cmd.id).rejected.add(1);
         reject(t, me, None, &e);
         return false;
     }

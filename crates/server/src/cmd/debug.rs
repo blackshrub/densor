@@ -438,6 +438,7 @@ fn protocol(c: &mut Ctx, name: &[u8]) -> Res {
     match text::lossy(name).to_ascii_lowercase().as_str() {
         "string" => o.text("Hello World"),
         "integer" => o.int(12345),
+        #[allow(clippy::approx_constant, reason = "what the tests of Valkey want")]
         "double" => o.double(3.141),
         "bignum" => o.big_number(b"1234567999999999999999999999999999999"),
         "null" => o.nil(),

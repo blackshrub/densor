@@ -112,7 +112,8 @@ fn look_for(t: &mut Thread, limit: u64, me: Option<&Client>) -> (bool, u64) {
     }
     let (rule, step) = (rule(), step(limit));
     let want = if rule.is_some() { step } else { 0 };
-    let mut used = memory::counted();
+    // First what others are about to free, then what is in use: so nothing they free meanwhile counts as missing.
+    let (mut going, mut used) = (GOING.load(Relaxed), memory::counted());
     if used + want > limit && sv.store.is_freeing() {
         used = memory::apart(|| help(t, limit - want));
         if used + want > limit && sv.store.is_freeing() {
@@ -129,7 +130,7 @@ fn look_for(t: &mut Thread, limit: u64, me: Option<&Client>) -> (bool, u64) {
             c.info.count(cost(&c.info));
         }
         end_clients(t);
-        used = memory::counted();
+        (going, used) = (GOING.load(Relaxed), memory::counted());
     }
     // Before a write is refused all that may get smaller does, and most of it before the first key goes. A cache that lets
     // keys go all the time does not wait for that.
@@ -154,15 +155,27 @@ fn look_for(t: &mut Thread, limit: u64, me: Option<&Client>) -> (bool, u64) {
         let most = (limit - used) / sv.workers as u64 / 2;
         return (true, (step << (most / step).max(1).ilog2()).min(1 << 20));
     }
-    // Others may be at it, but every thread makes room for its own command.
-    let least = if me.is_some() { step } else { 0 };
-    let need = (used + want - limit).saturating_sub(GOING.load(Relaxed).max(0) as u64).max(least);
-    if need == 0 {
-        return (true, 0);
+    let mut ok = used <= limit;
+    if let Some(rule) = rule {
+        // Others may be at it, but every thread makes room for its own command.
+        let (over, least) = ((used + want - limit) as i64, if me.is_some() { step as i64 } else { 0 });
+        let mut now = GOING.load(Relaxed);
+        let need = loop {
+            let need = (over - now.max(going)).max(least);
+            if need == 0 {
+                return (true, 0);
+            }
+            match GOING.compare_exchange(now, now + need, Relaxed, Relaxed) {
+                Ok(_) => break need as u64,
+                Err(n) => now = n,
+            }
+        };
+        // Now and then it looks again whether that much has to go, if it is a lot.
+        let looks = if need > 4 * step { need / 4 } else { need };
+        let freed = memory::apart(|| free(t, rule, (need, looks), (used, limit - want)));
+        GOING.fetch_sub(need.saturating_sub(freed) as i64, Relaxed);
+        ok |= freed > 0;
     }
-    // Now and then it looks again whether that much has to go, if it is a lot.
-    let looks = if need > 4 * step { need / 4 } else { need };
-    let ok = rule.is_some_and(|r| memory::apart(|| free(t, r, (need, looks), (used, limit - want)))) || used <= limit;
     if ok && !BEHIND.load(Relaxed) {
         return (true, step);
     }
@@ -228,22 +241,22 @@ pub fn over_for() -> (u64, u64) {
     (OVER_FOR.load(Relaxed) + now, now)
 }
 /// Removes keys until `want` bytes are free, or no more than `most` is in use, which it looks up every `looks` bytes:
-/// more may go with a key than its record, such as notes for clients that keep it. True when that worked, or when it is
-/// well under way: a background thread does the rest then. The thread is inside a turn and holds no lock.
-fn free(t: &mut Thread, (rule, timed): (Rule, bool), (want, looks): (u64, u64), (used, most): (u64, u64)) -> bool {
+/// more may go with a key than its record, such as notes for clients that keep it. Tells how many it freed. When that
+/// takes long a background thread does the rest. The thread is inside a turn and holds no lock. `GOING` has `want` in it
+/// already, and gets back what is freed.
+fn free(t: &mut Thread, (rule, timed): (Rule, bool), (want, looks): (u64, u64), (used, most): (u64, u64)) -> u64 {
     let sv = srv();
     let s = &sv.store;
     let all =
         |f: &dyn Fn(&densor_store::db::Db) -> usize| (0..s.dbs()).filter_map(|n| s.db_if(n)).map(f).sum::<usize>();
     let (keys, may_go) = (all(&|d| d.len()), if timed { all(&|d| d.timed()) } else { 1 });
     if keys == 0 || may_go == 0 {
-        return false;
+        return 0;
     }
     let mut p = std::mem::take(&mut t.picks);
     p.average = (used.saturating_sub(memory::at_start()) / keys as u64).max(16);
     let begin = clock::mono_ms();
     let (mut freed, mut next_look, mut n) = (0, looks, 0);
-    GOING.fetch_add(want as i64, Relaxed);
     let left = |freed: u64| want.saturating_sub(freed) as i64;
     let done = loop {
         if freed >= want {
@@ -282,7 +295,6 @@ fn free(t: &mut Thread, (rule, timed): (Rule, bool), (want, looks): (u64, u64), 
             wait_aside(&mut n);
         }
     };
-    GOING.fetch_sub(left(freed), Relaxed);
     p.clear();
     t.picks = p;
     if !t.ready.is_empty() {
@@ -296,7 +308,7 @@ fn free(t: &mut Thread, (rule, timed): (Rule, bool), (want, looks): (u64, u64), 
         BEHIND.store(true, Relaxed);
         s.tidy.wake();
     }
-    freed > 0
+    freed
 }
 /// Goes on with what the commands left over. For the background thread, between two turns. True when there is more.
 pub fn behind(t: &mut Thread) -> bool {

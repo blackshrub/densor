@@ -322,7 +322,7 @@ fn section(c: &Ctx, name: &str, p: &mut Page) {
 fn totals(id: usize) -> [u64; 4] {
     let mut n = [0; 4];
     for s in &srv().stats {
-        let Some(x) = s.known().get(id) else { continue };
+        let Some(x) = s.known(id) else { continue };
         for (n, c) in n.iter_mut().zip([&x.calls, &x.ticks, &x.failed, &x.rejected]) {
             *n += c.get();
         }
@@ -332,7 +332,7 @@ fn totals(id: usize) -> [u64; 4] {
 /// How often a command took how long. None when it never ran.
 fn times(id: usize) -> Option<Vec<u64>> {
     let mut h = vec![0; BUCKETS];
-    srv().stats.iter().filter_map(|s| s.known().get(id)).for_each(|x| x.times(&mut h));
+    srv().stats.iter().filter_map(|s| s.known(id)).for_each(|x| x.times(&mut h));
     h.iter().any(|n| *n > 0).then_some(h)
 }
 fn percentile(h: &[u64], q: f64) -> u64 {
@@ -464,7 +464,7 @@ fn about_memory(p: &mut Page) {
     p.put("rss_overhead_bytes", less(r.resident, r.held));
     p.put("mem_fragmentation_ratio", format_args!("{:.2}", ratio(r.resident, r.used)));
     p.put("mem_fragmentation_bytes", less(r.resident, r.used));
-    p.put("mem_not_counted_for_evict", r.backlog + r.log + r.work);
+    p.put("mem_not_counted_for_evict", r.backlog + r.log + r.work + crate::memory::away());
     // Without a replica everything that is kept is for those that come back.
     let stream = sv.feed.held();
     let keeps = if crate::repl::copied() { sv.config.num("repl-backlog-size") as u64 } else { u64::MAX };
@@ -523,10 +523,10 @@ fn about_disk(p: &mut Page) {
 fn about_work(p: &mut Page) {
     let sv = srv();
     let r = sv.rates.now();
-    let calls: u64 = sv.stats.iter().map(|s| s.known().iter().map(|x| x.calls.get()).sum::<u64>()).sum();
+    let calls: u64 = sv.stats.iter().map(|s| s.all().map(|x| x.calls.get()).sum::<u64>()).sum();
     let (copied_in, copied_out) = crate::repl::bytes();
     let (turns, busy) = (sv.sum(|s| &s.turns), clock::to_us(sv.sum(|s| &s.busy)));
-    let ticks: u64 = sv.stats.iter().map(|s| s.known().iter().map(|x| x.ticks.get()).sum::<u64>()).sum();
+    let ticks: u64 = sv.stats.iter().map(|s| s.all().map(|x| x.ticks.get()).sum::<u64>()).sum();
     p.put("total_connections_received", sv.connections.load(Relaxed));
     p.put("total_commands_processed", calls);
     p.put("instantaneous_ops_per_sec", r[0] as u64);

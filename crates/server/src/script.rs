@@ -837,7 +837,7 @@ impl Run {
             Err(e) => {
                 srv().failed(if e.starts_with('-') { &e[1..] } else { "ERR" });
                 if let Some(cmd) = cmd {
-                    t.st.per()[cmd.id].rejected.add(1);
+                    t.st.per(cmd.id).rejected.add(1);
                 }
                 (fault(vm, &names, e.as_bytes(), true), true)
             }

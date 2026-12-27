@@ -334,3 +334,32 @@ fn packs_only_when_it_may() {
     }
     s.epochs.leave(0);
 }
+
+/// The memory of the index comes back when its keys have gone: all of it when they were evicted, because others may need
+/// it now, and all but a little when they were deleted, because their like may come again.
+#[test]
+fn an_empty_index_is_small() {
+    let s = Store::new(1, 1, 1 << 30, false);
+    let (mut l, mut p) = (s.local(0), Picks::default());
+    let index = |s: &Store| s.db(0).segments().iter().map(|g| g.footprint()).sum::<usize>();
+    let empty = index(&s);
+    for keys in [500, 30_000] {
+        let fill = |l: &mut Local| {
+            (0..keys).for_each(|i| {
+                locked(&s, l, 0, format!("key:{i}").as_bytes(), |db, l, k| db.set(&s, l, k, b"v", 0));
+            });
+            index(&s)
+        };
+        let full = fill(&mut l);
+        assert!(full > empty + keys * 8, "{full} bytes for {keys} keys");
+        assert_eq!(evict(&s, &mut l, &mut p, Rule::Reads, false, 0), Some(keys));
+        assert_eq!((s.db(0).len(), index(&s)), (0, empty));
+        fill(&mut l);
+        for i in 0..keys {
+            assert!(locked(&s, &mut l, 0, format!("key:{i}").as_bytes(), |db, l, k| db.remove(&s, l, k)));
+        }
+        let left = index(&s) - empty;
+        assert!(left <= 64 * s.db(0).segments().len(), "{left} bytes are left of {full}");
+        s.collect(&mut l, now());
+    }
+}

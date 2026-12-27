@@ -231,7 +231,7 @@ impl Waiter {
     }
     /// Counts the command of a wait that nobody served.
     pub fn count(&self, t: &Thread, error: Option<&str>) {
-        let st = &t.st.per()[self.cmd.id];
+        let st = t.st.per(self.cmd.id);
         st.calls.add(1);
         st.ticks.add(self.ticks.load(Relaxed));
         if let Some(e) = error {

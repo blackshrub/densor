@@ -135,8 +135,9 @@ const READ_FIRST: usize = 4 << 10;
 const DIRECT: usize = 16 << 10;
 /// Reply buffers start with this size.
 const PAGE: usize = 512;
-/// Microseconds that a reply may wait for others with which it is handed over.
-const PATIENCE: f64 = 25.0;
+/// Microseconds that a reply may wait for others with which it is handed over. Under load, one handover for all
+/// clients of a round costs about a tenth less than several.
+const PATIENCE: f64 = 200.0;
 
 /// One of the requests that a client sent at once.
 #[derive(Clone, Copy)]
@@ -336,44 +337,64 @@ impl Worker {
     fn conns(&self) -> RefMut<'_, Conns> {
         self.conns.borrow_mut()
     }
+    /// Looks at the first `n` events that epoll gave.
+    fn events(&mut self, n: usize) {
+        for i in 0..n {
+            let (what, data) = (self.events[i].events, self.events[i].u64);
+            if data == BELL {
+                let mut b = 0u64;
+                // SAFETY: reads 8 bytes from a descriptor of ours.
+                unsafe { libc::read(srv().mail[self.t.id].bell, &mut b as *mut u64 as *mut _, 8) };
+                continue;
+            }
+            let (slot, age) = (data as u32, (data >> 32) as u32);
+            if self.conns().fits(slot, age) {
+                self.turn(|w| w.ready(slot, what));
+            }
+            if self.conns().held.len() >= HELD {
+                self.release();
+            }
+        }
+    }
+    /// Looks at everything that the ring has reported until now.
+    fn reports(&mut self) {
+        let (calls, came) = {
+            let mut l = self.conns();
+            let r = l.ring();
+            (r.calls, r.came)
+        };
+        loop {
+            // The second worker may have been here meanwhile.
+            let Some(works) = self.conns().ring().works(came) else { break };
+            if works {
+                self.turn(|w| w.report())
+            } else {
+                self.report()
+            }
+            if self.conns().held.len() >= HELD {
+                self.release();
+            }
+        }
+        {
+            let mut l = self.conns();
+            let r = l.ring();
+            r.seen = r.seen.max(calls);
+        }
+        if self.t.aside {
+            // Nobody knows when this one gets here again.
+            self.flush();
+        }
+    }
     /// Waits for something to do, at most this many milliseconds, and does it.
     fn round(&mut self, most: u64) {
         let (n, turns) = (self.sleep(most), self.turns);
         if srv().mail[self.t.id].full.load(SeqCst) {
             self.turn(|w| w.read_mail());
         }
-        let calls = if self.rings { self.conns().ring().calls } else { 0 };
-        for i in 0..n {
-            if self.rings {
-                // The second worker may have been here meanwhile.
-                let Some(e) = self.conns().ring().next() else { break };
-                self.event(e);
-            } else {
-                let (what, data) = (self.events[i].events, self.events[i].u64);
-                if data == BELL {
-                    let mut b = 0u64;
-                    // SAFETY: reads 8 bytes from a descriptor of ours.
-                    unsafe { libc::read(srv().mail[self.t.id].bell, &mut b as *mut u64 as *mut _, 8) };
-                    continue;
-                }
-                let (slot, age) = (data as u32, (data >> 32) as u32);
-                if self.conns().fits(slot, age) {
-                    self.turn(|w| w.ready(slot, what));
-                }
-            }
-            if self.conns().held.len() >= HELD {
-                self.release();
-            }
-        }
         if self.rings {
-            let mut l = self.conns();
-            let r = l.ring();
-            r.seen = r.seen.max(calls);
-            drop(l);
-            if self.t.aside {
-                // Nobody knows when this one gets here again.
-                self.flush();
-            }
+            self.reports();
+        } else {
+            self.events(n);
         }
         // Without any turn the clock of the thread stands still.
         let now = if turns == self.turns { clock::now_ms() } else { self.t.now };
@@ -419,18 +440,20 @@ impl Worker {
         let head = srv().feed.position();
         srv().log.hurry(self.t.id, needs.min(head));
         let safe = srv().log.safe();
-        let ready: Vec<_> = {
-            let mut l = self.conns();
-            let r = l.held.extract_if(.., |h| h.0 <= safe || h.0 > head).collect();
-            if l.held.is_empty() {
-                l.needs = 0;
-            }
-            r
-        };
-        if ready.is_empty() {
+        let goes = |h: &(u64, u32, u32)| h.0 <= safe || h.0 > head;
+        if !self.conns().held.iter().any(goes) {
             return;
         }
         self.turn(|w| {
+            // Not before the turn has begun, see `ring::works`.
+            let ready: Vec<_> = {
+                let mut l = w.conns();
+                let r = l.held.extract_if(.., |h| goes(h)).collect();
+                if l.held.is_empty() {
+                    l.needs = 0;
+                }
+                r
+            };
             for (_, s, age) in ready {
                 let c = {
                     let mut l = w.conns();
@@ -836,6 +859,10 @@ impl Worker {
         *c.info.given_back.lock().unwrap() = true;
         // What is queued for this descriptor must not meet the next connection, which may get the same number.
         self.flush();
+        if c.net.polls_write {
+            // The system may still have its output, but not for long.
+            self.t.st.away.add(c.net.fly_room as u64);
+        }
         let mut l = self.conns();
         if self.rings {
             // Ends what the system still does for this client.
@@ -843,6 +870,7 @@ impl Worker {
             unsafe { libc::shutdown(c.net.fd, libc::SHUT_RDWR) };
             if let Some((flight, _)) = l.slots[s as usize].late.take().and_then(|x| x.sent) {
                 l.ring().land(flight);
+                self.t.st.away.sub(c.net.fly_room as u64);
             }
         }
         // SAFETY: as above.
@@ -873,12 +901,19 @@ impl Worker {
 
     // ---- reports of io_uring
 
-    fn event(&mut self, e: Event) {
+    fn report(&mut self) {
+        let e = self.conns().ring().next();
         match e {
-            Event::Bell => {}
-            Event::Heard { slot, age, n, b, more } => self.heard(slot, age, n, b, more),
-            Event::Sent { flight, n } => self.landed(flight, n),
-            Event::Late { slot, age } => self.late(slot, age),
+            None | Some(Event::Bell) => {}
+            Some(Event::Heard { slot, age, n, b, more }) => self.heard(slot, age, n, b, more),
+            Some(Event::Sent { flight, n }) => self.landed(flight, n),
+            Some(Event::Late { slot, age }) => self.late(slot, age),
+            Some(Event::Look { slot, age, writes }) => {
+                // Whoever has it in hand writes as well, and then looks at its state.
+                if self.conns().fits(slot, age) {
+                    self.look(slot, writes);
+                }
+            }
         }
     }
     /// Bytes from a client, or an end.
@@ -907,7 +942,7 @@ impl Worker {
             x.fed |= n > 0;
         }
         if !b.is_empty() {
-            self.turn(|w| w.arrives(s, &b));
+            self.arrives(s, &b);
         }
         self.conns().ring().give(b);
         if !more {
@@ -930,7 +965,7 @@ impl Worker {
                 return if none_left { r.listen_again(c.net.fd, s, age, fed) } else { r.listen(c.net.fd, s, age) };
             }
         }
-        self.turn(|w| w.look(s, false));
+        self.look(s, false);
     }
     /// Work for a client whose state changed.
     fn look(&mut self, s: u32, writes: bool) {
@@ -963,7 +998,7 @@ impl Worker {
     /// The system took `n` bytes of a flight, or could not.
     fn landed(&mut self, i: u32, n: i32) {
         let st = self.t.st;
-        let (b, s, work) = {
+        let b = {
             let mut l = self.conns();
             let l = &mut *l;
             let r = l.ring.as_mut().unwrap();
@@ -989,27 +1024,28 @@ impl Worker {
                 }
             }
             let b = r.land(i);
-            let mut work = None;
             if let Some(c) = c {
                 if n <= 0 {
                     c.flags |= state::CLOSING;
                     c.net.closing = false;
                 }
-                (c.net.flies, c.net.fly_room) = (0, 0);
                 let full = std::mem::take(&mut c.net.polls_write);
+                if !full {
+                    st.away.sub(c.net.fly_room as u64);
+                }
+                (c.net.flies, c.net.fly_room) = (0, 0);
                 if full || !c.out.b.is_empty() || c.flags & state::CLOSING != 0 || x.leaves {
-                    work = Some(!x.leaves);
+                    r.look(s, age, !x.leaves);
                 } else {
                     c.net.soft_since = 0;
                     c.show_output();
                 }
+            } else {
+                st.away.sub(b.capacity() as u64);
             }
-            (b, s, work)
+            b
         };
         self.keep_page(b);
-        if let Some(writes) = work {
-            self.turn(|w| w.look(s, writes));
-        }
     }
     /// What came for a client while it was not in its place.
     fn late(&mut self, s: u32, age: u32) {
@@ -1023,7 +1059,7 @@ impl Worker {
             self.landed(flight, n);
         }
         if !x.b.is_empty() && self.conns().fits(s, age) {
-            self.turn(|w| w.arrives(s, &x.b));
+            self.arrives(s, &x.b);
         }
         let ended = {
             let l = self.conns();
@@ -1450,7 +1486,7 @@ impl Worker {
         } else if self.rings {
             if left {
                 self.fly(s, c, go);
-                c.net.polls_write = true;
+                self.stuck(c);
             }
             return self.limit(c);
         } else if c.net.written > (1 << 20).max(c.out.b.len() / 2) {
@@ -1468,9 +1504,14 @@ impl Worker {
     /// Finds out that the system could not pass on at once what it has: the connection is full.
     fn look_at_flight(&mut self, c: &mut Client) {
         if c.net.flies != 0 && !c.net.polls_write && c.net.flew <= self.conns().ring().seen {
-            c.net.polls_write = true;
+            self.stuck(c);
             crate::tracking::sent(&mut c.net.hold);
         }
+    }
+    /// From now on the output on its way costs as much as any other.
+    fn stuck(&mut self, c: &mut Client) {
+        c.net.polls_write = true;
+        self.t.st.away.sub(c.net.fly_room as u64);
     }
     /// The next call into the system hands over the output of a client up to byte `go`.
     fn fly(&mut self, s: u32, c: &mut Client, go: usize) {
@@ -1488,6 +1529,7 @@ impl Worker {
         c.net.hold.drop_front(if all { usize::MAX } else { go });
         crate::tracking::sent(&mut c.net.hold);
         (c.net.flies, c.net.fly_room) = (go - at, b.capacity());
+        self.t.st.away.add(b.capacity() as u64);
         let began = self.began;
         let mut l = self.conns();
         let age = l.slots[s as usize].age;

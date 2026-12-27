@@ -588,6 +588,56 @@ fn busy(c: &mut Client, ms: u32) {
     let s = format!("local t = os.clock() while os.clock() < t + {} do end return 'done'", f64::from(ms) / 1000.0);
     c.send(&["eval", &s, "0"]);
 }
+/// The log begins with a snapshot, for which all threads stop at once. When a script takes long at that moment, the others
+/// wait for it, and their clients are answered nevertheless.
+#[test]
+fn a_script_and_a_new_log_keep_nobody_waiting() {
+    let s = Server::start(&["--busy-reply-threshold", "5"]);
+    let mut c = s.client();
+    for round in 0..25 {
+        until("the last log is done", || s.info("aof_rewrite_in_progress") == "0");
+        let mut script = s.client();
+        c.ask(&["config", "set", "appendonly", "yes"]);
+        script.send(&["eval", "while true do end", "0"]);
+        // Some of them for every thread, before and while the threads stop.
+        let mut others: Vec<_> = (0..12)
+            .map(|i| {
+                let mut c = s.client();
+                c.0.get_ref().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                c.send(&["ping"]);
+                sleep(Duration::from_millis(i / 4));
+                c
+            })
+            .collect();
+        for (i, c) in others.iter_mut().enumerate() {
+            let a = c.answer();
+            assert!(
+                a.is_some_and(|a| a == "PONG" || a.starts_with("BUSY")),
+                "round {round}: client {i} gets no answer"
+            );
+        }
+        until("the script can be ended", || others[0].ask(&["script", "kill"]) == "OK");
+        assert!(script.answer().unwrap().contains("killed"));
+        assert_eq!(c.ask(&["config", "set", "appendonly", "no"]), "OK");
+    }
+}
+/// With a limit that leaves room for a few hundred keys only, no write is refused as long as a key may go.
+#[test]
+fn a_small_limit_refuses_nothing() {
+    let s = Server::start(&["--maxmemory-policy", "allkeys-lru"]);
+    let mut c = s.client();
+    for round in 0..3 {
+        c.ask(&["flushall", "sync"]);
+        let limit = s.info("used_memory").parse::<u64>().unwrap() + 100_000;
+        c.ask(&["config", "set", "maxmemory", &limit.to_string()]);
+        for i in 0..20_000 {
+            assert_eq!(c.ask(&["set", &format!("{round}:{i}"), "x"]), "OK", "write {i} of round {round}");
+        }
+        let keys: u64 = c.ask(&["dbsize"]).parse().unwrap();
+        assert!((100..5000).contains(&keys), "{keys} keys are left");
+        c.ask(&["config", "set", "maxmemory", "0"]);
+    }
+}
 /// News of a change go out before the reply to whoever made it, and in before a question that was asked later.
 #[test]
 fn news_come_before_replies() {

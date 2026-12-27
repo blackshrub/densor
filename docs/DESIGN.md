@@ -4,6 +4,23 @@ One process, one thread for each core, one index that all threads share. A comma
 the network. There is no message to another thread and no process that is forked. This page says how that stays correct
 and why each part looks the way it does. Terms are in `PRODUCT.md`.
 
+## Threads and requests (`net`, `ring`, `exec`)
+
+A connection stays with one thread. That thread reads requests, runs them, and writes the replies.
+
+- Each thread has an io_uring of its own. The kernel puts what clients send into buffers that belong to the thread, not
+  to a connection, so ten thousand quiet connections need no buffers. The replies of one round go out with one system
+  call. A reply waits for others at most 0.2 ms, and never while a command runs that may take long.
+- Containers often forbid io_uring, and kernels before 6.1 lack parts of it. The thread uses epoll then. `INFO` says
+  which of the two it is (`multiplexing_api`), the setting is `event-loop`.
+- Requests that came together are looked at together: the thread finds all commands and hashes all keys first, and asks
+  the processor to fetch the index buckets, then the records. When the commands run, their data is in the cache.
+- A command is one of four kinds: it needs nothing (reads of one key), shared locks, write locks, or the world, which
+  means that all other threads stop for a moment. All locks are taken before the command starts, in one order.
+- A client that waits (`BLPOP`, `XREAD BLOCK`) is parked. The thread that brings the data runs the command for it and
+  passes the reply to the thread that owns the connection.
+- Values from 16 KB on are handed to the kernel at once. An idle client costs 0.8 KB.
+
 ## Records and blocks (`arena`, `record`)
 
 Values live in a log: blocks of 2 MB, each filled by one thread. A record is flags, key, optional expiry, value. Nothing
@@ -52,7 +69,9 @@ is what is written meanwhile, never a copy of the memory and never a pause that 
 
 ## The background pass (`tidy`)
 
-One thread for every four that serve commands, at low priority.
+One thread does this all the time. The threads that serve clients help in two cases: when dead records come faster than
+the one thread can clear them away, each gives a part of its time that grows with the dead share, in steps of at most
+0.1 ms; and when they have nothing else to do.
 
 - Expiry: each block knows the earliest expiry in it. Only blocks where something is due are read.
 - Cleaning: when more than a tenth of all bytes in blocks is dead, the live records of the worst blocks move elsewhere.
@@ -63,9 +82,59 @@ One thread for every four that serve commands, at low priority.
 - The busiest records stay unpacked as long as they are less than a tenth of their block. A value that is changed is
   written unpacked and packed again later.
 - Large values are visited one second after a change. A piece that was not changed between two visits is packed.
+- Dictionaries are learned by a thread that takes no locks, so it can stay out of the way of all others. At most 16 of
+  them are ready for use at once, for all threads together.
+- Memory for new blocks is prepared ahead by another thread. It asks for large pages, which can take the kernel many
+  milliseconds, and nobody waits for it.
 
 This is on from the start and needs no setting. It is the reason the store needs half the memory or less for JSON.
 
-## Order of changes
+## A limit for memory (`evict`)
 
-Changes go to one feed, in the order in which their locks were held. The append-only file and the replicas read it.
+With `maxmemory` set, data is packed before anything has to go. After that, whole blocks are judged, the oldest first.
+
+- A block is new or was passed once. As long as new blocks hold more than a fifth of all bytes, the oldest of them is
+  next, otherwise the oldest of the others. In a new block, records of common size stay when they were read at all, in
+  the others when they were read again since. Large records need more reads. So a burst of keys that nobody reads
+  again does not push out what is in use.
+- Reads are counted in two bits of the record, at most three between two passes. There is no list to maintain and no
+  clock for each key, which is why `OBJECT IDLETIME` is coarse.
+- Every thread may take a small amount before it looks at the sum of all threads again. The amount shrinks near the
+  limit. With eight writers at once the store stayed within 1.5 MB of a limit of 48 MB.
+- Copies of the change stream for replicas and working memory of the packers do not count, as in Redis. Otherwise a full
+  server would remove keys to make room for the news that keys were removed.
+
+## Order of changes (`feed`, `aof`, `repl`, `link`)
+
+Every change goes to one feed, in the order in which the locks were held. The place in it is the replication offset. The
+append-only file and all replicas read the same bytes from it.
+
+- `appendfsync always` holds replies back until the disk has the change, also replies that only show a change of
+  somebody else. With `everysec` the file is written before the reply goes out: killing the process loses nothing that
+  was answered, losing power costs up to a second.
+- The files are those of Redis 7: a base in RDB format, then commands. A replica keeps the stream of its primary in its
+  own log as it came. After a restart it says where it stopped and goes on from there, without a new copy of all data.
+- One snapshot serves all replicas that wait for one, and goes from memory to the connection.
+- `FAILOVER` stops writers, waits until the replica has everything, and changes the roles. When the connection breaks
+  at the wrong moment this server stays a replica, so there are never two primaries.
+- `MIGRATE` sends keys while clients go on writing to them, repeats what changed, and holds the locks only for the last
+  round.
+
+## Scripts (`script`, `lua`)
+
+A script runs with the locks of the keys it names and sees no change of others in between. A key that it did not name is
+locked when nobody else has it, otherwise all other threads stop until the script ends. Scripts that write run one at a
+time today. When a script takes longer than `lua-time-limit`, a second loop on the same thread serves its other clients,
+so `SCRIPT KILL` always gets through. The interpreter is our own, in safe Rust, with limits on memory and depth.
+
+## Clients that keep copies (`tracking`)
+
+The server notes which client read which key before it reads the value. A change looks for notes after it is made. With
+a fence between the two steps on both sides, one of them always sees the other: a client that read an old value hears of
+the change. The news leaves before the reply to whoever made the change. A client that does not read its news gets
+one message that says to forget everything, instead of a queue without end.
+
+## When something goes wrong (`crash`)
+
+A thread that fails writes a report with registers, stack, clients and the command it ran, and the process ends. It
+does not go on without that thread, because others would wait for it.

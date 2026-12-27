@@ -13,11 +13,13 @@ const REPORTS: u32 = 1024;
 /// Room for buffers that wait for bytes of clients.
 const PLACES: usize = 256;
 const GROUP: u16 = 1;
-/// Size and number of these buffers after a quiet time, the largest size, and the bytes of all of them.
+/// Size and number of these buffers after a quiet time, the largest size, and the bytes of all of them: for one thread,
+/// and for all threads together.
 const SMALL: usize = 4 << 10;
 const FEW: usize = 4;
 const LARGE: usize = 128 << 10;
-const ALL: usize = 1 << 20;
+const OWN: usize = 1 << 20;
+const ALL: usize = 16 << 20;
 /// Bytes that one request sends.
 const PIECE: usize = 1 << 20;
 
@@ -29,8 +31,13 @@ const HEARD: u64 = 1;
 const SENT: u64 = 2;
 const LATE: u64 = 3;
 const NOTHING: u64 = 4;
+const LOOK: u64 = 5;
 /// Ages of clients have so many bits.
 pub const AGES: u32 = (1 << 28) - 1;
+/// Notes of the worker for itself. They are always in front.
+fn ours(kind: u64) -> bool {
+    kind == LATE || kind == LOOK
+}
 fn tag(kind: u64, age: u32, n: u32) -> u64 {
     kind << 60 | (age as u64) << 32 | n as u64
 }
@@ -44,6 +51,8 @@ pub enum Event {
     Sent { flight: u32, n: i32 },
     /// Something came for this client while it was not in its place.
     Late { slot: u32, age: u32 },
+    /// This client goes on, or ends.
+    Look { slot: u32, age: u32, writes: bool },
 }
 pub enum Wait {
     /// Only hands over what is queued.
@@ -65,8 +74,11 @@ pub struct Ring {
     // Goes first when the ring ends, so that nothing reads or writes the memory below any more.
     io: IoUring,
     bell: i32,
-    /// Reported and not looked at yet: tag, result, flags.
+    /// Reported and not looked at yet: tag, result, flags. And how many reports of the system there were, and how many of
+    /// them were looked at.
     todo: VecDeque<(u64, i32, u32)>,
+    pub came: u64,
+    gone: u64,
     flights: Vec<Flight>,
     free: Vec<u32>,
     /// Who got bytes until no buffer was left. Others are served first.
@@ -135,6 +147,8 @@ impl Ring {
             io,
             bell,
             todo: VecDeque::new(),
+            came: 0,
+            gone: 0,
             flights: vec![],
             free: vec![],
             greedy: vec![],
@@ -149,12 +163,13 @@ impl Ring {
                 free: vec![],
                 size: SMALL,
                 count: 0,
-                most: ALL,
+                most: SMALL * FEW,
                 grown: 0,
                 tight: 0,
             },
         };
         r.register()?;
+        r.pool.most = most();
         r.ask_bell();
         Ok(r)
     }
@@ -206,7 +221,9 @@ impl Ring {
             assert!(e.raw_os_error().is_some_and(|n| fine.contains(&n)), "io_uring: {e}");
         }
         (self.calls, self.since) = (self.calls + 1, 0);
+        let before = self.todo.len();
         self.todo.extend(self.io.completion().map(|c| (c.user_data(), c.result(), c.flags())));
+        self.came += (self.todo.len() - before) as u64;
         self.queued = self.io.submission().len();
     }
     /// Reports that wait.
@@ -216,6 +233,7 @@ impl Ring {
     pub fn next(&mut self) -> Option<Event> {
         let (tag, n, flags) = self.todo.pop_front()?;
         let (kind, age, slot) = (tag >> 60, (tag >> 32) as u32 & AGES, tag as u32);
+        self.gone += !ours(kind) as u64;
         let more = cqueue::more(flags);
         Some(match kind {
             HEARD => {
@@ -224,6 +242,7 @@ impl Ring {
             }
             SENT => Event::Sent { flight: slot, n },
             LATE => Event::Late { slot, age },
+            LOOK => Event::Look { slot, age, writes: n != 0 },
             BELL => {
                 if !more {
                     self.ask_bell();
@@ -233,9 +252,18 @@ impl Ring {
             _ => Event::Bell,
         })
     }
+    /// Whether the next report leads to work that needs a turn. It stays here until the turn has begun: when that takes
+    /// long, the second worker of the thread deals with it. None when all of the first `came` were looked at.
+    pub fn works(&self, came: u64) -> Option<bool> {
+        let kind = self.todo.front()?.0 >> 60;
+        (ours(kind) || self.gone < came).then_some(ours(kind) || kind == HEARD)
+    }
     /// Has a client looked at once more, before anything else.
     pub fn again(&mut self, slot: u32, age: u32) {
         self.todo.push_front((tag(LATE, age, slot), 0, 0));
+    }
+    pub fn look(&mut self, slot: u32, age: u32, writes: bool) {
+        self.todo.push_front((tag(LOOK, age, slot), writes as i32, 0));
     }
 
     // ---- requests
@@ -315,14 +343,10 @@ impl Ring {
             p.put(if b.capacity() == p.size { b } else { Vec::with_capacity(p.size) });
         }
     }
-    /// Once a second. These buffers of all threads together take a 64th of the memory limit at most. After a quiet time
-    /// there are few and small ones again, and none without clients.
+    /// Once a second. After a quiet time there are few and small ones again, and none without clients.
     pub fn adjust(&mut self, now: u64, clients: usize) {
         let p = &mut self.pool;
-        p.most = match config::MAX_MEMORY.size() {
-            0 => ALL,
-            n => (n / 64 / srv().workers).clamp(2 * FEW * SMALL, ALL),
-        };
+        p.most = most();
         if (p.size, p.count) == (SMALL, FEW) && clients > 0 || p.count == 0 {
             p.tight = 0;
             return;
@@ -340,6 +364,14 @@ impl Ring {
             self.pool.fill();
         }
     }
+}
+/// Bytes for the buffers of one thread. All threads together take a 64th of the memory limit at most.
+fn most() -> usize {
+    let all = match config::MAX_MEMORY.size() {
+        0 => ALL,
+        n => ALL.min(n / 64),
+    };
+    (all / srv().workers).clamp(FEW * SMALL, OWN)
 }
 impl Pool {
     /// How many the system has.

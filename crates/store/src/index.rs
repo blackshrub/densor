@@ -542,8 +542,9 @@ impl Segment {
             return old.raw;
         }
     }
-    /// Takes an entry out. Returns a table that is no longer used.
-    pub fn remove(&self, hit: &Hit) -> Option<u64> {
+    /// Takes an entry out. Returns a table that is no longer used. `last`: nobody is likely to bring the key back soon,
+    /// so an empty segment does not even keep a small table.
+    pub fn remove(&self, hit: &Hit, last: bool) -> Option<u64> {
         let v = hit.slot.load(Relaxed);
         match hit.bucket {
             Some(_) => hit.slot.store(0, Release),
@@ -555,6 +556,14 @@ impl Segment {
         }
         let len = self.len.fetch_sub(1, Relaxed) as usize - 1;
         let t = self.table();
+        if len == 0 && (last || t.n > 1) {
+            let over = self.over.swap(std::ptr::null_mut(), Relaxed);
+            if !over.is_null() {
+                // SAFETY: made by `put_over`, and we hold the writer lock.
+                drop(unsafe { Box::from_raw(over) });
+            }
+            return Some(self.table.swap(0, Release));
+        }
         if t.n > 8 && len * 3 < t.n as usize { Some(self.rebuild((t.raw >> 48) - 5, None)) } else { None }
     }
     /// All entries. The lock is held.
