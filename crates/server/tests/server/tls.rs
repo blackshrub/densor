@@ -224,25 +224,22 @@ fn new_certificates_need_no_restart() {
 /// The servers talk over their plain ports. Clients that come encrypted hear of the other ones all the same.
 #[test]
 fn a_cluster_tells_both_ports() {
-    let (ca, on) = (Signer::new(), ["--cluster-enabled", "yes"]);
+    let (ca, on) = (Signer::new(), ["--cluster-enabled", "yes", "--repl-diskless-sync-delay", "0"]);
     let me = ca.signs("me", 2099);
-    let both = |args: &[&str]| {
-        let s = Server::encrypted_with(&ca, args);
-        let plain = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
-        s.set(&["port", &plain.to_string()]);
-        (s, plain)
-    };
-    let (a, on_a) = both(&on);
-    let (b, on_b) = both(&[&on[..], &["--replicaof", "127.0.0.1", &on_a.to_string()]].concat());
+    let [on_a, on_b] = crate::http::free_ports();
+    let a = Server::encrypted_with(&ca, &on);
+    a.set(&["port", &on_a]);
+    let b = Server::encrypted_with(&ca, &[&on[..], &["--replicaof", "127.0.0.1", &on_a]].concat());
     until("the replica is there", || b.info("master_link_status") == "up");
-    let plain = |port: u16| Client(BufReader::new(TcpStream::connect(("127.0.0.1", port)).unwrap()));
+    // It came to the primary without this port.
+    b.set(&["port", &on_b]);
+    let plain = |port: &str| Client(BufReader::new(TcpStream::connect(format!("127.0.0.1:{port}")).unwrap()));
     let (mut to_a, mut to_b) = (a.secret(&TLS13, &ca, Some(&me)), b.secret(&TLS13, &ca, Some(&me)));
     assert_eq!(to_b.ask(&["get", "foo"]), format!("MOVED 12182 127.0.0.1:{}", a.port));
-    assert_eq!(plain(on_b).ask(&["get", "foo"]), format!("MOVED 12182 127.0.0.1:{on_a}"));
-    // The ports of the replica changed after it had come to the primary.
+    assert_eq!(plain(&on_b).ask(&["get", "foo"]), format!("MOVED 12182 127.0.0.1:{on_a}"));
     let (secret, open) = (format!(" 127.0.0.1 {} ", b.port), format!(" 127.0.0.1 {on_b} "));
     until("the primary knows both", || {
-        to_a.ask(&["cluster", "slots"]).contains(&secret) && plain(on_a).ask(&["cluster", "slots"]).contains(&open)
+        to_a.ask(&["cluster", "slots"]).contains(&secret) && plain(&on_a).ask(&["cluster", "slots"]).contains(&open)
     });
 }
 #[test]

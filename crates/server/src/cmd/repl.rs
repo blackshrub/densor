@@ -209,7 +209,7 @@ fn tell(c: &mut Ctx, a: Args) -> Res {
                 let told = Address::read(v);
                 if let (true, Some(r)) = (streams, &side.copy) {
                     // It gets no answers any more, only changes.
-                    *r.address.lock().unwrap() = told;
+                    r.moved(told);
                     return Ok(());
                 }
                 if told.is_none() {

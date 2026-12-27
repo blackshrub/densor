@@ -125,6 +125,9 @@ impl Address {
         let (plain, tls) = (w[1].parse().ok()?, w[2].parse().ok()?);
         Some(Address { run: text(0), plain, tls, ips: [text(3), text(4), text(5)], name: text(6), of })
     }
+    pub fn port(&self, tls: bool) -> u16 {
+        if tls { self.tls } else { self.plain }
+    }
     fn ip(&self, v6: bool) -> Option<&String> {
         [&self.ips[v6 as usize], &self.ips[2]].into_iter().find(|x| !x.is_empty())
     }

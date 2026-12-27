@@ -16,7 +16,7 @@ use densor_rdb::Target;
 use crate::{clock, config, log, memory, save, script, text};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::*, fence};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering::*, fence};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 
 /// The names of the history of changes, each 40 letters and digits.
@@ -169,7 +169,8 @@ const GONE: u8 = 4;
 /// A replica, as all threads see it.
 pub struct Copy {
     info: Arc<Info>,
-    port: u16,
+    /// 0: it has none, or did not say it.
+    port: AtomicU16,
     ip: String,
     eof: bool,
     /// It asked with SYNC: it knows no names and no places, and never answers.
@@ -221,7 +222,7 @@ impl Copy {
         let now = clock::now_ms();
         Copy {
             info: c.info.clone(),
-            port: side.port,
+            port: side.port.into(),
             ip: side.ip.clone(),
             eof: side.eof,
             old,
@@ -256,7 +257,17 @@ impl Copy {
     }
     /// Where it listens.
     pub fn place(&self) -> (String, u16) {
-        (self.ip(), self.port)
+        (self.ip(), self.port())
+    }
+    pub fn port(&self) -> u16 {
+        self.port.load(Relaxed)
+    }
+    /// It says where clients find it. A replica that had no port when it came can have one now.
+    pub fn moved(&self, to: Option<Address>) {
+        if let (0, Some(a)) = (self.port(), &to) {
+            self.port.store(a.port(self.info.tls), Relaxed);
+        }
+        *self.address.lock().unwrap() = to;
     }
     /// Ends its connection.
     pub fn end(&self) {
@@ -270,7 +281,7 @@ impl Copy {
     }
     /// The name of a replica in messages.
     fn name(&self) -> String {
-        match (self.ip(), self.port) {
+        match (self.ip(), self.port()) {
             (ip, _) if ip.is_empty() => format!("client id #{}", self.info.id),
             (ip, 0) => format!("{ip}:<unknown-replica-port>"),
             (ip, p) => format!("{ip}:{p}"),
@@ -642,7 +653,7 @@ pub fn gone(c: &mut Client) {
 /// those of Redis 7.0, then those of Redis 6.2, as long as nothing is lost by it.
 fn older_files(r: &Copy) {
     let mut left = srv().repl.left.lock().unwrap();
-    let who = (r.ip(), r.port);
+    let who = (r.ip(), r.port());
     if r.ack.load(SeqCst) > 0 || srv().config.text("rdb-save-version") != "auto" {
         left.remove(&who);
         return;
@@ -688,7 +699,7 @@ pub fn sync(c: &mut Ctx, from: Option<(&[u8], &[u8])>) -> Res {
     let mut r = Copy::new(c.me, &side, from.is_none());
     // What the setting says counts more than what happened before.
     if r.files.is_none() && c.sv.config.text("rdb-save-version") == "auto" {
-        r.files = c.sv.repl.left.lock().unwrap().get(&(r.ip(), r.port)).copied();
+        r.files = c.sv.repl.left.lock().unwrap().get(&(r.ip(), r.port())).copied();
     }
     let r = Arc::new(r);
     c.me.copy = Some(side);
@@ -1160,7 +1171,7 @@ pub fn replicas() -> Vec<Replica> {
         let online = r.online();
         Replica {
             ip: r.ip(),
-            port: r.port,
+            port: r.port(),
             tls: r.info.tls,
             offset: r.ack.load(SeqCst),
             online,
