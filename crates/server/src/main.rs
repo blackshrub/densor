@@ -10,6 +10,7 @@ mod cmd;
 mod command;
 mod config;
 mod crash;
+mod crew;
 mod cron;
 mod digits;
 mod evict;

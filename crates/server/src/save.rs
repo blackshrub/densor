@@ -2,6 +2,7 @@
 //!
 //! A save reads a snapshot while all commands go on. Several threads turn records into file form, and each writes what
 //! it made to a place of its own in the file.
+use crate::crew::Crew;
 use crate::exec::Thread;
 use crate::server::{gate, helper, srv};
 use crate::{clock, cmd, config, feed, latency, log, memory, repl, script, text};
@@ -51,6 +52,8 @@ pub struct Load {
     pub read: AtomicU64,
     pub keys: AtomicU64,
     pub expired: AtomicU64,
+    /// Bytes of the file on their way to the workers.
+    pub pieces: AtomicU64,
 }
 impl Load {
     /// A load of so many bytes begins.
@@ -753,8 +756,12 @@ pub struct Loader<'a> {
     /// Our stream goes on where this data ends, if it says where that is.
     begins: bool,
     pub past: Option<repl::Past>,
-    /// The database that our stream talks about.
-    told: Option<usize>,
+    /// The workers load the data, this thread only reads it.
+    crew: Option<Arc<Crew>>,
+    /// This is one piece of a file. Whoever loads it adds the numbers up.
+    pub part: bool,
+    /// Our stream goes on, so it has to tell which keys are left out.
+    pub tells: bool,
 }
 impl<'a> Loader<'a> {
     pub fn new(t: &'a mut Thread, turns: bool) -> Loader<'a> {
@@ -773,18 +780,26 @@ impl<'a> Loader<'a> {
             delay: config::LOAD_DELAY.get(),
             begins: false,
             past: None,
-            told: None,
+            crew: None,
+            part: false,
+            tells: false,
+        }
+    }
+    /// All workers load what this thread reads. They have to be running.
+    pub fn call_workers(&mut self) {
+        if self.turns && self.delay == 0 {
+            self.crew = Some(Crew::new());
         }
     }
     /// A key is left out because its time is over. Whoever goes on from the same data has it still.
     fn leave_out(&mut self, key: &[u8]) {
         self.expired += 1;
-        srv().save.load.expired.fetch_add(1, Relaxed);
-        if self.past.is_some() && !srv().has(gate::REPLICA) {
-            let mut b = match self.told.replace(self.db) {
-                Some(db) if db == self.db => vec![],
-                _ => feed::select(self.db as u32),
-            };
+        if !self.part {
+            srv().save.load.expired.fetch_add(1, Relaxed);
+        }
+        if self.tells && !srv().has(gate::REPLICA) {
+            // Other threads tell about other databases meanwhile.
+            let mut b = feed::select(self.db as u32);
             let word = if srv().config.on("lazyfree-lazy-expire") { "UNLINK" } else { "DEL" };
             crate::resp::encode(&mut b, &[word.as_bytes(), key]);
             srv().feed.push_raw(self.t.id, &b);
@@ -808,13 +823,19 @@ impl rdb::Sink for Loader<'_> {
         if self.turns && self.keys % 64 == 0 {
             s.epochs.leave(self.t.id);
             s.collect(&mut self.t.l, self.now);
-            s.epochs.enter(self.t.id);
+            if self.crew.is_none() {
+                s.epochs.enter(self.t.id);
+            }
         }
+        // Who reads for the workers is in a turn only as long as it changes something itself.
+        let _turn = s.epochs.turn(self.t.id);
         if self.delay != 0 {
             pause(self.delay, &|| false);
         }
         self.keys += 1;
-        sv.save.load.keys.fetch_add(1, Relaxed);
+        if !self.part {
+            sv.save.load.keys.fetch_add(1, Relaxed);
+        }
         let n = if self.aside { s.hidden(self.db) } else { self.db };
         let (k, db) = (s.key(&key), s.db(n));
         let seg = [(n as u32, db.seg_of(k.h) as u32)];
@@ -853,9 +874,19 @@ impl rdb::Sink for Loader<'_> {
             if let Some(p) = &self.past {
                 srv().feed.keep(crate::repl::backlog());
                 srv().feed.restart(p.at);
+                self.tells = true;
             }
         }
         Ok(())
+    }
+    fn wants_pieces(&self) -> bool {
+        self.crew.is_some()
+    }
+    fn piece(&mut self, p: rdb::Piece) -> Result<(), Error> {
+        match self.crew.clone() {
+            Some(c) => c.give(self.t, p, self.now, self.tells),
+            None => p.read(self),
+        }
     }
 }
 /// Newer forms are left alone unless `rdb-version-check` says that they may be tried.
@@ -873,12 +904,18 @@ pub fn load_file(l: &mut Loader, path: &std::path::Path) -> Result<(), Error> {
 }
 /// Reads data in the form of a file. More may follow behind it. Returns the bytes it used.
 pub fn load_from(l: &mut Loader, input: &mut dyn BufRead) -> Result<u64, Error> {
-    if l.turns {
+    let stays = l.turns && l.crew.is_none();
+    if stays {
         srv().store.epochs.enter(l.t.id);
     }
     let end = rdb::read(input, l, config::RDB_CHECKSUM.on());
-    if l.turns {
+    if stays {
         srv().store.epochs.leave(l.t.id);
+    }
+    if let Some(c) = l.crew.take() {
+        // What goes wrong in a piece stands before the place where reading ended.
+        let (keys, expired) = c.finish(l.t)?;
+        (l.keys, l.expired) = (l.keys + keys, l.expired + expired);
     }
     let end = end?;
     if !l.aside {
@@ -896,6 +933,7 @@ pub fn load_last(t: &mut Thread) -> Result<Option<Last>, String> {
     let (from, path) = (clock::mono_ms(), paths().0);
     let mut l = Loader::new(t, true);
     l.begins = true;
+    l.call_workers();
     if srv().has(gate::REPLICA) {
         // The primary tells when keys are over.
         l.now = 0;
