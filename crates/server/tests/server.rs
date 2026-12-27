@@ -202,10 +202,18 @@ fn count_until(s: &Server, ends: fn(&str) -> bool, f: impl FnOnce()) -> Vec<usiz
         all.into_iter().map(|t| t.join().unwrap()).collect()
     })
 }
-/// The replica has everything, and all of it is the same.
+/// The replica has everything, and all of it is the same. A key that goes by itself between the two questions makes a
+/// difference that does not stay.
 fn same(s: &Server, r: &Server) {
-    until("the replica is there", || s.info("master_repl_offset") == r.info("slave_repl_offset"));
-    assert_eq!(s.client().ask(&["debug", "digest"]), r.client().ask(&["debug", "digest"]));
+    let digests = || {
+        until("the replica is there", || s.info("master_repl_offset") == r.info("slave_repl_offset"));
+        (s.client().ask(&["debug", "digest"]), r.client().ask(&["debug", "digest"]))
+    };
+    let first = digests();
+    if first.0 != first.1 {
+        eprintln!("not the same at first: {first:?}");
+        until("both have the same", || matches!(digests(), (a, b) if a == b));
+    }
 }
 
 #[test]
