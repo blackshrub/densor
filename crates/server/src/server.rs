@@ -17,7 +17,6 @@ pub mod gate {
     pub const REPLICA: u32 = 1 << 1;
     /// There is a limit for memory.
     pub const MEMORY: u32 = 1 << 2;
-    pub const CLUSTER: u32 = 1 << 3;
     pub const MONITOR: u32 = 1 << 4;
     pub const PAUSED: u32 = 1 << 5;
     /// The last save or write to the log failed.
@@ -472,7 +471,6 @@ impl Server {
         self.look_at_disk();
         crate::log::LEVEL.store(config::LOG_LEVEL.get(), Relaxed);
         self.gate(gate::MEMORY, config::MAX_MEMORY.on());
-        self.gate(gate::CLUSTER, config::CLUSTER.on());
         self.log.adjust();
         repl::adjust();
     }

@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 #[path = "server/check.rs"]
 mod check;
+#[path = "server/cluster.rs"]
+mod cluster;
 #[path = "server/http.rs"]
 mod http;
 #[path = "server/load.rs"]
@@ -229,29 +231,38 @@ fn same(s: &Server, r: &Server) {
     }
 }
 
+/// Acts as a replica until it has the whole copy. The copy, and the name and the place of the stream.
+fn take_copy(s: &Server, port: &str, more: &[&str]) -> (Client, Vec<u8>, String, usize) {
+    let mut c = s.client();
+    c.ask(&["REPLCONF", "listening-port", port]);
+    c.ask(more);
+    c.ask(&["REPLCONF", "capa", "eof", "capa", "psync2"]);
+    assert!(c.send(&["PSYNC", "?", "-1"]));
+    let (mut l, mut first) = (String::new(), String::new());
+    while !l.starts_with("$EOF:") {
+        l.clear();
+        c.0.read_line(&mut l).unwrap();
+        if l.starts_with("+FULLRESYNC") {
+            first = l.clone();
+        }
+    }
+    let (mark, mut all) = (l.trim_end()[5..].as_bytes().to_vec(), vec![]);
+    while !all.ends_with(&mark) {
+        let mut b = [0];
+        c.0.read_exact(&mut b).unwrap();
+        all.push(b[0]);
+    }
+    until("the server sent all", || s.info("slave0").contains("state=online"));
+    let w: Vec<&str> = first.split_whitespace().collect();
+    (c, all, w[1].into(), w[2].parse().unwrap())
+}
 /// A server that cannot read a copy leaves without a word. It gets older files then, and KeyDB gets them at once.
 #[test]
 fn who_cannot_read_a_copy_gets_an_older_one() {
     let s = Server::start(&["--repl-diskless-sync-delay", "0"]);
     s.client().ask(&["RPUSH", "l", "a", "b"]);
     let copy = |port: &str, more: &[&str]| {
-        let mut c = s.client();
-        c.ask(&["REPLCONF", "listening-port", port]);
-        c.ask(more);
-        c.ask(&["REPLCONF", "capa", "eof", "capa", "psync2"]);
-        assert!(c.send(&["PSYNC", "?", "-1"]));
-        let mut l = String::new();
-        while !l.starts_with("$EOF:") {
-            l.clear();
-            c.0.read_line(&mut l).unwrap();
-        }
-        let (mark, mut all) = (l.trim_end()[5..].as_bytes().to_vec(), vec![]);
-        while !all.ends_with(&mark) {
-            let mut b = [0];
-            c.0.read_exact(&mut b).unwrap();
-            all.push(b[0]);
-        }
-        until("the server sent all", || s.info("slave0").contains("state=online"));
+        let (c, all, ..) = take_copy(&s, port, more);
         drop(c);
         until("the replica is gone", || s.info("connected_slaves") == "0");
         String::from_utf8_lossy(&all[..9]).into_owned()
@@ -265,6 +276,33 @@ fn who_cannot_read_a_copy_gets_an_older_one() {
     assert_eq!(seen, ["REDIS0011", "REDIS0011"]);
     s.client().ask(&["CONFIG", "SET", "rdb-save-version", "9"]);
     assert_eq!(copy("7001", &nothing), "REDIS0009");
+}
+
+/// The replica that shall lead loses its link. It may come back and go on, and nobody waits for ever when it does not.
+#[test]
+fn a_change_of_roles_waits_for_a_replica_that_comes_back() {
+    let s = Server::start(&["--repl-diskless-sync-delay", "0"]);
+    let (c, _, name, at) = take_copy(&s, "7001", &["REPLCONF", "ip-address", "127.0.0.1"]);
+    let mut other = s.client();
+    assert_eq!(other.ask(&["SET", "a", "1"]), "OK");
+    assert_eq!(other.ask(&["FAILOVER", "TO", "127.0.0.1", "7001"]), "OK");
+    assert_eq!(s.info("master_failover_state"), "waiting-for-sync");
+    drop(c);
+    until("the replica is gone", || s.info("connected_slaves") == "0");
+    let back = |port: &str, name: &str, at: &str| {
+        let mut c = s.client();
+        c.ask(&["REPLCONF", "listening-port", port, "ip-address", "127.0.0.1"]);
+        c.ask(&["REPLCONF", "capa", "eof", "capa", "psync2"]);
+        let l = c.ask(&["PSYNC", name, at]);
+        (c, l)
+    };
+    let (c, l) = back("7001", &name, &(at + 1).to_string());
+    assert_eq!(l, format!("CONTINUE {name}"));
+    // Writes would wait for a whole copy.
+    assert_eq!(back("7002", "?", "-1").1, "NOMASTERLINK Can't SYNC while failing over");
+    drop(c);
+    until("nobody waits any more", || s.info("master_failover_state") == "no-failover");
+    assert_eq!((other.ask(&["SET", "a", "2"]), s.info("role")), ("OK".into(), "master".into()));
 }
 
 #[test]
@@ -860,6 +898,24 @@ fn a_long_request_delays_only_its_sender() {
         }
         assert!(n >= 10, "only {n} requests of another client got a reply during {words:?}");
     }
+}
+/// What serves others during a long request is made at that moment, and knows the time from the start.
+#[test]
+fn a_key_that_comes_during_a_long_request_keeps_its_end() {
+    let s = Server::start(&["--threads", "1"]);
+    let (mut first, mut slow, mut c) = (s.client(), s.client(), s.client());
+    [&mut slow, &mut c].iter_mut().for_each(|c| drop(c.ask(&["ping"])));
+    // Both are there when the thread looks again.
+    first.send(&["debug", "sleep", "0.05"]);
+    sleep(Duration::from_millis(20));
+    busy(&mut slow, 100);
+    c.send(&["set", "k", "v", "ex", "1000"]);
+    c.send(&["pttl", "k"]);
+    assert_eq!(c.answer().unwrap(), "OK");
+    let left: i64 = c.answer().unwrap().parse().unwrap();
+    assert!((990_000..=1_000_000).contains(&left), "{left} ms are left");
+    assert_eq!(slow.answer().unwrap(), "done");
+    assert_eq!(c.ask(&["exists", "k"]), "1");
 }
 /// Whoever has seen the reply to QUIT can count on it that nobody finds that client any more.
 #[test]

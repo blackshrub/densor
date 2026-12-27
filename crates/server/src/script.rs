@@ -1450,7 +1450,7 @@ fn prepare(c: &mut Ctx, s: u32, read_only: bool, names: Names) -> Res<Run> {
         });
     }
     if told {
-        if has(says::NO_CLUSTER) && sv.has(gate::CLUSTER) {
+        if has(says::NO_CLUSTER) && crate::config::CLUSTER.on() {
             return Err("ERR Can not run script on cluster, 'no-cluster' flag is set.".into());
         }
         if !has(says::NO_WRITES) {
