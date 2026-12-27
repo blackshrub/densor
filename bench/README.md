@@ -27,3 +27,33 @@ It has no dependency besides `libc`, and it works the same way for every server,
   luck.
 - Look at the processor time as well. A server may be faster only because it uses more cores.
 - The load must not be the limit: compare with one more thread for the load. The number should not change.
+
+## The race
+
+`race.sh` starts servers in turns, on the same cores and with the same number of threads, and gives each the same load.
+`table.py` prints the medians of what it wrote.
+
+    mkdir bench/servers && ln -s /usr/bin/valkey-server /path/to/densor-server bench/servers/
+    SERVER_CORES=0-7 LOAD_CORES=8-23 bench/race.sh 5 "densor valkey" race.tsv
+    bench/table.py race.tsv
+
+- `servers.sh` knows how to start Densor, Redis, Valkey, Redict, KeyDB, Dragonfly, Garnet, memcached, Pogocache and Kvrocks,
+  and holds the settings that each of them gets. Please open an issue when one of them could be set up better.
+- Everything runs in a network of its own (`unshare -n`), over the loopback device of the machine.
+- Three of the tests use [memtier_benchmark](https://github.com/RedisLabs/memtier_benchmark), so that not all of the
+  numbers come from a load generator of ours: `TESTS="m1 m16 shake"`.
+- Encrypted: `bench/certs.sh FOLDER` makes certificates, `TLS=FOLDER bench/race.sh ...` uses them.
+
+## Memory
+
+`memory.sh` fills the servers one after the other with the same records and waits until their memory no longer changes.
+The records are real: `data.sh` fetches four hours of [GH Archive](https://www.gharchive.org), what happened on GitHub.
+
+    bench/data.sh /path/to/data
+    bench/memory.sh "densor valkey" /path/to/data memory.tsv
+    bench/memory.py memory.tsv
+
+The table shows the memory of the process (RSS) for each record, what the server counts itself, and the bytes that were
+stored. Data that nobody can make smaller belongs to the test as well: the case `small` has random values.
+
+Results are in [results](results), with the raw data of each run.
