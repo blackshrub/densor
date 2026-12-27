@@ -437,7 +437,7 @@ fn special(name: &str) -> u64 {
     match name {
         "flushall" | "flushdb" | "swapdb" | "debug" | "config|resetstat" | "acl|setuser" | "acl|deluser"
         | "acl|setrole" | "acl|load" => flag::ALONE | flag::CLOSED,
-        "keys" | "scan" | "randomkey" => flag::WALKS,
+        "keys" | "mc.keys" | "scan" | "randomkey" => flag::WALKS,
         "cluster|nodes"
         | "cluster|shards"
         | "cluster|slots"

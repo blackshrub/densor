@@ -55,6 +55,10 @@ pub fn adjust() {
         s.tidy.wake();
     }
 }
+/// Any key may go, and some went because the data does not fit.
+pub fn is_full() -> bool {
+    TOO_MUCH.load(Relaxed) && rule().is_some_and(|r| !r.1)
+}
 /// While a log is read no key goes: it has changes for keys that it expects to be there. Values are packed all the same.
 pub fn keep_all(on: bool) {
     KEEPS.store(on, SeqCst);

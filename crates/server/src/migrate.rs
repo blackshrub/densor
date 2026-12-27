@@ -136,7 +136,7 @@ impl Wire {
             _ => Answer::Line,
         })
     }
-    fn bytes(&mut self, n: usize) -> Result<Vec<u8>, Error> {
+    pub(crate) fn bytes(&mut self, n: usize) -> Result<Vec<u8>, Error> {
         let to = self.b.len().min(self.at + n + 2);
         let mut v = self.b[self.at..to].to_vec();
         self.at = to;
@@ -160,7 +160,7 @@ impl Wire {
         }
         (b, n)
     }
-    fn line(&mut self) -> Result<Vec<u8>, Error> {
+    pub(crate) fn line(&mut self) -> Result<Vec<u8>, Error> {
         let mut from = self.at;
         loop {
             if let Some(n) = self.b[from..].iter().position(|c| *c == b'\n') {
@@ -168,7 +168,9 @@ impl Wire {
                 self.at = from + n + 1;
                 return Ok(l);
             }
-            from = self.b.len();
+            // An answer may be longer than memory.
+            self.b.drain(..self.at);
+            (from, self.at) = (self.b.len(), 0);
             let mut more = [0; 16384];
             match self.s.read(&mut more)? {
                 0 => return Err(ErrorKind::UnexpectedEof.into()),

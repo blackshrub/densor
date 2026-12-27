@@ -1131,7 +1131,11 @@ impl Db {
     /// Bytes a key takes with everything that belongs to it.
     pub fn footprint(&self, s: &Store, k: &Key) -> Option<usize> {
         let r = self.find(s, k)?.rec;
-        Some(r.size() + 11 + if r.has(HEAP) { self.footprint_of(&r) } else { 0 })
+        Some(self.size_of(&r) + 11)
+    }
+    /// Bytes of a record and its value. The lock is held.
+    pub fn size_of(&self, r: &Rec) -> usize {
+        r.size() + if r.has(HEAP) { self.footprint_of(r) } else { 0 }
     }
     /// Bytes of a value outside of its record. The lock is held.
     pub(crate) fn footprint_of(&self, r: &Rec) -> usize {

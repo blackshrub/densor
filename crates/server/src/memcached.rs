@@ -124,6 +124,8 @@ pub fn parse<'a>(b: &'a [u8], limit: usize) -> Parsed<'a> {
         },
         (b"stats", [b"reset", ..]) => run(vec![b"config", b"resetstat"], "RESET\r\n", end),
         (b"stats", what) => Parsed::Run { words: [&[&b"mc.stats"[..]], what].concat(), says: "", quiet: false, end },
+        // For tools that copy the keys to another server.
+        (b"lru_crawler", [b"metadump", b"all" | b"hash", ..]) => run(vec![b"mc.keys"], "", end),
         (b"version", _) => Parsed::Say { text: VERSION_LINE, end, close: false },
         (b"verbosity", [level, ..]) if number::<u32>(level).is_some() => refuse("OK\r\n", end),
         (b"verbosity", _) => refuse(BAD, end),

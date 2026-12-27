@@ -1,14 +1,15 @@
-//! Takes over the data of another server that lets nobody follow it. Clients come here at once: a key that is not here yet
+//! Takes over the data of another server that lets nobody follow it, or of Memcached servers. Clients come here at once: a key that is not here yet
 //! is fetched when a command needs it, and all others come in the background. A key is settled when it is here, expired
 //! or not, or when a mark says that there is nothing to fetch: it does not exist there, or it was here and left.
 use crate::client::Client;
 use crate::command::{Command, Place, flag};
 use crate::exec::{self, Args, Thread};
+use crate::memcached_pool::{self, Listed, Pool};
 use crate::migrate::{self, Answer, Wire};
 use crate::net::Mail;
 use crate::resp::encode;
 use crate::server::{gate, helper, srv};
-use crate::{clock, cmd, log, memory, save, text};
+use crate::{clock, cmd, evict, log, memory, save, text};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{Error, ErrorKind};
 use std::sync::atomic::{AtomicU64, Ordering::*};
@@ -46,11 +47,22 @@ static STATE: Mutex<&str> = Mutex::new("connecting");
 static KEYS: AtomicU64 = AtomicU64::new(0);
 /// What was last in the way of the copy. Empty when all data is here.
 static TROUBLE: Mutex<String> = Mutex::new(String::new());
+/// Keys that came before anybody knew their end, with the one that they have until then.
+static SOUGHT: LazyLock<Mutex<HashMap<Name, u64>>> = LazyLock::new(Default::default);
+/// That is so many milliseconds away.
+const HOUR: u64 = 3_600_000;
+/// A key that the background copy found.
+struct Find {
+    name: Name,
+    /// About so many bytes there.
+    size: usize,
+    /// Its end, when only the list has it.
+    end: Option<u64>,
+}
 /// What the background copy found and did not bring yet.
 #[derive(Default)]
 struct Rest {
-    /// Each with about its size there.
-    keys: VecDeque<(Name, usize)>,
+    keys: VecDeque<Find>,
     /// So many more are on their way.
     busy: usize,
     /// Why one of them did not come.
@@ -59,16 +71,32 @@ struct Rest {
 static REST: LazyLock<Mutex<Rest>> = LazyLock::new(Default::default);
 static MOVED: Condvar = Condvar::new();
 
-fn source() -> Result<Option<(String, u16)>, String> {
+struct Source {
+    /// Memcached servers.
+    pool: bool,
+    all: Vec<(String, u16)>,
+}
+/// The connections of one thread.
+enum Link {
+    One(Wire),
+    Pool(Pool),
+}
+fn source() -> Result<Option<Source>, String> {
     let v = srv().config.text("takeover");
     if v.is_empty() {
         return Ok(None);
     }
-    let (host, port) = v.rsplit_once(':').ok_or("it has the form HOST:PORT")?;
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    match port.parse() {
-        Ok(port) if port != 0 && !host.is_empty() => Ok(Some((host.into(), port))),
-        _ => Err("it has the form HOST:PORT".into()),
+    let pool = v.strip_prefix("memcached://");
+    let one = |x: &str| {
+        let (host, port) = x.trim().rsplit_once(':')?;
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let port = port.parse().ok().filter(|p| *p != 0)?;
+        (!host.is_empty()).then(|| (host.to_string(), port))
+    };
+    let all: Option<Vec<_>> = pool.unwrap_or(&v).trim_end_matches('/').split(',').map(one).collect();
+    match (pool.is_some(), all) {
+        (pool, Some(all)) if pool || all.len() == 1 => Ok(Some(Source { pool, all })),
+        _ => Err("it has the form HOST:PORT or memcached://HOST:PORT,HOST:PORT".into()),
     }
 }
 pub fn at_start() -> Result<(), String> {
@@ -86,14 +114,16 @@ pub fn at_start() -> Result<(), String> {
 /// What was on the disk is loaded, and no client was served yet.
 pub fn start() -> Result<(), String> {
     let sv = srv();
-    let Some((host, port)) = source()? else { return Ok(()) };
+    if source()?.is_none() {
+        return Ok(());
+    }
     if (0..sv.store.dbs()).any(|n| sv.store.db_if(n).is_some_and(|d| d.len() > 0)) {
         // Keys that were removed here would come back.
         return Err("there is data here already. Remove the setting when all data has moved, or start with an empty \
                     folder"
             .into());
     }
-    log::note(&format!("The data of {host}:{port} moves here"));
+    log::note(&format!("The data of {} moves here", sv.config.text("takeover")));
     sv.store.marks.start();
     sv.gate(gate::TAKEOVER, true);
     drop(memory::thread("fetch", fetch));
@@ -107,7 +137,7 @@ pub fn info() -> Option<(&'static str, u64, String)> {
     Some((*STATE.lock().unwrap(), KEYS.load(Relaxed), TROUBLE.lock().unwrap().clone()))
 }
 /// The log tells it once, not at every new try.
-fn trouble(what: &str, e: String) {
+pub fn trouble(what: &str, e: String) {
     let mut last = TROUBLE.lock().unwrap();
     if *last != e && srv().store.marks.on() {
         log::warn(&format!("{what}: {e}"));
@@ -156,7 +186,10 @@ fn settled(db: usize, key: &[u8], held: bool) -> bool {
 /// The keys whose old value a command needs.
 fn needs(c: &Command, a: Args, db: usize, l: &mut Vec<Name>) -> Result<(), String> {
     let (is, name) = (cmd::is, c.name.as_str());
+    let is_new = |w: &&[u8]| !matches!(w.first(), Some(b'C' | b'I' | b'M')) || w.eq_ignore_ascii_case(b"ms");
     let whole = match name {
+        "mc.store" => a[2] == b"set",
+        "mc.ms" => a.len() > 2 && a[3..].iter().all(is_new),
         "mset" | "setex" | "psetex" => true,
         "set" => a.len() > 2 && a[3..].iter().step_by(2).all(|x| is(x, "ex") || is(x, "px")),
         _ => false,
@@ -252,10 +285,13 @@ fn wait() -> Duration {
 fn refused(e: String) -> Error {
     Error::other(e)
 }
-fn open() -> Result<Wire, Error> {
+fn open() -> Result<Link, Error> {
+    let s = source().ok().flatten().ok_or(ErrorKind::InvalidInput)?;
+    if s.pool { Ok(Link::Pool(Pool::new(s.all))) } else { open_one(&s.all[0]).map(Link::One) }
+}
+fn open_one((host, port): &(String, u16)) -> Result<Wire, Error> {
     let c = &srv().config;
-    let (host, port) = source().ok().flatten().ok_or(ErrorKind::InvalidInput)?;
-    let mut w = Wire::to(&host, port, wait().min(Duration::from_secs(5)), c.on("tls-replication"))?;
+    let mut w = Wire::to(host, *port, wait().min(Duration::from_secs(5)), c.on("tls-replication"))?;
     let (user, password) = (c.text("primaryuser"), c.text("primaryauth"));
     if !password.is_empty() {
         let mut l = vec![&b"AUTH"[..], user.as_bytes(), password.as_bytes()];
@@ -277,10 +313,36 @@ fn ask(w: &mut Wire, l: &[&[u8]]) -> Result<Answer, Error> {
 /// more is here already.
 fn bring(
     t: &mut Thread,
-    w: &mut Wire,
+    w: &mut Link,
     l: &[Name],
+    ends: &[Option<u64>],
     done: &mut dyn FnMut(&Name, Option<String>, bool),
 ) -> Result<(), Error> {
+    let w = match w {
+        Link::One(w) => w,
+        Link::Pool(p) => {
+            // These servers have one database.
+            let keys: Vec<&[u8]> = l.iter().map(|x| if x.0 == 0 { &x.1[..] } else { b"" }).collect();
+            for (i, (x, v)) in l.iter().zip(p.values(&keys)).enumerate() {
+                let listed = ends.get(i).copied().flatten();
+                let v = v.map(|(b, end)| {
+                    let until = || {
+                        let until = clock::now_ms() + HOUR;
+                        SOUGHT.lock().unwrap().insert(x.clone(), until);
+                        until
+                    };
+                    (b, end.or(listed).unwrap_or_else(until))
+                });
+                let r = install(t, x, v);
+                // Somebody asked for it when the list was not that far.
+                if let Some(end) = listed {
+                    has_end(t, x, end);
+                }
+                done(x, r.err(), true);
+            }
+            return Ok(());
+        }
+    };
     let (mut b, mut at, sent) = (vec![], w.db, clock::now_ms());
     for (db, k) in l {
         if at != Some(*db as i64) {
@@ -346,6 +408,23 @@ fn install(t: &mut Thread, (db, key): &Name, got: Option<(Vec<u8>, u64)>) -> Res
     migrate::unlock(t, &l);
     Ok(())
 }
+/// The list says when a key ends, and 0 for never. It counts unless somebody gave the key another one meanwhile.
+fn has_end(t: &mut Thread, x: &Name, end: u64) {
+    let Some(until) = SOUGHT.lock().unwrap().remove(x) else { return };
+    let (s, (db, key)) = (&srv().store, x);
+    let l = migrate::lock(t, *db, &[key]);
+    let k = s.key(key);
+    if s.db(*db).head(s, &k, t.now, true).is_some_and(|r| r.exp == until) && s.db(*db).set_exp(s, &mut t.l, &k, end) {
+        t.st.dirty.add(1);
+        if t.feeding && end != 0 {
+            t.fx.add(*db, &[b"PEXPIREAT", key, end.to_string().as_bytes()]);
+        } else if t.feeding {
+            t.fx.add(*db, &[b"PERSIST", key]);
+        }
+        exec::commit(t);
+    }
+    migrate::unlock(t, &l);
+}
 
 // ---- the threads
 
@@ -394,7 +473,7 @@ fn fetch() {
         }
         let (mut n, mut ended, fresh) = (0, vec![], wire.is_none());
         let r = wire.take().map_or_else(open, Ok).and_then(|mut w| {
-            bring(&mut t, &mut w, &l, &mut |k, e, more| {
+            bring(&mut t, &mut w, &l, &[], &mut |k, e, more| {
                 n += 1;
                 ended.push((k.clone(), e));
                 if !more {
@@ -417,6 +496,7 @@ fn fetch() {
             }
         }
         sv.store.collect(&mut t.l, clock::now_ms());
+        evict::make_good(&mut t);
     }
 }
 /// One of the threads that bring all others. A cut costs nothing but a new connection.
@@ -424,25 +504,27 @@ fn carry(n: usize) {
     let sv = srv();
     let (mut t, mut wire) = (Thread::new(sv.workers + helper::BRING + n), None);
     while sv.store.marks.on() {
-        let (l, sizes): (Vec<Name>, Vec<usize>) = {
+        let found: Vec<Find> = {
             let r = REST.lock().unwrap();
             let (mut r, _) = MOVED.wait_timeout_while(r, Duration::from_secs(1), |r| r.keys.is_empty()).unwrap();
             let mut size = 0;
-            let fits = |x: &&(Name, usize)| {
-                size += x.1;
+            let fits = |x: &&Find| {
+                size += x.size;
                 size <= BYTES
             };
             // A larger one comes alone.
             let n = r.keys.iter().take(PART).take_while(fits).count().max(1).min(r.keys.len());
             r.busy += n;
-            r.keys.drain(..n).unzip()
+            r.keys.drain(..n).collect()
         };
+        let l: Vec<Name> = found.iter().map(|x| x.name.clone()).collect();
+        let ends: Vec<Option<u64>> = found.iter().map(|x| x.end).collect();
         if l.is_empty() {
             continue;
         }
         let (mut n, mut bad, fresh) = (0, None, wire.is_none());
         let r = wire.take().map_or_else(open, Ok).and_then(|mut w| {
-            bring(&mut t, &mut w, &l, &mut |_, e, _| {
+            bring(&mut t, &mut w, &l, &ends, &mut |_, e, _| {
                 n += 1;
                 bad = e.or(bad.take());
             })?;
@@ -455,8 +537,7 @@ fn carry(n: usize) {
         match r {
             Ok(w) => wire = Some(w),
             Err(e) => {
-                let left = l.into_iter().zip(sizes).skip(n);
-                left.rev().for_each(|x| rest.keys.push_front(x));
+                found.into_iter().skip(n).rev().for_each(|x| rest.keys.push_front(x));
                 wrong = Some(e.to_string());
             }
         }
@@ -469,6 +550,14 @@ fn carry(n: usize) {
             }
         }
         sv.store.collect(&mut t.l, clock::now_ms());
+        evict::make_good(&mut t);
+        if evict::is_full() && sv.store.marks.on() {
+            log::note(&format!(
+                "The memory limit is reached after {} keys, so the others stay where they are",
+                KEYS.load(Relaxed)
+            ));
+            finish("full");
+        }
     }
 }
 /// Waits until no more than so many keys are left to bring. With 0, none is on its way either.
@@ -481,10 +570,20 @@ fn room(most: usize) -> std::sync::MutexGuard<'static, Rest> {
 }
 /// Finds all others, and ends the mode when nothing is left.
 fn fill() {
-    let sv = srv();
-    let mut t = Thread::new(sv.workers + helper::FILL);
+    let mut t = Thread::new(srv().workers + helper::FILL);
+    find(&mut t);
+    // These were not in the list: they are gone there, or nobody can tell their end any more.
+    let left: Vec<Name> = SOUGHT.lock().unwrap().keys().cloned().collect();
+    left.iter().for_each(|x| has_end(&mut t, x, clock::now_ms()));
+}
+fn find(t: &mut Thread) {
+    let (sv, mut seen) = (srv(), Seen::default());
     while sv.store.marks.on() {
-        let r = all(&mut t);
+        let r = match source() {
+            Ok(Some(s)) if s.pool => all_of_pool(t, &s.all, &mut seen),
+            Ok(Some(s)) => all(t, &s.all[0]),
+            _ => return,
+        };
         if !sv.store.marks.on() {
             return;
         }
@@ -503,10 +602,10 @@ fn fill() {
         std::thread::sleep(Duration::from_secs(1));
     }
 }
-/// Goes through all databases of the other server, ahead of those that bring the keys. Returns why one did not come. After a cut it begins anew: the other
-/// server may have started again, and its cursors are worth nothing then.
-fn all(t: &mut Thread) -> Result<Option<String>, Error> {
-    let (s, mut w) = (&srv().store, open()?);
+/// Goes through all databases of the other server, ahead of those that bring the keys. Returns why one did not come.
+/// After a cut it begins anew: the other server may have started again, and its cursors are worth nothing then.
+fn all(t: &mut Thread, from: &(String, u16)) -> Result<Option<String>, Error> {
+    let (s, mut w) = (&srv().store, open_one(from)?);
     let mut r = REST.lock().unwrap();
     (r.keys.clear(), r.bad = None);
     drop(r);
@@ -540,16 +639,10 @@ fn all(t: &mut Thread) -> Result<Option<String>, Error> {
             let [Answer::Bulk(next), Answer::List(keys)] = &l[..] else {
                 return Err(ErrorKind::InvalidData.into());
             };
-            s.epochs.enter(t.id);
             let name = |k: &Answer| if let Answer::Bulk(k) = k { Some((db, k.clone())) } else { None };
-            let keys: Vec<Name> = keys.iter().filter_map(name).filter(|x| !settled(db, &x.1, false)).collect();
-            s.epochs.leave(t.id);
-            if !keys.is_empty() {
-                let sizes = sizes(&mut w, &keys)?;
-                room(4 * PART).keys.extend(keys.into_iter().zip(sizes));
-                MOVED.notify_all();
-            }
-            s.collect(&mut t.l, clock::now_ms());
+            let keys = missing(t, keys.iter().filter_map(name).collect());
+            let sizes = if keys.is_empty() { vec![] } else { sizes(&mut w, &keys)? };
+            offer(t, keys.into_iter().zip(sizes).map(|(name, size)| Find { name, size, end: None }).collect());
             if next == b"0" || !s.marks.on() {
                 break;
             }
@@ -557,4 +650,61 @@ fn all(t: &mut Thread) -> Result<Option<String>, Error> {
         }
     }
     Ok(room(0).bad.take())
+}
+/// Those that are not settled yet.
+fn missing(t: &Thread, mut l: Vec<Name>) -> Vec<Name> {
+    let s = &srv().store;
+    s.epochs.enter(t.id);
+    l.retain(|(db, k)| !settled(*db, k, false));
+    s.epochs.leave(t.id);
+    l
+}
+/// For the threads that bring them, as soon as they have not too many others.
+fn offer(t: &mut Thread, l: Vec<Find>) {
+    if !l.is_empty() {
+        room(4 * PART).keys.extend(l);
+        MOVED.notify_all();
+    }
+    srv().store.collect(&mut t.l, clock::now_ms());
+}
+/// How far the lists of Memcached servers were read.
+#[derive(Default)]
+struct Seen {
+    /// Servers that need no other look.
+    done: Vec<usize>,
+    turns: usize,
+}
+/// The same for Memcached servers. One that is gone does not hold up the others.
+fn all_of_pool(t: &mut Thread, from: &[(String, u16)], seen: &mut Seen) -> Result<Option<String>, Error> {
+    let (mut wrong, mut again) = (None, vec![]);
+    for (i, (host, port)) in from.iter().enumerate() {
+        if seen.done.contains(&i) {
+            continue;
+        }
+        let mut found = false;
+        let r = memcached_pool::list(host, *port, &mut |l| {
+            to("copying");
+            let find = |Listed { key, size, end }| Find { name: (0, key), size, end };
+            srv().store.epochs.enter(t.id);
+            let (new, here): (Vec<_>, Vec<_>) = l.into_iter().map(find).partition(|x| !settled(0, &x.name.1, false));
+            srv().store.epochs.leave(t.id);
+            found |= !new.is_empty();
+            offer(t, new);
+            here.iter().filter_map(|x| Some((&x.name, x.end?))).for_each(|(x, end)| has_end(t, x, end));
+            srv().store.marks.on()
+        });
+        match r {
+            Ok(true) => again.push((i, found)),
+            Ok(false) => seen.done.push(i),
+            Err(e) => wrong = Some(format!("{host}:{port}: {e}")),
+        }
+    }
+    let bad = room(0).bad.take();
+    // Keys that were in use at that moment may be missing in the list of an old server. The next one has them.
+    let sought = !SOUGHT.lock().unwrap().is_empty();
+    seen.turns += 1;
+    let look = |(_, found): &(usize, bool)| (*found || sought) && seen.turns < 6;
+    let more = srv().store.marks.on() && again.iter().any(look);
+    seen.done.extend(again.iter().filter(|x| !look(x)).map(|x| x.0));
+    if more { all_of_pool(t, from, seen) } else { Ok(wrong.or(bad)) }
 }

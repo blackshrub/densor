@@ -8,6 +8,7 @@ use crate::memcached::{Flags, Item, OPAQUE, moment, number};
 use crate::notify::GENERIC;
 use crate::resp::Out;
 use crate::{clock, config};
+use densor_store::record::Kind;
 use std::collections::HashMap;
 use std::io::Write;
 
@@ -25,6 +26,30 @@ pub const LIST: List = &[
     ("mc.ma", meta_count),
     ("mc.me", meta_look),
     ("mc.stats", stats),
+    ("mc.keys", |c, _| {
+        check_port(c)?;
+        let (now, most, mut k) = (c.now, crate::net::most_output(c.me), vec![]);
+        c.db.each(c.s, 0..c.db.segments().len(), |r| {
+            if r.expired(now) || r.kind() != Kind::Str || c.out.at() > most {
+                return;
+            }
+            k.clear();
+            r.put_key(&mut k);
+            c.out.b.extend_from_slice(b"key=");
+            for b in &k {
+                let _ = match b {
+                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                        write!(c.out.b, "{}", *b as char)
+                    }
+                    b => write!(c.out.b, "%{b:02X}"),
+                };
+            }
+            let end = if r.exp == 0 { -1 } else { (r.exp / 1000) as i64 };
+            let (used, read) = (c.s.age(r).min(now) / 1000, if r.reads() > 0 { "yes" } else { "no" });
+            let _ = writeln!(c.out.b, " exp={end} la={used} cas=0 fetch={read} cls=1 size={}", c.db.size_of(r));
+        });
+        say(c, b"END\r\n")
+    }),
 ];
 const NOT_FOUND: &[u8] = b"NOT_FOUND\r\n";
 const NO_NUMBER: &[u8] = b"CLIENT_ERROR cannot increment or decrement non-numeric value\r\n";
@@ -71,7 +96,7 @@ fn count(item: &Item, up: bool, by: u64) -> Option<String> {
     Some(if up { n.wrapping_add(by) } else { n.saturating_sub(by) }.to_string())
 }
 /// A number that no value of a key had before.
-fn fresh() -> (u64, bool) {
+pub fn fresh() -> (u64, bool) {
     ((clock::ticks() & i64::MAX as u64).max(1), false)
 }
 /// More bytes at the end of an item, or in front of it.

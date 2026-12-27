@@ -388,3 +388,154 @@ fn memcached_binary_requests() {
     let right = [(0x21, 0, "Authenticated"), (0x00, 0, "\0\0\0\010"), (0x07, 0, "")];
     assert_eq!(answers(port, &[login("secret"), get]), of(&right));
 }
+
+// ---- taking the place of others
+
+/// A server that takes the place of these.
+fn takes(old: &[&str], port: &str, more: &[&str]) -> Server {
+    let from: Vec<_> = old.iter().map(|p| format!("127.0.0.1:{p}")).collect();
+    let from = format!("memcached://{}", from.join(","));
+    Server::start(&[&["--threads", "2", "--memcached-port", port, "--takeover", &from], more].concat())
+}
+fn done(s: &Server) {
+    until("all data is there", || s.info("takeover_state") == "done");
+}
+#[test]
+fn memcached_servers_move_here_while_clients_work() {
+    let [a, b, c] = &crate::http::free_ports::<3>();
+    let old = [a, b].map(|p| Server::start(&["--memcached-port", p]));
+    let many =
+        |from: usize| (from..from + 20000).map(|i| format!("set k{i} {i} 0 5\r\n{i:05}\r\n")).collect::<String>();
+    let big = "words ".repeat(300_000);
+    talk(a, &[&many(0), "set n 0 500 2\r\n41\r\nms YSBi 2 b F3\r\nxy\r\nset old 7 0 1\r\nx\r\nmd old I T300\r\n"]);
+    talk(b, &[&many(20000), &format!("set big 1 0 {}\r\n{big}\r\nset e 2 0 0\r\n\r\n", big.len())]);
+    old[0].client().ask(&["rpush", "list", "no string"]);
+    let s = takes(&[a, b], c, &["--appendonly", "yes"]);
+    let r = Server::start(&["--replicaof", &format!("127.0.0.1 {}", s.port)]);
+    check(
+        c,
+        &[
+            ("get n k39999 e\r\n", "VALUE n 0 2\r\n41\r\nVALUE k39999 39999 5\r\n39999\r\nVALUE e 2 0\r\n\r\nEND\r\n"),
+            ("incr n 1\r\nset k0 1 0 3\r\nnew\r\nadd k1 0 0 1\r\nx\r\n", "42\r\nSTORED\r\nNOT_STORED\r\n"),
+            ("append k2 0 0 1\r\n!\r\ndelete k3\r\ndelete none\r\n", "STORED\r\nDELETED\r\nNOT_FOUND\r\n"),
+            ("mg YSBi b f v\r\nmg old f v\r\n", "VA 2 f3\r\nxy\r\nVA 1 f7 X W\r\nx\r\n"),
+            ("ms k5 1 T400\r\ny\r\nmg k5 v\r\nget list\r\n", "HD\r\nVA 1\r\ny\r\nEND\r\n"),
+        ],
+    );
+    assert_eq!(talk(c, &["get big\r\n"]), format!("VALUE big 1 {}\r\n{big}\r\nEND\r\n", big.len()));
+    done(&s);
+    let end: i64 = s.client().ask(&["ttl", "n"]).parse().unwrap();
+    assert!((490..=500).contains(&end), "{end}");
+    let all = (6..40000).map(|i| format!("get k{i}\r\n")).collect::<String>();
+    let want = (6..40000).map(|i| format!("VALUE k{i} {i} 5\r\n{i:05}\r\nEND\r\n")).collect::<String>();
+    assert!(talk(c, &[&all]) == want, "not every key is right");
+    check(
+        c,
+        &[(
+            "get k0 k1 k2 k3 k4 k5\r\n",
+            "VALUE k0 1 3\r\nnew\r\nVALUE k1 1 5\r\n00001\r\nVALUE k2 2 6\r\n00002!\r\nVALUE k4 4 5\r\n00004\r\nVALUE k5 0 1\r\ny\r\nEND\r\n",
+        )],
+    );
+    // The setting can only be taken away.
+    let mut l = s.client();
+    let no = "ERR CONFIG SET failed (possibly related to argument 'takeover') - can't set immutable config";
+    assert_eq!(l.ask(&["config", "set", "takeover", "memcached://127.0.0.1:1"]), no);
+    assert_eq!((l.ask(&["config", "set", "takeover", ""]), s.info("takeover_state")), ("OK".into(), String::new()));
+    same(&s, &r);
+    let digest = l.ask(&["debug", "digest"]);
+    assert_eq!(l.ask(&["debug", "loadaof"]), "OK");
+    assert_eq!(l.ask(&["debug", "digest"]), digest);
+}
+/// What Memcached would do: the keys with their flags, value, end from now and age. An old one has no meta commands, and
+/// tells the ends only in its list. That comes late, and leaves out `late` the first time and `ghost` always.
+fn imitation(old: bool, keys: &[(&'static str, u32, &'static str, i64, u32)]) -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (port, keys, lists) = (l.local_addr().unwrap().port(), keys.to_vec(), std::sync::Arc::new(AtomicUsize::new(0)));
+    std::thread::spawn(move || {
+        for c in l.incoming().flatten() {
+            let (keys, lists) = (keys.clone(), lists.clone());
+            std::thread::spawn(move || {
+                // It ends connections that rest.
+                c.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+                // Its clock is wrong.
+                let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64 + 1000;
+                let (mut out, mut lines) = (c.try_clone().unwrap(), std::io::BufReader::new(c).lines());
+                while let Some(Ok(l)) = lines.next() {
+                    let w: Vec<_> = l.split_whitespace().collect();
+                    let hit = keys.iter().find(|k| w.get(1) == Some(&k.0));
+                    let say = match (w[0], hit) {
+                        ("mn", _) => if old { "EN\r\n" } else { "MN\r\n" }.into(),
+                        ("version", _) => "VERSION 1.5.22\r\n".into(),
+                        ("stats", _) => format!("STAT pid 1\r\nSTAT time {now}\r\nEND\r\n"),
+                        ("get", Some((k, f, v, ..))) => format!("VALUE {k} {f} {}\r\n{v}\r\nEND\r\n", v.len()),
+                        ("get", None) => "END\r\n".into(),
+                        ("mg", Some((_, f, v, t, age))) => format!("VA {} f{f} t{t} l{age}\r\n{v}\r\n", v.len()),
+                        ("mg", None) => "EN\r\n".into(),
+                        ("lru_crawler", _) if old && w[2] == "hash" => "BADCLASS invalid class id\r\n".into(),
+                        ("lru_crawler", _) => {
+                            sleep(Duration::from_millis(400));
+                            let first = lists.fetch_add(1, SeqCst) == 0;
+                            let shown = |k: &&(&str, u32, &str, i64, u32)| k.0 != "ghost" && !(first && k.0 == "late");
+                            let line = |k: &(&str, u32, &str, i64, u32)| {
+                                format!(
+                                    "key={} exp={} la=1 cas=1 fetch=no cls=1 size=60\n",
+                                    k.0,
+                                    if k.3 < 0 { -1 } else { now + k.3 }
+                                )
+                            };
+                            keys.iter().filter(shown).map(line).collect::<String>() + "END\r\n"
+                        }
+                        _ => "ERROR\r\n".into(),
+                    };
+                    out.write_all(say.as_bytes()).unwrap();
+                }
+            });
+        }
+    });
+    port.to_string()
+}
+#[test]
+fn memcached_ends_come_with_the_list_of_an_old_server() {
+    let [port] = &crate::http::free_ports::<1>();
+    let keys = [
+        ("a", 1, "x", 100, 0),
+        ("b", 0, "y", -1, 0),
+        ("c", 0, "z", 300, 0),
+        ("late", 9, "w", 200, 0),
+        ("ghost", 0, "v", 50, 0),
+        ("d", 5, "u", 700, 0),
+    ];
+    let s = takes(&[&imitation(true, &keys)], port, &[]);
+    // Before the list.
+    let first = "get a b c late ghost\r\nset c 0 0 1\r\n!\r\n";
+    let want = "VALUE a 1 1\r\nx\r\nVALUE b 0 1\r\ny\r\nVALUE c 0 1\r\nz\r\nVALUE late 9 1\r\nw\r\nVALUE ghost 0 1\r\nv\r\nEND\r\nSTORED\r\n";
+    check(port, &[(first, want)]);
+    assert_ne!(s.info("takeover_state"), "done");
+    done(&s);
+    until("the key that the list never had is gone", || talk(port, &["get ghost\r\n"]) == "END\r\n");
+    let mut c = s.client();
+    let ends = ["a", "b", "c", "late", "d"].map(|k| c.ask(&["ttl", k]).parse::<i64>().unwrap());
+    let right = [(95, 100), (-1, -1), (-1, -1), (195, 200), (695, 700)];
+    assert!(ends.iter().zip(right).all(|(n, (from, to))| (from..=to).contains(n)), "{ends:?}");
+}
+#[test]
+fn memcached_keys_on_two_servers() {
+    let [port] = &crate::http::free_ports::<1>();
+    let one = [("a", 0, "used before", 50, 900), ("b", 1, "last", -1, 3), ("c", 0, "only here", -1, 5)];
+    let two = [("a", 0, "used last", 60, 2), ("b", 1, "before", -1, 30)];
+    // Nobody answers on the last port.
+    let s = takes(&[&imitation(false, &one), &imitation(false, &two), "1"], port, &[]);
+    let want = "VALUE a 0 9\r\nused last\r\nVALUE b 1 4\r\nlast\r\nVALUE c 0 9\r\nonly here\r\nEND\r\nEND\r\n";
+    check(port, &[("get a b c\r\nget none\r\n", want)]);
+    until("the trouble is told", || s.info("takeover_last_error").starts_with("127.0.0.1:1: "));
+    sleep(Duration::from_millis(1200));
+    assert_eq!((s.info("takeover_state"), s.info("takeover_keys")), ("copying".into(), "3".into()));
+    assert_eq!(s.client().ask(&["config", "set", "takeover", ""]), "OK");
+    // Old servers cannot tell which value is the newer one, so there is none.
+    let [port] = &crate::http::free_ports::<1>();
+    let one = [("a", 0, "this", 50, 0), ("b", 1, "same", -1, 0)];
+    let two = [("a", 0, "that", 60, 0), ("b", 1, "same", -1, 0)];
+    let s = takes(&[&imitation(true, &one), &imitation(true, &two)], port, &[]);
+    done(&s);
+    check(port, &[("get a b\r\n", "VALUE b 1 4\r\nsame\r\nEND\r\n")]);
+}

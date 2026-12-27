@@ -191,7 +191,8 @@ fn config_set(c: &mut Ctx, a: Args) -> Res {
             "local" => local,
             _ => false,
         };
-        if i.has('I') {
+        // The take-over begins with the server, and can only be ended.
+        if i.has('I') || i.name == "takeover" && !p[1].is_empty() {
             return Err(failed(&n, "can't set immutable config"));
         }
         if i.has('P') && !open {
@@ -241,6 +242,10 @@ fn apply(c: &mut Ctx, name: &str) -> Result<(), String> {
             net::relisten().map_err(|_| "Unable to listen on this port. Check server logs.".into())
         }
         "tls-auto-reload-interval" => Ok(()),
+        "takeover" => {
+            crate::takeover::emptied(None);
+            Ok(())
+        }
         n if n.starts_with("tls-") => {
             if !crate::tls::configure() {
                 return Err("Unable to update TLS configuration. Check server logs.".into());

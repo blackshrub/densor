@@ -30,6 +30,7 @@ mod log;
 mod manifest;
 mod memcached;
 mod memcached_binary;
+mod memcached_pool;
 mod memory;
 mod metrics;
 mod migrate;
