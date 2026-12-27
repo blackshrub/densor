@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 pub const HELP: &str = "densor-bench faults --servers A,B,C --do SCRIPT [--seconds 60] [--clients 16] [--faults kill,stop,cut]
     [--seed 1] [--wait N] [--pause MICROSECONDS] [--readers N] [--timeout MS] [--name NAME] [--sentinels PORT] [--inside A,B,C]
+    [--timeline FILE]
+
 
     Clients count in keys that they share, read them, and add their own numbers to lists. Meanwhile one server after the
     other is killed (kill -9), stands still or loses its network: `SCRIPT kill|start|stop|cont|cut|heal NUMBER` does it.
@@ -21,7 +23,8 @@ pub const HELP: &str = "densor-bench faults --servers A,B,C --do SCRIPT [--secon
         go from server to server all the time. They find one that still answers after another one took its place.
     Clients try one server after the other until one takes their changes. With `--sentinels PORT` they ask the Sentinels that listen
     there on each server, all of them and all the time, and move to the leader with the highest epoch at once. `--inside`: the
-    addresses that the servers use among themselves, when those differ.";
+        addresses that the servers use among themselves, when those differ. `--timeline FILE`: the faults, and for each tenth of a
+    second how many numbers were added with an answer and how many of those are gone.";
 
 /// Counters that all clients share.
 const SHARED: u64 = 4;
@@ -86,8 +89,9 @@ struct Look {
 #[derive(Default)]
 struct Story {
     looks: Vec<Look>,
-    /// Numbers that the client added to its list: answered, refused, and those where nobody knows.
-    yes: Vec<u64>,
+    /// Numbers that the client added to its list: answered with the time of the answer, refused, and those where nobody
+    /// knows.
+    yes: Vec<(u64, u64)>,
     no: Vec<u64>,
     open: u64,
     /// When changes were answered.
@@ -197,7 +201,7 @@ impl Plan {
                         _ => 0,
                     };
                     if what == 3 {
-                        s.yes.push(n);
+                        s.yes.push((n, to));
                     } else {
                         s.looks.push(Look { from, to, key, value, adds: what < 2 });
                     }
@@ -415,10 +419,18 @@ pub fn faults(o: &Options) {
     let leader = p.wait_for_leader();
     let (lists, counts) = p.all(leader, clients).expect("the data of the server that leads");
     let (mut lost, mut again, mut lies) = (0, 0, 0);
+    // For each tenth of a second: numbers that were answered, and those of them that are gone.
+    let mut tenths: Vec<(u64, u64)> = vec![];
     for (id, s) in stories.iter().enumerate().take(clients) {
         let there: HashSet<u64> = lists[id].iter().copied().collect();
         again += lists[id].len() - there.len();
-        let gone: Vec<_> = s.yes.iter().filter(|n| !there.contains(n)).collect();
+        for (n, at) in &s.yes {
+            let t = (at / 100_000_000) as usize;
+            tenths.resize(tenths.len().max(t + 1), (0, 0));
+            tenths[t].0 += 1;
+            tenths[t].1 += !there.contains(n) as u64;
+        }
+        let gone: Vec<_> = s.yes.iter().map(|x| x.0).filter(|n| !there.contains(n)).collect();
         if !gone.is_empty() {
             eprintln!("client {id}: {} answered numbers are gone, the first is {}", gone.len(), gone[0]);
         }
@@ -451,6 +463,17 @@ pub fn faults(o: &Options) {
             (f.to - f.from) / 1_000_000,
             gap(f)
         );
+    }
+    if let Some(file) = o.text("--timeline") {
+        let mut t = String::from("what\tfrom_ms\tto_ms\tanswered\tgone\n");
+        for f in &faults {
+            let who = if f.led { "leader" } else { "follower" };
+            t += &format!("{} {who}\t{}\t{}\t\t\n", f.kind, f.from / 1_000_000, f.to / 1_000_000);
+        }
+        for (i, (a, g)) in tenths.iter().enumerate() {
+            t += &format!("answers\t{}\t{}\t{a}\t{g}\n", i * 100, i * 100 + 100);
+        }
+        std::fs::write(file, t).expect("the file for the timeline");
     }
     let name = o.text("--name").unwrap_or("-");
     println!(

@@ -9,7 +9,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8
 apt-get -q update > /dev/null
 apt-get -qy install build-essential autoconf automake libtool pkg-config cmake clang git curl xz-utils zstd python3 openssl libssl-dev \
-  libevent-dev libicu74 libaio1t64 liburing2 iproute2 bsdextrautils numactl default-jre-headless > /dev/null
+  libevent-dev libicu74 libaio1t64 liburing2 iproute2 iptables bsdextrautils numactl default-jre-headless > /dev/null
 export PATH=$HOME/.cargo/bin:$PATH
 command -v cargo > /dev/null || curl -fsSL https://sh.rustup.rs | sh -s -- -yq --profile minimal > /dev/null 2>&1
 "$HERE/get-servers.sh" "$HERE/servers" &
