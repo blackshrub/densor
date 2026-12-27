@@ -56,9 +56,10 @@ facts() {
     echo "speed: $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)"
     echo "large pages: $(cat /sys/kernel/mm/transparent_hugepage/enabled)"
     echo "server on $(cores first 8), its load on $(cores rest 8)"; } > "$OUT/facts.txt" 2>&1
-  (cd "$SERVERS" && for f in densor-server redis-server valkey-server redict-server dragonfly memcached pogocache; do
-    echo "$(sha256sum "$f" | cut -c1-64)  $f: $("./$f" --version 2>&1 | head -n 1)"; done
-   echo "images and archives: get-servers.sh") >> "$OUT/facts.txt"
+  (cd "$SERVERS" && for f in densor-server redis-server valkey-server redict-server dragonfly memcached pogocache keydb-server garnet-server kvrocks; do
+    [ -e "$f" ] && echo "$(sha256sum "$f" | cut -c1-64)  $f: $(timeout 20 "./$f" --version 2>&1 | head -n 1)"; done
+   echo "images and archives: get-servers.sh"
+   echo "commit: $(git -C "$HERE" rev-parse HEAD 2>/dev/null)") >> "$OUT/facts.txt"
 }
 race() { TESTS="p1 p16 p16w zipf hot hotw" near "$HERE/race.sh" $ROUNDS "$ALL" "$OUT/race.tsv"; table race; }
 memtier() { TESTS="m1 m16" near "$HERE/race.sh" $FEWER "$ALL" "$OUT/memtier.tsv"; table memtier; }
