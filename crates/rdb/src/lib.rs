@@ -4,14 +4,13 @@
 //! Input is treated as hostile: a length is compared with the bytes that are there before memory is reserved.
 #![forbid(unsafe_code)]
 
-mod crc64;
 mod legacy;
 mod listpack;
 mod lzf;
 mod read;
 mod write;
 
-pub use crc64::crc64;
+pub use densor_crc64::crc64;
 pub use read::{Access, Sink, known, read, restore};
 pub use write::{Fields, Items, Options, Scored, StreamEntries, StreamRef, Target, ValueRef, Writer, dump, encode};
 

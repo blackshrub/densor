@@ -228,6 +228,7 @@ densor-server --port 0 --tls-port 6379 \
 | `densor-store` | Index, records, packing, large collections, snapshots without a second process |
 | `densor-server` | Network, commands, transactions, replication, settings |
 | `densor-rdb` | Reads and writes the files and `DUMP` payloads of Redis and Valkey |
+| `densor-crc64` | The checksum of those files |
 | `densor-lua` | Lua 5.1 with the libraries that scripts expect |
 
 All of it is Rust. The parsers for foreign files and the script engine forbid `unsafe` code. The index and the network

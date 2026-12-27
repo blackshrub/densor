@@ -132,12 +132,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "densor-crc64"
+version = "0.1.0"
+
+[[package]]
 name = "densor-lua"
 version = "0.1.0"
 
 [[package]]
 name = "densor-rdb"
 version = "0.1.0"
+dependencies = [
+ "densor-crc64",
+]
 
 [[package]]
 name = "densor-server"
