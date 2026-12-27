@@ -150,3 +150,29 @@ fn a_start_with_little_room_ends() {
     assert_eq!(c.ask(&["dbsize"]), "200000");
     assert!(c.ask(&["set", "one", "more"]).starts_with("OOM"));
 }
+
+/// A key that went while a log is read would come back with nothing but what the log changes.
+#[test]
+fn a_log_finds_all_its_keys() {
+    let mut s = Server::start(&["--appendonly", "yes", "--appendfsync", "always"]);
+    let mut c = s.client();
+    let fill = "for i = 1, 20000 do redis.call('set', 'c' .. i, 1000) end
+    for i = 1, 150000 do
+        redis.call('set', 'k' .. i, redis.sha1hex(i) .. redis.sha1hex(-i) .. redis.sha1hex(i / 3) .. redis.sha1hex(i / 7))
+    end";
+    c.ask(&["eval", fill, "0"]);
+    let before = s.info("aof_rewrites");
+    c.ask(&["bgrewriteaof"]);
+    until("the log has a new base", || s.info("aof_rewrites") != before && s.info("aof_rewrite_in_progress") == "0");
+    c.ask(&["eval", "for i = 1, 20000 do redis.call('incr', 'c' .. i) end", "0"]);
+    s.args.extend(["--maxmemory", "16mb", "--maxmemory-policy", "allkeys-lru"].map(String::from));
+    s.crash();
+    let wrong = "local n = 0
+    for i = 1, 20000 do
+        local v = redis.call('get', 'c' .. i)
+        if v and v ~= '1001' then n = n + 1 end
+    end
+    return n";
+    assert_eq!(s.client().ask(&["eval", wrong, "0"]), "0");
+    until("keys go when the log is read", || s.info("evicted_keys") != "0");
+}

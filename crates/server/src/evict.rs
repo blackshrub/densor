@@ -28,6 +28,8 @@ static TOO_MUCH: AtomicBool = AtomicBool::new(false);
 /// Since when memory has been over the limit, and for how long before that.
 static OVER_SINCE: AtomicU64 = AtomicU64::new(0);
 static OVER_FOR: AtomicU64 = AtomicU64::new(0);
+/// See `keep_all`.
+static KEEPS: AtomicBool = AtomicBool::new(false);
 
 /// How keys are chosen, and whether only keys with an expiry may go. None: nothing is removed.
 fn rule() -> Option<(Rule, bool)> {
@@ -51,6 +53,16 @@ pub fn adjust() {
     if config::MAX_MEMORY.on() {
         BEHIND.store(true, Relaxed);
         s.tidy.wake();
+    }
+}
+/// While a log is read no key goes: it has changes for keys that it expects to be there. Values are packed all the same.
+pub fn keep_all(on: bool) {
+    KEEPS.store(on, SeqCst);
+    if !on && config::MAX_MEMORY.on() {
+        // Everybody looks again now.
+        ROOM.store(0, SeqCst);
+        BEHIND.store(true, Relaxed);
+        srv().store.tidy.wake();
     }
 }
 /// What every thread may take or give back before it looks at the sum of all again. The last look decides for all: a
@@ -122,7 +134,7 @@ fn look_for(t: &mut Thread, limit: u64, me: Option<&Client>) -> (bool, u64) {
     if t.aside || sv.has(gate::PAUSED) || ignores() {
         return (true, 0);
     }
-    let (rule, step) = (rule(), step(limit));
+    let (rule, step) = (rule().filter(|_| !KEEPS.load(Relaxed)), step(limit));
     let want = if rule.is_some() { step } else { 0 };
     // First what others are about to free, then what is in use: so nothing they free meanwhile counts as missing.
     let (mut going, mut used) = (GOING.load(Relaxed), memory::counted());
