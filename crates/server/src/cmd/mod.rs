@@ -35,15 +35,18 @@ pub mod cluster;
 pub mod debug;
 pub mod dump;
 pub mod geo;
+pub mod group;
 pub mod hash;
 pub mod hll;
 pub mod info;
 pub mod keys;
 pub mod list;
+pub mod memcached;
 pub mod multi;
 pub mod pubsub;
 pub mod repl;
 pub mod script;
+pub mod sentinel;
 pub mod set;
 pub mod sort;
 pub mod stream;
@@ -62,15 +65,18 @@ pub fn handlers() -> HashMap<&'static str, Handler> {
         debug::LIST,
         dump::LIST,
         geo::LIST,
+        group::LIST,
         hash::LIST,
         hll::LIST,
         info::LIST,
         keys::LIST,
         list::LIST,
+        memcached::LIST,
         multi::LIST,
         pubsub::LIST,
         repl::LIST,
         script::LIST,
+        sentinel::LIST,
         set::LIST,
         sort::LIST,
         stream::LIST,

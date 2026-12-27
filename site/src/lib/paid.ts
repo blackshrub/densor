@@ -34,7 +34,7 @@ export const paid: { what: string; who: [name: string, link: string, more?: stri
   {
     what: 'A confirmed write survives the loss of a server',
     who: [['Aerospike', aerospike], ['Hazelcast', hazelcast], ['AWS', `${aws}memorydb/latest/devguide/what-is-memorydb.html`]],
-    state: 'next',
+    state: 'live',
   },
   {
     what: 'Several data centres that all accept writes',
@@ -53,12 +53,17 @@ export const paid: { what: string; who: [name: string, link: string, more?: stri
   },
   { what: 'Encrypted files', who: [['Aerospike', aerospike]], state: 'planned' },
   {
-    what: 'Audit record, single sign-on',
+    what: 'Audit record that nobody can change unseen',
     who: [
       ['Redis', `${redis}rs/security/audit-events/`],
       ['Aerospike', 'https://aerospike.com/docs/database/manage/security/audit-trail/'],
       ['Hazelcast', hazelcast],
     ],
+    state: 'live',
+  },
+  {
+    what: 'Users from the company directory, single sign-on',
+    who: [['Redis', 'https://redis.io/compare/open-source/'], ['Aerospike', aerospike], ['Hazelcast', hazelcast]],
     state: 'planned',
   },
   {

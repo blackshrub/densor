@@ -169,6 +169,7 @@ pub enum Reply {
     /// There is no such key.
     None,
     Ok,
+    Number(i64),
     Error,
 }
 /// Finds the ends of replies in what comes in, piece by piece.
@@ -216,7 +217,8 @@ impl Replies {
                     each(if std::mem::take(&mut self.found) { Reply::Value } else { Reply::None });
                 }
                 Some(b'_') => each(Reply::None),
-                Some(b'+' | b':' | b'S') => each(Reply::Ok),
+                Some(b':') => each(Reply::Number(number(&self.line[1..]).unwrap_or(0))),
+                Some(b'+' | b'S') => each(Reply::Ok),
                 _ => each(Reply::Error),
             }
             self.line.clear();
@@ -238,7 +240,7 @@ fn replies_in_pieces() {
     let all =
         b"$5\r\nhe\nlo\r\n+OK\r\n$-1\r\n-ERR no\r\nVALUE k 0 3\r\nabc\r\nEND\r\nEND\r\nSTORED\r\n$0\r\n\r\n:7\r\n";
     use Reply::*;
-    let want = [Value, Ok, None, Error, Value, None, Ok, Value, Ok];
+    let want = [Value, Ok, None, Error, Value, None, Ok, Value, Number(7)];
     for size in 1..all.len() {
         let (mut r, mut got) = (Replies::default(), vec![]);
         all.chunks(size).for_each(|b| r.read(b, |x| got.push(x)));

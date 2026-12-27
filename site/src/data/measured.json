@@ -4,7 +4,7 @@
   "processor": "Intel Xeon Gold 6336Y",
   "system": "Ubuntu 24.04.5 LTS",
   "kernel": "6.8",
-  "commit": "383d00d"
+  "commit": "330a0bb"
  },
  "versions": {
   "densor": "0.1.0",
@@ -39,109 +39,109 @@
     {
      "what": "one at a time",
      "state": "tie",
-     "ratio": 0.9825,
+     "ratio": 0.9839,
      "best": "pogocache",
      "values": {
-      "densor": 1625872,
-      "redis": 1139885,
-      "valkey": 991248,
-      "dragonfly": 987289,
-      "keydb": 663105,
-      "garnet": 1006111,
-      "redict": 510952,
-      "kvrocks": 604128,
-      "memcached": 1329026,
-      "pogocache": 1654791
+      "densor": 1629943,
+      "redis": 1141592,
+      "valkey": 1000052,
+      "dragonfly": 987804,
+      "keydb": 665957,
+      "garnet": 1016602,
+      "redict": 514061,
+      "kvrocks": 599399,
+      "memcached": 1339237,
+      "pogocache": 1656544
      }
     },
     {
      "what": "16 at once",
      "state": "ahead",
-     "ratio": 1.457,
+     "ratio": 1.446,
      "best": "pogocache",
      "values": {
-      "densor": 15028266,
-      "redis": 2127855,
-      "valkey": 1565919,
-      "dragonfly": 3420373,
-      "keydb": 1084993,
-      "garnet": 7915707,
-      "redict": 1084775,
-      "kvrocks": 1144839,
-      "memcached": 5867089,
-      "pogocache": 10311571
+      "densor": 14896818,
+      "redis": 2125871,
+      "valkey": 1564633,
+      "dragonfly": 3426610,
+      "keydb": 1094513,
+      "garnet": 7920102,
+      "redict": 1081463,
+      "kvrocks": 1131277,
+      "memcached": 5870856,
+      "pogocache": 10301870
      }
     },
     {
      "what": "16 at once, only writes",
      "state": "ahead",
-     "ratio": 1.514,
+     "ratio": 1.505,
      "best": "pogocache",
      "values": {
-      "densor": 13950233,
-      "redis": 1814582,
-      "valkey": 904886,
-      "dragonfly": 3122536,
-      "keydb": 824605,
-      "garnet": 7966582,
-      "redict": 914073,
-      "kvrocks": 473200,
-      "memcached": 1150640,
-      "pogocache": 9215100
+      "densor": 13834053,
+      "redis": 1811779,
+      "valkey": 904697,
+      "dragonfly": 3132574,
+      "keydb": 844564,
+      "garnet": 7950734,
+      "redict": 913581,
+      "kvrocks": 471313,
+      "memcached": 1133137,
+      "pogocache": 9194006
      }
     },
     {
      "what": "16 at once, some keys much more often",
      "state": "ahead",
-     "ratio": 1.393,
+     "ratio": 1.372,
      "best": "pogocache",
      "values": {
-      "densor": 16099003,
-      "redis": 2216463,
-      "valkey": 1722634,
-      "dragonfly": 3600675,
-      "keydb": 1240966,
-      "garnet": 9321023,
-      "redict": 1414884,
-      "kvrocks": 1461184,
-      "memcached": 7080046,
-      "pogocache": 11560196
+      "densor": 15893331,
+      "redis": 2213189,
+      "valkey": 1718554,
+      "dragonfly": 3599126,
+      "keydb": 1254050,
+      "garnet": 9300134,
+      "redict": 1407508,
+      "kvrocks": 1446112,
+      "memcached": 7056094,
+      "pogocache": 11581091
      }
     },
     {
      "what": "16 at once, all read one key",
      "state": "ahead",
-     "ratio": 2.216,
+     "ratio": 2.219,
      "best": "garnet",
      "values": {
-      "densor": 18914904,
-      "redis": 2881703,
-      "valkey": 2228542,
-      "dragonfly": 1640382,
-      "keydb": 1738657,
-      "garnet": 8537460,
-      "redict": 2032599,
-      "kvrocks": 2586980,
-      "memcached": 1858456,
-      "pogocache": 1101995
+      "densor": 18728222,
+      "redis": 2902209,
+      "valkey": 2239294,
+      "dragonfly": 1638248,
+      "keydb": 1747203,
+      "garnet": 8440459,
+      "redict": 2035066,
+      "kvrocks": 2501525,
+      "memcached": 1720142,
+      "pogocache": 1562764
      }
     },
     {
      "what": "16 at once, one key, half of them writes",
      "state": "ahead",
-     "ratio": 1.093,
+     "ratio": 1.134,
      "best": "garnet",
      "values": {
-      "densor": 3980088,
-      "redis": 2005133,
-      "valkey": 1349717,
-      "dragonfly": 1270750,
-      "keydb": 1399182,
-      "garnet": 3642166,
-      "redict": 1694999,
-      "kvrocks": 318425,
-      "memcached": 1084584,
-      "pogocache": 730555
+      "densor": 3956361,
+      "redis": 2033789,
+      "valkey": 1344242,
+      "dragonfly": 1262607,
+      "keydb": 1409732,
+      "garnet": 3488445,
+      "redict": 1700004,
+      "kvrocks": 318253,
+      "memcached": 1039592,
+      "pogocache": 961010
      }
     }
    ]
@@ -154,37 +154,307 @@
     {
      "what": "one at a time",
      "state": "behind",
-     "ratio": 0.8667,
+     "ratio": 0.8651,
      "best": "pogocache",
      "values": {
-      "densor": 1379328.5,
-      "redis": 1120965.5,
-      "valkey": 996462.5,
-      "dragonfly": 945323.5,
-      "keydb": 624831,
-      "garnet": 1001231,
-      "redict": 473381.5,
-      "kvrocks": 517644,
-      "memcached": 1355673,
-      "pogocache": 1591553
+      "densor": 1373338,
+      "redis": 1118851,
+      "valkey": 1004334,
+      "dragonfly": 944896,
+      "keydb": 626285,
+      "garnet": 994631,
+      "redict": 471251,
+      "kvrocks": 516435,
+      "memcached": 1351133,
+      "pogocache": 1587414
      }
     },
     {
      "what": "16 at once",
      "state": "ahead",
-     "ratio": 1.161,
+     "ratio": 1.156,
      "best": "pogocache",
      "values": {
-      "densor": 9837495,
-      "redis": 2103604.5,
-      "valkey": 1601762,
-      "dragonfly": 2924712,
-      "keydb": 945369,
-      "garnet": 6834147,
-      "redict": 927815.5,
-      "kvrocks": 786665,
-      "memcached": 5300111,
-      "pogocache": 8473780
+      "densor": 9796529,
+      "redis": 2092118,
+      "valkey": 1589932,
+      "dragonfly": 2924262,
+      "keydb": 945459,
+      "garnet": 6812205,
+      "redict": 926595,
+      "kvrocks": 796398,
+      "memcached": 5315748,
+      "pogocache": 8472552
+     }
+    }
+   ]
+  },
+  {
+   "title": "Requests per second, measured with memtier_benchmark",
+   "better": "more",
+   "unit": "count",
+   "lines": [
+    {
+     "what": "one at a time",
+     "state": "behind",
+     "ratio": 0.9386,
+     "best": "pogocache",
+     "values": {
+      "densor": 1513230.37,
+      "redis": 1149738.1,
+      "valkey": 992805.07,
+      "dragonfly": 1015378.6,
+      "keydb": 750860.41,
+      "garnet": 1016805.12,
+      "redict": 630059.89,
+      "kvrocks": 638046.25,
+      "memcached": 1413492.28,
+      "pogocache": 1612226.69
+     }
+    },
+    {
+     "what": "16 at once",
+     "state": "behind",
+     "ratio": 0.8832,
+     "best": "pogocache",
+     "values": {
+      "densor": 11040943.01,
+      "redis": 2486331.29,
+      "valkey": 1816890.92,
+      "dragonfly": 3823349.92,
+      "keydb": 1438066.59,
+      "garnet": 10096237.01,
+      "redict": 1532155.54,
+      "kvrocks": 1250343.49,
+      "memcached": 8030889.97,
+      "pogocache": 12501664.65
+     }
+    }
+   ]
+  },
+  {
+   "title": "Requests per second, all connections encrypted",
+   "better": "more",
+   "unit": "count",
+   "lines": [
+    {
+     "what": "one at a time",
+     "state": "ahead",
+     "ratio": 1.147,
+     "best": "pogocache",
+     "values": {
+      "densor": 1281520.36,
+      "redis": 744988.48,
+      "valkey": 687534.32,
+      "dragonfly": 708688.77,
+      "garnet": 606320.44,
+      "redict": 441610,
+      "memcached": 925971.44,
+      "pogocache": 1116923.56
+     }
+    },
+    {
+     "what": "16 at once",
+     "state": "tie",
+     "ratio": 0.9855,
+     "best": "pogocache",
+     "values": {
+      "densor": 9698800.63,
+      "redis": 2390702.8,
+      "valkey": 1786576.3,
+      "dragonfly": 3076880.14,
+      "garnet": 6788668.58,
+      "redict": 1331515.78,
+      "memcached": 7001380.96,
+      "pogocache": 9841467.2
+     }
+    },
+    {
+     "what": "a new connection for each request",
+     "state": "behind",
+     "ratio": 0.7783,
+     "best": "garnet",
+     "values": {
+      "densor": 4225.64,
+      "redis": 736.4,
+      "valkey": 1351.88,
+      "dragonfly": 3040.55,
+      "garnet": 5429.25,
+      "redict": 763,
+      "memcached": 5298.49,
+      "pogocache": 3045.67
+     }
+    }
+   ]
+  },
+  {
+   "title": "Requests per second with more threads, 16 at once",
+   "better": "more",
+   "unit": "count",
+   "lines": [
+    {
+     "what": "1 thread",
+     "state": "ahead",
+     "ratio": 1.324,
+     "best": "pogocache",
+     "values": {
+      "densor": 1386942,
+      "redis": 893327,
+      "valkey": 845955,
+      "dragonfly": 531043,
+      "keydb": 516462,
+      "garnet": 684581,
+      "memcached": 741280,
+      "pogocache": 1047613
+     }
+    },
+    {
+     "what": "2 threads",
+     "state": "ahead",
+     "ratio": 1.333,
+     "best": "pogocache",
+     "values": {
+      "densor": 2781244,
+      "redis": 1301950,
+      "valkey": 1220411,
+      "dragonfly": 961732,
+      "keydb": 816922,
+      "garnet": 1617582,
+      "memcached": 1362683,
+      "pogocache": 2086336
+     }
+    },
+    {
+     "what": "4 threads",
+     "state": "ahead",
+     "ratio": 1.315,
+     "best": "pogocache",
+     "values": {
+      "densor": 5578499,
+      "redis": 2272404,
+      "valkey": 1695349,
+      "dragonfly": 1751741,
+      "keydb": 999293,
+      "garnet": 3477927,
+      "memcached": 2685661,
+      "pogocache": 4241359
+     }
+    },
+    {
+     "what": "8 threads",
+     "state": "ahead",
+     "ratio": 1.309,
+     "best": "pogocache",
+     "values": {
+      "densor": 11113101,
+      "redis": 2486226,
+      "valkey": 1756403,
+      "dragonfly": 3353755,
+      "keydb": 1192102,
+      "garnet": 6611048,
+      "memcached": 5384382,
+      "pogocache": 8488881
+     }
+    },
+    {
+     "what": "16 threads",
+     "state": "ahead",
+     "ratio": 1.298,
+     "best": "pogocache",
+     "values": {
+      "densor": 20470926,
+      "redis": 2354707,
+      "valkey": 1699898,
+      "dragonfly": 6018104,
+      "keydb": 1203549,
+      "garnet": 13142021,
+      "memcached": 9125678,
+      "pogocache": 15771133
+     }
+    },
+    {
+     "what": "24 threads",
+     "state": "ahead",
+     "ratio": 1.241,
+     "best": "pogocache",
+     "values": {
+      "densor": 26844192,
+      "redis": 2111225,
+      "valkey": 1698356,
+      "dragonfly": 7897337,
+      "garnet": 18593662,
+      "memcached": 10563175,
+      "pogocache": 21637428
+     }
+    }
+   ]
+  },
+  {
+   "title": "Writes per second, each on disk before its reply",
+   "better": "more",
+   "unit": "count",
+   "lines": [
+    {
+     "what": "one at a time, only writes",
+     "state": "ahead",
+     "ratio": 1.733,
+     "best": "redis",
+     "values": {
+      "densor": 716343,
+      "redis": 413284,
+      "valkey": 261447,
+      "keydb": 185097,
+      "redict": 215494,
+      "kvrocks": 53248
+     }
+    },
+    {
+     "what": "16 at once, only writes",
+     "state": "ahead",
+     "ratio": 5.372,
+     "best": "redis",
+     "values": {
+      "densor": 4184747,
+      "redis": 779025,
+      "valkey": 482558,
+      "keydb": 303568,
+      "redict": 375394,
+      "kvrocks": 68118
+     }
+    }
+   ]
+  },
+  {
+   "title": "Writes per second, on disk within a second",
+   "better": "more",
+   "unit": "count",
+   "lines": [
+    {
+     "what": "one at a time, only writes",
+     "state": "behind",
+     "ratio": 0.9396,
+     "best": "garnet",
+     "values": {
+      "densor": 833710,
+      "redis": 677192,
+      "valkey": 540703,
+      "keydb": 361873,
+      "garnet": 887284,
+      "redict": 229552
+     }
+    },
+    {
+     "what": "16 at once, only writes",
+     "state": "ahead",
+     "ratio": 1.479,
+     "best": "garnet",
+     "values": {
+      "densor": 4552173,
+      "redis": 847613,
+      "valkey": 678514,
+      "keydb": 457413,
+      "garnet": 3078330,
+      "redict": 476126
      }
     }
    ]
@@ -197,16 +467,16 @@
     {
      "what": "100,000 requests a second, median",
      "state": "tie",
-     "ratio": 1.037,
-     "best": "memcached",
+     "ratio": 1,
+     "best": "garnet",
      "values": {
-      "densor": 0.0135,
+      "densor": 0.014,
       "redis": 0.024,
-      "valkey": 0.0165,
+      "valkey": 0.016,
       "dragonfly": 0.022,
-      "keydb": 0.0175,
-      "garnet": 0.015,
-      "redict": 0.016,
+      "keydb": 0.018,
+      "garnet": 0.014,
+      "redict": 0.02,
       "kvrocks": 0.024,
       "memcached": 0.014,
       "pogocache": 0.014
@@ -215,37 +485,37 @@
     {
      "what": "100,000 requests a second, p99",
      "state": "tie",
-     "ratio": 1.057,
-     "best": "memcached",
+     "ratio": 1,
+     "best": "garnet",
      "values": {
-      "densor": 0.0175,
-      "redis": 0.034,
-      "valkey": 0.027,
-      "dragonfly": 0.0305,
-      "keydb": 0.0235,
-      "garnet": 0.0225,
-      "redict": 0.03,
-      "kvrocks": 0.0445,
-      "memcached": 0.0185,
-      "pogocache": 0.0185
+      "densor": 0.018,
+      "redis": 0.033,
+      "valkey": 0.03,
+      "dragonfly": 0.029,
+      "keydb": 0.03,
+      "garnet": 0.018,
+      "redict": 1325.4195000000002,
+      "kvrocks": 0.041,
+      "memcached": 0.018,
+      "pogocache": 0.018
      }
     },
     {
      "what": "100,000 requests a second, p99.9",
      "state": "tie",
-     "ratio": 1.053,
+     "ratio": 0.95,
      "best": "pogocache",
      "values": {
-      "densor": 0.019,
-      "redis": 0.0395,
-      "valkey": 0.195,
-      "dragonfly": 0.036500000000000005,
-      "keydb": 0.1005,
-      "garnet": 0.025500000000000002,
-      "redict": 0.17,
-      "kvrocks": 0.057499999999999996,
-      "memcached": 0.0205,
-      "pogocache": 0.02
+      "densor": 0.02,
+      "redis": 0.041,
+      "valkey": 0.182,
+      "dragonfly": 0.035,
+      "keydb": 0.137,
+      "garnet": 0.021,
+      "redict": 1342.9635,
+      "kvrocks": 0.05,
+      "memcached": 0.02,
+      "pogocache": 0.019
      }
     },
     {
@@ -255,13 +525,13 @@
      "best": "memcached",
      "values": {
       "densor": 0.013,
-      "redis": 0.025500000000000002,
+      "redis": 0.026,
       "valkey": 0.019,
-      "dragonfly": 0.0235,
-      "keydb": 0.0345,
+      "dragonfly": 0.024,
+      "keydb": 0.031,
       "garnet": 0.015,
-      "redict": 0.087,
-      "kvrocks": 0.0325,
+      "redict": 0.089,
+      "kvrocks": 0.03,
       "memcached": 0.014,
       "pogocache": 0.014
      }
@@ -269,76 +539,79 @@
     {
      "what": "300,000 requests a second, p99",
      "state": "tie",
-     "ratio": 1,
-     "best": "pogocache",
+     "ratio": 1.056,
+     "best": "garnet",
      "values": {
-      "densor": 0.0195,
-      "redis": 0.0455,
-      "valkey": 0.0415,
-      "dragonfly": 0.0395,
-      "keydb": 830.5015,
-      "garnet": 0.0215,
-      "redict": 0.154,
-      "kvrocks": 0.07700000000000001,
+      "densor": 0.018,
+      "redis": 0.044,
+      "valkey": 0.042,
+      "dragonfly": 0.046,
+      "keydb": 27.525,
+      "garnet": 0.019,
+      "redict": 0.158,
+      "kvrocks": 0.077,
       "memcached": 0.021,
-      "pogocache": 0.0195
+      "pogocache": 0.019
      }
     },
     {
      "what": "300,000 requests a second, p99.9",
      "state": "tie",
-     "ratio": 1,
+     "ratio": 1.048,
      "best": "pogocache",
      "values": {
-      "densor": 0.022,
-      "redis": 0.0595,
-      "valkey": 0.20900000000000002,
-      "dragonfly": 0.052000000000000005,
-      "keydb": 847.347,
-      "garnet": 0.028499999999999998,
-      "redict": 0.299,
-      "kvrocks": 0.1205,
-      "memcached": 0.024,
+      "densor": 0.021,
+      "redis": 0.06,
+      "valkey": 0.203,
+      "dragonfly": 0.056,
+      "keydb": 84.935,
+      "garnet": 0.023,
+      "redict": 0.324,
+      "kvrocks": 0.137,
+      "memcached": 0.026,
       "pogocache": 0.022
      }
     },
     {
      "what": "1,000,000 requests a second, median",
      "state": "tie",
-     "ratio": 1.088,
-     "best": "memcached",
+     "ratio": 1.059,
+     "best": "pogocache",
      "values": {
       "densor": 0.017,
-      "redis": 0.097,
-      "garnet": 56.113,
-      "memcached": 0.0185,
-      "pogocache": 0.0195
+      "redis": 0.093,
+      "valkey": 209.71550000000002,
+      "garnet": 190.841,
+      "memcached": 0.02,
+      "pogocache": 0.018
      }
     },
     {
      "what": "1,000,000 requests a second, p99",
-     "state": "behind",
-     "ratio": 0.001254,
+     "state": "tie",
+     "ratio": 1,
      "best": "pogocache",
      "values": {
-      "densor": 30.6905,
-      "redis": 0.225,
-      "garnet": 98.304,
-      "memcached": 0.274,
-      "pogocache": 0.0385
+      "densor": 0.03,
+      "redis": 0.223,
+      "valkey": 275.77549999999997,
+      "garnet": 253.755,
+      "memcached": 0.283,
+      "pogocache": 0.03
      }
     },
     {
      "what": "1,000,000 requests a second, p99.9",
-     "state": "behind",
-     "ratio": 0.0005864,
+     "state": "tie",
+     "ratio": 1,
      "best": "pogocache",
      "values": {
-      "densor": 81.0025,
-      "redis": 0.4405,
-      "garnet": 112.98400000000001,
-      "memcached": 0.426,
-      "pogocache": 0.0475
+      "densor": 0.039,
+      "redis": 0.647,
+      "valkey": 282.067,
+      "garnet": 262.144,
+      "memcached": 0.43,
+      "pogocache": 0.039
      }
     }
    ]
@@ -351,109 +624,144 @@
     {
      "what": "one at a time",
      "state": "tie",
-     "ratio": 0.9931,
+     "ratio": 0.9819,
      "best": "pogocache",
      "values": {
-      "densor": 4.846305670453772,
-      "redis": 6.786953522511071,
-      "valkey": 7.3512293737035534,
-      "dragonfly": 8.082972648797861,
-      "keydb": 12.00197365157819,
-      "garnet": 7.541484609023186,
-      "redict": 15.631247799794064,
-      "kvrocks": 13.170529257141501,
-      "memcached": 5.930300617170738,
-      "pogocache": 4.81305601124946
+      "densor": 4.89986496707939,
+      "redis": 6.773879780756122,
+      "valkey": 7.3531682097492315,
+      "dragonfly": 8.066814492756627,
+      "keydb": 11.956806348356318,
+      "garnet": 7.465675038703121,
+      "redict": 15.530861592230991,
+      "kvrocks": 13.241174890101263,
+      "memcached": 5.908865270386617,
+      "pogocache": 4.8110019403174205
      }
     },
     {
      "what": "16 at once",
      "state": "ahead",
-     "ratio": 1.464,
+     "ratio": 1.446,
      "best": "pogocache",
      "values": {
-      "densor": 0.5288471609897594,
-      "redis": 1.4019540366064112,
-      "valkey": 5.106897580147651,
-      "dragonfly": 2.3047298443822903,
-      "keydb": 7.347635706615808,
-      "garnet": 0.9360061986951755,
-      "redict": 7.375495390332735,
-      "kvrocks": 6.913147917542702,
-      "memcached": 1.288107065484592,
-      "pogocache": 0.7743663973829984
+      "densor": 0.5361170502278055,
+      "redis": 1.4146723613919159,
+      "valkey": 5.110612854041332,
+      "dragonfly": 2.2999281697361984,
+      "keydb": 7.2837264685099266,
+      "garnet": 0.9348911510863226,
+      "redict": 7.389379351347002,
+      "kvrocks": 6.980095808165806,
+      "memcached": 1.2870346051224937,
+      "pogocache": 0.7750955978505846
      }
     },
     {
      "what": "16 at once, only writes",
      "state": "ahead",
-     "ratio": 1.515,
+     "ratio": 1.506,
      "best": "pogocache",
      "values": {
-      "densor": 0.5722521514484832,
-      "redis": 1.3767677300409653,
-      "valkey": 8.842973854354444,
-      "dragonfly": 2.5381458555574428,
-      "keydb": 9.659616380409972,
-      "garnet": 0.931820919477292,
-      "redict": 8.745448307596222,
-      "kvrocks": 16.53242191631366,
-      "memcached": 6.077332559553883,
-      "pogocache": 0.8667097834858414
+      "densor": 0.5770579921486225,
+      "redis": 1.3680789130971545,
+      "valkey": 8.841491109098087,
+      "dragonfly": 2.5347621241469125,
+      "keydb": 9.437331824916988,
+      "garnet": 0.9326542863310876,
+      "redict": 8.748724075016337,
+      "kvrocks": 16.60848615441856,
+      "memcached": 6.162219244865941,
+      "pogocache": 0.8689031272082868
      }
     },
     {
      "what": "16 at once, some keys much more often",
      "state": "ahead",
-     "ratio": 1.395,
+     "ratio": 1.374,
      "best": "pogocache",
      "values": {
-      "densor": 0.49333306443983344,
-      "redis": 1.3347902646991754,
-      "valkey": 4.641436019198213,
-      "dragonfly": 2.178332803840521,
-      "keydb": 6.4051501600959035,
-      "garnet": 0.8013276339251987,
-      "redict": 5.649663589819815,
-      "kvrocks": 5.3871528990336754,
-      "memcached": 1.0799300698121348,
-      "pogocache": 0.6884261436558818
+      "densor": 0.5004501675225735,
+      "redis": 1.3350358102294826,
+      "valkey": 4.610675966659586,
+      "dragonfly": 2.1777782841232725,
+      "keydb": 6.331147805448871,
+      "garnet": 0.8013946979772634,
+      "redict": 5.658996990922844,
+      "kvrocks": 5.4500644766504065,
+      "memcached": 1.0818595079921467,
+      "pogocache": 0.6874420620890086
      }
     },
     {
      "what": "16 at once, all read one key",
      "state": "ahead",
-     "ratio": 2.223,
+     "ratio": 2.212,
      "best": "garnet",
      "values": {
-      "densor": 0.42024015670185555,
-      "redis": 1.126220254064835,
-      "valkey": 3.589790993393887,
-      "dragonfly": 1.562618306187102,
-      "keydb": 4.582838900419478,
-      "garnet": 0.9340033444147768,
-      "redict": 3.9332538898121614,
-      "kvrocks": 3.0851292272403543,
-      "memcached": 3.7574474980616315,
-      "pogocache": 7.247942490539075
+      "densor": 0.4264386722850935,
+      "redis": 1.1128054804816085,
+      "valkey": 3.5725545640724263,
+      "dragonfly": 1.5632946270388441,
+      "keydb": 4.5550338101696,
+      "garnet": 0.9432402785194102,
+      "redict": 3.93033626051276,
+      "kvrocks": 3.192779334925846,
+      "memcached": 4.101713213689807,
+      "pogocache": 5.110699584710408
      }
     },
     {
      "what": "16 at once, one key, half of them writes",
      "state": "behind",
-     "ratio": 0.7255,
+     "ratio": 0.6805,
      "best": "redis",
      "values": {
-      "densor": 1.8773999444275986,
-      "redis": 1.3621097208394013,
-      "valkey": 5.928563720521691,
-      "dragonfly": 1.8101871062398158,
-      "keydb": 5.697710025020481,
-      "garnet": 2.1929797776547275,
-      "redict": 4.7133238836369715,
-      "kvrocks": 6.175116693987038,
-      "memcached": 5.608927143735776,
-      "pogocache": 10.934089938349059
+      "densor": 1.9443618709172843,
+      "redis": 1.3232192601565544,
+      "valkey": 5.95018879958866,
+      "dragonfly": 1.8118898150398226,
+      "keydb": 5.6497275864572165,
+      "garnet": 2.2901548596697907,
+      "redict": 4.698339759707394,
+      "kvrocks": 6.137666649608526,
+      "memcached": 5.905833677062992,
+      "pogocache": 8.314776957724817
+     }
+    }
+   ]
+  },
+  {
+   "title": "Answered writes that are gone after `kill -9`, for each million, with a log written once a second",
+   "better": "less",
+   "unit": "gone",
+   "lines": [
+    {
+     "what": "1 at once",
+     "state": "tie",
+     "ratio": 1,
+     "best": "valkey",
+     "values": {
+      "densor": 0,
+      "redis": 0.8665165859939725,
+      "valkey": 0,
+      "keydb": 0,
+      "garnet": 327684.9016226189,
+      "redict": 9.023864018572754
+     }
+    },
+    {
+     "what": "16 at once",
+     "state": "tie",
+     "ratio": 1,
+     "best": "keydb",
+     "values": {
+      "densor": 0,
+      "redis": 1.2425648028608811,
+      "valkey": 2.3542069088910154,
+      "keydb": 0,
+      "garnet": 308919.7357761575,
+      "redict": 0
      }
     }
    ]
@@ -466,137 +774,176 @@
     {
      "what": "random value of 64 bytes",
      "state": "behind",
-     "ratio": 0.765,
+     "ratio": 0.7695,
      "best": "kvrocks",
      "values": {
-      "densor": 111.83104,
-      "redis": 140.208128,
-      "valkey": 117.803008,
-      "dragonfly": 131.284992,
-      "keydb": 181.684224,
-      "garnet": 641.042432,
-      "redict": 157.724672,
-      "kvrocks": 85.551104,
+      "densor": 104.067072,
+      "redis": 137.054208,
+      "valkey": 117.78048,
+      "dragonfly": 131.260416,
+      "keydb": 169.824256,
+      "garnet": 640.944128,
+      "redict": 156.669952,
+      "kvrocks": 80.082944,
       "memcached": 161.261568,
-      "pogocache": 133.269504
+      "pogocache": 133.707776
      }
     },
     {
      "what": "JSON event of about 480 bytes",
      "state": "ahead",
-     "ratio": 1.271,
+     "ratio": 1.259,
      "best": "kvrocks",
      "values": {
-      "densor": 150.822912,
-      "redis": 586.62912,
-      "valkey": 582.967296,
-      "dragonfly": 524.992512,
-      "keydb": 620.17536,
-      "garnet": 1575.047168,
-      "redict": 600.731648,
-      "kvrocks": 191.647744,
+      "densor": 134.303744,
+      "redis": 584.605696,
+      "valkey": 582.79936,
+      "dragonfly": 524.98432,
+      "keydb": 612.614144,
+      "garnet": 1576.132608,
+      "redict": 600.723456,
+      "kvrocks": 169.148416,
       "memcached": 639.451136,
-      "pogocache": 573.886464
+      "pogocache": 574.01344
      }
     },
     {
      "what": "JSON record of about 150 bytes",
-     "state": "behind",
-     "ratio": 0.8966,
+     "state": "ahead",
+     "ratio": 1.244,
      "best": "dragonfly",
      "values": {
-      "densor": 203.30496,
-      "redis": 237.27104,
-      "valkey": 220.44672,
-      "dragonfly": 182.29248,
-      "keydb": 279.08096,
-      "garnet": 2529.04448,
+      "densor": 146.61632,
+      "redis": 237.1072,
+      "valkey": 220.39552,
+      "dragonfly": 182.3744,
+      "keydb": 291.84,
+      "garnet": 2528.98304,
       "redict": 248.92416,
-      "kvrocks": 216.24832,
+      "kvrocks": 208.24064,
       "memcached": 280.19712,
-      "pogocache": 224.9728
+      "pogocache": 224.93184
      }
     },
     {
      "what": "hash with 8 fields",
      "state": "ahead",
-     "ratio": 1.2,
+     "ratio": 1.285,
      "best": "kvrocks",
      "values": {
-      "densor": 102.805504,
-      "redis": 252.616704,
+      "densor": 97.87392,
+      "redis": 246.263808,
       "valkey": 252.747776,
-      "dragonfly": 257.798144,
-      "keydb": 302.538752,
-      "garnet": 2753.253376,
-      "redict": 270.544896,
-      "kvrocks": 123.387904
+      "dragonfly": 257.789952,
+      "keydb": 287.817728,
+      "garnet": 2753.937408,
+      "redict": 266.354688,
+      "kvrocks": 125.734912
      }
     },
     {
      "what": "member of a sorted set",
      "state": "ahead",
-     "ratio": 1.339,
+     "ratio": 1.24,
      "best": "redis",
      "values": {
-      "densor": 31.490048,
-      "redis": 42.174464,
-      "valkey": 51.400704,
-      "dragonfly": 57.513984,
-      "keydb": 74.6496,
-      "garnet": 400.044032,
-      "redict": 72.097792,
-      "kvrocks": 103.493632
+      "densor": 33.058816,
+      "redis": 40.978432,
+      "valkey": 51.351552,
+      "dragonfly": 48.795648,
+      "keydb": 74.092544,
+      "garnet": 381.650944,
+      "redict": 71.028736,
+      "kvrocks": 103.882752
      }
     },
     {
      "what": "name in one large set",
      "state": "ahead",
-     "ratio": 1.424,
-     "best": "redis",
+     "ratio": 1.127,
+     "best": "dragonfly",
      "values": {
-      "densor": 40.722432,
-      "redis": 57.991168,
-      "valkey": 62.849024,
-      "dragonfly": 67.022848,
-      "keydb": 78.426112,
-      "garnet": 114.221056,
-      "redict": 59.96544,
-      "kvrocks": 61.329408
+      "densor": 42.582016,
+      "redis": 60.104704,
+      "valkey": 62.828544,
+      "dragonfly": 47.988736,
+      "keydb": 72.167424,
+      "garnet": 113.577984,
+      "redict": 53.67808,
+      "kvrocks": 60.305408
      }
     },
     {
      "what": "JSON event in one long list",
      "state": "ahead",
-     "ratio": 1.834,
+     "ratio": 2.323,
      "best": "kvrocks",
      "values": {
-      "densor": 136.41045333333332,
-      "redis": 498.6743466666667,
-      "valkey": 497.43189333333333,
-      "dragonfly": 576.3345066666667,
-      "keydb": 499.79392,
-      "garnet": 607.9829333333333,
+      "densor": 108.10709333333334,
+      "redis": 498.70165333333335,
+      "valkey": 497.44554666666664,
+      "dragonfly": 576.83968,
+      "keydb": 499.9714133333333,
+      "garnet": 608.6792533333333,
       "redict": 498.2237866666667,
-      "kvrocks": 250.21098666666666
+      "kvrocks": 251.0848
      }
     },
     {
      "what": "connection that does nothing",
      "state": "behind",
-     "ratio": 0.06139,
+     "ratio": 0.05935,
      "best": "pogocache",
      "values": {
-      "densor": 1200.9472,
-      "redis": 3683.9424,
-      "valkey": 1363.968,
-      "dragonfly": 16078.4384,
-      "keydb": 13694.5664,
-      "garnet": 33823.1296,
-      "redict": 2043.0848,
+      "densor": 1269.76,
+      "redis": 3657.728,
+      "valkey": 1351.68,
+      "dragonfly": 16079.2576,
+      "keydb": 10101.5552,
+      "garnet": 33751.8592,
+      "redict": 2071.7568,
       "kvrocks": 3561.8816,
       "memcached": 681.5744,
-      "pogocache": 73.728
+      "pogocache": 75.3664
+     }
+    }
+   ]
+  },
+  {
+   "title": "20 million JSON records, a limit of 2 GB",
+   "better": "more",
+   "unit": "count",
+   "lines": [
+    {
+     "what": "records that are still there",
+     "state": "ahead",
+     "ratio": 2.008,
+     "best": "pogocache",
+     "values": {
+      "densor": 19588245,
+      "redis": 3739168,
+      "valkey": 3773632,
+      "keydb": 3541026,
+      "garnet": 4231760,
+      "redict": 3646438,
+      "memcached": 3426233,
+      "pogocache": 9755478
+     }
+    },
+    {
+     "what": "% of requests that find one",
+     "state": "ahead",
+     "ratio": 2.008,
+     "best": "pogocache",
+     "values": {
+      "densor": 97.94,
+      "redis": 18.63,
+      "valkey": 18.81,
+      "keydb": 17.57,
+      "garnet": 21.15,
+      "redict": 18.12,
+      "memcached": 17.130000000000003,
+      "pogocache": 48.77
      }
     }
    ]
@@ -608,156 +955,194 @@
    "lines": [
     {
      "what": "nothing else happens",
-     "state": "tie",
-     "ratio": 1.026,
+     "state": "behind",
+     "ratio": 0.8303,
      "best": "garnet",
      "values": {
-      "densor": 0.156,
-      "redis": 1.2195,
-      "valkey": 0.1985,
-      "dragonfly": 0.20600000000000002,
-      "keydb": 2.5265,
-      "garnet": 0.16,
-      "redict": 1.4615,
-      "kvrocks": 0.287
+      "densor": 0.165,
+      "redis": 1.172,
+      "valkey": 0.195,
+      "dragonfly": 0.204,
+      "keydb": 2.203,
+      "garnet": 0.137,
+      "redict": 1.464,
+      "kvrocks": 0.394
      }
     },
     {
      "what": "`KEYS` over 5 million keys",
      "state": "behind",
-     "ratio": 0.0003859,
-     "best": "garnet",
+     "ratio": 0.4021,
+     "best": "kvrocks",
      "values": {
-      "densor": 358.916,
-      "redis": 363.30949999999996,
-      "valkey": 311.49199999999996,
-      "dragonfly": 0.1865,
-      "keydb": 5.666499999999999,
-      "garnet": 0.1385,
-      "redict": 316.1935,
-      "kvrocks": 0.316
+      "densor": 0.281,
+      "redis": 363.161,
+      "valkey": 311.059,
+      "dragonfly": 0.174,
+      "keydb": 8.477,
+      "garnet": 0.165,
+      "redict": 320.156,
+      "kvrocks": 0.113
      }
     },
     {
      "what": "`DEL` of a sorted set with 2 million members",
-     "state": "behind",
-     "ratio": 0.8901,
+     "state": "ahead",
+     "ratio": 1.323,
      "best": "garnet",
      "values": {
-      "densor": 0.091,
-      "redis": 4.4625,
-      "valkey": 0.28,
-      "dragonfly": 54.366,
-      "keydb": 386.7935,
-      "garnet": 0.081,
-      "redict": 345.582,
-      "kvrocks": 0.723
+      "densor": 0.127,
+      "redis": 4.413,
+      "valkey": 0.268,
+      "dragonfly": 54.68,
+      "keydb": 391.168,
+      "garnet": 0.168,
+      "redict": 347.614,
+      "kvrocks": 0.327
      }
     },
     {
      "what": "`ZUNIONSTORE` of two sets with 500,000 members",
-     "state": "behind",
-     "ratio": 0.09944,
+     "state": "ahead",
+     "ratio": 1.777,
      "best": "garnet",
      "values": {
-      "densor": 838.688,
-      "redis": 260.773,
-      "valkey": 329.84400000000005,
-      "dragonfly": 362.8425,
-      "keydb": 581.6825,
-      "garnet": 83.403,
-      "redict": 568.97,
-      "kvrocks": 1438.28
+      "densor": 4.069,
+      "redis": 263.209,
+      "valkey": 326,
+      "dragonfly": 364.243,
+      "keydb": 586.263,
+      "garnet": 7.232,
+      "redict": 570.043,
+      "kvrocks": 1460.62
      }
     },
     {
      "what": "`SMEMBERS` with 1 million names",
      "state": "behind",
-     "ratio": 0.01245,
+     "ratio": 0.03561,
      "best": "garnet",
      "values": {
-      "densor": 50.422,
-      "redis": 84.932,
-      "valkey": 130.149,
-      "dragonfly": 58.983000000000004,
-      "keydb": 170.885,
-      "garnet": 0.628,
-      "redict": 95.5815,
-      "kvrocks": 230.6
+      "densor": 7.441,
+      "redis": 86.317,
+      "valkey": 127.091,
+      "dragonfly": 59.723,
+      "keydb": 174.286,
+      "garnet": 0.265,
+      "redict": 95.798,
+      "kvrocks": 256.465
      }
     },
     {
      "what": "a Lua script that counts to 100 million",
-     "state": "behind",
-     "ratio": 0.206,
+     "state": "ahead",
+     "ratio": 1665,
      "best": "kvrocks",
      "values": {
-      "densor": 2678.974,
-      "redis": 1024.524,
-      "valkey": 1022.53,
-      "dragonfly": 754.2295,
-      "keydb": 1043.0515,
-      "redict": 1022.9490000000001,
-      "kvrocks": 551.867
+      "densor": 0.332,
+      "redis": 1024.442,
+      "valkey": 1019.72,
+      "dragonfly": 739.223,
+      "keydb": 1033.466,
+      "redict": 1025.653,
+      "kvrocks": 552.831
      }
     },
     {
      "what": "1 million keys end at the same moment",
      "state": "ahead",
-     "ratio": 2.106,
+     "ratio": 1.667,
      "best": "garnet",
      "values": {
-      "densor": 0.151,
-      "redis": 27.4365,
-      "valkey": 27.564999999999998,
-      "dragonfly": 3.556,
-      "keydb": 42.1435,
-      "garnet": 0.318,
-      "redict": 28.915,
-      "kvrocks": 1.273
+      "densor": 0.147,
+      "redis": 27.452,
+      "valkey": 27.55,
+      "dragonfly": 0.485,
+      "keydb": 28.209,
+      "garnet": 0.245,
+      "redict": 41.502,
+      "kvrocks": 0.62
      }
     },
     {
      "what": "`BGSAVE`",
-     "state": "ahead",
-     "ratio": 11.83,
+     "state": "behind",
+     "ratio": 0.6155,
      "best": "dragonfly",
      "values": {
-      "densor": 0.126,
-      "redis": 15.369,
-      "valkey": 16.110500000000002,
-      "dragonfly": 1.4905,
-      "keydb": 23.6495,
-      "redict": 135.6455
+      "densor": 2.437,
+      "redis": 15.755,
+      "valkey": 16.427,
+      "dragonfly": 1.5,
+      "keydb": 20.393,
+      "redict": 187.477
      }
     },
     {
      "what": "`BGREWRITEAOF`",
      "state": "ahead",
-     "ratio": 116.2,
+     "ratio": 91.43,
      "best": "redis",
      "values": {
-      "densor": 0.128,
-      "redis": 14.879,
-      "valkey": 15.4465,
-      "keydb": 20.32,
-      "redict": 298.92150000000004
+      "densor": 0.169,
+      "redis": 15.451,
+      "valkey": 15.881,
+      "keydb": 19.582,
+      "redict": 5107.748
      }
     },
     {
      "what": "`FLUSHALL`",
      "state": "ahead",
-     "ratio": 1.182,
+     "ratio": 1.623,
      "best": "kvrocks",
      "values": {
-      "densor": 0.165,
-      "redis": 0.2185,
-      "valkey": 0.2605,
-      "dragonfly": 127.066,
-      "keydb": 2346.1684999999998,
-      "garnet": 0.239,
-      "redict": 1868.645,
-      "kvrocks": 0.195
+      "densor": 0.114,
+      "redis": 0.247,
+      "valkey": 0.298,
+      "dragonfly": 125.59,
+      "keydb": 2349.866,
+      "garnet": 0.244,
+      "redict": 1892.32,
+      "kvrocks": 0.185
+     }
+    }
+   ]
+  },
+  {
+   "title": "10 million keys on disk and back, seconds",
+   "better": "less",
+   "unit": "s",
+   "lines": [
+    {
+     "what": "from the start of the program to the first answer",
+     "state": "behind",
+     "ratio": 0.2315,
+     "best": "kvrocks",
+     "values": {
+      "densor": 1.162,
+      "redis": 4.659,
+      "valkey": 6.653,
+      "dragonfly": 1.393,
+      "keydb": 7.219,
+      "garnet": 2.381,
+      "redict": 8.087,
+      "kvrocks": 0.269
+     }
+    },
+    {
+     "what": "`SAVE`",
+     "state": "ahead",
+     "ratio": 1.947,
+     "best": "dragonfly",
+     "values": {
+      "densor": 1.093,
+      "redis": 12.488,
+      "valkey": 13.271,
+      "dragonfly": 2.128,
+      "keydb": 14.085,
+      "garnet": 3.017,
+      "redict": 14.852
      }
     }
    ]

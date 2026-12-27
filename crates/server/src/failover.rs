@@ -1,8 +1,10 @@
 //! FAILOVER: a replica takes over the role of this server, and no change is lost. Clients that want to write wait until
 //! the replica has every change. Then this server follows it, and the clients hear that this one only answers reads.
+//! In a group this server asks the others to choose that replica, and follows whoever leads then.
 use crate::exec::{Ctx, Res, Thread};
+use crate::repl::Replica;
 use crate::server::{Pause, gate, srv};
-use crate::{clock, link, log, repl};
+use crate::{clock, cron, link, log, repl};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering::*};
 
@@ -14,17 +16,53 @@ const WAITS: u8 = 2;
 /// Asks the replica to take over.
 const GOES: u8 = 3;
 
+/// Who shall take over.
+#[derive(Default, Clone)]
+pub enum To {
+    #[default]
+    Any,
+    At(String, u16),
+    /// A member of the group, by its number.
+    Member(usize),
+}
+impl To {
+    fn is(&self, r: &Replica) -> bool {
+        let g = &srv().group;
+        let at = |host: &str, port| r.port == port && r.ip.eq_ignore_ascii_case(host);
+        match self {
+            To::Any => true,
+            To::At(host, port) => at(host, *port) || r.member.is_some_and(|i| g.is_at(i, host, *port)),
+            To::Member(i) => r.member == Some(*i),
+        }
+    }
+    fn name(&self) -> String {
+        match self {
+            To::Any => "any replica".into(),
+            To::At(host, port) => format!("{host}:{port}"),
+            To::Member(i) => srv().group.name_of(*i),
+        }
+    }
+}
+/// The replicas that can take over. In a group only its servers can.
+fn candidates() -> Vec<Replica> {
+    let mut l = repl::replicas();
+    l.retain(|r| !srv().group.on() || r.member.is_some());
+    l
+}
 #[derive(Default)]
 struct Plan {
-    to: Option<(String, u16)>,
+    to: To,
     /// When to stop waiting (0: never), and whether to go on with what the replica has then.
     until: u64,
     force: bool,
-    /// Since when no replica is here that could take over (0: one is).
+    /// Since when no replica is here that could take over (0: one is), and how long to wait for one.
     gone: u64,
+    wait: u64,
 }
 /// How long to wait for a replica that is not connected any more. Writes wait all that time.
 const GONE: u64 = 5000;
+/// The same when this server is about to end.
+const GONE_AT_END: u64 = 500;
 #[derive(Default)]
 pub struct Failover {
     stage: AtomicU8,
@@ -47,7 +85,7 @@ impl Failover {
         }
     }
     /// Gives no answer: a replica that asked for this reads none.
-    pub fn begin(&self, c: &mut Ctx, to: Option<(String, u16)>, ms: u64, force: bool) -> Res {
+    pub fn begin(&self, c: &mut Ctx, to: To, ms: u64, force: bool) -> Res {
         {
             let mut p = self.plan.lock().unwrap();
             if self.runs() {
@@ -56,52 +94,83 @@ impl Failover {
             if c.sv.has(gate::REPLICA) {
                 return Err("ERR FAILOVER is not valid when server is a replica.".into());
             }
-            let l = repl::replicas();
+            let l = candidates();
             if l.is_empty() {
                 return Err("ERR FAILOVER requires connected replicas.".into());
             }
-            if force && (ms == 0 || to.is_none()) {
+            if force && c.sv.group.on() {
+                return Err(
+                    "ERR FORCE is not possible in a group: when its leader is gone the others choose one".into()
+                );
+            }
+            if force && (ms == 0 || matches!(to, To::Any)) {
                 return Err("ERR FAILOVER with force option requires both a timeout and target HOST and IP.".into());
             }
-            match &to {
-                Some((host, port)) => {
-                    let r = l.iter().find(|r| r.port == *port && r.ip.eq_ignore_ascii_case(host));
-                    let r = r.ok_or("ERR FAILOVER target HOST and PORT is not a replica.")?;
-                    if !r.online {
-                        return Err("ERR FAILOVER target replica is not online.".into());
-                    }
-                    log::note(&format!("FAILOVER requested to {host}:{port}."));
+            if !matches!(to, To::Any) {
+                let r = l.iter().find(|r| to.is(r)).ok_or("ERR FAILOVER target HOST and PORT is not a replica.")?;
+                if !r.online {
+                    return Err("ERR FAILOVER target replica is not online.".into());
                 }
-                None => log::note("FAILOVER requested to any replica."),
             }
-            *p = Plan { to, until: if ms == 0 { 0 } else { c.now + ms }, force, gone: 0 };
+            log::note(&format!("FAILOVER requested to {}.", to.name()));
+            *p = Plan { to, until: if ms == 0 { 0 } else { c.now + ms }, force, gone: 0, wait: GONE };
             self.stage.store(STARTS, SeqCst);
         }
         // Nothing changes any more when this returns, so what the replicas need is certain.
         c.sv.pause.start(Pause::FAILOVER, u64::MAX, false, (!c.t.alone()).then_some(c.t.id));
         repl::ask_now(c.t);
-        if self.stage.compare_exchange(STARTS, WAITS, SeqCst, SeqCst).is_err() {
-            c.sv.pause.end(c.now, Some(Pause::FAILOVER));
-        }
+        self.waits();
         Ok(())
+    }
+    /// This server is about to end, so another one of its group shall lead. Only for the main thread, `me`. False when
+    /// there is none that could.
+    pub fn leave(&self, me: usize, ms: u64) -> bool {
+        let now = clock::now_ms();
+        {
+            let mut p = self.plan.lock().unwrap();
+            if self.runs() {
+                return true;
+            }
+            if srv().has(gate::REPLICA) || !candidates().iter().any(|r| r.online) {
+                return false;
+            }
+            *p = Plan { until: now + ms, wait: GONE_AT_END, ..Default::default() };
+            self.stage.store(STARTS, SeqCst);
+        }
+        srv().pause.start(Pause::FAILOVER, u64::MAX, false, Some(me));
+        repl::ask_all(me);
+        self.waits();
+        true
+    }
+    fn waits(&self) {
+        if self.stage.compare_exchange(STARTS, WAITS, SeqCst, SeqCst).is_err() {
+            srv().pause.end(clock::now_ms(), Some(Pause::FAILOVER));
+        }
+        if srv().group.on() {
+            srv().group.call();
+        }
     }
     /// Goes on when a replica has everything, or the time is over. The thread holds no lock.
     pub fn look(&self, t: &mut Thread) {
         if self.stage.load(Relaxed) != WAITS {
             return;
         }
-        let (host, port) = {
+        let g = &srv().group;
+        if g.on() && !g.is_its(t) {
+            // Roles change only there.
+            return g.call();
+        }
+        let r = {
             let mut p = self.plan.lock().unwrap();
             if self.stage.load(SeqCst) != WAITS {
                 return;
             }
-            let (now, at) = (clock::now_ms(), repl::needed());
+            // In a group the next leader has to have the whole stream, and each answer has to be out.
+            let end = srv().feed.position();
+            let (now, at) = (clock::now_ms(), if g.on() { end } else { repl::needed() });
             let late = p.until != 0 && p.until <= now;
-            let mut l = repl::replicas();
-            l.retain(|r| r.online);
-            if let Some((host, port)) = &p.to {
-                l.retain(|r| r.port == *port && r.ip.eq_ignore_ascii_case(host));
-            }
+            let mut l = candidates();
+            l.retain(|r| r.online && p.to.is(r));
             p.gone = if !l.is_empty() {
                 0
             } else if p.gone == 0 {
@@ -109,16 +178,16 @@ impl Failover {
             } else {
                 p.gone
             };
-            let gone = p.gone != 0 && now >= p.gone + GONE;
-            let ready = l.into_iter().find(|r| r.offset >= at);
-            let to = match (ready, &p.to) {
+            let gone = p.gone != 0 && now >= p.gone + p.wait;
+            let ready = l.into_iter().find(|r| r.offset >= at && (!g.on() || g.safe() >= at));
+            let (host, port, member) = match (ready, &p.to) {
                 (Some(r), _) => {
                     log::note(&format!("Failover target {}:{} is synced, failing over.", r.ip, r.port));
-                    (r.ip, r.port)
+                    (r.ip, r.port, r.member)
                 }
-                (None, Some(to)) if late && p.force => {
-                    log::note(&format!("FAILOVER to {}:{} time out exceeded, failing over.", to.0, to.1));
-                    to.clone()
+                (None, To::At(host, port)) if late && p.force => {
+                    log::note(&format!("FAILOVER to {host}:{port} time out exceeded, failing over."));
+                    (host.clone(), *port, None)
                 }
                 _ if late => {
                     drop(p);
@@ -132,11 +201,20 @@ impl Failover {
                 }
                 _ => return,
             };
-            p.to = Some(to.clone());
+            p.to = To::At(host.clone(), port);
             self.stage.store(GOES, SeqCst);
-            to
+            (host, port, member)
         };
-        link::follow(t, &host, port);
+        match r {
+            (.., Some(i)) if g.on() => g.give(t, i),
+            (host, port, _) => link::follow(t, &host, port),
+        }
+    }
+    /// This server does not lead its group any more. If that was planned, the clients go on waiting for the next one.
+    pub fn lost_role(&self, t: &mut Thread) {
+        if self.runs() && !self.goes() {
+            self.stop(t, "This server does not lead the group any more");
+        }
     }
     /// The other one leads now.
     pub fn done(&self, t: &mut Thread) {
@@ -150,25 +228,29 @@ impl Failover {
         }
         link::unblock(t);
         srv().pause.end(clock::now_ms(), Some(Pause::FAILOVER));
+        // The end of the server may wait for this.
+        cron::wake();
     }
     /// Everything stays as it was. False when there was no failover.
     pub fn stop(&self, t: &mut Thread, why: &str) -> bool {
         let was = {
             let mut p = self.plan.lock().unwrap();
+            if srv().group.on() && self.goes() {
+                // The others choose already.
+                return false;
+            }
             let was = self.stage.swap(NONE, SeqCst);
             if was == NONE {
                 return false;
             }
-            match std::mem::take(&mut *p).to {
-                Some((host, port)) => log::note(&format!("FAILOVER to {host}:{port} aborted: {why}")),
-                None => log::note(&format!("FAILOVER to any replica aborted: {why}")),
-            }
+            log::note(&format!("FAILOVER to {} aborted: {why}", std::mem::take(&mut *p).to.name()));
             was
         };
         if was == GOES {
             link::lead(t);
         }
         srv().pause.end(clock::now_ms(), Some(Pause::FAILOVER));
+        cron::wake();
         true
     }
 }

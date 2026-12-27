@@ -3,6 +3,7 @@ use super::{List, is};
 use crate::client::state;
 use crate::cluster::Address;
 use crate::exec::{Args, Ctx, NOT_INT, Res, SYNTAX};
+use crate::failover::To;
 use crate::server::gate;
 use crate::{acl, clock, link, log, repl, text};
 
@@ -52,6 +53,7 @@ pub const LIST: List = &[
 fn port(b: &[u8]) -> Res<u16> {
     text::int(b).and_then(|n| u16::try_from(n).ok()).ok_or("ERR Invalid master port".into())
 }
+pub const IN_GROUP: &str = "ERR This server belongs to a group, which decides itself who leads";
 /// FAILOVER: a replica becomes the primary, and this server follows it.
 fn failover(c: &mut Ctx, a: Args) -> Res {
     if a.len() == 2 && is(a[1], "abort") {
@@ -61,7 +63,7 @@ fn failover(c: &mut Ctx, a: Args) -> Res {
         c.out.ok();
         return Ok(());
     }
-    let (mut ms, mut force, mut to, mut i) = (0, false, None, 1);
+    let (mut ms, mut force, mut to, mut i) = (0, false, To::Any, 1);
     while i < a.len() {
         if is(a[i], "timeout") && i + 1 < a.len() && ms == 0 {
             ms = text::int(a[i + 1]).ok_or(NOT_INT)?;
@@ -69,9 +71,9 @@ fn failover(c: &mut Ctx, a: Args) -> Res {
                 return Err("ERR FAILOVER timeout must be greater than 0".into());
             }
             i += 2;
-        } else if is(a[i], "to") && i + 2 < a.len() && to.is_none() {
+        } else if is(a[i], "to") && i + 2 < a.len() && matches!(to, To::Any) {
             let n = text::int(a[i + 2]).ok_or(NOT_INT)?;
-            to = Some((text::lossy(a[i + 1]), u16::try_from(n).unwrap_or(0)));
+            to = To::At(text::lossy(a[i + 1]), u16::try_from(n).unwrap_or(0));
             i += 3;
         } else if is(a[i], "force") && !force {
             force = true;
@@ -93,7 +95,11 @@ fn role(c: &mut Ctx, v: &[u8], r: &repl::Copy) -> Res {
     let (ip, port) = r.place();
     if is(v, "hand-over") {
         let ms = c.sv.config.num("cluster-manual-failover-timeout") as u64;
-        return c.sv.failover.begin(c, Some((ip, port)), ms, false);
+        let to = r.member.as_ref().map_or(To::At(ip, port), |m| To::Member(m.number));
+        return c.sv.failover.begin(c, to, ms, false);
+    }
+    if c.sv.group.on() {
+        return Err(IN_GROUP.into());
     }
     if !is(v, "taken-over") {
         return Err("ERR Unknown word in REPLCONF densor-role".into());
@@ -110,6 +116,9 @@ fn role(c: &mut Ctx, v: &[u8], r: &repl::Copy) -> Res {
 }
 /// The primary of this server asks it to take over.
 fn take_over(c: &mut Ctx, a: Args) -> Res {
+    if c.sv.group.on() {
+        return Err(IN_GROUP.into());
+    }
     log::note(&format!("Failover request received for replid {}.", text::lossy(a[1])));
     if !c.sv.has(gate::REPLICA) {
         return Err("ERR PSYNC FAILOVER can't be sent to a master.".into());
@@ -125,6 +134,12 @@ fn take_over(c: &mut Ctx, a: Args) -> Res {
 }
 /// REPLICAOF: copies from another server, or stops that.
 fn replicaof(c: &mut Ctx, a: Args) -> Res {
+    if c.sv.group.on() {
+        return Err(IN_GROUP.into());
+    }
+    if c.sv.has(gate::TAKEOVER) {
+        return Err("ERR REPLICAOF not allowed while data comes from another server.".into());
+    }
     if c.sv.failover.runs() {
         return Err("ERR REPLICAOF not allowed while failing over.".into());
     }
@@ -163,9 +178,9 @@ fn tell(c: &mut Ctx, a: Args) -> Res {
         let (what, v) = (p[0], p[1]);
         let number = || text::int(v).ok_or(NOT_INT);
         if is(what, "ack") {
-            let more = a.get(3..5).filter(|m| is(m[0], "fack")).and_then(|m| text::int(m[1]));
+            let more = |name: &str| a[3..].chunks(2).find(|m| is(m[0], name)).and_then(|m| text::int(m[1]));
             if let Some(at) = text::int(v) {
-                repl::answered(c, at, more);
+                repl::answered(c, at, more("fack"), more("held"));
             }
             return Ok(());
         }
@@ -199,6 +214,7 @@ fn tell(c: &mut Ctx, a: Args) -> Res {
                 side.eof |= is(v, "eof");
                 side.psync2 |= is(v, "psync2");
             }
+            _ if is(what, "densor-group") => side.member = Some(c.sv.group.meets(v)?),
             // Which version the replica has. Who says it reads the files of today.
             _ if is(what, "version") => side.known = true,
             // Where clients find it, and in return where they find this server.
@@ -206,7 +222,7 @@ fn tell(c: &mut Ctx, a: Args) -> Res {
                 let told = Address::read(v);
                 if let (true, Some(r)) = (streams, &side.copy) {
                     // It gets no answers any more, only changes.
-                    *r.address.lock().unwrap() = told;
+                    r.moved(told);
                     return Ok(());
                 }
                 if told.is_none() {

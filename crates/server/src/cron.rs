@@ -54,7 +54,11 @@ pub fn left() -> Option<u64> {
 fn stay() {
     let sv = srv();
     UNTIL.store(0, Relaxed);
+    // The next signal counts like the first one, also when it is here already.
+    let _ = SIGNAL.compare_exchange(-1, 0, SeqCst, SeqCst);
     sv.pause.end(clock::now_ms(), Some(Pause::END));
+    sv.log.go_on();
+    sv.group.reopen();
     let mine = |i: &Info| i.waiter.lock().unwrap().clone().filter(|w| w.why == Why::End);
     for i in sv.all_clients() {
         if let Some(w) = mine(&i).filter(|w| w.cancel()) {
@@ -83,6 +87,8 @@ pub fn catch_signals() {
         WAKE.store(libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK), SeqCst);
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
+        // A file that may not grow any more gives an error to the one who writes, and not the end of the server.
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
         for n in [libc::SIGTERM, libc::SIGINT] {
             let mut a: libc::sigaction = std::mem::zeroed();
             a.sa_sigaction = on_signal as *const () as usize;
@@ -137,7 +143,6 @@ pub static BUSY: AtomicU64 = AtomicU64::new(0);
 /// Ten times in a second.
 fn tick() {
     let start = clock::ticks();
-    crate::audit::tick();
     work();
     BUSY.fetch_add(clock::ticks().wrapping_sub(start), Relaxed);
 }
@@ -224,7 +229,9 @@ pub fn run() -> ! {
             next = now.max(next + 100);
         }
         let r = *REQUEST.lock().unwrap();
-        if let Some(e) = r {
+        // What a signal asked for belongs to the work that DEBUG PAUSE-CRON holds up.
+        let held = SIGNAL.load(SeqCst) == -1 && cmd::debug::NO_CRON.load(Relaxed);
+        if let Some(e) = r.filter(|_| !held) {
             try_to_end(e);
         }
     }
@@ -241,16 +248,23 @@ fn try_to_end(e: Ending) {
     }
     let me = sv.workers + helper::MAIN;
     if UNTIL.load(Relaxed) == 0 {
-        // From here on no write is answered that the last save would not hold.
-        sv.pause.start(Pause::END, u64::MAX, false, Some(me));
         let secs = sv.config.num("shutdown-timeout") as u64;
         UNTIL.store(now + secs * 1000, Relaxed);
+        if !e.now && secs > 0 && sv.group.on() && sv.failover.leave(me, secs * 1000) {
+            log::note("Another server of the group takes over before this one ends.");
+        }
+        // From here on no write is answered that the last save would not hold.
+        sv.pause.start(Pause::END, u64::MAX, false, Some(me));
         if !e.now && secs > 0 && repl::behind() > 0 {
             repl::ask_all(me);
             log::note("Waiting for replicas before shutting down.");
         }
     }
-    if !e.now && now < UNTIL.load(Relaxed) && repl::behind() > 0 {
+    if !e.now && now < UNTIL.load(Relaxed) && (repl::behind() > 0 || sv.failover.runs()) {
+        return;
+    }
+    // Nobody can call it off any more.
+    if REQUEST.lock().unwrap().take().is_none() {
         return;
     }
     repl::last_words();
@@ -260,7 +274,6 @@ fn try_to_end(e: Ending) {
     }
     log::warn("Errors trying to shut down the server. Check the logs for more information.");
     REQUEST.lock().unwrap().take();
-    SIGNAL.store(0, SeqCst);
     stay();
 }
 fn finish(e: Ending, me: usize) -> bool {
@@ -282,7 +295,8 @@ fn finish(e: Ending, me: usize) -> bool {
         log::warn("There is a child rewriting the AOF. Killing it!");
         sv.log.stop_rewrite();
     }
-    sv.log.close();
+    let closed = sv.group.close();
+    let mut kept = sv.log.close() && config::APPEND_ONLY.on() && !sv.has(gate::LOADING);
     let wants = e.save.unwrap_or(!save::points().is_empty()) && !sv.has(gate::LOADING);
     if wants {
         log::note("Saving the final RDB snapshot before exiting.");
@@ -292,7 +306,13 @@ fn finish(e: Ending, me: usize) -> bool {
                 return false;
             }
             log::warn("Error trying to save the DB. Exit anyway.");
+        } else {
+            // With a log the next start does not look at this file.
+            kept |= !config::APPEND_ONLY.on();
         }
+    }
+    if sv.group.on() && closed && kept {
+        sv.group.ended(sv.feed.position());
     }
     crate::audit::end();
     remove_files();

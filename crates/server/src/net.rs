@@ -20,7 +20,7 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*, fence};
 use std::sync::{Arc, Mutex};
 
 pub type Job = Box<dyn FnOnce(&mut Worker) + Send>;
@@ -127,6 +127,22 @@ pub fn everywhere(f: impl Fn(&mut Worker) + Send + Sync + 'static) {
     }
 }
 
+/// Waits until every worker has sent what it could send now, each time at most this many milliseconds.
+pub fn all_sent(ms: u64) {
+    // A worker reads its mail at the begin of a round, and sends at the end of it.
+    for _ in 0..2 {
+        let left = Arc::new(AtomicUsize::new(srv().workers));
+        let l = left.clone();
+        everywhere(move |_| {
+            l.fetch_sub(1, SeqCst);
+        });
+        let until = clock::mono_ms() + ms;
+        while left.load(SeqCst) > 0 && clock::mono_ms() < until {
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+    }
+}
+
 const EVENTS: usize = 256;
 const BATCH: usize = 64;
 /// So many clients with replies that wait for the log are enough to write it.
@@ -205,6 +221,8 @@ struct Conns {
     held: Vec<(u64, u32, u32)>,
     /// The last change that one of them needs.
     needs: u64,
+    /// The era of the group in which they began to wait.
+    era: u64,
 }
 impl Conns {
     /// A client is not in its place while its requests run.
@@ -635,10 +653,17 @@ impl Worker {
             self.flush();
         }
         // A place behind the end of the stream is one of an earlier history.
-        let head = srv().feed.position();
-        srv().log.hurry(self.t.id, needs.min(head));
-        let safe = srv().log.safe();
-        let goes = |h: &(u64, u32, u32)| h.0 <= safe || h.0 > head;
+        let (sv, head) = (srv(), srv().feed.position());
+        sv.log.hurry(self.t.id, needs.min(head));
+        let group = sv.group.on();
+        if group {
+            sv.log.wait(self.t.id);
+            sv.group.look_at_own();
+        }
+        let (safe, era) = (sv.safe(), sv.group.era());
+        // In another era all of them hear that their changes may be lost.
+        let all = group && era != self.conns().era;
+        let goes = |h: &(u64, u32, u32)| all || h.0 <= safe || !group && h.0 > head;
         if !self.conns().held.iter().any(goes) {
             return;
         }
@@ -646,6 +671,7 @@ impl Worker {
             // Not before the turn has begun, see `ring::works`.
             let ready: Vec<_> = {
                 let mut l = w.conns();
+                l.era = era;
                 let r = l.held.extract_if(.., |h| goes(h)).collect();
                 if l.held.is_empty() {
                     l.needs = 0;
@@ -672,6 +698,9 @@ impl Worker {
     /// Up to where the output of a client may go. The rest waits for the log.
     fn may_go(&mut self, s: u32, c: &mut Client) -> usize {
         let (sv, end) = (srv(), c.out.b.len());
+        if sv.group.on() {
+            return self.may_go_in_group(s, c);
+        }
         let safe = sv.log.safe();
         if safe == u64::MAX || !c.authed || c.flags & state::REPLICA != 0 {
             return end;
@@ -683,15 +712,44 @@ impl Worker {
             let head = sv.feed.position();
             c.net.hold.no_later(head);
             c.sent = c.sent.min(head);
-            let mut l = self.conns();
-            l.needs = l.needs.max(place.min(head));
-            if !c.net.hold.listed {
-                c.net.hold.listed = true;
-                let age = l.slots[s as usize].age;
-                l.held.push((c.net.hold.waits_for(), s, age));
-            }
+            self.holds(s, c, place.min(head));
         }
         go
+    }
+    /// The same in a group, where changes count once more than half of the servers have them. A client learns nothing
+    /// before that, neither from its own changes nor from those of others.
+    #[cold]
+    fn may_go_in_group(&mut self, s: u32, c: &mut Client) -> usize {
+        let (sv, end) = (srv(), c.out.b.len());
+        if !c.authed || c.flags & state::REPLICA != 0 {
+            return end;
+        }
+        // A turn: the era cannot change now, and what is safe belongs to it.
+        let go = c.net.hold.look_in_group(end, || sv.feed.position(), sv.group.safe(), sv.group.era());
+        let Some(go) = go else {
+            // The result is unknown, and the end of the connection says so.
+            c.flags |= state::CLOSING;
+            c.net.closing = false;
+            return c.net.written;
+        };
+        if go < end {
+            let at = c.net.hold.waits_for();
+            self.holds(s, c, at);
+        }
+        go
+    }
+    /// Output of this client waits for the change at `place`.
+    fn holds(&mut self, s: u32, c: &mut Client, place: u64) {
+        let mut l = self.conns();
+        if l.held.is_empty() {
+            l.era = srv().group.era();
+        }
+        l.needs = l.needs.max(place);
+        if !c.net.hold.listed {
+            c.net.hold.listed = true;
+            let age = l.slots[s as usize].age;
+            l.held.push((c.net.hold.waits_for(), s, age));
+        }
     }
     /// Waits until something happens. Tells how many events there are.
     fn sleep(&mut self, most: u64) -> usize {
@@ -933,6 +991,7 @@ impl Worker {
                 self.client(id, |w, s, c| {
                     if c.waiter.is_some() {
                         w.wake(c);
+                        c.net.hold.touch(srv().group.era(), !srv().has(gate::REPLICA));
                         let from = c.out.at();
                         c.out.raw(&b);
                         c.sent = c.sent.max(sent);
@@ -983,6 +1042,7 @@ impl Worker {
                 for id in paused {
                     self.client(id, |w, s, c| {
                         c.flags &= !state::PAUSED;
+                        c.info.paused.store(false, SeqCst);
                         srv().interest.blocked.fetch_sub(1, Relaxed);
                         w.go_on(s, c);
                     });
@@ -1562,6 +1622,9 @@ impl Worker {
 
     /// Runs the requests in `data` and returns how many bytes are done with.
     fn requests(&mut self, c: &mut Client, data: &[u8]) -> usize {
+        if c.info.mc {
+            return self.lines(c, data);
+        }
         // SAFETY: the words are dropped below, before `data` goes away.
         let data: &'static [u8] = unsafe { std::mem::transmute(data) };
         let mut at = 0;
@@ -1655,9 +1718,7 @@ impl Worker {
                         Some(w) => {
                             let a: Vec<&[u8]> = w.iter().map(|x| &x[..]).collect();
                             if a[0].eq_ignore_ascii_case(b"post") || a[0].eq_ignore_ascii_case(b"host:") {
-                                // A web browser was tricked into talking to us.
-                                crate::log::warn("Possible SECURITY ATTACK detected: a web request came in");
-                                c.flags |= state::CLOSING;
+                                web(c);
                                 break;
                             }
                             self.one(c, None, 0, &a);
@@ -1693,12 +1754,107 @@ impl Worker {
         self.batch = batch;
         at
     }
+    /// `requests` for a client that speaks Memcached's protocol.
+    fn lines(&mut self, c: &mut Client, data: &[u8]) -> usize {
+        use crate::memcached::{Parsed, parse};
+        if c.out.b.capacity() == 0 {
+            c.out.b = self.page();
+        }
+        let open = epoch::open(!self.t.aside && !self.copies);
+        (c.net.need, c.net.head) = (0, 0);
+        // Clients that did not log in may send small requests only.
+        let limit = if c.authed { config::MAX_BULK.size() } else { 16 << 10 };
+        let mut at = 0;
+        while at < data.len() && c.flags & state::STOPPED == 0 {
+            if at > 0 && self.is_over() {
+                c.flags |= state::LATER;
+                self.put_aside(c);
+                break;
+            }
+            if crate::acl::outdated(c) && !crate::acl::renew(c) {
+                c.flags |= state::CLOSING;
+                break;
+            }
+            let from = c.out.at();
+            let next = match parse(&data[at..], limit) {
+                Parsed::More(need) => {
+                    c.net.need = need;
+                    break;
+                }
+                Parsed::Say { text, end, close } => {
+                    c.out.raw(text.as_bytes());
+                    if close {
+                        end_after_reply(c);
+                    }
+                    end
+                }
+                Parsed::Web => {
+                    web(c);
+                    break;
+                }
+                Parsed::Get { keys, cas, end } => {
+                    let run = |k: &&[u8]| {
+                        let words: [&[u8]; 3] = [b"mc.get", k, b"cas"];
+                        self.line(c, from, false, &words[..2 + cas as usize])
+                    };
+                    if keys.iter().all(run) {
+                        c.out.raw(b"END\r\n");
+                    }
+                    end
+                }
+                Parsed::Run { words, quiet, end } => {
+                    self.line(c, from, quiet, &words);
+                    end
+                }
+            };
+            if c.flags & (state::PAUSED | state::LATER) != 0 {
+                // It was not run, and comes again.
+                self.put_aside(c);
+                break;
+            }
+            at += next;
+        }
+        epoch::open(open);
+        if c.out.b.is_empty() {
+            let b = std::mem::take(&mut c.out.b);
+            self.keep_page(b);
+        }
+        self.t.known = (0, 0, 0);
+        at
+    }
+    /// Runs a command for a request whose answer begins at `from`. False: an error is the whole answer, or it was not run.
+    fn line(&mut self, c: &mut Client, from: usize, quiet: bool, a: &[&[u8]]) -> bool {
+        let (cmd, at) = (srv().table.find(a[0]), c.out.at());
+        if !cmd.is_some_and(|c| c.has(flag::QUICK)) {
+            // Others need not wait for it.
+            self.flush();
+        }
+        self.t.last = clock::ticks();
+        BEGAN.set((self.t.last, exec::lent()));
+        if quiet {
+            c.flags |= state::REPLY_SKIP;
+        }
+        self.one(c, cmd, 0, a);
+        self.t.last = 0;
+        if c.flags & (state::PAUSED | state::LATER) != 0 {
+            c.out.b.truncate(from);
+            return false;
+        }
+        if c.out.b.get(at) != Some(&b'-') {
+            return true;
+        }
+        let e = crate::memcached::error(&c.out.b[at..]);
+        c.out.b.truncate(from);
+        c.out.raw(&e);
+        false
+    }
     /// The client goes on when a pause is over, or the request in the middle of which its own came.
     fn put_aside(&mut self, c: &mut Client) {
         if c.flags & state::LATER != 0 {
             return self.conns().parked.push_back(c.id);
         }
         self.conns().paused.push(c.id);
+        c.info.paused.store(true, SeqCst);
         srv().interest.blocked.fetch_add(1, Relaxed);
     }
     /// Finds the commands of a batch, and asks the processor to fetch what they will need.
@@ -2062,6 +2218,9 @@ fn greet(c: &mut Client, now: u64) {
     let names = if by == "CN" { p.name.into_iter().collect() } else { p.uris };
     let user = |n: &Vec<u8>| sv.acl.user(n).filter(|u| u.is_on());
     if let Some(u) = names.iter().find_map(user) {
+        if !crate::audit::login((&u.name[..], &c.info.addr[..], c.id)) {
+            return;
+        }
         log::verbose(&format!("TLS: Auto-authenticated client as {}", text::quoted(&u.name)));
         return c.login(u);
     }
@@ -2185,18 +2344,25 @@ pub fn is_stranger(addr: &str) -> bool {
     let near = addr.starts_with("127.") || addr.starts_with("[::1]");
     config::PROTECTED.on() && !near && srv().acl.default_user().logs_in_alone()
 }
-/// Opens the sockets that `bind`, `port` and `tls-port` ask for, keeps those that are open and closes the others.
+/// A web browser was tricked into talking to us.
+fn web(c: &mut Client) {
+    crate::log::warn("Possible SECURITY ATTACK detected: a web request came in");
+    c.flags |= state::CLOSING;
+}
+/// Opens the sockets that `bind`, `port`, `tls-port` and `memcached-port` ask for, keeps those that are open and closes
+/// the others.
 pub fn relisten() -> Result<(), String> {
     let c = &srv().config;
     let mut want = vec![];
-    for (item, tls) in [("port", false), ("tls-port", true)] {
+    // Whether it is encrypted, and whether it is for Memcached clients.
+    for (item, kind) in [("port", (false, false)), ("tls-port", (true, false)), ("memcached-port", (false, true))] {
         let port = c.num(item) as u16;
         for (ip, optional) in addresses(c).into_iter().filter(|_| port != 0) {
-            want.push((format!("{ip} {port}"), tls, optional));
+            want.push((format!("{ip} {port}"), kind, optional));
         }
     }
     let mut l = LISTENERS.lock().unwrap();
-    let stays = |x: &Listener| x.unix || want.iter().any(|w| w.0 == x.name && w.1 == x.tls);
+    let stays = |x: &Listener| x.unix || want.iter().any(|w| w.0 == x.name && w.1 == (x.tls, x.mc));
     let (mut now, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut *l).into_iter().partition(stays);
     // SAFETY: the sockets are ours, and the main thread uses them only with the lock.
     let close = |l: &[Listener]| {
@@ -2206,18 +2372,18 @@ pub fn relisten() -> Result<(), String> {
         }
     };
     close(&gone);
-    let open = |name: &str, tls: bool| {
+    let open = |name: &str, (tls, mc): (bool, bool)| {
         let (ip, port) = name.split_once(' ').unwrap();
         let addr = resolve(ip, port.parse().unwrap())?;
         let fd = listen(addr, c.num("tcp-backlog") as i32)?;
-        Ok::<_, std::io::Error>(Listener { fd, tls, unix: false, name: name.into() })
+        Ok::<_, std::io::Error>(Listener { fd, tls, mc, unix: false, name: name.into() })
     };
     let mut new = vec![];
-    for (name, tls, optional) in &want {
-        if now.iter().chain(&new).any(|x: &Listener| x.name == *name && x.tls == *tls) {
+    for (name, kind, optional) in &want {
+        if now.iter().chain(&new).any(|x: &Listener| x.name == *name && (x.tls, x.mc) == *kind) {
             continue;
         }
-        match open(name, *tls) {
+        match open(name, *kind) {
             Ok(x) => new.push(x),
             Err(e) => {
                 let text = text::os(&e);
@@ -2227,7 +2393,7 @@ pub fn relisten() -> Result<(), String> {
                 let at = name.replace(' ', ":");
                 crate::log::warn(&format!("Warning: Could not create server TCP listening socket {at}: {text}"));
                 close(&new);
-                now.extend(gone.iter().filter_map(|x| open(&x.name, x.tls).ok()));
+                now.extend(gone.iter().filter_map(|x| open(&x.name, (x.tls, x.mc)).ok()));
                 *l = now;
                 crate::cron::wake();
                 return Err(text);
@@ -2252,6 +2418,8 @@ pub struct Listener {
     pub name: String,
     pub fd: i32,
     pub tls: bool,
+    /// For clients that speak Memcached's protocol.
+    pub mc: bool,
     pub unix: bool,
 }
 fn check(n: i32) -> std::io::Result<i32> {
@@ -2396,6 +2564,7 @@ pub fn take_new(l: &Listener) {
             names(fd)
         };
         let refuse = |s: &str| {
+            let s = if l.mc { crate::memcached::error(s.as_bytes()) } else { s.into() };
             // Nobody could read this before the handshake of an encrypted connection.
             let n = if l.tls { 0 } else { s.len() };
             // SAFETY: a new descriptor that nobody else knows.
@@ -2434,6 +2603,7 @@ pub fn take_new(l: &Listener) {
             queued: (-1).into(),
             redir: (-1).into(),
             tls: l.tls,
+            mc: l.mc,
             ..Default::default()
         };
         sv.mail[thread].put(Mail::Accept(Box::new(info)));
@@ -2447,9 +2617,8 @@ pub fn keepalive(fd: i32, secs: i32) {
         option(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3);
     }
 }
-/// Ends the pause of clients.
+/// Clients that had to wait try again.
 pub fn resume() {
-    srv().gate(gate::PAUSED, false);
     srv().mail[..srv().workers].iter().for_each(|m| m.put(Mail::Resume));
     // What a primary sent waits as well.
     srv().mail[srv().workers + crate::server::helper::REPLICA].call();

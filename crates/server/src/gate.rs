@@ -4,13 +4,15 @@ use crate::client::{Client, Gate, state};
 use crate::command::{Command, category, flag};
 use crate::exec::{Args, NO_AUTH, Thread, queue, reject, wrong_arity};
 use crate::server::{gate, srv};
-use crate::{acl, config};
+use crate::{acl, config, group};
 use std::sync::atomic::Ordering::*;
 
 pub const OOM: &str = "OOM command not allowed when used memory > 'maxmemory'.";
 pub const READ_ONLY: &str = "READONLY You can't write against a read only replica.";
 pub const LOADING: &str = "LOADING Valkey is loading the dataset in memory";
 pub const STALE: &str = "MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.";
+const NO_LEADER: &str = "MASTERDOWN The group has no leader at the moment, so nobody knows which changes count.";
+const CLUSTER_DOWN: &str = "CLUSTERDOWN The cluster is down";
 pub const FEW: &str = "NOREPLICAS Not enough good replicas to write.";
 pub const BUSY: &str = "BUSY Valkey is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.";
 pub const BUSY_FUNCTION: &str =
@@ -86,8 +88,26 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
         return false;
     }
     // A primary has all slots. What the server loads from its own disk is not for others.
-    let routed = gates & gate::REPLICA != 0 && !obeyed && me.id != 0 && config::CLUSTER.on();
-    if routed && crate::server::srv().failover.goes() {
+    let follows = gates & gate::REPLICA != 0 && !obeyed && me.id != 0;
+    let routed = follows && config::CLUSTER.on();
+    let lacks = if follows && gates & gate::LOADING == 0 { sv.group.lacks() } else { group::LED };
+    if lacks != group::LED {
+        let slot = routed && crate::cluster::for_primary(me, cmd, a, write).is_some();
+        if lacks == group::SOON {
+            // There will be a leader in a moment, here or at another server. A read gets its answer when that is certain.
+            if write || may_send || slot || cmd.has(flag::SEEKS) {
+                me.flags |= state::PAUSED;
+                return false;
+            }
+        } else if write || slot || any & flag::LOOKS != 0 && !stale_ok && sv.group.unsure() {
+            if routed && cmd.has(flag::EXEC) {
+                me.end_multi();
+            }
+            t.st.per(cmd.id).rejected.add(1);
+            reject(t, me, None, if routed { CLUSTER_DOWN } else { NO_LEADER });
+            return false;
+        }
+    } else if routed && sv.failover.goes() {
         // The other server does not lead yet and would send the client back. Nothing changes until it does: who wants to
         // change something waits, and all others get their answer here.
         if write || may_send {
@@ -135,7 +155,9 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     if gates & gate::MIN_REPLICAS != 0 && write && !obeyed && !crate::repl::enough_replicas() {
         return no(me, FEW);
     }
-    if gates & gate::REPLICA != 0 && write && !obeyed && config::REPLICA_READ_ONLY.on() {
+    // A server of a group that loads its data does not know yet whether it will lead.
+    let loads = gates & gate::LOADING != 0 && sv.group.on() && !loading_ok;
+    if gates & gate::REPLICA != 0 && write && !obeyed && srv().read_only() && !loads {
         return no(me, READ_ONLY);
     }
     if me.gate.0 & Gate::PUBSUB != 0
@@ -180,6 +202,20 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
         me.flags |= state::PAUSED;
         return false;
     }
+    // A command that only waits in a transaction needs no keys yet.
+    if gates & gate::TAKEOVER != 0 && me.id != 0 && (me.multi.is_none() || cmd.has(flag::EXEC)) {
+        match crate::takeover::ready(t, me, cmd, a) {
+            Ok(true) => {}
+            Ok(false) => {
+                me.flags |= state::PAUSED;
+                return false;
+            }
+            Err(e) => {
+                reject(t, me, Some(cmd), &e);
+                return false;
+            }
+        }
+    }
     if me.multi.is_some()
         && !cmd.has(flag::EXEC)
         && !matches!(cmd.name.as_str(), "discard" | "multi" | "watch" | "quit" | "reset")
@@ -187,23 +223,35 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
         queue(me, cmd, a);
         return false;
     }
-    if any & flag::ADMIN != 0 && crate::audit::on() {
-        record(me, cmd, a);
+    if (any & flag::ADMIN != 0 && crate::audit::on() || gates & gate::AUDIT != 0)
+        && !obeyed
+        && me.id != 0
+        && !record(me, cmd, a)
+    {
+        reject(t, me, Some(cmd), crate::audit::NO_LINE);
+        return false;
     }
     true
 }
-/// Administrative commands stand in the audit file, those of a transaction when EXEC comes.
+/// Administrative commands and those that touch keys of `audit-keys` stand in the audit file, those of a transaction when
+/// EXEC comes. False: there is no line, and nothing may happen without one.
 #[cold]
-fn record(me: &Client, cmd: &Command, a: Args) {
-    let who = (&me.user.name[..], &me.info.addr[..], me.id);
-    // A replica tells all the time how far it is.
-    if cmd.has(flag::ADMIN) && !(cmd.name == "replconf" && me.flags & state::REPLICA != 0) {
-        crate::audit::command(who, a, |i| crate::cmd::admin::secret(cmd, a, i));
-    }
-    if cmd.has(flag::EXEC) {
-        for q in me.multi.iter().flat_map(|m| &m.queue).filter(|q| q.cmd.has(flag::ADMIN)) {
+pub fn record(me: &Client, cmd: &Command, a: Args) -> bool {
+    let info = if me.flags & state::SCRIPT != 0 { srv().client(me.id) } else { None };
+    let who = (&me.user.name[..], &info.as_ref().unwrap_or(&me.info).addr[..], me.id);
+    let line = |cmd: &Command, a: Args| {
+        // Servers of one group and replicas talk to each other all the time.
+        let between = cmd.real() == "group|hear" || cmd.name == "replconf" && me.flags & state::REPLICA != 0;
+        let done = !cmd.has(flag::ADMIN)
+            || between
+            || crate::audit::command(who, a, |i| crate::cmd::admin::secret_there(cmd, a, i));
+        done && (!srv().has(gate::AUDIT) || crate::audit::touches(who, cmd, a))
+    };
+    let queued = || {
+        me.multi.iter().flat_map(|m| &m.queue).all(|q| {
             let a: Vec<&[u8]> = q.args.iter().map(|x| &x[..]).collect();
-            crate::audit::command(who, &a, |i| crate::cmd::admin::secret(q.cmd, &a, i));
-        }
-    }
+            line(q.cmd, &a)
+        })
+    };
+    line(cmd, a) && (!cmd.has(flag::EXEC) || queued())
 }

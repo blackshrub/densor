@@ -232,7 +232,9 @@ fn config_set(c: &mut Ctx, a: Args) -> Res {
 fn apply(c: &mut Ctx, name: &str) -> Result<(), String> {
     let sv = c.sv;
     match name {
-        "port" => net::relisten().map_err(|_| "Unable to listen on this port. Check server logs.".into()),
+        "port" | "memcached-port" => {
+            net::relisten().map_err(|_| "Unable to listen on this port. Check server logs.".into())
+        }
         "tls-auto-reload-interval" => Ok(()),
         n if n.starts_with("tls-") => {
             if !crate::tls::configure() {
@@ -255,6 +257,10 @@ fn apply(c: &mut Ctx, name: &str) -> Result<(), String> {
             crate::http::relisten()
         }
         "dir" => enter_dir(),
+        "audit-events" | "audit-keys" => {
+            crate::audit::configure();
+            Ok(())
+        }
         "tracking-table-max-keys" => {
             sv.tracking.limit();
             Ok(())
@@ -440,6 +446,32 @@ pub fn secret(cmd: &Command, a: Args, i: usize) -> bool {
         "migrate" => is(a[i - 1], "auth") || is(a[i - 1], "auth2") || (i > 1 && is(a[i - 2], "auth2")),
         _ => false,
     }
+}
+/// The same for the audit file. Which user got which rights has to stand there, and their passwords have not: a word that
+/// is no rule may be a password whose first character was forgotten.
+pub fn secret_there(cmd: &Command, a: Args, i: usize) -> bool {
+    const RULES: [&str; 14] = [
+        "on",
+        "off",
+        "reset",
+        "nopass",
+        "resetpass",
+        "allkeys",
+        "resetkeys",
+        "allcommands",
+        "nocommands",
+        "allchannels",
+        "resetchannels",
+        "alldbs",
+        "resetdbs",
+        "clearselectors",
+    ];
+    if cmd.real() != "acl|setuser" {
+        return secret(cmd, a, i);
+    }
+    i > 2
+        && !matches!(a[i].first(), Some(b'+' | b'-' | b'~' | b'%' | b'&' | b'('))
+        && !RULES.iter().any(|r| is(a[i], r))
 }
 /// Shows a command to everybody who listens with MONITOR.
 #[cold]

@@ -12,8 +12,8 @@ bench/switch.py "valkey-server" "densor-server"
 
 The list of commands and the differences are in [COMPATIBILITY.md](COMPATIBILITY.md).
 
-> An OK of Densor does not yet mean that a second server has your write. Until that is built, keep nothing in it that you
-> cannot load again from somewhere else.
+> Densor is new, and nobody from outside has audited it. Keep the way back open until you trust it: your old server can
+> follow Densor. In a [group of three](GROUP.md) an `OK` means that a second server has the write.
 
 | You run | The way over | Who stands still | The way back |
 |---|---|---|---|
@@ -21,7 +21,7 @@ The list of commands and the differences are in [COMPATIBILITY.md](COMPATIBILITY
 | [Valkey 8.1 and 9.2](#redis-valkey-redict-keydb) | works, while it runs | writes, for a moment | works, while it runs |
 | [Redict 7.3](#redis-valkey-redict-keydb) | works, while it runs | writes, for a moment | works, while it runs |
 | [KeyDB 6.3](#redis-valkey-redict-keydb) | works, while it runs | writes, for a moment | works, while it runs |
-| [Dragonfly 2.2](#dragonfly) | works, with a file | writes, while the file is written and read | works, while it runs |
+| [Dragonfly 2.2](#dragonfly) | works, while it runs | nobody | works, while it runs |
 | [Amazon ElastiCache, Redis Cloud](#managed-services) | with an exported `.rdb` file | writes, while it is exported and read | with a file |
 | [A cluster of Redis or Valkey](#a-cluster) | next | | |
 | [Garnet, Kvrocks](#garnet-and-kvrocks) | next | | |
@@ -37,11 +37,11 @@ densor-server --check 10.0.0.5:6379                # --user NAME, --pass and --t
 This connects to the server you have, reads for some seconds and changes nothing there. From a trial with Valkey 9.2.2:
 
 ```
-Valkey 9.2.2 at 10.0.0.5:6379, 252,401 keys
+Valkey 9.2.2 at 10.0.0.5:6379, 315,501 keys
 
-Commands   20 different ones used since its start, 2 missing
-           here: readonly (1 call), hotkeys|get (1 call)
-Data       string 78%, hash 15%, list 1%, zset 1%, set 1%,
+Commands   18 different ones used since its start, 1 missing
+           here: hotkeys|get (1 call)
+Data       string 79%, hash 15%, list 1%, set 1%, zset 1%,
            stream under 1%, all of the 20,001 tried can move
 Memory     …
 Functions  1 library, it loads
@@ -138,15 +138,22 @@ nothing about it, they leave and ask again. Densor notices and writes the next c
 file of Redis 8.12, and cannot follow it either. Densor reads the files of both, and both can follow it.
 
 **Sentinel** goes on as it is. Densor answers as Redis does, and Sentinels of Valkey 7.2 put a replica in the place of a
-dead primary in all 221 checks of their own test suite.
+dead primary in all 221 checks of their own test suite. A [group of three](GROUP.md) needs no Sentinels: its servers answer
+the same questions, so clients that know Sentinel stay as they are. [How a running server becomes a
+group](GROUP.md#bring-a-running-server-along).
 
 **Files work too.** Densor starts with the `dump.rdb` or the `appendonlydir` of your server in its folder, and writes both
 in the same form.
 
 ## Dragonfly
 
-Dragonfly does not serve replicas of other makers, and follows them itself. So the way to Densor goes through a file, and
-the way back does not.
+Dragonfly does not serve replicas of other makers, and follows them itself. So there are two ways to Densor, and the way back
+is the same for both.
+
+**While it runs:** Densor takes its place and fetches the data, as [described below](#change-the-address-first-the-data-follows).
+Nobody waits longer than it takes to fetch a key.
+
+**With a file,** when you want to compare everything before the first client comes:
 
 ```sh
 # 1. Writes wait, for one hour at most, and reads go on. Then Dragonfly writes densor.rdb into its folder.
@@ -190,20 +197,40 @@ valkey-cli -h 10.0.0.6 -p 6380 dbsize                            # must fit the 
 ```
 
 We have not tried it with a file from these two services yet. What changed between the export and the switch is missing,
-which is fine for a cache. For everything else see the next part.
+which is fine for a cache. For everything else see [the next part](#change-the-address-first-the-data-follows).
 
-## What comes next: change the address first, the data follows
+## Change the address first, the data follows
 
-Replicas and files depend on what the old server allows. The next step needs nothing but its normal commands:
+For a server that lets nobody follow it. This needs only its normal commands, such as `SCAN`, `DUMP` and `PTTL`:
 
 ```sh
-densor-server --port 6379 --takeover old-server:6379      # not built yet
+densor-server --port 6379 --dir /data --takeover 10.0.0.5:6379     # --primaryuser and --primaryauth if it wants a login
+redis-cli -h 10.0.0.6 info replication | grep takeover             # connecting, copying, done
 ```
 
-Your application uses Densor from the first second. A key that is not here yet is fetched from the old server at the moment
-somebody asks for it, and the rest comes in the background. Every change also goes to the old server, so it stays complete
-and you can return by changing the address back. That works with everything that speaks the Redis protocol: Dragonfly,
-Garnet, Kvrocks, ElastiCache, MemoryDB, Redis Cloud, and clusters.
+1. Start Densor like this with an empty folder, and give all programs that write its address at the same moment. What somebody
+   still writes to the old server after a key was fetched does not come over.
+2. Your application works from the first second. A command that needs a key which is not here yet waits until Densor has
+   fetched it. All others come in the background.
+3. `takeover_state:done` says that everything is here. The old server is not needed any more. Start Densor without `--takeover`
+   from then on.
+
+Tried on 27 December 2026 with Dragonfly 2.2.1, Valkey 9.2.2 and Redis 8.12.2, four clients and 14 kinds of keys. Each time
+all 12,000 answers were those of a server that had the data from the start, 1,682 to 6,233 of them given while the data still
+came, and at the end 211,946 keys were compared without a difference.
+
+While the data comes:
+
+- `KEYS`, `SCAN` and `DBSIZE` show what has arrived. `SWAPDB`, `REPLICAOF`, `SORT` with patterns and scripts that use keys
+  they did not name are refused.
+- If the old server does not answer, commands for keys that are here go on. The others get an error after `repl-timeout`, and
+  Densor tries again. `takeover_last_error` in `INFO replication` has the reason.
+- The old server keeps what it had when you moved. To return, let it follow Densor after `done`
+  (`replicaof 10.0.0.6 6379` at Valkey, Redis or Dragonfly), and change the address back.
+
+It was not tried with ElastiCache, MemoryDB or Redis Cloud yet, and not over TLS.
+
+## What comes next
 
 ### A cluster
 
@@ -212,11 +239,12 @@ client: with `cluster-enabled yes` Densor and its replicas answer clients in clu
 `CLUSTER FAILOVER` moves the role to a replica. Tried with redis-py 8.2.1 and ioredis 6.2.0, which counted while the roles
 changed four times. No answer was lost and none came out of order.
 
-What is missing is the way over: Densor cannot follow all primaries of a cluster at once yet. That is next.
+What is missing is the way over: Densor cannot follow or take over all primaries of a cluster at once yet. That is next.
 
 ### Garnet and Kvrocks
 
-Both refuse `PSYNC` and write files of their own. Their keys come over with `--takeover`.
+Both refuse `PSYNC` and write files of their own. Kvrocks gives its values with `DUMP`, but the whole way was not tried yet.
+Garnet does not, so Densor has to read them type by type. That is next.
 
 ### Memcached
 

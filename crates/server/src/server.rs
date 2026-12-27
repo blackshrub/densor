@@ -26,6 +26,10 @@ pub mod gate {
     pub const BUSY: u32 = 1 << 8;
     /// The data of a primary comes in, and clients see the old data until all of it is here.
     pub const ASIDE: u32 = 1 << 9;
+    /// Some keys may still be on the server that this one takes over from.
+    pub const TAKEOVER: u32 = 1 << 10;
+    /// `audit-keys` names keys, and who touches one stands in the audit file.
+    pub const AUDIT: u32 = 1 << 11;
 }
 
 /// A counter that one thread changes and all may read.
@@ -274,6 +278,7 @@ impl Pause {
         }
         self.all.store(p.iter().any(|x| x.1), SeqCst);
         if p.iter().all(|x| x.0 == 0) {
+            srv().gate(gate::PAUSED, false);
             net::resume();
         }
     }
@@ -337,6 +342,9 @@ pub struct Server {
     pub repl: repl::Repl,
     pub link: link::Link,
     pub failover: crate::failover::Failover,
+    pub group: crate::group::State,
+    /// Nobody sees a change before it is in the stream, because others wait for its place there.
+    pub hides: AtomicBool,
     /// Refused by the access rules: logins, commands, keys, channels.
     pub denied: [AtomicU64; 6],
     pub errors: Mutex<BTreeMap<String, u64>>,
@@ -390,7 +398,14 @@ pub mod helper {
     pub const COPY: usize = 4;
     /// Hands keys over to other servers.
     pub const MOVE: usize = 5;
-    pub const ALL: usize = 6;
+    /// Fetches keys that clients wait for from an older server.
+    pub const FETCH: usize = 6;
+    /// Finds all others there. The threads from `BRING` on bring them.
+    pub const FILL: usize = 7;
+    pub const BRING: usize = 8;
+    /// Decides with other servers who leads.
+    pub const GROUP: usize = 12;
+    pub const ALL: usize = 13;
 }
 impl Server {
     /// Makes the one server of this process.
@@ -408,7 +423,12 @@ impl Server {
             .filter(|l| l[0].eq_ignore_ascii_case("rename-command") && l.len() == 3)
             .map(|l| (l[1].clone(), l[2].clone()))
             .collect();
-        let table = Table::new(&crate::cmd::handlers(), &renamed)?;
+        let mut handlers = crate::cmd::handlers();
+        if config.text("group").is_empty() {
+            // Only the servers of a group answer what clients ask a Sentinel.
+            handlers.retain(|name, _| !name.starts_with("sentinel"));
+        }
+        let table = Table::new(&handlers, &renamed)?;
         assert!(table.all.len() <= COMMANDS);
         let limit = config.num("maxmemory");
         let memory = if limit > 0 { limit as u64 } else { machine_memory() };
@@ -435,6 +455,8 @@ impl Server {
             repl: Default::default(),
             link: Default::default(),
             failover: Default::default(),
+            group: crate::group::State::new(&config.text("group"), config.num("group-patience"))?,
+            hides: Default::default(),
             denied: Default::default(),
             errors: Default::default(),
             error_count: Default::default(),
@@ -473,6 +495,15 @@ impl Server {
         self.gate(gate::MEMORY, config::MAX_MEMORY.on());
         self.log.adjust();
         repl::adjust();
+    }
+    /// Replies to changes before this place may go out.
+    #[inline(always)]
+    pub fn safe(&self) -> u64 {
+        if self.group.on() { self.group.safe() } else { self.log.safe() }
+    }
+    /// Only the primary changes the data of this server.
+    pub fn read_only(&self) -> bool {
+        self.has(gate::REPLICA) && (config::REPLICA_READ_ONLY.on() || self.group.on())
     }
     /// Commands look at the reason only when there may be one.
     pub fn look_at_disk(&self) {

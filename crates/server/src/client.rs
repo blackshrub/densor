@@ -100,6 +100,8 @@ pub struct Info {
     pub addr: String,
     pub laddr: String,
     pub tls: bool,
+    /// It speaks Memcached's protocol.
+    pub mc: bool,
     pub since: u64,
     pub names: Mutex<Names>,
     /// Number of its user.
@@ -129,6 +131,8 @@ pub struct Info {
     /// Bytes that are free as soon as it is closed, for a client that has to go.
     pub leaving: AtomicI64,
     pub commands: Count,
+    /// Its command waits until somebody leads, or until a pause is over.
+    pub paused: AtomicBool,
     /// The connection is closed.
     pub dead: AtomicBool,
     /// The descriptor went back to the system, and may stand for something else by now.
@@ -259,8 +263,38 @@ pub struct Hold {
     /// So many news about keys came since the output was empty, and so many bytes it grew for them that no write has seen.
     pub news: u32,
     pub fresh: usize,
+    /// In a group: a request looked at data since the last write. What the output needs before it may go, 0 if nothing.
+    /// And the era in which this client began to look at data, 0 if it did not yet: in another one it may be other data.
+    touched: bool,
+    needs: u64,
+    era: u64,
 }
 impl Hold {
+    /// The client learns something about the data. The node of a cluster says itself that it does not lead any more, and
+    /// a leader (`leads`) has everything that anybody was told. With any other server a client that goes on would not
+    /// notice that the data is older now, so its connection ends.
+    #[inline(always)]
+    pub fn touch(&mut self, era: u64, leads: bool) {
+        if self.era == 0 || !self.touched && self.needs == 0 && (leads || crate::config::CLUSTER.on()) {
+            self.era = era;
+        }
+        self.touched = true;
+    }
+    /// The same as `look` for a server in a group, whose stream ends at `head`. None: nobody knows any more whether the
+    /// changes count that the output tells about.
+    pub fn look_in_group(&mut self, end: usize, head: impl Fn() -> u64, safe: u64, era: u64) -> Option<usize> {
+        if (self.touched || self.needs != 0) && self.era != era {
+            return None;
+        }
+        if std::mem::take(&mut self.touched) {
+            self.needs = head();
+        }
+        let go = self.look(end, self.needs, safe);
+        if go == end {
+            self.needs = 0;
+        }
+        Some(go)
+    }
     /// The output ends at `end` now, and what is new in it waits for the change at `place`. The log has all changes
     /// before `safe`. Returns up to where the output may go.
     pub fn look(&mut self, end: usize, place: u64, safe: u64) -> usize {

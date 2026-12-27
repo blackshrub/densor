@@ -5,18 +5,18 @@ Apache-2.0, without a licence key and without a limit on cores, memory, servers 
 
 **Next, in this order**
 
-1. A confirmed write that survives the loss of a server. Densor is not announced as ready for production before this works.
-2. A replica that follows all primaries of a running cluster at once. Clients in cluster mode work already.
-3. Scripts on all cores.
-4. The rest of the list below, starting with what most makers sell.
+1. A replica that follows all primaries of a running cluster at once. Clients in cluster mode work already.
+2. Scripts on all cores.
+3. The rest of the list below, starting with what most makers sell.
 
 ## Coming from another server
 
 [SWITCHING.md](SWITCHING.md) says for each product how to move over and back, and what was tried. Being built:
 
-- `--takeover`, where the application changes its address first and the data follows, from every server that speaks the Redis
-  protocol, managed ones included
-- a replica that follows all primaries of a cluster at once
+- `--takeover` for clusters and for Garnet, which does not know `DUMP`, and a trial with the managed services. It works with
+  single servers of Valkey, Redis and Dragonfly.
+- an old server that stays complete while Densor stands in front of it
+- a replica that follows all primaries of a cluster at once, and a [group](GROUP.md) that follows a running server
 - the text protocol of Memcached
 
 ## What others keep for a paid edition
@@ -31,12 +31,12 @@ Read on 27 December 2026 on the pages of the makers. The names lead to the page 
 | All cores, all memory | [Dragonfly][d] above 100 vCPU, [Redis Software][rk] by shard, [Aerospike][al] above 8 servers | **works**, no limit |
 | Upgrade without an error | [Redis][ro], [Aerospike][a], [Hazelcast][h], [GridGain][g] | **works** with a replica; with one server: [10](#10-back-at-once-after-a-restart) |
 | A copy in another data centre | [Aerospike][a], [Hazelcast][h], [GridGain][g], [AWS][wg] | **works** over TLS; packed on the way: [3](#3-a-copy-in-another-data-centre) |
-| A confirmed write survives the loss of a server | [Aerospike][a], [Hazelcast][h], [AWS MemoryDB][wm] | next, [1](#1-a-confirmed-write-survives-the-loss-of-a-server) |
+| A confirmed write survives the loss of a server | [Aerospike][a], [Hazelcast][h], [AWS MemoryDB][wm] | **works**, [1](#1-a-confirmed-write-survives-the-loss-of-a-server) |
 | Several data centres that all accept writes | [Redis][ro], [Aerospike][ax], [Hazelcast][h], [AWS MemoryDB][wr] | planned, [2](#2-several-data-centres-that-all-accept-writes) |
 | Backups to object storage on a schedule | [Redis][rb], [Hazelcast][h], [GridGain][g] | planned, [4](#4-any-moment-of-the-past) |
 | Return to any moment | [GridGain][g] | planned, [4](#4-any-moment-of-the-past) |
 | Encrypted files | [Aerospike][a] | planned, [5](#5-files-that-only-you-can-open) |
-| A record of who did what | [Redis][ra], [Aerospike][aa], [Hazelcast][h] | planned, [6](#6-a-record-nobody-can-change) |
+| A record of who did what | [Redis][ra], [Aerospike][aa], [Hazelcast][h] | **works**, [6](#6-a-record-nobody-can-change) |
 | Users from the company directory, single sign-on | [Redis][rc], [Aerospike][a], [Hazelcast][h] | planned, [7](#7-one-login-for-the-company) |
 | More data than memory | [Redis][rc], [AWS][wt] | planned, [8](#8-more-data-than-memory) |
 | Changes to and from other systems | [Redis][rc], [Aerospike][a], [Hazelcast][h], [GridGain][g] | planned, [9](#9-every-change-as-a-stream) |
@@ -55,14 +55,16 @@ without a second process.
 
 ### 1. A confirmed write survives the loss of a server
 
-Three servers form a group. `OK` leaves the server when two of them hold the change, and nobody reads a change before
-that. All keys share one stream of changes, so a group needs a single agreement, where a cluster needs one for each shard.
-`MULTI` and scripts are covered, whatever keys they use. Clients find the new primary through the support for Sentinel or
-clusters that they already have.
+**This works.** Three servers form a group. `OK` leaves the server when two of them hold the change, and nobody reads a
+change before that. All keys share one stream of changes, so a group needs a single agreement, where a cluster needs one for
+each shard. `MULTI` and scripts are covered, whatever keys they use. Clients find the new leader through the support for
+Sentinel or clusters that they already have. [GROUP.md](GROUP.md) is the guide.
 
-Two tests decide whether it is finished. A simulation loses messages, servers and disks in every order and checks each
-answer. A second test takes servers away under load and counts answered writes that are gone, for Densor and for every
-server on the [scoreboard](SCOREBOARD.md).
+Two tests look for a lost answer. A simulation loses messages, servers and disks in every order and checks each answer. A
+second test takes real servers away under load and counts answered writes that are gone, for Densor and for others.
+
+Next: the numbers of that test for every server on the [scoreboard](SCOREBOARD.md), a follower that passes requests on to
+the leader, so that any address works for any client, and members that come and go without a restart.
 
 ### 2. Several data centres that all accept writes
 
@@ -90,9 +92,11 @@ writes them and cannot read them, so whoever breaks into it does not get last ye
 
 ### 6. A record nobody can change
 
-Logins, refused commands, changes of settings and rights, and the commands you choose. Each entry carries the checksum of
-the one before, and the server signs the chain with ML-DSA. A line that somebody removes or edits leaves a break that a
-check finds.
+This works. Logins, refused requests, administrative commands and access to the keys you choose get a line before the client
+gets its answer. Each line carries the checksum of the one before, and the server signs the chain with ML-DSA. A line that
+somebody removes or edits leaves a break that a check finds, without the server and without a secret. The paid original
+sends its events to another program and [says][ra] that it prefers to lose some of them over stopping the database. Here
+`audit-strict yes` turns that around for those who have to. [AUDIT.md](AUDIT.md) is the guide.
 
 ### 7. One login for the company
 
@@ -139,7 +143,7 @@ A data store stays for ten or twenty years. This is what keeps it from being the
 
 | | Works | Planned |
 |---|---|---|
-| **Quantum computers** | Keys for a connection from X25519 with ML-KEM-768, or from ML-KEM-1024. Certificates signed with ML-DSA (FIPS 204) for servers, clients and replicas, with a second certificate for older clients. AES-256. Checked with OpenSSL 3.5.9 | Sealed backups, a signed audit record, signed releases |
+| **Quantum computers** | Keys for a connection from X25519 with ML-KEM-768, or from ML-KEM-1024. Certificates signed with ML-DSA (FIPS 204) for servers, clients and replicas, with a second certificate for older clients. An [audit record](AUDIT.md) signed with ML-DSA. AES-256. Checked with OpenSSL 3.5.9 | Sealed backups, signed releases |
 | **New algorithms** | Certificates, key exchange and ciphers change while the server runs | The same for keys of files. Argon2id for stored passwords |
 | **New machines** | Up to 1,024 threads. Up to 2 TiB of records for one server, larger collections come on top. io_uring where the kernel has it, epoll elsewhere | ARM64 and several sockets, measured. Blocks on NVMe and on memory behind CXL |
 | **Dates** | Keys can end in any year up to 19,000. 2038 and 2106, where 32 bits run out, are years like any other | |

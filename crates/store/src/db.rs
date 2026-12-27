@@ -4,6 +4,7 @@ use crate::bytes::{Rng, hash, seed};
 use crate::chunk::Chunk;
 use crate::epoch::{Epochs, wait_holding, wait_open, worked};
 use crate::index::{HEAPED, Hit, Segment, TAG_BITS, Table, prefetch};
+use crate::marks::Marks;
 use crate::pack;
 use crate::record::{EDITED, EXP, HEAP, KeyCode, Kind, PACKED, Rec, SEEN, SEEN_ONE, flags, racy_copy, room, write};
 use crate::snap::Snapshots;
@@ -88,6 +89,8 @@ pub struct Store {
     bits: u32,
     pub cluster: bool,
     pub snaps: Snapshots,
+    /// What needs no look at the server that this one takes over from.
+    pub marks: Marks,
     next_id: AtomicU32,
     /// Values that a background thread frees.
     pub lazy: Mutex<Vec<Value>>,
@@ -189,6 +192,7 @@ impl Store {
             bits,
             cluster,
             snaps: Snapshots::default(),
+            marks: Marks::new(dbs * 2),
             next_id: AtomicU32::new(0),
             lazy: Mutex::new(vec![]),
             lazy_count: AtomicU64::new(0),
@@ -867,6 +871,12 @@ impl Db {
     }
     fn cut(&self, s: &Store, l: &mut Local, h: u64, hit: &Hit, free: bool, last: bool) {
         let (r, loc) = (hit.rec, hit.loc());
+        if s.marks.on() {
+            // Before the entry goes: a reader looks for the entry first, and then for the mark.
+            let mut k = vec![];
+            r.put_key(&mut k);
+            s.marks.add(self.number.load(Relaxed) as usize, &k);
+        }
         if free {
             self.free(s, h, &r, loc);
         }

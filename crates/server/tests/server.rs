@@ -15,10 +15,16 @@ mod audit;
 mod check;
 #[path = "server/cluster.rs"]
 mod cluster;
+#[path = "server/group.rs"]
+mod group;
 #[path = "server/http.rs"]
 mod http;
 #[path = "server/load.rs"]
 mod load;
+#[path = "server/memcached.rs"]
+mod memcached;
+#[path = "server/takeover.rs"]
+mod takeover;
 #[path = "server/tls.rs"]
 mod tls;
 
@@ -31,12 +37,16 @@ struct Server {
 impl Server {
     /// Starts one with a folder and a port of its own on this machine.
     fn start(args: &[&str]) -> Server {
+        Server::at(None, args)
+    }
+    /// The same with a port that others have to know before.
+    fn at(port: Option<u16>, args: &[&str]) -> Server {
         static COUNT: AtomicUsize = AtomicUsize::new(0);
         loop {
             let (n, id) = (COUNT.fetch_add(1, SeqCst), std::process::id());
             let dir = std::env::temp_dir().join(format!("densor-test-{id}-{n}"));
             std::fs::create_dir_all(&dir).unwrap();
-            let port = 20000 + ((id as usize * 32 + n) % 12000) as u16;
+            let port = port.unwrap_or(20000 + ((id as usize * 32 + n) % 12000) as u16);
             let args = args.iter().map(|a| a.to_string()).chain(["--port".into(), port.to_string()]).collect();
             let mut s = Server { p: Server::run(&dir, &args), dir, port, args };
             // Another program may have this port.
@@ -444,6 +454,25 @@ fn a_replica_says_soon_that_it_has_everything() {
     }
     // A replica that tells it once a second would need ten.
     assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+}
+/// Sends a signal to a server.
+fn signal(s: &Server, name: &str) {
+    assert!(Command::new("kill").args([name, &s.p.id().to_string()]).status().unwrap().success());
+}
+/// Ending a server while its log gets the first base would lose data, so it refuses that once. Whoever insists is obeyed.
+#[test]
+fn an_end_that_was_refused_can_be_forced() {
+    let mut s = Server::start(&[]);
+    let mut c = s.client();
+    (0..3).for_each(|i| assert_eq!(c.ask(&["set", &i.to_string(), "x"]), "OK"));
+    assert_eq!(c.ask(&["config", "set", "rdb-key-save-delay", "10000000", "appendonly", "yes"]), "OK");
+    until("the first base is on its way", || s.info("aof_rewrite_in_progress") == "1");
+    signal(&s, "-TERM");
+    until("it refuses", || std::fs::read_to_string(s.dir.join("log")).unwrap().contains("can't exit"));
+    until("it goes on", || s.client().try_ask(&["set", "after", "1"]).is_some_and(|a| a == "OK"));
+    assert_eq!(s.client().ask(&["config", "set", "shutdown-on-sigterm", "force"]), "OK");
+    signal(&s, "-TERM");
+    until("it ends", || s.p.try_wait().unwrap().is_some());
 }
 #[test]
 fn a_planned_failover_loses_nothing() {

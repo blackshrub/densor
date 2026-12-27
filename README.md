@@ -1,7 +1,7 @@
 <a href="https://densor.io">
 <picture>
   <source media="(max-width: 600px)" srcset="docs/pictures/pieces-phone.svg">
-  <img width="100%" src="docs/pictures/pieces.svg" alt="Put your cluster back into one server. Memory for 500 million JSON events: Redis 273 GiB in 12 processes, Valkey 271 GiB in 12 processes, Dragonfly 244 GiB in 8 pieces, Densor 70 GiB in one process. That gives 203 GiB back.">
+  <img width="100%" src="docs/pictures/pieces.svg" alt="Put your cluster back into one server. Memory for 500 million JSON events: Redis 272 GiB in 12 processes, Valkey 271 GiB in 12 processes, Dragonfly 244 GiB in 8 pieces, Densor 63 GiB in one process. That gives 210 GiB back.">
 </picture>
 </a>
 
@@ -15,9 +15,10 @@ records that look alike share what they have in common. One process then holds w
 [densor.io](https://densor.io) · [Switching](#switching-costs-one-address) · [Start it](#start-it) · [Scoreboard](docs/SCOREBOARD.md) ·
 [How it works](docs/DESIGN.md) · [Roadmap](docs/ROADMAP.md) · [What is missing](#what-is-missing)
 
-> **On the way to 1.0.** Densor passes 3,310 of 3,378 tests from the suite of Valkey 7.2. It gets the number 1.0 when an `OK`
-> means that a second server has your write, and when the rest of the [roadmap](docs/ROADMAP.md) works. Until then, start it
-> as a replica beside the server you have and compare. Nothing changes for your application until you point it there.
+> **On the way to 1.0.** Densor passes 3,310 of 3,378 tests from the suite of Valkey 7.2. In a [group of three](docs/GROUP.md)
+> an `OK` means that a second server has your write. The number 1.0 comes when the rest of the [roadmap](docs/ROADMAP.md)
+> works. Until then, start it as a replica beside the server you have and compare. Nothing changes for your application
+> until you point it there.
 
 ## Switching costs one address
 
@@ -65,16 +66,16 @@ densor-server --check 10.0.0.5:6379
 |---|---|---|
 | Redis 6.2 to 8.12, Valkey 8.1 and 9.2, Redict 7.3, KeyDB 6.3 | **while it runs, one command** | **the same command** |
 | Redis 5.0 and 6.0 | while it runs, four commands | the same four |
-| Dragonfly 2.2 | with a file, writes wait meanwhile | while it runs |
+| Dragonfly 2.2 | **while it runs: the address first, the data follows** | while it runs |
 | ElastiCache, Redis Cloud | with an exported `.rdb` file | with a file |
-| A cluster, Garnet, Kvrocks, any other server with the Redis protocol | next: the address first, the data follows | next |
+| A cluster, Garnet, Kvrocks | next: the address first, the data follows | next |
 | Memcached | planned: its own protocol | planned |
 | Hazelcast, Ignite, Aerospike, ScyllaDB | planned, and the application changes | |
 
-[SWITCHING.md](docs/SWITCHING.md) has the steps for each of them, and what does not come over. An OK of Densor does not yet
-mean that a second server has your write. Until that is built, keep nothing in it that you cannot load again.
+[SWITCHING.md](docs/SWITCHING.md) has the steps for each of them, and what does not come over. Densor is new, so keep the way
+back open until you trust it: your old server can follow Densor.
 
-The Sentinels you have can watch Densor too. When a primary dies, they put a replica in its place.
+The Sentinels you have can watch Densor too. A [group of three](#an-ok-that-outlives-the-server) needs none.
 
 <picture>
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/tests-phone-dark.svg">
@@ -96,7 +97,7 @@ additional server makes faster.
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/one-key-phone-dark.svg">
   <source media="(max-width: 600px)" srcset="docs/pictures/one-key-phone-light.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/one-key-dark.svg">
-  <img width="100%" src="docs/pictures/one-key-light.svg" alt="Elsewhere a key belongs to one thread, and all clients that want it queue there. In Densor every thread works on every key. When all clients read the same key, Densor answers 18.9 million requests a second on 8 cores, Redis 2.9 million, Valkey 2.2 million, Dragonfly 1.6 million.">
+  <img width="100%" src="docs/pictures/one-key-light.svg" alt="Elsewhere a key belongs to one thread, and all clients that want it queue there. In Densor every thread works on every key. When all clients read the same key, Densor answers 18.7 million requests a second on 8 cores, Redis 2.9 million, Valkey 2.2 million, Dragonfly 1.6 million.">
 </picture>
 
 They say themselves that this stays:
@@ -115,6 +116,21 @@ and scripts may use any keys together, because there are no slots between them.
 Garnet, Memcached and Pogocache also let every thread work on every key. They come closest to Densor in the
 [speed test](#speed).
 
+### One long request keeps nobody waiting
+
+When a thread owns the keys, everybody who needs that thread waits until a long command is done. In Densor the client that
+sent it waits, and the others go on. This is the longest wait among 50,000 requests a second from other clients, in
+milliseconds:
+
+| While one client sends | Densor | Redis | Valkey | Dragonfly |
+|---|--:|--:|--:|--:|
+| `KEYS *` over 5 million keys | 0.3 | 363 | 311 | 0.2 |
+| a Lua script that counts to 100 million | 0.3 | 1,024 | 1,020 | 739 |
+| `ZUNIONSTORE` of two sets with 500,000 members each | 4 | 263 | 326 | 364 |
+| `SMEMBERS` with 1 million names | 7 | 86 | 127 | 60 |
+| `DEL` of a sorted set with 2 million members | 0.1 | 4 | 0.3 | 55 |
+| nothing, for comparison | 0.2 | 1.2 | 0.2 | 0.2 |
+
 ## Most of your memory says the same thing
 
 Sessions, profiles, carts, events: thousands of records with the same field names and often the same values. Most stores
@@ -125,16 +141,42 @@ have nothing to train, to set or to change in the application.
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/memory-phone-dark.svg">
   <source media="(max-width: 600px)" srcset="docs/pictures/memory-phone-light.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/memory-dark.svg">
-  <img width="100%" src="docs/pictures/memory-light.svg" alt="Memory for one record, compared with Redis 8.12: JSON events 151 instead of 587 bytes, 74% less. JSON events in a list 136 instead of 499, 73% less. Hashes with 8 fields 103 instead of 253, 59% less. Names in a set 41 instead of 58, 30% less. Members of a sorted set 31 instead of 42, 25% less. Random bytes 112 instead of 140, 20% less. Short JSON records 203 instead of 237, 14% less.">
+  <img width="100%" src="docs/pictures/memory-light.svg" alt="Memory for one record, compared with Redis 8.12: JSON events in a list 108 instead of 499 bytes, 78% less. JSON events 134 instead of 585, 77% less. Hashes with 8 fields 98 instead of 246, 60% less. Short JSON records 147 instead of 237, 38% less. Names in a set 43 instead of 60, 29% less. Random bytes 104 instead of 137, 24% less. Members of a sorted set 33 instead of 41, 19% less.">
 </picture>
 
 The JSON events are real: what happened on GitHub in four hours, from [GH Archive](https://www.gharchive.org). At the
 [price of ElastiCache](https://aws.amazon.com/elasticache/pricing/) for Valkey, $9.79 for one GiB and month
-(cache.r7g.large, on demand, us-east-1), 500 million of them cost about $1,970 a month less. Each replica saves the same
+(cache.r7g.large, on demand, us-east-1), 500 million of them cost about $2,040 a month less. Each replica saves the same
 amount again.
 
-Two servers need less in one of these cases: Kvrocks for random bytes, because it keeps its data on disk, and Dragonfly
-for the short JSON records.
+Only Kvrocks needs less in one of these cases, for random bytes: it keeps its data on disk.
+
+**A cache keeps more of your data.** Every server got a limit of 2 GB and 20 million JSON events. Densor still had 19.6
+million of them at the end, Pogocache 9.8, Garnet 4.2, Valkey 3.8 and Redis 3.7. So 98 of 100 requests found their record
+in Densor, and 19 of 100 in Redis and Valkey.
+
+## An `OK` that outlives the server
+
+Most stores answer first and copy afterwards. When the server dies in between, a write you were told about is gone.
+[Valkey's own guide](https://valkey.io/topics/cluster-tutorial) says it: "it is possible that Valkey Cluster will lose writes
+that were acknowledged by the system to the client."
+
+Give three Densor servers one setting, and `OK` waits until two of them have the change:
+
+```sh
+densor-server --group "10.0.0.1:6379 10.0.0.2:6379 10.0.0.3:6379"
+```
+
+- They watch each other. When the leader dies, stands still or loses its network for a second, another one leads, with
+  everything that was answered. No Sentinel and no etcd runs beside them.
+- Your client finds the leader with the support for Sentinel or for clusters that it already has.
+- `MULTI` and scripts count as a whole, whatever keys they use. The group has one stream of changes, where a cluster has
+  one for each shard.
+- A leader that was replaced and does not know it gives no old answers.
+
+`bench/faults.sh` is the test: it kills the servers, stops them and cuts their network while clients write, then looks for
+every answered change. It does the same to Valkey and Redis with their Sentinels. [GROUP.md](docs/GROUP.md) says what a group
+promises, what it costs, and how a running Valkey becomes one.
 
 ## What others charge for is free here
 
@@ -148,11 +190,12 @@ than the original.
 | Encryption, login with a certificate | [Aerospike][a], [Hazelcast][h] | **works** |
 | Users, roles and rights | [Aerospike][a], [Hazelcast][h] | **works** |
 | A copy in another data centre | [Aerospike][a], [Hazelcast][h], [GridGain][g], [AWS][wg] | **works** |
-| A confirmed write survives the loss of a server | [Aerospike][a], [Hazelcast][h], [AWS][wm] | next |
+| A confirmed write survives the loss of a server | [Aerospike][a], [Hazelcast][h], [AWS][wm] | **works** |
 | Several data centres that all accept writes | [Redis][ro], [Aerospike][ax], [Hazelcast][h], [AWS][wr] | planned |
 | Backups to object storage, return to any moment | [Redis][rb], [Hazelcast][h], [GridGain][g] | planned |
 | Encrypted files | [Aerospike][a] | planned |
-| Audit record, single sign-on | [Redis][ra], [Aerospike][aa], [Hazelcast][h] | planned |
+| [Audit record](docs/AUDIT.md) that nobody can change unseen | [Redis][ra], [Aerospike][aa], [Hazelcast][h] | **works** |
+| Users from the company directory, single sign-on | [Redis][rc], [Aerospike][a], [Hazelcast][h] | planned |
 | More data than memory | [Redis][rc], [AWS][wt] | planned |
 | Kubernetes operator, metrics, console | [Redis][rm], [Aerospike][a], [Hazelcast][h], [GridGain][g] | [metrics](docs/MONITORING.md) **work**, the rest is planned |
 
@@ -180,33 +223,40 @@ A data store stays for ten or twenty years.
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/speed-phone-dark.svg">
   <source media="(max-width: 600px)" srcset="docs/pictures/speed-phone-light.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/speed-dark.svg">
-  <img width="100%" src="docs/pictures/speed-light.svg" alt="Requests per second on 8 cores, Densor and nine other servers, with 16 requests at once on each connection: reads and writes 15.0 million, next Pogocache with 10.3. Only writes 14.0 million, next Pogocache with 9.2. Some keys more often 16.1 million, next Pogocache with 11.6. All read one key 18.9 million, next Garnet with 8.5. All change one key 4.0 million, next Garnet with 3.6. JSON values 9.8 million, next Pogocache with 8.5. One request at a time 1.63 million, Pogocache 1.65. JSON values one at a time 1.38 million, Pogocache 1.59.">
+  <img width="100%" src="docs/pictures/speed-light.svg" alt="Requests per second on 8 cores, Densor and nine other servers, with 16 requests at once on each connection: reads and writes 14.9 million, next Pogocache with 10.3. Only writes 13.8 million, next Pogocache with 9.2. Some keys more often 15.9 million, next Pogocache with 11.6. All read one key 18.7 million, next Garnet with 8.4. All change one key 4.0 million, next Garnet with 3.5. JSON values 9.8 million, next Pogocache with 8.5. One request at a time 1.63 million, Pogocache 1.66. JSON values one at a time 1.37 million, Pogocache 1.59.">
 </picture>
 
-We measured 41 things against Redis, Valkey, Dragonfly, KeyDB, Garnet, Redict, Kvrocks, Memcached and Pogocache. Densor is
-ahead in 19, level in 10 and behind in 12, and [the scoreboard](docs/SCOREBOARD.md) shows every one of them with all
-numbers. Behind are, among others, the slowest requests at a million a second, the memory of a connection that does
-nothing, and how long others wait during `KEYS`, `SMEMBERS` or a long script. Some of the 12 have been repaired since. They
-count when they have been measured again.
+We measured 62 things against Redis, Valkey, Dragonfly, KeyDB, Garnet, Redict, Kvrocks, Memcached and Pogocache. Densor is
+ahead in 35, level in 14 and behind in 13, and [the scoreboard](docs/SCOREBOARD.md) shows every one of them with all
+numbers. Some of what stands there:
+
+- **It grows with the machine.** With 16 requests at once, one thread answers 1.39 million requests a second and 24 threads
+  26.8 million. Redis reaches its most with 8 threads: 2.5 million.
+- **It stays even.** At a million requests a second, 99 of 100 take less than 0.030 ms and 999 of 1,000 less than 0.039 ms.
+  Pogocache is level with that. Redis needs 0.22 and 0.65 ms.
+- **A disk costs little.** When every write must be on the disk before its answer, Densor takes 4.2 million writes a second,
+  Redis 0.8 million.
+- **It is back soon.** 10 million keys are on the disk in 1.1 seconds (Redis 12.5) and answer 1.2 seconds after a start
+  (Redis 4.7).
+
+Densor is behind Pogocache in a few tests with one request at a time, in one of them with 16, and in the memory of a
+connection that does nothing. Others keep their clients waiting for a shorter time than Densor during `SMEMBERS`, `KEYS` and
+`BGSAVE`. Garnet and Memcached accept more new encrypted connections a second.
 
 The machine was rented for the purpose and did nothing else: Xeon Gold 6336Y, 8 cores for the server, the load on other
-cores of the same machine. [The raw data](bench/results/2026-12-27) is here, and `bench/setup.sh` followed by
+cores of the same machine. [The raw data](bench/results/2026-12-27-2) is here, and `bench/setup.sh` followed by
 `bench/all.sh` repeats all of it on a machine of yours.
 
 ## What is missing
 
-**`OK` does not mean yet that a second server has the write.** Redis, Valkey and Dragonfly answer before a copy exists, and
-when the server dies in that moment, a write you were told about is gone. Densor does the same today. Three servers of
-which two must have the write before the answer goes out are what we build next. Until then, keep nothing in Densor that
-you cannot load again from somewhere else.
+**Nobody from outside has looked at it yet.** The code has had no audit, and nobody we know of runs Densor in production.
 
-- A cluster over several machines. Today it is one server with replicas, and Sentinel for the failover. Clients in cluster
-  mode find all slots in that one server (`cluster-enabled yes`).
+- A cluster over several machines that divide the data. Every server has all of it. Clients in cluster mode find all slots in
+  one server (`cluster-enabled yes`).
 - 21 of the 425 commands of Valkey 9.2.2, twelve of them for its path hash type.
 - Modules, search, vectors, time series, commands for JSON documents.
 - Scripts on several cores at once.
 - Packages, container images, and a test on ARM64.
-- An audit by somebody else, and experience in production.
 
 ## Start it
 

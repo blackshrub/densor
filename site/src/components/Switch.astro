@@ -30,7 +30,7 @@ const shown = from.map((f) => `#picker:has(#from-${f.id}:checked) [data-from='${
     </p>
   </fieldset>
   <p class="care">
-    <b>Before you move:</b> Densor is new. An OK does not yet mean that a second server has your write, so keep nothing in it that you cannot load again from somewhere else. <a href="#missing">What is missing</a>
+    <b>Before you move:</b> Densor is new, and nobody from outside has audited it. Keep the way back open until you trust it: your old server can follow Densor. <a href="#missing">What is missing</a>
   </p>
   {
     from.map((f) => (
@@ -71,9 +71,9 @@ const shown = from.map((f) => `#picker:has(#from-${f.id}:checked) [data-from='${
     <div>
       <Terminal label="Look at the server you have" text="$ densor-server --check 10.0.0.5:6379" />
       <div class="command says" role="region" aria-label="What it answers">
-        <p>Valkey 9.2.2 at 10.0.0.5:6379, 252,401 keys</p>
+        <p>Valkey 9.2.2 at 10.0.0.5:6379, 315,501 keys</p>
         <dl>
-          <div><dt>Commands</dt><dd>20 different ones used since its start, 2 missing here: readonly, hotkeys|get</dd></div>
+          <div><dt>Commands</dt><dd>18 different ones used since its start, 1 missing here: hotkeys|get</dd></div>
           <div><dt>Data</dt><dd>all of the 20,001 tried can move</dd></div>
           <div><dt>Functions</dt><dd>1 library, it loads</dd></div>
         </dl>

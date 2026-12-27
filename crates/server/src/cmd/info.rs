@@ -3,6 +3,7 @@ use super::admin::{help, no_sub};
 use super::{List, is};
 use crate::client::state;
 use crate::exec::{Args, Ctx, NOT_INT, Res, SYNTAX};
+use crate::link::Upstream;
 use crate::server::{BUCKETS, bucket_top, gate, srv};
 use crate::{clock, config, latency, memory, script, text};
 use densor_store::gather;
@@ -161,7 +162,10 @@ fn slow_get(c: &mut Ctx, count: Option<&[u8]>, kind: usize) -> Res {
     Ok(())
 }
 fn role(c: &mut Ctx, _: Args) -> Res {
-    if let Some(l) = crate::link::upstream() {
+    let up = crate::link::upstream();
+    // In a group a server can wait for the choice of a leader.
+    let none = || Upstream { host: String::new(), port: 0, state: "connect", offset: -1 };
+    if let Some(l) = up.or_else(|| c.sv.has(gate::REPLICA).then(none)) {
         c.out.array(5);
         c.out.text("slave");
         c.out.text(&l.host);
@@ -197,20 +201,21 @@ impl Page<'_> {
         self.put(k, format_args!("{:.2}%", part as f64 * 100.0 / whole.max(1) as f64));
     }
 }
-const DEFAULT: [&str; 11] = [
+const DEFAULT: [&str; 12] = [
     "server",
     "clients",
     "memory",
     "persistence",
     "stats",
     "replication",
+    "group",
     "cpu",
     "module_list",
     "errorstats",
     "cluster",
     "keyspace",
 ];
-const ALL: [&str; 14] = [
+const ALL: [&str; 15] = [
     "server",
     "tls",
     "clients",
@@ -218,6 +223,7 @@ const ALL: [&str; 14] = [
     "persistence",
     "stats",
     "replication",
+    "group",
     "cpu",
     "module_list",
     "commandstats",
@@ -231,7 +237,8 @@ pub fn info(c: &Ctx, words: &[&[u8]]) -> String {
     let has = |w: &str| words.iter().any(|x| x == w);
     let everything = has("everything");
     let mut o = String::new();
-    for s in ALL.into_iter().chain(["debug"]) {
+    // Only a server of a group has something to say about it.
+    for s in ALL.into_iter().chain(["debug"]).filter(|s| *s != "group" || c.sv.group.on()) {
         let usual = words.is_empty() || has("default");
         let on = has(s)
             || (usual && DEFAULT.contains(&s))
@@ -267,6 +274,7 @@ fn section(c: &Ctx, name: &str, o: &mut String) {
         "persistence" => about_disk(p),
         "stats" => about_work(p),
         "replication" => crate::repl::info(&mut |k, v| p.put(k, v)),
+        "group" => crate::group::info().into_iter().for_each(|(k, v)| p.put(&k, v)),
         "cpu" => about_cpu(p),
         "debug" => {
             let most =
@@ -328,6 +336,7 @@ pub fn fields(f: &mut dyn FnMut(&str, &dyn Display)) {
         [about_server, about_clients, about_memory, about_disk, about_work, about_cpu, about_tls];
     all.iter().for_each(|about| about(p));
     crate::repl::info(&mut |k, v| p.put(k, v));
+    crate::group::info().into_iter().for_each(|(k, v)| p.put(&k, v));
 }
 /// The commands that somebody sent: calls, microseconds, failures and refusals.
 pub fn commands() -> Vec<(String, [u64; 4])> {
@@ -615,7 +624,9 @@ fn about_work(p: &mut Page) {
     for (k, n) in ["auth", "cmd", "key", "channel", "db", "tls_cert"].iter().zip(&sv.denied) {
         p.put(&format!("acl_access_denied_{k}"), n.load(Relaxed));
     }
+    p.put("audit_lines", crate::audit::LINES.load(Relaxed));
     p.put("audit_errors", crate::audit::ERRORS.load(Relaxed));
+    p.put("audit_left_out", crate::audit::LEFT_OUT.load(Relaxed));
 }
 fn about_tls(p: &mut Page) {
     for (what, serial, secs) in crate::tls::facts() {

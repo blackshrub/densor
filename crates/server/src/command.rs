@@ -26,6 +26,8 @@ pub mod flag {
     pub const ALONE: u64 = 1 << 44;
     /// Goes through the database by itself, and so must not run while this thread holds locks.
     pub const WALKS: u64 = 1 << 45;
+    /// Everything that can tell a client about the data.
+    pub const LOOKS: u64 = WRITE | READONLY | MAY_REPLICATE | WALKS | EXEC | SCRIPT;
     pub const EXEC: u64 = 1 << 43;
     pub const SORT: u64 = 1 << 42;
     pub const SCRIPT: u64 = 1 << 41;
@@ -39,6 +41,8 @@ pub mod flag {
     pub const QUICK: u64 = 1 << 37;
     /// Has one key, its first argument, never waits, and lets others go on.
     pub const ONE: u64 = 1 << 36;
+    /// Asks where the leader of the group is.
+    pub const SEEKS: u64 = 1 << 35;
 }
 /// Categories of commands, for access rules.
 pub mod category {
@@ -434,6 +438,17 @@ fn special(name: &str) -> u64 {
         "flushall" | "flushdb" | "swapdb" | "debug" | "config|resetstat" | "acl|setuser" | "acl|deluser"
         | "acl|setrole" | "acl|load" => flag::ALONE | flag::CLOSED,
         "keys" | "scan" | "randomkey" => flag::WALKS,
+        "cluster|nodes"
+        | "cluster|shards"
+        | "cluster|slots"
+        | "sentinel|get-master-addr-by-name"
+        | "sentinel|get-primary-addr-by-name"
+        | "sentinel|master"
+        | "sentinel|masters"
+        | "sentinel|primaries"
+        | "sentinel|primary"
+        | "sentinel|replicas"
+        | "sentinel|slaves" => flag::SEEKS,
         "clusterscan"
         | "cluster|getkeysinslot"
         | "cluster|countkeysinslot"

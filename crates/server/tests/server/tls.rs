@@ -29,6 +29,19 @@ impl Signer {
         p.distinguished_name.push(DnType::CommonName, "signer");
         Signer(CertifiedIssuer::self_signed(p, KeyPair::generate_for(kind).unwrap()).unwrap(), kind)
     }
+    /// The settings of a server that has a certificate of this signer, with files in a folder of this name.
+    pub(super) fn settings(&self, name: &str) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!("densor-test-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = self.signs("server", 2099);
+        let all = [("ca-cert", self.0.pem()), ("cert", p.files[0].clone()), ("key", p.files[1].clone())];
+        let one = |(what, text): (&str, String)| {
+            let file = dir.join(what);
+            std::fs::write(&file, text).unwrap();
+            [format!("--tls-{what}-file"), file.display().to_string()]
+        };
+        all.into_iter().flat_map(one).collect()
+    }
     /// A certificate that ends with this year.
     fn signs(&self, name: &str, year: i32) -> Pair {
         let mut p = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
@@ -224,25 +237,22 @@ fn new_certificates_need_no_restart() {
 /// The servers talk over their plain ports. Clients that come encrypted hear of the other ones all the same.
 #[test]
 fn a_cluster_tells_both_ports() {
-    let (ca, on) = (Signer::new(), ["--cluster-enabled", "yes"]);
+    let (ca, on) = (Signer::new(), ["--cluster-enabled", "yes", "--repl-diskless-sync-delay", "0"]);
     let me = ca.signs("me", 2099);
-    let both = |args: &[&str]| {
-        let s = Server::encrypted_with(&ca, args);
-        let plain = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
-        s.set(&["port", &plain.to_string()]);
-        (s, plain)
-    };
-    let (a, on_a) = both(&on);
-    let (b, on_b) = both(&[&on[..], &["--replicaof", "127.0.0.1", &on_a.to_string()]].concat());
+    let [on_a, on_b] = crate::http::free_ports();
+    let a = Server::encrypted_with(&ca, &on);
+    a.set(&["port", &on_a]);
+    let b = Server::encrypted_with(&ca, &[&on[..], &["--replicaof", "127.0.0.1", &on_a]].concat());
     until("the replica is there", || b.info("master_link_status") == "up");
-    let plain = |port: u16| Client(BufReader::new(TcpStream::connect(("127.0.0.1", port)).unwrap()));
+    // It came to the primary without this port.
+    b.set(&["port", &on_b]);
+    let plain = |port: &str| Client(BufReader::new(TcpStream::connect(format!("127.0.0.1:{port}")).unwrap()));
     let (mut to_a, mut to_b) = (a.secret(&TLS13, &ca, Some(&me)), b.secret(&TLS13, &ca, Some(&me)));
     assert_eq!(to_b.ask(&["get", "foo"]), format!("MOVED 12182 127.0.0.1:{}", a.port));
-    assert_eq!(plain(on_b).ask(&["get", "foo"]), format!("MOVED 12182 127.0.0.1:{on_a}"));
-    // The ports of the replica changed after it had come to the primary.
+    assert_eq!(plain(&on_b).ask(&["get", "foo"]), format!("MOVED 12182 127.0.0.1:{on_a}"));
     let (secret, open) = (format!(" 127.0.0.1 {} ", b.port), format!(" 127.0.0.1 {on_b} "));
     until("the primary knows both", || {
-        to_a.ask(&["cluster", "slots"]).contains(&secret) && plain(on_a).ask(&["cluster", "slots"]).contains(&open)
+        to_a.ask(&["cluster", "slots"]).contains(&secret) && plain(&on_a).ask(&["cluster", "slots"]).contains(&open)
     });
 }
 #[test]

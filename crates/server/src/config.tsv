@@ -22,7 +22,11 @@ appenddirname	s	appendonlydir		I
 appendfilename	s	appendonly.aof		I
 appendfsync	e	everysec	everysec,always,no
 appendonly	b	no		L
+audit-events	s	command denied login		A
 audit-file	s			I
+audit-file-size	m	1073741824	0..9223372036854775807
+audit-keys	s			A
+audit-strict	b	no
 auto-aof-rewrite-min-size	m	67108864	0..9223372036854775807
 auto-aof-rewrite-percentage	i	100	0..2147483647
 availability-zone	s
@@ -90,6 +94,9 @@ event-loop	e	auto	auto,epoll,io_uring	I
 extended-redis-compatibility	b	no
 forkless-infrastructure-enabled	b	no		I
 forkless-policy	e	prefer-forkless	require-fork,prefer-forkless
+group	s			I
+group-name	s	mymaster
+group-patience	i	1000	50..60000	I
 hash-max-listpack-entries/hash-max-ziplist-entries	i	512	0..9223372036854775807
 hash-max-listpack-value/hash-max-ziplist-value	m	64	0..9223372036854775807
 hash-seed	s			I
@@ -137,6 +144,7 @@ maxmemory-eviction-tenacity	i	10	0..100
 maxmemory-policy	e	noeviction	volatile-lru,volatile-lfu,volatile-random,volatile-ttl,allkeys-lru,allkeys-lfu,allkeys-random,noeviction
 maxmemory-samples	i	5	1..64
 maxmemory-scripts	m	0	-100..9223372036854775807	%
+memcached-port	i	0	0..65535
 min-io-threads-avoid-copy-reply	i	7	0..2147483647	H
 min-replicas-max-lag/min-slaves-max-lag	i	10	0..2147483647
 min-replicas-to-write/min-slaves-to-write	i	0	0..2147483647
@@ -209,6 +217,7 @@ syslog-facility	e	local0	user,local0,local1,local2,local3,local4,local5,local6,l
 syslog-ident	s	densor		I
 tcp-backlog	i	511	0..2147483647	I
 tcp-keepalive	i	300	0..2147483647
+takeover	s			I
 threads	i	0	0..1024	I
 timeout	i	0	0..2147483647
 tls-alt-cert-file	s

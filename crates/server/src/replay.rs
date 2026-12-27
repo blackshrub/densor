@@ -109,6 +109,15 @@ impl<'a> Runner<'a> {
         }
         new
     }
+    /// The leader of a new term begins here. `before` ran already.
+    pub fn term(&mut self, term: u64, before: &[u8], entry: &[u8]) {
+        self.pass_on(before);
+        let at = self.past.as_ref().map(|p| p.at);
+        self.pass_on(entry);
+        if let Some(at) = at {
+            srv().group.begins(term, at);
+        }
+    }
     fn push(&mut self, b: &[u8]) {
         let Some(p) = &mut self.past else { return };
         let (feed, id) = (&srv().feed, self.t.id);
@@ -177,6 +186,9 @@ impl<'a> Runner<'a> {
                 Error::Sink(e) => e,
                 e => format!("Error reading the RDB base file {name}, AOF loading aborted: {e}"),
             })?;
+            if self.turns {
+                l.aux.iter().for_each(|(k, v)| crate::group::read_head(k, v));
+            }
             if let Some(p) = Past::of_head(&l.aux).filter(|_| self.turns) {
                 self.go_on_with(p);
             }
@@ -234,6 +246,12 @@ impl<'a> Runner<'a> {
                                             "Unknown command '{word}' reading the append only file {name}: unknown command '{word}'"
                                         ));
                                     }
+                                                                        if let Some(term) = crate::group::term_of(&b, &places).filter(|_| r.turns) {
+                                        r.term(term, &b[from..at], &b[at..end]);
+                                        (from, at) = (end, end);
+                                        good = base + at as u64;
+                                        continue;
+                                    }
                                     if r.run_at(&b, &places) && word.eq_ignore_ascii_case(b"select") {
                                         return Err(format!("The append only file {name} needs more databases"));
                                     }
@@ -257,8 +275,11 @@ impl<'a> Runner<'a> {
                                 if !note.iter().zip(&r.past).any(|(n, p)| n.at == p.at) {
                                     r.pass_on(&b[from..at]);
                                 }
-                                if let Some(p) = note {
+                                                                if let Some(p) = note {
                                     r.go_on_with(Past { db: r.me.db, ..p });
+                                }
+                                if r.turns {
+                                    crate::group::read_line(&b[at..at + n]);
                                 }
                                 at += n + 1;
                                 from = at;

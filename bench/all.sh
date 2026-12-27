@@ -1,6 +1,6 @@
 #!/bin/bash
 # all.sh FOLDER [part ...]: measures everything on this machine, one part after the other, and writes raw data and tables
-# to FOLDER. Run setup.sh first. All parts take about two and a half hours. Meant for a machine that does nothing else,
+# to FOLDER. Run setup.sh first. All parts take about three hours. Meant for a machine that does nothing else,
 # best with two processors: the server gets cores of the first one.
 #
 #   facts     what the machine is, and the exact servers
@@ -16,10 +16,12 @@
 #   keep      how much of the same data stays with the same limit                               keep.sh
 #   pause     how long others wait during heavy commands                                        pause.sh
 #   restart   a copy on disk and the way back                                                   restart.sh
+#   group     three servers: writes that a second server confirmed                              group.sh
+#   days      three servers on five bad days: killed, standing still, cut off                   days.sh
 #
 # At the end score.md says who is ahead in what (score.py). ALL="densor valkey" leaves the other servers out.
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-[ $# -gt 0 ] || { sed -n '2,23s/^# \{0,1\}//p' "$0"; exit 1; }
+[ $# -gt 0 ] || { sed -n '2,25s/^# \{0,1\}//p' "$0"; exit 1; }
 mkdir -p "$1"; OUT=$(cd "$1" && pwd); shift
 export SERVERS=${SERVERS:-$HERE/servers} RECORDS=${RECORDS:-$HERE/records} LC_ALL=C.UTF-8 SECS=${SECS:-5}
 ROUNDS=${ROUNDS:-5} FEWER=$(((${ROUNDS:-5} + 1) / 2))
@@ -103,9 +105,17 @@ pause() {
   python3 -I "$HERE/pause.py" "$OUT/pause.tsv" > "$OUT/pause.txt"
 }
 restart() { near "$HERE/restart.sh" "$(of densor redis valkey redict keydb dragonfly garnet kvrocks)" "$OUT/restart.tsv"; column -t "$OUT/restart.tsv" > "$OUT/restart.txt"; }
+group() {
+  # The first server is where all of them are in the race, the other two on another processor.
+  local other=($(cores other | tr , ' '))
+  OTHER_CORES="$(IFS=,; echo "${other[*]:0:8}") $(IFS=,; echo "${other[*]:8:8}")" \
+    near "$HERE/group.sh" $FEWER "$(of densor redis valkey redict keydb dragonfly)" "$OUT/group.tsv"
+  table group
+}
+days() { JOBS=${JOBS:-$((($(half) + 3) / 4))} "$HERE/days.sh" "1 2 3 4 5" "" "$OUT/days.tsv"; column -t "$OUT/days.tsv" > "$OUT/days.txt"; }
 table() { python3 -I "$HERE/table.py" "$OUT/$1.tsv" > "$OUT/$1.txt"; }
 
-[ $# = 0 ] && set -- facts race memtier steady json grow tls disk kill memory keep pause restart
+[ $# = 0 ] && set -- facts race memtier steady json grow tls disk kill memory keep pause restart group days
 for part in "$@"; do
   echo "$(date -u +%R) $part"
   $part

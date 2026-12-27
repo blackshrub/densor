@@ -19,6 +19,10 @@ pub fn now_ms() -> u64 {
 pub fn mono_ms() -> u64 {
     read(libc::CLOCK_MONOTONIC) / 1_000_000
 }
+/// The same, and it also counts the time in which the machine slept.
+pub fn alive_ms() -> u64 {
+    read(libc::CLOCK_BOOTTIME) / 1_000_000
+}
 #[inline(always)]
 pub fn ticks() -> u64 {
     #[cfg(target_arch = "x86_64")]

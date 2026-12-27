@@ -7,7 +7,7 @@ use std::net::{TcpListener, TcpStream, UdpSocket};
 
 /// Each port is given once: a server that is started again must find its own free. They lie below those that the system
 /// gives to connections, and below those of `Server::start`.
-fn free_ports<const N: usize>() -> [String; N] {
+pub fn free_ports<const N: usize>() -> [String; N] {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     std::array::from_fn(|_| {
         loop {
@@ -29,7 +29,7 @@ fn raw(to: &str, text: &str) -> String {
     all
 }
 /// Status, head and body of a page. `more`: lines for the head of the request.
-fn get(port: &str, path: &str, more: &str) -> (u16, String, String) {
+pub fn get(port: &str, path: &str, more: &str) -> (u16, String, String) {
     let ask = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{more}\r\n");
     parts(&raw(&format!("127.0.0.1:{port}"), &ask))
 }

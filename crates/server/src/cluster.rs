@@ -1,8 +1,9 @@
 //! Cluster mode: one server with all slots and its replicas, told in the words that clients of a cluster know. There are
-//! no pieces and no votes, so everything comes from what replication knows anyway.
+//! no pieces, so everything comes from what replication or the group knows anyway.
 use crate::client::{Client, Info, state};
 use crate::command::{Command, category, flag};
 use crate::exec::Args;
+use crate::group::Seat;
 use crate::server::srv;
 use crate::{clock, link, repl, text};
 use densor_store::db::slot;
@@ -22,12 +23,18 @@ pub struct Node {
     pub at: i64,
     pub primary: bool,
     pub me: bool,
+    /// The other servers of the group do not reach it.
+    pub fails: bool,
     linked: bool,
 }
 impl Node {
     /// The port for a client that comes the same way as the one that asks. 0: none that is known here.
     pub fn port(&self, tls: bool) -> u16 {
         if tls { self.tls } else { self.plain }
+    }
+    /// The same, but any port is better than none.
+    pub fn any_port(&self, tls: bool) -> u16 {
+        any_port(self.plain, self.tls, tls)
     }
     /// Where clients shall go. None: to the address they used already.
     pub fn endpoint(&self) -> Option<&str> {
@@ -48,18 +55,27 @@ impl Node {
             _ => Some(port as u32 + 10000).filter(|n| *n < 65536).unwrap_or(0),
         };
         format!(
-            "{} {}:{port}@{bus}{name}{} {}{} {} 0 {} 1 {}{}",
+            "{} {}:{port}@{bus}{name}{} {}{}{} {} 0 {} {} {}{}",
             self.id,
             self.ip,
             self.name,
             if self.me { "myself," } else { "" },
             if self.primary { "master" } else { "slave" },
+            if self.fails { ",fail" } else { "" },
             if self.primary { "-" } else { primary },
             if self.me { 0 } else { clock::now_ms() },
+            epoch(),
             if self.linked { "connected" } else { "disconnected" },
             if self.primary { " 0-16383" } else { "" },
         )
     }
+}
+fn any_port(plain: u16, tls: u16, by_tls: bool) -> u16 {
+    if by_tls && tls != 0 || plain == 0 { tls } else { plain }
+}
+/// How often the primary changed, as clients of a cluster count it.
+pub fn epoch() -> u64 {
+    srv().group.term().max(1)
 }
 /// What a server tells the one at the other end of the link about itself, for the clients that ask there.
 #[derive(Clone, Default)]
@@ -125,6 +141,9 @@ impl Address {
         let (plain, tls) = (w[1].parse().ok()?, w[2].parse().ok()?);
         Some(Address { run: text(0), plain, tls, ips: [text(3), text(4), text(5)], name: text(6), of })
     }
+    pub fn port(&self, tls: bool) -> u16 {
+        if tls { self.tls } else { self.plain }
+    }
     fn ip(&self, v6: bool) -> Option<&String> {
         [&self.ips[v6 as usize], &self.ips[2]].into_iter().find(|x| !x.is_empty())
     }
@@ -144,7 +163,13 @@ pub fn id_of(ip: &str, port: u16) -> String {
     let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, format!("{ip}:{port}").as_bytes());
     text::hex(&d.as_ref()[..20])
 }
-/// All servers that are known here, the primary first.
+/// Where this server of the group is for all clients, as far as one address is right for all of them.
+pub fn outside(s: &Seat) -> (String, u16) {
+    let Some(a) = &s.told else { return (s.host.clone(), s.port) };
+    let by_tls = srv().config.on("tls-replication");
+    (a.ip(false).unwrap_or(&s.host).clone(), any_port(a.plain, a.tls, by_tls))
+}
+/// All servers that are known here, the primary first. A group has none before its first leader.
 pub fn nodes(client: &Info) -> Vec<Node> {
     let (sv, own) = (srv(), Address::own());
     let here = client.laddr.rsplit_once(':').and_then(|x| x.0.trim_matches(['[', ']']).parse::<IpAddr>().ok());
@@ -164,6 +189,7 @@ pub fn nodes(client: &Info) -> Vec<Node> {
         at,
         primary: up.is_none(),
         me: true,
+        fails: false,
         linked: true,
     };
     let other = |id: String, ip: String, port: u16, by_tls: bool, told: Option<Address>, at: i64| {
@@ -176,12 +202,24 @@ pub fn nodes(client: &Info) -> Vec<Node> {
             a.name = ip.clone();
         }
         let ip = a.ip(v6).cloned().unwrap_or(ip);
-        Node { id, ip, name: a.name, plain: a.plain, tls: a.tls, at, primary: false, me: false, linked: true }
+        let (plain, tls) = (a.plain, a.tls);
+        Node { id, ip, name: a.name, plain, tls, at, primary: false, me: false, fails: false, linked: true }
     };
+    let by_tls = sv.config.on("tls-replication");
+    if sv.group.on() {
+        // All servers use the names from the setting. Replicas from outside are not for the clients of the group.
+        let one = |s: Seat| Node {
+            me: s.me,
+            primary: s.leads,
+            fails: !s.alive,
+            linked: s.alive,
+            ..other(id_of(&s.host, s.port), s.host, s.port, by_tls, s.told, s.at as i64)
+        };
+        return sv.group.seats().into_iter().map(one).collect();
+    }
     let mut l = vec![];
     if let Some(u) = up {
         let linked = u.state == "connected";
-        let by_tls = sv.config.on("tls-replication");
         l.push(Node { primary: true, linked, ..other(first, u.host, u.port, by_tls, link::told(), at) });
     }
     l.push(me);
@@ -203,13 +241,13 @@ fn slot_of(cmd: &Command, a: Args) -> Option<u16> {
     cmd.keys(a, &mut l).ok()?;
     l.first().map(|p| slot(a[p.at]))
 }
-/// Asked on a replica only. Err: the primary has to answer this.
-pub fn route(me: &Client, cmd: &Command, a: Args, write: bool) -> Result<(), String> {
+/// The slot of a request that a replica cannot answer.
+pub fn for_primary(me: &Client, cmd: &Command, a: Args, write: bool) -> Option<u16> {
     // This server can have been the primary when the commands of a transaction came.
     let queue = || me.multi.iter().filter(|_| cmd.has(flag::EXEC)).flat_map(|m| &m.queue);
     let send = sends(cmd) || queue().any(|q| sends(q.cmd));
     if !send && (me.flags & state::READONLY != 0 && !write || cmd.acl & category::PUBSUB != 0) {
-        return Ok(());
+        return None;
     }
     let queued = || {
         queue().find_map(|q| {
@@ -217,9 +255,13 @@ pub fn route(me: &Client, cmd: &Command, a: Args, write: bool) -> Result<(), Str
             slot_of(q.cmd, &a)
         })
     };
-    let hit = slot_of(cmd, a).or_else(queued);
-    let (Some(slot), l) = (hit, nodes(&me.info)) else { return Ok(()) };
-    if l[0].me {
+    slot_of(cmd, a).or_else(queued)
+}
+/// Asked on a replica only. Err: the primary has to answer this.
+pub fn route(me: &Client, cmd: &Command, a: Args, write: bool) -> Result<(), String> {
+    let Some(slot) = for_primary(me, cmd, a, write) else { return Ok(()) };
+    let l = nodes(&me.info);
+    if l[0].me || !l[0].primary {
         return Ok(());
     }
     Err(format!("MOVED {slot} {}:{}", l[0].endpoint().unwrap_or(""), l[0].port(me.info.tls)))

@@ -19,6 +19,7 @@ mod exec;
 mod failover;
 mod feed;
 mod gate;
+mod group;
 mod homes;
 mod http;
 mod interest;
@@ -27,6 +28,7 @@ mod latency;
 mod link;
 mod log;
 mod manifest;
+mod memcached;
 mod memory;
 mod metrics;
 mod migrate;
@@ -40,6 +42,7 @@ mod ring;
 mod save;
 mod script;
 mod server;
+mod takeover;
 mod text;
 mod tls;
 mod tracking;
@@ -64,7 +67,7 @@ fn main() {
         }
         Some("-h" | "--help") => {
             println!(
-                "Usage: densor-server [FILE] [--SETTING VALUE ...]\n       densor-server --check HOST:PORT\n       densor-server --check-audit FILE [KEY]\n\n\
+                "Usage: densor-server [FILE] [--SETTING VALUE ...]\n       densor-server --check HOST:PORT\n       densor-server --check-audit [--key KEY] FILE ...\n\n\
                  FILE holds one setting on each line, in the form Redis and Valkey use. \"-\" reads it from standard \
                  input.\n\n--check looks at a running Redis, Valkey or Dragonfly, changes nothing there, and tells what of \
                  it works here and how much memory its data needs. More: densor-server --check --help\n\n--check-audit tells whether somebody changed the record that --audit-file wrote.\n\nExamples:\n  densor-server\n  densor-server /etc/densor.conf\n  \
@@ -260,6 +263,12 @@ fn run(c: config::Config) {
     if let Err(e) = link::at_start() {
         end(format!("replicaof: {e}"));
     }
+    if let Err(e) = takeover::at_start() {
+        end(format!("takeover: {e}"));
+    }
+    if let Err(e) = group::at_start() {
+        end(e);
+    }
     cron::catch_signals();
     let most = cron::allow_files();
     if most < config::MAX_CLIENTS.get() {
@@ -283,7 +292,9 @@ fn run(c: config::Config) {
     if !path.is_empty() {
         let mode = u32::from_str_radix(&c.text("unixsocketperm"), 8).unwrap_or(0);
         match net::listen_unix(&path, mode, c.num("tcp-backlog") as i32) {
-            Ok(fd) => net::LISTENERS.lock().unwrap().push(net::Listener { name: path, fd, tls: false, unix: true }),
+            Ok(fd) => {
+                net::LISTENERS.lock().unwrap().push(net::Listener { name: path, fd, tls: false, mc: false, unix: true })
+            }
             Err(e) => end(format!("Failed opening Unix socket: bind: {}", text::os(&e))),
         }
     }
@@ -349,6 +360,10 @@ fn run(c: config::Config) {
     log::note("Server initialized");
     memory::thread("load", move || {
         load(sv);
+        if let Err(e) = takeover::start() {
+            stop(&format!("takeover: {e}"));
+        }
+        group::start();
         sv.gate(server::gate::LOADING, false);
         if sv.has(server::gate::REPLICA) {
             link::start();

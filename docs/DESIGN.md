@@ -158,6 +158,29 @@ append-only file and all replicas read the same bytes from it.
 - `MIGRATE` sends keys while clients go on writing to them, repeats what changed, and holds the locks only for the last
   round.
 
+## A group of servers (`group`, crate `densor-group`)
+
+[GROUP.md](GROUP.md) says what a group promises. The rules are those of Raft. The log of Raft is the stream of changes that
+replication sends anyway, and a place in it is a number of bytes. So a confirmed write needs no second log and no message
+of its own: the followers say how far they are, and an answer leaves once more than half of the servers have what it
+depends on. The connection holds the answer until then, the thread goes on with other requests.
+
+- The rules are a crate without a clock, a network, a disk or a thread. The server says what happened and does what comes
+  back. A simulation can do the same with thousands of bad days in a minute.
+- A new leader puts its term into the stream, as a `PING` that replicas of any maker accept. Nothing counts before that
+  entry does. A server that joins says which terms its stream has, and both find the last place that they share. If the
+  server has changes behind that place, nobody confirmed them, and it takes a whole copy.
+- A server that lost its memory may have confirmed something that it does not have any more. Its vote does not count until
+  it has the whole stream again. That is why a group works without a disk: a leader needs more than half of all votes from
+  servers that lost nothing, or the votes of all.
+- Who hears the leader chooses nobody else for `group-patience`. The leader counts that time from the moment when it sent
+  its message, less an eighth for clocks that run at different speeds. So it can answer reads alone, without asking the
+  others each time. The clock is looked at right before an answer leaves, because a process can stand still at any moment.
+- When the leader changes, connections with answers that still wait are closed. The result is unknown then, and a closed
+  connection is how every client learns that.
+- A server asks first whether it would be chosen. One that comes back from a cut network disturbs nobody.
+- Replication users of old settings have no right to `GROUP`, so a stranger who may copy data cannot take part in a vote.
+
 ## Scripts (`script`, `lua`)
 
 A script runs with the locks of the keys it names and sees no change of others in between. A key that it did not name is
@@ -182,6 +205,16 @@ TLS runs on the threads that serve the clients, with [rustls](https://github.com
 What differs from Valkey: TLS 1.0 and 1.1, ciphers without forward secrecy and certificates of X.509 version 1 are
 refused. `tls-dh-params-file`, `tls-session-cache-timeout` and `max-new-tls-connections-per-cycle` are accepted and have
 no effect.
+
+## Record of who did what (`audit`)
+
+One line of JSON for each login, refusal and administrative command, and for each use of the keys that `audit-keys`
+names. A line begins with the SHA-384 of the line above it, so a changed, lost or moved line breaks the chain there. A
+thread of its own signs the last line with ML-DSA-65, one second after it and at most every ten seconds, and brings the
+file to the disk. The thread that runs the command writes the line, before the command: what stands in the record may
+have failed, but nothing ran that is missing. With `audit-strict yes` a command whose line cannot be written is refused.
+The command itself is hidden as in `MONITOR` and `SLOWLOG`: passwords never reach the file. [AUDIT.md](AUDIT.md) has
+the form of the lines, the settings and the limits.
 
 ## Clients that keep copies (`tracking`)
 

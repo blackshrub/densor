@@ -16,7 +16,7 @@ use densor_rdb::Target;
 use crate::{clock, config, log, memory, save, script, text};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::*, fence};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering::*, fence};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 
 /// The names of the history of changes, each 40 letters and digits.
@@ -152,6 +152,8 @@ pub struct Side {
     /// What it said about its address, and what it heard about ours. Empty: it did not ask.
     pub address: Option<Address>,
     pub told: String,
+    /// It belongs to the group that this server leads.
+    pub member: Option<crate::group::Guest>,
     pub copy: Option<Arc<Copy>>,
     /// The piece that is on its way, and how much of it is gone.
     piece: Option<Piece>,
@@ -169,7 +171,8 @@ const GONE: u8 = 4;
 /// A replica, as all threads see it.
 pub struct Copy {
     info: Arc<Info>,
-    port: u16,
+    /// 0: it has none, or did not say it.
+    port: AtomicU16,
     ip: String,
     eof: bool,
     /// It asked with SYNC: it knows no names and no places, and never answers.
@@ -199,6 +202,7 @@ pub struct Copy {
     reader: OnceLock<Arc<Reader>>,
     pub address: Mutex<Option<Address>>,
     told: String,
+    pub member: Option<crate::group::Guest>,
 }
 impl Side {
     /// Something came from it, if only an empty line while it loads.
@@ -221,7 +225,7 @@ impl Copy {
         let now = clock::now_ms();
         Copy {
             info: c.info.clone(),
-            port: side.port,
+            port: side.port.into(),
             ip: side.ip.clone(),
             eof: side.eof,
             old,
@@ -243,6 +247,7 @@ impl Copy {
             reader: OnceLock::new(),
             address: Mutex::new(side.address.clone()),
             told: side.told.clone(),
+            member: side.member.clone(),
         }
     }
     fn state(&self) -> u8 {
@@ -256,11 +261,21 @@ impl Copy {
     }
     /// Where it listens.
     pub fn place(&self) -> (String, u16) {
-        (self.ip(), self.port)
+        (self.ip(), self.port())
+    }
+    pub fn port(&self) -> u16 {
+        self.port.load(Relaxed)
+    }
+    /// It says where clients find it. A replica that had no port when it came can have one now.
+    pub fn moved(&self, to: Option<Address>) {
+        if let (0, Some(a)) = (self.port(), &to) {
+            self.port.store(a.port(self.info.tls), Relaxed);
+        }
+        *self.address.lock().unwrap() = to;
     }
     /// Ends its connection.
     pub fn end(&self) {
-        kill(&self.info);
+        end(&self.info);
     }
     fn ip(&self) -> String {
         if !self.ip.is_empty() {
@@ -270,7 +285,7 @@ impl Copy {
     }
     /// The name of a replica in messages.
     fn name(&self) -> String {
-        match (self.ip(), self.port) {
+        match (self.ip(), self.port()) {
             (ip, _) if ip.is_empty() => format!("client id #{}", self.info.id),
             (ip, 0) => format!("{ip}:<unknown-replica-port>"),
             (ip, p) => format!("{ip}:{p}"),
@@ -302,14 +317,15 @@ impl Copy {
 fn all() -> Vec<Arc<Copy>> {
     srv().repl.list.lock().unwrap().clone()
 }
-fn kill(i: &Info) {
+/// Ends the connection of a client at once.
+pub fn end(i: &Info) {
     i.dead.store(true, SeqCst);
     i.hang_up();
     srv().mail[i.thread()].put(Mail::Kill { id: i.id });
 }
 /// Ends the connections of all replicas. They come back and ask under the name that counts then.
 pub fn part_with_all() {
-    all().iter().for_each(|r| kill(&r.info));
+    all().iter().for_each(|r| end(&r.info));
 }
 pub fn count() -> usize {
     srv().repl.list.lock().unwrap().len()
@@ -337,8 +353,7 @@ pub fn want(who: u8) {
 fn note() {
     let sv = srv();
     if sv.feed.wanted(feed::COPY) {
-        let id = sv.repl.names.lock().unwrap().id.clone();
-        sv.log.note(sv.feed.position(), id);
+        sv.log.note(sv.feed.position());
     }
 }
 /// The time until the backlog goes away begins now, if no replica is there.
@@ -375,6 +390,9 @@ pub fn begin(t: &mut Thread, past: Option<&Past>) {
     let follows = sv.has(gate::REPLICA);
     // Nobody heard which keys had to go while the data was loaded: who has them still gets everything again.
     let past = past.filter(|_| follows || sv.sum(|s| &s.evicted) == 0);
+    if sv.group.on() && (0..sv.store.dbs()).any(|n| sv.store.db(n).len() > 0) {
+        sv.group.brings(past.map(|p| &p.id[..]));
+    }
     if let Some(p) = past {
         let mut n = Names::of(p.id.clone());
         if !follows {
@@ -388,6 +406,10 @@ pub fn begin(t: &mut Thread, past: Option<&Past>) {
     } else {
         // What was told while the data was loaded is of no use to anybody.
         no_more(feed::COPY);
+        if sv.group.on() && sv.feed.position() == 0 && (0..sv.store.dbs()).any(|n| sv.store.db(n).len() > 0) {
+            // Whoever has nothing yet stands at the start of the stream. It has to see that this is another place.
+            sv.feed.restart(1);
+        }
     }
     if follows {
         link::resume(past);
@@ -642,7 +664,7 @@ pub fn gone(c: &mut Client) {
 /// those of Redis 7.0, then those of Redis 6.2, as long as nothing is lost by it.
 fn older_files(r: &Copy) {
     let mut left = srv().repl.left.lock().unwrap();
-    let who = (r.ip(), r.port);
+    let who = (r.ip(), r.port());
     if r.ack.load(SeqCst) > 0 || srv().config.text("rdb-save-version") != "auto" {
         left.remove(&who);
         return;
@@ -688,7 +710,7 @@ pub fn sync(c: &mut Ctx, from: Option<(&[u8], &[u8])>) -> Res {
     let mut r = Copy::new(c.me, &side, from.is_none());
     // What the setting says counts more than what happened before.
     if r.files.is_none() && c.sv.config.text("rdb-save-version") == "auto" {
-        r.files = c.sv.repl.left.lock().unwrap().get(&(r.ip(), r.port)).copied();
+        r.files = c.sv.repl.left.lock().unwrap().get(&(r.ip(), r.port())).copied();
     }
     let r = Arc::new(r);
     c.me.copy = Some(side);
@@ -730,7 +752,14 @@ fn enlist(c: &mut Ctx, r: Arc<Copy>) {
 fn go_on(c: &mut Ctx, r: &Arc<Copy>, id: &[u8], at: i64) -> bool {
     let sv = c.sv;
     let n = sv.repl.names.lock().unwrap().clone();
-    if !n.same(id, at) {
+    // A member of the group also says who wrote what it has.
+    let same = r.member.as_ref().and_then(|m| sv.group.same(m, (at - 1).max(0) as u64));
+    if same == Some(false) {
+        log::note(&format!("{} has changes that did not count. It gets all data again.", r.name()));
+        sv.repl.syncs[2].fetch_add(1, Relaxed);
+        return false;
+    }
+    if same.is_none() && !n.same(id, at) {
         if id == b"?" {
             log::note(&format!("Full resync requested by replica {}", r.name()));
             return false;
@@ -785,8 +814,12 @@ fn go_on(c: &mut Ctx, r: &Arc<Copy>, id: &[u8], at: i64) -> bool {
     true
 }
 /// A replica tells how far it is.
-pub fn answered(c: &mut Ctx, at: i64, disk: Option<i64>) {
+/// `held`: what a member of the group confirms, once it has the stream of this leader.
+pub fn answered(c: &mut Ctx, at: i64, disk: Option<i64>, held: Option<i64>) {
     let Some(r) = c.me.copy.as_ref().and_then(|x| x.copy.clone()) else { return };
+    if let (Some(m), Some(at)) = (&r.member, held) {
+        c.sv.group.held(m, at.max(0) as u64);
+    }
     r.ack.fetch_max(at.max(0) as u64, SeqCst);
     r.disk.fetch_max(disk.unwrap_or(0).max(0) as u64, SeqCst);
     r.heard.store(clock::now_ms(), Relaxed);
@@ -815,7 +848,9 @@ fn start(asked: bool) {
         let (delay, most) =
             (sv.config.num("repl-diskless-sync-delay"), sv.config.num("repl-diskless-sync-max-replicas"));
         let longest = same.iter().map(|r| now.saturating_sub(r.since)).max().unwrap_or(0);
-        if longest < delay as u64 * 1000 && !(most > 0 && same.len() as i64 >= most) {
+        // A member of the group is missed until it has everything.
+        let member = same.iter().any(|r| r.member.is_some());
+        if longest < delay as u64 * 1000 && !member && !(most > 0 && same.len() as i64 >= most) {
             if asked {
                 log::note("Delay next BGSAVE for diskless SYNC");
             }
@@ -875,10 +910,10 @@ fn copy(list: &[Arc<Copy>], direct: bool) -> Result<(), String> {
         for r in list.iter().filter(|r| !r.copy_only && r.there()) {
             let _ = r.reader.set(sv.feed.reader(Some(at)).expect("the place is the next one"));
         }
-        (new, at, n, script::libraries())
+        (new, at, n, script::libraries(), file_head(at))
     };
     let start = clock::ticks();
-    let (snap, (new, at, names, libs)) = sv.store.snapshot(me, begin).ok_or("another snapshot is running")?;
+    let (snap, (new, at, names, libs, head)) = sv.store.snapshot(me, begin).ok_or("another snapshot is running")?;
     crate::latency::since("fork", start);
     if new {
         let (a, b) = (&names.id, &names.old);
@@ -910,10 +945,10 @@ fn copy(list: &[Arc<Copy>], direct: bool) -> Result<(), String> {
         opt.target = older;
     }
     let write = |put: save::Put| match list[0].no_data {
-        true => save::write_head(&file_head(at), &libs, opt, put),
+        true => save::write_head(&head, &libs, opt, put),
         false => {
             let to = save::To::Stream(put);
-            save::write_snapshot(&snap, &file_head(at), &libs, &sv.repl.stop, opt, save::helpers(), to)
+            save::write_snapshot(&snap, &head, &libs, &sv.repl.stop, opt, save::helpers(), to)
         }
     };
     let r = if direct {
@@ -962,7 +997,7 @@ pub fn stop() {
         std::thread::sleep(std::time::Duration::from_micros(200));
     }
 }
-/// What a file says about the place of its data in the stream of changes.
+/// What a file says about the place of its data in the stream of changes. All other threads are stopped.
 pub fn file_head(at: u64) -> save::Head {
     let sv = srv();
     if !sv.feed.wanted(feed::COPY | feed::RAW) {
@@ -971,7 +1006,9 @@ pub fn file_head(at: u64) -> save::Head {
     let id = sv.repl.names.lock().unwrap().id.clone();
     // A replica that goes on from here gets a change of database with the first change, unless we follow others too.
     let db = if sv.feed.wanted(feed::RAW) { sv.link.db() } else { 0 };
-    vec![("repl-stream-db", db.to_string()), ("repl-id", id), ("repl-offset", at.to_string())]
+    let mut l = vec![("repl-stream-db", db.to_string()), ("repl-id", id), ("repl-offset", at.to_string())];
+    l.extend(sv.group.head());
+    l
 }
 /// A save in the background ended.
 pub fn saved(_: bool) {
@@ -1120,12 +1157,12 @@ pub fn cron() {
             _ => continue,
         };
         log::warn(&format!("Disconnecting timedout replica ({what} sync): {}", r.name()));
-        kill(&r.info);
+        end(&r.info);
     }
     // What they heard about this server is not true any more. They come back and ask again.
     if list.iter().any(|r| !r.told.is_empty()) {
         let own = Address::own().line();
-        list.iter().filter(|r| r.online() && !r.told.is_empty() && r.told != own).for_each(|r| kill(&r.info));
+        list.iter().filter(|r| r.online() && !r.told.is_empty() && r.told != own).for_each(|r| end(&r.info));
     }
     look_at_good();
     let (ttl, lonely) = (sv.config.num("repl-backlog-ttl") as u64, sv.repl.lonely.load(SeqCst));
@@ -1153,6 +1190,8 @@ pub struct Replica {
     pub state: &'static str,
     /// How many seconds ago it confirmed something.
     pub lag: u64,
+    /// Its number in the group.
+    pub member: Option<usize>,
 }
 pub fn replicas() -> Vec<Replica> {
     let now = clock::now_ms();
@@ -1160,13 +1199,14 @@ pub fn replicas() -> Vec<Replica> {
         let online = r.online();
         Replica {
             ip: r.ip(),
-            port: r.port,
+            port: r.port(),
             tls: r.info.tls,
             offset: r.ack.load(SeqCst),
             online,
             address: r.address.lock().unwrap().clone(),
             state: r.word(),
             lag: if online { r.lag(now) } else { 0 },
+            member: r.member.as_ref().map(|m| m.number),
         }
     };
     all().iter().map(one).collect()
@@ -1201,6 +1241,11 @@ pub fn info(f: &mut dyn FnMut(&str, String)) {
     }
     for (i, Replica { ip, port, offset, state, lag, .. }) in list.iter().enumerate() {
         f(&format!("slave{i}"), format!("ip={ip},port={port},state={state},offset={offset},lag={lag}"));
+    }
+    if let Some((state, keys, trouble)) = crate::takeover::info() {
+        f("takeover_state", state.into());
+        f("takeover_keys", keys.to_string());
+        f("takeover_last_error", trouble);
     }
     f("master_failover_state", sv.failover.word().into());
     let n = sv.repl.names.lock().unwrap().clone();

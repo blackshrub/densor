@@ -888,11 +888,14 @@ impl Run {
             let e = acl::denied(t.now, c, cmd, a, e, "lua");
             return Err(format!("ACL failure in script: {}", e.strip_prefix("NOPERM ").unwrap_or(&e)).into());
         }
+        if sv.has(gate::TAKEOVER) {
+            crate::takeover::inside(c.db, cmd, a)?;
+        }
         if self.read_only && cmd.has(flag::WRITE | flag::MAY_REPLICATE) {
             return Err("Write commands are not allowed from read-only scripts.".into());
         }
         if cmd.has(flag::WRITE) && !self.wrote {
-            if replica && config::REPLICA_READ_ONLY.on() && !self.obeyed {
+            if replica && sv.read_only() && !self.obeyed {
                 return Err(format!("-{}", crate::gate::READ_ONLY).into());
             }
             if sv.has(gate::DISK)
@@ -907,6 +910,12 @@ impl Run {
         }
         if t.full() && cmd.has(flag::DENYOOM) && !self.allow_oom && !self.obeyed && !self.wrote {
             return Err(format!("-{}", crate::gate::OOM).into());
+        }
+        if (cmd.has(flag::ADMIN) && crate::audit::on() || sv.has(gate::AUDIT))
+            && !self.obeyed
+            && !crate::gate::record(c, cmd, a)
+        {
+            return Err(format!("-{}", crate::audit::NO_LINE).into());
         }
         if cmd.has(flag::WRITE) && !self.wrote {
             if let Some(k) = &self.known
@@ -1454,7 +1463,7 @@ fn prepare(c: &mut Ctx, s: u32, read_only: bool, names: Names) -> Res<Run> {
             return Err("ERR Can not run script on cluster, 'no-cluster' flag is set.".into());
         }
         if !has(says::NO_WRITES) {
-            if replica && config::REPLICA_READ_ONLY.on() && !obeyed {
+            if replica && sv.read_only() && !obeyed {
                 return Err("READONLY Can not run script with write flag on readonly replica".into());
             }
             if sv.has(gate::DISK) && !obeyed && save::disk_error().is_some() {

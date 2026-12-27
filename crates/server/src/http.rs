@@ -32,6 +32,8 @@ struct Page {
 const PAGES: &[Page] = &[
     Page { path: "/health", right: None, make: health },
     Page { path: "/ready", right: None, make: ready },
+    Page { path: "/leader", right: None, make: |_| role(true) },
+    Page { path: "/follower", right: None, make: |_| role(false) },
     Page { path: "/metrics", right: Some("info"), make: numbers },
 ];
 fn health(_: &Request) -> Reply {
@@ -40,6 +42,17 @@ fn health(_: &Request) -> Reply {
 fn ready(_: &Request) -> Reply {
     let s = state();
     Reply::words(if s == "ready" { 200 } else { 503 }, s)
+}
+/// For a load balancer that sends all requests to the server that leads, or reads to the others.
+fn role(leads: bool) -> Reply {
+    let word = match state() {
+        "ready" if srv().has(gate::REPLICA) => "follower",
+        // For a moment two servers can think that they lead. Only one of them is sure.
+        "ready" if srv().group.leads() => "leader",
+        "ready" => "unsure",
+        s => s,
+    };
+    Reply::words(if word == if leads { "leader" } else { "follower" } { 200 } else { 503 }, word)
 }
 /// Whether requests get their data here, and if not, why.
 pub fn state() -> &'static str {
@@ -81,14 +94,17 @@ fn login(r: &Request, right: &str) -> Result<Arc<User>, Reply> {
     let Some(v) = r.field("authorization") else {
         return Some(sv.acl.default_user()).filter(|u| u.logs_in_alone() && may(u)).ok_or_else(ask);
     };
-    let Some(u) = basic(v).and_then(|(name, pass)| sv.acl.login(&name, &pass)) else {
+    let (name, pass) = basic(v).unwrap_or_default();
+    let Some(u) = sv.acl.login(&name, &pass) else {
         sv.denied[0].fetch_add(1, Relaxed);
+        crate::audit::denied((&name, r.from, 0), "auth", b"http");
         return Err(ask());
     };
     if may(&u) {
-        return Ok(u);
+        return if crate::audit::login_again((&u.name, r.from, 0)) { Ok(u) } else { Err(Reply::error(503)) };
     }
     sv.denied[1].fetch_add(1, Relaxed);
+    crate::audit::denied((&name, r.from, 0), "command", right.as_bytes());
     Err(Reply::error(403))
 }
 /// Name and password. No name stands for the default user, as with AUTH.
@@ -106,6 +122,8 @@ pub struct Request<'a> {
     pub method: &'a str,
     /// Without what follows a question mark.
     pub path: &'a str,
+    /// The address of the client.
+    pub from: &'a str,
     /// HTTP/1.0, which closes after each answer unless it is asked not to.
     old: bool,
     fields: Vec<(&'a str, &'a str)>,
@@ -131,7 +149,7 @@ impl<'a> Request<'a> {
         }
         let hosts = fields.iter().filter(|f| f.0.eq_ignore_ascii_case("host")).count();
         let path = target.split('?').next()?;
-        (hosts == 1 || old && hosts == 0).then_some(Request { method, path, old, fields })
+        (hosts == 1 || old && hosts == 0).then_some(Request { method, path, from: "", old, fields })
     }
     pub fn field(&self, name: &str) -> Option<&'a str> {
         self.fields.iter().find(|f| f.0.eq_ignore_ascii_case(name)).map(|f| f.1)
@@ -242,7 +260,8 @@ impl Drop for Place {
 }
 /// Answers one client, request after request.
 fn serve(to: TcpStream, from: SocketAddr, tls: bool) {
-    let stranger = net::is_stranger(&from.to_string());
+    let peer = from.to_string();
+    let stranger = net::is_stranger(&peer);
     // Before the handshake of an encrypted connection nobody could read a reason.
     if stranger && tls {
         return;
@@ -262,7 +281,8 @@ fn serve(to: TcpStream, from: SocketAddr, tls: bool) {
             ),
             Ok(Some(n)) => {
                 let reply = match Request::read(&came[..n]) {
-                    Some(r) => {
+                    Some(mut r) => {
+                        r.from = &peer;
                         // When places get rare nobody keeps one without a question.
                         more = r.goes_on() && GUESTS.load(SeqCst) <= MOST / 4 * 3;
                         bare = r.method == "HEAD";

@@ -1,0 +1,33 @@
+
+longest wait of another client, ms
+  server           nothing         keys          del  zunionstore     smembers       script       expire       bgsave bgrewriteaof     flushall
+  densor               0.2          0.3          0.1          4.1          7.4          0.3          0.1          2.4          0.2          0.1
+  redis                1.2        363.2          4.4        263.2         86.3      1,024.4         27.5         15.8         15.5          0.2
+  valkey               0.2        311.1          0.3        326.0        127.1      1,019.7         27.6         16.4         15.9          0.3
+  redict               1.5        320.2        347.6        570.0         95.8      1,025.7         41.5        187.5      5,107.7      1,892.3
+  keydb                2.2          8.5        391.2        586.3        174.3      1,033.5         28.2         20.4         19.6      2,349.9
+  dragonfly            0.2          0.2         54.7        364.2         59.7        739.2          0.5          1.5      refused        125.6
+  garnet               0.1          0.2          0.2          7.2          0.3      refused          0.2      refused      refused          0.2
+  kvrocks              0.4          0.1          0.3      1,460.6        256.5        552.8          0.6      refused      refused          0.2
+
+99% of the requests of others took less than, ms
+  server           nothing         keys          del  zunionstore     smembers       script       expire       bgsave bgrewriteaof     flushall
+  densor               0.0          0.1          0.0          0.0          0.0          0.3          0.0          0.0          0.0          0.0
+  redis                0.1        348.1          0.5        249.6         68.2        998.2         14.5          0.0          0.0          0.0
+  valkey               0.0        297.8          0.0        314.6        112.2        998.2         17.6          0.0          0.0          0.0
+  redict               0.4        306.2        331.4        545.3         78.6        998.2         20.2        126.9      5,033.2      1,862.3
+  keydb                0.1          1.4        373.3        562.0        157.3      1,015.0         18.6          0.0          0.0      2,315.3
+  dragonfly            0.0          0.1         35.1        331.4         35.1        713.0          0.0          0.5      refused        105.9
+  garnet               0.0          0.0          0.0          0.0          0.0      refused          0.0      refused      refused          0.0
+  kvrocks              0.0          0.0          0.0      1,224.7        116.4        545.3          0.0      refused      refused          0.0
+
+the command itself, ms
+  server           nothing         keys          del  zunionstore     smembers       script       expire       bgsave bgrewriteaof     flushall
+  densor           1,000.1        194.6          0.1         99.4        593.7      2,758.0     10,534.1      1,205.2      1,184.8          0.1
+  redis            1,000.1        362.1          4.4        262.1        650.3      1,023.4      9,246.8      7,297.1      7,335.7      2,194.8
+  valkey           1,000.1        310.9          0.1        325.8        654.7      1,019.6      9,683.1      7,562.3      7,550.4          0.1
+  redict           1,000.1        319.9        347.3        569.8        613.2      1,025.5      9,929.6      8,243.5      9,193.1      1,892.1
+  keydb            1,000.1        488.7        378.3        572.5        707.7      1,030.6      9,693.7      8,089.7      8,157.7      2,349.3
+  dragonfly        1,000.1        386.2         54.7        354.9        614.5        739.6      9,301.0      1,514.1      refused        125.9
+  garnet           1,000.1      1,606.5          4.7        257.0        594.9      refused     10,218.9      refused      refused        134.0
+  kvrocks          1,000.1          0.1          0.1      1,461.0        820.1        552.9      6,824.8      refused      refused          0.2

@@ -53,6 +53,8 @@ fast! {
     MAX_BULK "proto-max-bulk-len"
     QUERY_LIMIT "client-query-buffer-limit"
     MAX_CLIENTS "maxclients"
+    AUDIT_SIZE "audit-file-size"
+    AUDIT_STRICT "audit-strict"
     MAX_MEMORY "maxmemory"
     MAX_POLICY "maxmemory-policy"
     MAX_SAMPLES "maxmemory-samples"
@@ -324,6 +326,7 @@ fn rules(name: &str, old: &str, v: String) -> Result<String, String> {
             Ok(w.join(" "))
         }
         "client-output-buffer-limit" => limits(old, &v),
+        "audit-events" => crate::audit::events(&v),
         "hz" => Ok(v.parse::<i64>().unwrap_or(10).clamp(1, 500).to_string()),
         "dbfilename" | "appendfilename" if v.contains('/') => Err(format!("{name} can't be a path, just a filename")),
         "appenddirname" if v.contains('/') => Err("appenddirname can't be a path, just a dirname".into()),
