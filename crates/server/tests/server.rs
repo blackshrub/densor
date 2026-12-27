@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 #[path = "server/check.rs"]
 mod check;
+#[path = "server/http.rs"]
+mod http;
 #[path = "server/load.rs"]
 mod load;
 #[path = "server/tls.rs"]

@@ -19,6 +19,7 @@ mod failover;
 mod feed;
 mod gate;
 mod homes;
+mod http;
 mod interest;
 mod json;
 mod latency;
@@ -26,6 +27,7 @@ mod link;
 mod log;
 mod manifest;
 mod memory;
+mod metrics;
 mod migrate;
 mod net;
 mod notify;
@@ -334,6 +336,10 @@ fn run(c: config::Config) {
             }
         }
     });
+    // Before the data is loaded, so that who asks hears that it is not.
+    if let Err(e) = http::relisten() {
+        end(e);
+    }
     log::warn("Configuration loaded");
     log::note("Server initialized");
     memory::thread("load", move || {

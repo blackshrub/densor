@@ -77,13 +77,17 @@ impl Drop for Counted {
 }
 /// Starts a thread whose memory counts.
 pub fn thread(name: &str, f: impl FnOnce() + Send + 'static) -> std::thread::JoinHandle<()> {
+    try_thread(name, f).expect("the system gives no more threads")
+}
+/// For work that can also be left undone.
+pub fn try_thread(name: &str, f: impl FnOnce() + Send + 'static) -> std::io::Result<std::thread::JoinHandle<()>> {
     let run = move || {
         let _count = Counted::new();
         f();
     };
     // A request can run in the middle of another one, and memory that is never touched costs nothing.
     let new = std::thread::Builder::new().name(name.into()).stack_size(8 << 20);
-    new.spawn(run).expect("the system gives no more threads")
+    new.spawn(run)
 }
 /// What was in use when the server had just started.
 pub fn at_start() -> u64 {

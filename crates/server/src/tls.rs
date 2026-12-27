@@ -51,6 +51,8 @@ pub struct Session {
     pub ready: bool,
     /// The other side said that nothing more comes.
     pub over: bool,
+    /// Who reads looks at the time after each part of a record, so that nobody can send one for hours.
+    timed: bool,
 }
 /// How much is sealed at once at most, so that nobody waits long for it.
 pub const PIECE: usize = 256 << 10;
@@ -170,7 +172,7 @@ fn walk<S: Side>(end: &mut S, b: &mut [u8], plain: &mut Vec<u8>, say: Say, m: Ma
 impl Session {
     fn new(end: End) -> Session {
         let (rest, wire, came) = (vec![], vec![], vec![]);
-        Session { end, rest, wire, sent: 0, came, began: false, broken: false, ready: false, over: false }
+        Session { end, rest, wire, sent: 0, came, began: false, broken: false, ready: false, over: false, timed: false }
     }
     /// For a client that came. None: this server has no certificate.
     pub fn accept() -> Option<Session> {
@@ -250,7 +252,7 @@ impl Session {
             match r {
                 Err(e) => break Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
                 Ok(()) if plain.len() > was || self.over => break Ok(plain.len() - was),
-                Ok(()) if !greeted => break Ok(0),
+                Ok(()) if !greeted || self.timed => break Ok(0),
                 Ok(()) => {}
             }
         };
@@ -334,16 +336,29 @@ impl Stream {
     pub fn new(to: TcpStream, name: Option<&String>) -> std::io::Result<Stream> {
         let s = Stream { to, tls: None, plain: vec![], at: 0 };
         let Some(name) = name else { return Ok(s) };
-        s.greet(Session::connect(name).map_err(std::io::Error::other)?)
+        s.greet(Session::connect(name).map_err(std::io::Error::other)?, None)
     }
     /// For who has no settings, only files with the certificates to trust, an own one and its key. Empty names: none.
     pub fn visit(to: TcpStream, host: &str, files: &[String; 3]) -> std::io::Result<Stream> {
         let t = guest(host, files).map_err(std::io::Error::other)?;
-        Stream { to, tls: None, plain: vec![], at: 0 }.greet(t)
+        Stream { to, tls: None, plain: vec![], at: 0 }.greet(t, None)
     }
-    fn greet(self, mut t: Session) -> std::io::Result<Stream> {
+    /// For a client that came. `until`: the handshake has to be done by then.
+    pub fn serve(to: TcpStream, secret: bool, until: std::time::Instant) -> std::io::Result<Stream> {
+        let s = Stream { to, tls: None, plain: vec![], at: 0 };
+        if !secret {
+            return Ok(s);
+        }
+        let mut t = Session::accept().ok_or(std::io::Error::other("no certificate is configured"))?;
+        t.timed = true;
+        s.greet(t, Some(until))
+    }
+    fn greet(self, mut t: Session, until: Option<std::time::Instant>) -> std::io::Result<Stream> {
         let (fd, mut s) = (self.to.as_raw_fd(), self);
         while !t.ready || t.waits_to_write() {
+            if until.is_some_and(|u| std::time::Instant::now() > u) {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
             if !t.flush(fd) {
                 return Err(std::io::Error::last_os_error());
             }
@@ -365,6 +380,9 @@ impl Read for Stream {
             self.plain.clear();
             self.at = 0;
             t.recv(self.to.as_raw_fd(), &mut self.plain)?;
+            if self.plain.is_empty() && !t.over {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
         }
         let n = b.len().min(self.plain.len() - self.at);
         b[..n].copy_from_slice(&self.plain[self.at..self.at + n]);
@@ -408,7 +426,8 @@ fn keys() -> Option<Arc<Keys>> {
 }
 /// Whether anything here uses TLS.
 pub fn wanted(c: &Config) -> bool {
-    c.num("tls-port") != 0 || c.on("tls-replication") || c.on("tls-cluster")
+    let http = c.num("http-port") != 0 && c.on("http-tls");
+    http || c.num("tls-port") != 0 || c.on("tls-replication") || c.on("tls-cluster")
 }
 /// Reads the settings and files. When something is wrong with them the log says what, and all stays as it was.
 pub fn configure() -> bool {

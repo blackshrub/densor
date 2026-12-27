@@ -2162,19 +2162,36 @@ pub fn empty_reply(o: &mut Out, nil: Nil) {
 pub static LISTENERS: Mutex<Vec<Listener>> = Mutex::new(vec![]);
 /// Connections that were ended because all of them together used too much memory.
 pub static EVICTED: AtomicU64 = AtomicU64::new(0);
+/// The addresses of `bind`, and whether it is no error when this machine does not have one.
+pub fn addresses(c: &config::Config) -> Vec<(String, bool)> {
+    let one = |a: &str| {
+        let (a, optional) = a.strip_prefix('-').map_or((a, false), |a| (a, true));
+        let ip = match a {
+            "*" => "0.0.0.0",
+            "::*" => "::",
+            a => a,
+        };
+        (ip.to_string(), optional)
+    };
+    c.text("bind").split_whitespace().map(one).collect()
+}
+/// Whether the error says that this machine has no such address.
+pub fn is_missing(e: &std::io::Error) -> bool {
+    let none = [libc::EADDRNOTAVAIL, libc::EAFNOSUPPORT, libc::EPROTONOSUPPORT, libc::ENOPROTOOPT];
+    e.raw_os_error().is_some_and(|n| none.contains(&n))
+}
+/// Whether protected mode turns away who comes from this address.
+pub fn is_stranger(addr: &str) -> bool {
+    let near = addr.starts_with("127.") || addr.starts_with("[::1]");
+    config::PROTECTED.on() && !near && srv().acl.default_user().logs_in_alone()
+}
 /// Opens the sockets that `bind`, `port` and `tls-port` ask for, keeps those that are open and closes the others.
 pub fn relisten() -> Result<(), String> {
     let c = &srv().config;
     let mut want = vec![];
     for (item, tls) in [("port", false), ("tls-port", true)] {
         let port = c.num(item) as u16;
-        for a in c.text("bind").split_whitespace().filter(|_| port != 0) {
-            let (a, optional) = a.strip_prefix('-').map_or((a, false), |a| (a, true));
-            let ip = match a {
-                "*" => "0.0.0.0",
-                "::*" => "::",
-                a => a,
-            };
+        for (ip, optional) in addresses(c).into_iter().filter(|_| port != 0) {
             want.push((format!("{ip} {port}"), tls, optional));
         }
     }
@@ -2204,8 +2221,7 @@ pub fn relisten() -> Result<(), String> {
             Ok(x) => new.push(x),
             Err(e) => {
                 let text = text::os(&e);
-                let none = [libc::EADDRNOTAVAIL, libc::EAFNOSUPPORT, libc::EPROTONOSUPPORT, libc::ENOPROTOOPT];
-                if *optional && e.raw_os_error().is_some_and(|n| none.contains(&n)) {
+                if *optional && is_missing(&e) {
                     continue;
                 }
                 let at = name.replace(' ', ":");
@@ -2393,8 +2409,7 @@ pub fn take_new(l: &Listener) {
             refuse("-ERR max number of clients reached\r\n");
             continue;
         }
-        let near = l.unix || addr.starts_with("127.") || addr.starts_with("[::1]");
-        if config::PROTECTED.on() && !near && sv.acl.default_user().logs_in_alone() {
+        if !l.unix && is_stranger(&addr) {
             refuse(
                 "-DENIED Running in protected mode because protected mode is enabled and no password is set for the \
                  default user. In this mode connections are only accepted from the loopback interface. Set a password \

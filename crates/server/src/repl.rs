@@ -1121,9 +1121,17 @@ pub struct Replica {
     pub port: u16,
     pub offset: u64,
     pub online: bool,
+    pub state: &'static str,
+    /// How many seconds ago it confirmed something.
+    pub lag: u64,
 }
 pub fn replicas() -> Vec<Replica> {
-    let one = |r: &Arc<Copy>| Replica { ip: r.ip(), port: r.port, offset: r.ack.load(SeqCst), online: r.online() };
+    let now = clock::now_ms();
+    let one = |r: &Arc<Copy>| {
+        let (online, state) = (r.online(), r.word());
+        let lag = if online { r.lag(now) } else { 0 };
+        Replica { ip: r.ip(), port: r.port, offset: r.ack.load(SeqCst), online, state, lag }
+    };
     all().iter().map(one).collect()
 }
 
@@ -1147,17 +1155,15 @@ pub fn forget() {
 }
 /// The fields of INFO about replication.
 pub fn info(f: &mut dyn FnMut(&str, String)) {
-    let (sv, now) = (srv(), clock::now_ms());
+    let sv = srv();
     link::info(f);
-    let list = all();
+    let list = replicas();
     f("connected_slaves", list.len().to_string());
     if config::MIN_REPLICAS.get() > 0 && config::MIN_LAG.get() > 0 {
         f("min_slaves_good_slaves", sv.repl.good.load(Relaxed).to_string());
     }
-    for (i, r) in list.iter().enumerate() {
-        let lag = if r.online() { r.lag(now) } else { 0 };
-        let (ip, port, state, ack) = (r.ip(), r.port, r.word(), r.ack.load(SeqCst));
-        f(&format!("slave{i}"), format!("ip={ip},port={port},state={state},offset={ack},lag={lag}"));
+    for (i, Replica { ip, port, offset, state, lag, .. }) in list.iter().enumerate() {
+        f(&format!("slave{i}"), format!("ip={ip},port={port},state={state},offset={offset},lag={lag}"));
     }
     f("master_failover_state", sv.failover.word().into());
     let n = sv.repl.names.lock().unwrap().clone();

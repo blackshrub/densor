@@ -289,6 +289,10 @@ pub fn upstream() -> Option<Upstream> {
 pub fn linked() -> bool {
     srv().link.now() == UP
 }
+/// Whether this replica has what its primary has, and hears of every change.
+pub fn is_up() -> bool {
+    srv().link.now() == UP
+}
 /// The first fields of INFO about replication.
 pub fn info(f: &mut dyn FnMut(&str, String)) {
     let (sv, l, now) = (srv(), &srv().link, clock::now_ms());
