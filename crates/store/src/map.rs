@@ -3,6 +3,7 @@
 use crate::bytes::{Item, Rng, get_var, put_var, var_len};
 use crate::chunk::{Buf, TIMED};
 use crate::dict::{Dict, Found, Keys, Pairs, Shape, add_expiry, find, timed_copy};
+use crate::epoch::worked;
 use std::sync::Arc;
 
 /// Small collections grow up to this size. Each change writes them anew, so they should fit a few cache lines.
@@ -92,6 +93,7 @@ impl<'a, S: Shape> MapRef<'a, S> {
                 find::<S>(b, at, timed, &k).map(|x| f(entry(b, x.at, x.end, timed)))
             }
             MapRef::Large(d) => {
+                worked(1);
                 let c = d.bucket(k.hash())?;
                 let (mut tmp, timed) = (vec![], c.has(TIMED));
                 let b = c.open(&mut tmp);
@@ -174,6 +176,12 @@ impl<S: Shape> Default for Map<S> {
     }
 }
 impl<S: Shape> Map<S> {
+    /// A large one, see `Dict::of`.
+    pub fn of(b: &[u8], n: usize, enc: u8) -> Self {
+        let mut d = Dict::of(b, n);
+        d.enc = enc;
+        Map::Large(Arc::new(d))
+    }
     #[inline]
     pub fn view(&self) -> MapRef<'_, S> {
         match self {
@@ -390,6 +398,34 @@ mod tests {
                     true
                 });
                 assert_eq!(m, n);
+            }
+        }
+    }
+    /// A set that is made of all its members at once, and then changes like any other.
+    #[test]
+    fn a_set_made_at_once_is_like_any_other() {
+        for (n, long) in [(1u64, 1u64), (513, 4), (5000, 90), (60_000, 3)] {
+            let (mut r, mut all, mut want) = (Rng::new(n), vec![], HashSet::new());
+            while want.len() < n as usize {
+                let m = format!("{}{}", r.below(n * 3), "x".repeat(r.below(long) as usize)).into_bytes();
+                if want.insert(m.clone()) {
+                    Item::new(&m).put(&mut all);
+                }
+            }
+            let mut s = Set::of(&all, want.len(), 2);
+            for i in 0..n * 2 {
+                if i % n == 0 {
+                    let mut seen = HashSet::new();
+                    s.view().each(|e| seen.insert(e.key.to_vec()));
+                    assert!(seen == want && s.len() == want.len());
+                    assert!(want.iter().all(|m| s.view().has(Item::new(m))));
+                }
+                let m = r.below(n * 3).to_string().into_bytes();
+                if r.below(2) == 0 {
+                    assert_eq!(s.add(Item::new(&m)), want.insert(m));
+                } else {
+                    assert_eq!(s.remove(Item::new(&m)), want.remove(&m));
+                }
             }
         }
     }

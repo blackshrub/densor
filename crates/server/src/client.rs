@@ -37,6 +37,8 @@ pub mod state {
     pub const REPLY_SKIP: u32 = 1 << 20;
     pub const SCRIPT: u32 = 1 << 21;
     pub const REDIRECT: u32 = 1 << 22;
+    /// The request that came last waits until another one is over, on the same thread.
+    pub const LATER: u32 = 1 << 23;
     pub const IMPORT: u32 = 1 << 24;
     /// The request that came last waits until a pause is over.
     pub const PAUSED: u32 = 1 << 25;
@@ -49,7 +51,7 @@ pub mod state {
     pub const PUBSUB: u32 = 1 << 30;
     pub const WRITES: u32 = 1 << 31;
     /// Requests of the client do not run for now.
-    pub const STOPPED: u32 = BLOCKED | PAUSED | CLOSING;
+    pub const STOPPED: u32 = BLOCKED | PAUSED | LATER | CLOSING;
 }
 /// Reasons to look closer before a command of this client runs. 0 for the usual client.
 #[derive(Default, Clone, Copy)]

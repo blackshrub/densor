@@ -7,6 +7,7 @@ use crate::notify::GENERIC;
 use crate::server::srv;
 use crate::text;
 use densor_store::bytes::IntText;
+use densor_store::epoch::worked;
 use densor_store::record::Rec;
 use densor_store::value::{Value, View};
 use std::sync::atomic::Ordering::Relaxed;
@@ -186,6 +187,7 @@ fn del(c: &mut Ctx, a: Args) -> Res {
             c.changed(GENERIC, "del", k);
             n += 1;
         }
+        worked(4);
     }
     c.out.int(n);
     Ok(())
@@ -200,6 +202,7 @@ fn count_present(c: &mut Ctx, a: Args, use_them: bool) -> Res {
         }
         c.seen(&key, hit.is_some());
         n += hit.is_some() as i64;
+        worked(1);
     }
     c.out.int(n);
     Ok(())

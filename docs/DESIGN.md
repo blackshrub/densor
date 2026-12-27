@@ -21,6 +21,27 @@ A connection stays with one thread. That thread reads requests, runs them, and w
   passes the reply to the thread that owns the connection.
 - Values from 16 KB on are handed to the kernel at once. An idle client costs 0.8 KB.
 
+## A long request delays only its sender (`net`, `epoch`)
+
+`ZUNIONSTORE` over large sets, `KEYS`, or `SMEMBERS` of a million names keep a thread for a long time. The other clients
+of that thread are served in between.
+
+- Every loop over many elements counts its steps (`epoch::worked`). After 0.25 ms of work the thread turns to its other
+  clients: a second worker of the same thread reads and runs their requests, then the long one goes on. The request that
+  was there first keeps at least half of the time. Three more can be in the middle of each other.
+- The same happens while a request waits for a lock, or for other threads to stop.
+- A request never moves to another thread: the io_uring of its connection belongs to the thread, and so do the buffers.
+- A long read of one large value holds on to the value and gives its lock back before others get their turn. Who writes
+  meanwhile copies the pieces that it changes, as with snapshots. Commands that calculate from large values
+  (`ZUNIONSTORE`, `SINTER`, `SORT`) do the same. Before they store the result they lock their keys again. If a source is
+  another one by then, they calculate once more, this time without giving the locks away.
+- What runs in the middle of another request never waits for a lock, because its own thread may have it. It is put aside
+  and tried again when the long request is over.
+- Scripts and commands that need all other threads to stop are not run in the middle of another request, nor is a
+  transaction that contains one. They wait until it is over. Others can be served in the middle of a script or an
+  `EXEC`.
+- Commands that hold something there is only one of, such as `FLUSHALL` and `CONFIG SET`, are not interrupted.
+
 ## Records and blocks (`arena`, `record`)
 
 Values live in a log: blocks of 2 MB, each filled by one thread. A record is flags, key, optional expiry, value. Nothing

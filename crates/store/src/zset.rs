@@ -3,6 +3,7 @@
 use crate::bytes::{Item, get_score, put_score, skip_item};
 use crate::chunk::{Buf, Chunk};
 use crate::dict::{Dict, Scores, Shape};
+use crate::epoch::worked;
 use crate::map::{SMALL, head, set_head};
 use crate::seq::{At, Ranked, Row, Seq};
 use std::sync::Arc;
@@ -71,6 +72,7 @@ impl Sorted {
         (at, i, p, there)
     }
     fn score(&self, member: Item) -> Option<f64> {
+        worked(1);
         let h = member.hash();
         let (mut tmp, mut at) = (vec![], 0);
         let b = self.index.bucket(h)?.open(&mut tmp);
@@ -223,6 +225,7 @@ impl<'a> ZSetRef<'a> {
                     if !part(slot.c.open(&mut tmp), 0, i, n) {
                         return;
                     }
+                    worked(n as u32);
                     (i, left, at) = (0, left - n, z.seq.next(a));
                 }
             }
@@ -254,6 +257,7 @@ impl<'a> ZSetRef<'a> {
                     if !part(z.seq.slot(a).c.open(&mut tmp), 0, n, left) {
                         return;
                     }
+                    worked(n as u32);
                     left -= n.min(left);
                     at = z.seq.prev(a);
                     n = at.map_or(0, |a| z.seq.slot(a).n as usize);
@@ -306,6 +310,32 @@ impl Default for ZSet {
     }
 }
 impl ZSet {
+    /// A large set of rows that are in order, with each member once: score, member as `Item::put` writes it, its hash.
+    pub fn of<'a>(rows: impl Iterator<Item = (f64, &'a [u8], u32)>, enc: u8) -> ZSet {
+        // As full as pieces that are filled from the end.
+        const BYTES: usize = Ranked::BYTES * 9 / 10;
+        const MOST: usize = 115;
+        let (mut seq, mut index, mut b, mut n) = (Seq::default(), vec![], Vec::with_capacity(BYTES), 0);
+        for (score, m, h) in rows {
+            if n == MOST || n > 0 && b.len() + m.len() + 9 > BYTES {
+                seq.insert_piece(None, Chunk::new(&b, n));
+                worked(n as u32);
+                b.clear();
+                n = 0;
+            }
+            let from = b.len();
+            put_score(&mut b, score);
+            index.extend_from_slice(&h.to_le_bytes());
+            index.extend_from_slice(&b[from..]);
+            b.extend_from_slice(m);
+            n += 1;
+        }
+        if n > 0 {
+            seq.insert_piece(None, Chunk::new(&b, n));
+        }
+        let index = Dict::of(&index, seq.len());
+        ZSet::Large(Arc::new(Sorted { seq, index, enc, asked: false }))
+    }
     pub fn view(&self) -> ZSetRef<'_> {
         match self {
             ZSet::Small(b) => ZSetRef::Small(b),
@@ -437,6 +467,49 @@ mod tests {
     use crate::bytes::Rng;
     use std::collections::{BTreeSet, HashMap};
 
+    /// A set that is made of all its rows at once, and then changes like any other.
+    #[test]
+    fn one_made_at_once_is_like_any_other() {
+        for (n, scores, long) in [(1u64, 1u64, 1u64), (700, 50, 300), (5000, 1 << 40, 4), (60_000, 3, 9)] {
+            let (mut r, mut m) = (Rng::new(n), HashMap::<Vec<u8>, f64>::new());
+            while m.len() < n as usize {
+                let k = format!("{}{}", r.below(n * 3), "y".repeat(r.below(long) as usize)).into_bytes();
+                m.insert(k, r.below(scores) as f64);
+            }
+            let sorted = |m: &HashMap<Vec<u8>, f64>| {
+                let mut v: Vec<_> = m.iter().map(|(k, s)| (*s as u64, k.clone())).collect();
+                v.sort();
+                v
+            };
+            let rows: Vec<_> = sorted(&m)
+                .into_iter()
+                .map(|(s, k)| {
+                    let (x, mut b) = (Item::new(&k), vec![]);
+                    x.put(&mut b);
+                    (s as f64, b, x.hash())
+                })
+                .collect();
+            let mut z = ZSet::of(rows.iter().map(|(s, b, h)| (*s, &b[..], *h)), 0);
+            for i in 0..n * 2 {
+                if i % n == 0 {
+                    let (order, mut all) = (sorted(&m), vec![]);
+                    z.view().range(0, usize::MAX, |k, s| (all.push((s as u64, k.to_vec())), true).1);
+                    assert!(all == order && z.len() == m.len());
+                    for (i, (s, k)) in order.iter().enumerate().step_by(37) {
+                        assert_eq!(z.view().rank(Item::new(k)).map(|r| r.0), Some(i));
+                        assert_eq!(z.view().score(Item::new(k)), Some(*s as f64));
+                    }
+                }
+                let k = r.below(n * 3).to_string().into_bytes();
+                if r.below(2) == 0 {
+                    let s = r.below(scores) as f64;
+                    assert_eq!(z.set(Item::new(&k), s), m.insert(k, s));
+                } else {
+                    assert_eq!(z.remove(Item::new(&k)), m.remove(&k));
+                }
+            }
+        }
+    }
     #[test]
     fn behaves_like_an_ordered_map() {
         for (keys, scores) in [(30u64, 10u64), (5000, 1 << 40), (20_000, 3), (3000, 1)] {

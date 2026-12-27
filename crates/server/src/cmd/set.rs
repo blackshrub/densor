@@ -88,12 +88,14 @@ pub const LIST: List = &[
             [w, v] if is(w, "limit") => text::int(v).filter(|n| *n >= 0).ok_or("ERR LIMIT can't be negative")? as usize,
             _ => return Err(SYNTAX),
         };
-        let sets = open(c, &a[2..2 + n])?;
-        let mut count = 0;
-        inter(&refs(&sets), &mut |_| {
-            count += 1;
-            count != most
-        });
+        let count = from_many(c, &a[2..2 + n], |sets| {
+            let mut count = 0;
+            inter(sets, &mut |_| {
+                count += 1;
+                count != most
+            });
+            count
+        })?;
         c.out.count(count);
         Ok(())
     }),
@@ -315,6 +317,21 @@ fn open(c: &mut Ctx, keys: &[&[u8]]) -> Res<Vec<Option<Opened>>> {
 fn refs(v: &[Option<Opened>]) -> Vec<Option<SetRef<'_>>> {
     v.iter().map(|x| x.as_ref().and_then(|x| of(x.view()))).collect()
 }
+/// Calculates something from several sets. When there is much in them, others may use the keys meanwhile.
+fn from_many<T>(c: &mut Ctx, keys: Args, mut f: impl FnMut(&[Option<SetRef>]) -> T) -> Res<T> {
+    let v = open(c, keys)?;
+    let sets = refs(&v);
+    let apart = c.apart(keys, sets.iter().flatten().map(|s| s.len()).sum());
+    let r = f(&sets);
+    drop(sets);
+    drop(v);
+    if c.again(keys, apart) {
+        // One of them has changed. Only a command that writes gets here.
+        let v = open(c, keys)?;
+        return Ok(f(&refs(&v)));
+    }
+    Ok(r)
+}
 /// Calls the function with each member of the result, until it says false.
 type Algebra = fn(&[Option<SetRef>], &mut dyn FnMut(Item) -> bool);
 fn inter(sets: &[Option<SetRef>], f: &mut dyn FnMut(Item) -> bool) {
@@ -335,28 +352,40 @@ fn diff(sets: &[Option<SetRef>], f: &mut dyn FnMut(Item) -> bool) {
     each(sets[0], |m| if sets[1..].iter().flatten().any(|s| s.has(m)) { true } else { f(m) });
 }
 fn reply(c: &mut Ctx, keys: Args, f: Algebra) -> Res {
-    let sets = open(c, keys)?;
-    let (at, mut n, o) = (c.out.at(), 0, &mut c.out);
-    f(&refs(&sets), &mut |m| {
-        o.item(m);
-        n += 1;
-        true
+    let mut o = std::mem::take(&mut c.out);
+    let (at, mut n) = (o.at(), 0);
+    let r = from_many(c, keys, |sets| {
+        f(sets, &mut |m| {
+            o.item(m);
+            n += 1;
+            true
+        })
     });
-    o.close(at, |o| o.set(n));
+    c.out = o;
+    r?;
+    c.out.close(at, |o| o.set(n));
     Ok(())
 }
 fn store(c: &mut Ctx, a: Args, f: Algebra, least: bool) -> Res {
-    let sets = open(c, &a[2..])?;
-    let r = refs(&sets);
-    // The form of the result is chosen for the largest size it can have.
-    let sizes = r.iter().map(|s| s.map_or(0, |s| s.len()));
-    let hint = if least { sizes.min().unwrap_or(0) } else { 0 };
-    let mut new = Set::default();
-    f(&r, &mut |m| {
-        m.with(|b| add(&mut new, b, hint));
-        true
-    });
-    drop(sets);
+    let new = from_many(c, &a[2..], |sets| {
+        let (mut all, mut n) = (vec![], 0);
+        f(sets, &mut |m| {
+            m.put(&mut all);
+            n += 1;
+            true
+        });
+        if n > config::SET_INTS.size().max(config::SET_ENTRIES.size()).max(512) {
+            return Set::of(&all, n, 2);
+        }
+        // The form of the result is chosen for the largest size it can have.
+        let sizes = sets.iter().map(|s| s.map_or(0, |s| s.len()));
+        let hint = if least { sizes.min().unwrap_or(0) } else { 0 };
+        let (mut new, mut at) = (Set::default(), 0);
+        while at < all.len() {
+            Item::read(&all, &mut at).with(|b| add(&mut new, b, hint));
+        }
+        new
+    })?;
     let was = c.exists(a[1]);
     let n = new.len();
     if n > 0 {

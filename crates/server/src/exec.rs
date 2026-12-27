@@ -11,13 +11,13 @@ use crate::resp::Out;
 use crate::server::{Server, Stats, gate, srv};
 use crate::{clock, config, notify};
 use densor_store::db::{Db, Edit, Key, Local, Store};
-use densor_store::epoch::Stopped;
+use densor_store::epoch::{self, Stopped};
 use densor_store::list::ListRef;
 use densor_store::map::{HashRef, SetRef};
-use densor_store::record::{HEAP, Kind};
+use densor_store::record::{HEAP, Kind, Rec};
 use densor_store::stream::Stream;
 use densor_store::tidy::Gone;
-use densor_store::value::{Typed, View};
+use densor_store::value::{Typed, Value, View};
 use densor_store::zset::ZSetRef;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -129,11 +129,24 @@ pub struct Thread {
     /// This one only answers clients while another on the same thread is in the middle of something. It takes no
     /// locks, and runs only what is allowed while a script is slow.
     pub aside: bool,
+    /// This one runs requests while another on the same thread waits, or works for long. That one may hold locks, so
+    /// this one never waits for a lock: a request that does not get its locks at once comes again later.
+    pub open: bool,
+    /// Only what does not take long, please.
+    pub quick: bool,
 }
 thread_local! {
     static ID: Cell<usize> = const { Cell::new(usize::MAX) };
     /// What the store's own work tells about keys goes through here: the thread itself is busy then.
     static SIDE: RefCell<Option<Box<Thread>>> = const { RefCell::new(None) };
+    /// Ticks that went to requests in the middle of another one. That one did not take them.
+    static LENT: Cell<u64> = const { Cell::new(0) };
+}
+pub fn lent() -> u64 {
+    LENT.get()
+}
+pub fn set_lent(ticks: u64) {
+    LENT.set(ticks)
 }
 impl Thread {
     pub fn new(id: usize) -> Thread {
@@ -173,6 +186,8 @@ impl Thread {
             last: 0,
             known: (0, 0, 0),
             aside: false,
+            open: false,
+            quick: false,
         }
     }
     /// Start of a turn: reads the clock, unless that was less than a millisecond ago.
@@ -274,6 +289,13 @@ impl Opened {
     }
 }
 
+/// What a command saw of its keys before it gave their locks back, see `Ctx::apart`.
+pub struct Apart {
+    seen: Vec<(usize, u64)>,
+    /// Holds on the large values.
+    held: Vec<Value>,
+}
+
 pub struct Ctx<'a> {
     pub t: &'a mut Thread,
     pub me: &'a mut Client,
@@ -350,6 +372,54 @@ impl Ctx<'_> {
             }
         };
         Some(Opened { v, _tmp: tmp })
+    }
+    /// Gives back the locks of all keys, when the command needs them no more.
+    pub fn release(&mut self) {
+        let t = &mut *self.t;
+        if self.held && t.depth == 0 && !t.open && !t.alone() {
+            self.s.unlock_all(&t.locks, t.writes, t.locks.len() > 1);
+            t.locks.clear();
+            self.held = false;
+        }
+    }
+    /// Which record a key has, and which large value. Nothing when the key is not there.
+    fn traces(&self, keys: Args) -> Vec<(usize, u64)> {
+        let one = |r: Rec| (r.p as usize, if r.has(HEAP) { r.heap() } else { 0 });
+        keys.iter().map(|k| self.db.head(self.s, &self.key(k), self.at, true).map_or((0, 0), one)).collect()
+    }
+    /// Gives the locks back for the time of a long calculation with values that were opened. They stay as they are now:
+    /// whoever wants to change a large one makes a copy of what changes, and small ones are never changed in place.
+    /// `size`: elements of all of them. Nothing happens when there are few, or in a transaction. See `again`.
+    pub fn apart(&mut self, keys: Args, size: usize) -> Option<Apart> {
+        const MANY: usize = 10_000;
+        let t = &*self.t;
+        if size < MANY || !self.held || t.depth > 0 || t.open || t.alone() {
+            return None;
+        }
+        let seen = self.traces(keys);
+        let one = |k: &&[u8]| self.db.hold(&self.db.head(self.s, &self.key(k), self.at, true)?);
+        let held = keys.iter().filter_map(one).collect();
+        self.s.unlock_all(&t.locks, t.writes, t.locks.len() > 1);
+        self.held = false;
+        Some(Apart { seen, held })
+    }
+    /// The calculation is over, and nothing uses the opened values any more. A command that writes has its locks again
+    /// then. True when a key has changed meanwhile, so that the result cannot be written down.
+    pub fn again(&mut self, keys: Args, x: Option<Apart>) -> bool {
+        let Some(x) = x else { return false };
+        let t = &mut *self.t;
+        if !t.writes {
+            t.locks.clear();
+        } else {
+            self.s.lock_all(t.id, &t.locks, true, t.locks.len() > 1);
+            t.look_at_feed();
+            // Another database may have this number now.
+            self.db = self.s.db(self.me.db);
+            self.held = true;
+        }
+        let same = !self.held || self.traces(keys) == x.seen;
+        x.held.into_iter().for_each(|v| self.s.let_loose(v));
+        !same
     }
     /// Counts a lookup, and removes a key that was found expired.
     pub fn seen(&mut self, k: &Key, hit: bool) {
@@ -584,10 +654,16 @@ fn sweep(t: &mut Thread) {
     let now = t.now;
     for (n, key) in std::mem::take(&mut t.over) {
         let k = srv().store.key(&key);
-        locked(t, n as usize, &k, |t, db| {
+        let f = |t: &mut Thread, db: &Db| {
             purge(t, db, &k, now);
             commit(t);
-        });
+        };
+        if t.open {
+            // If it stays, the next one comes across it.
+            try_locked(t, n as usize, &k, f);
+        } else {
+            locked(t, n as usize, &k, f);
+        }
     }
 }
 /// Tells others that fields of a hash are over, and whether the hash went with them.
@@ -698,14 +774,15 @@ fn plan(t: &mut Thread, me: &Client, cmd: &'static Command, a: Args) -> Need {
         return Need::World;
     }
     let write = cmd.has(flag::WRITE);
+    // Who reads without a lock waits for a moment when somebody changes the key.
     if cmd.span == (1, 1, 1) && a.len() > 1 {
-        if !write && !cmd.has(flag::BLOCKING) {
+        if !write && !cmd.has(flag::BLOCKING) && !t.open {
             return Need::Nothing;
         }
         t.locks.push((me.db as u32, s.db(me.db).seg_of(s.key(a[1]).h) as u32));
         return if write { Need::Writer } else { Need::Shared };
     }
-    if cmd.has(flag::SINGLE) && a.len() == 2 {
+    if cmd.has(flag::SINGLE) && a.len() == 2 && !t.open {
         return Need::Nothing;
     }
     if cmd.has(flag::EXEC) {
@@ -813,10 +890,38 @@ fn claim(t: &mut Thread, me: &Client, cmd: &'static Command, a: Args) {
     }
 }
 
+/// Whether a request may run in the middle of another one, see `Thread::open`.
+fn fits(t: &Thread, me: &Client, cmd: &'static Command) -> bool {
+    /// Microseconds that a command took so far on average, if it counts as quick.
+    const LIGHT: f64 = 50.0;
+    let light = |c: &Command| {
+        c.has(flag::QUICK) || c.specs.is_empty() || {
+            let st = t.st.per(c.id);
+            let (n, ticks) = (st.calls.get(), st.ticks.get());
+            n >= 16 && ticks as f64 * srv().us_per_tick < n as f64 * LIGHT
+        }
+    };
+    let ok = |c: &Command| !c.has(flag::ALONE | flag::WALKS | flag::SCRIPT | flag::WAITS) && (!t.quick || light(c));
+    match &me.multi {
+        Some(m) if cmd.has(flag::EXEC) => (!t.quick || m.queue.len() <= 64) && m.queue.iter().all(|q| ok(q.cmd)),
+        _ => ok(cmd),
+    }
+}
+/// The request runs when the one below it is over, or at the next try.
+#[cold]
+fn later(t: &mut Thread, me: &mut Client) -> bool {
+    t.locks.clear();
+    me.flags |= state::LATER;
+    false
+}
 /// Runs a command that passed all checks. False when it failed.
 pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> bool {
     const ODD: u32 = state::PRIMARY | state::NO_TOUCH | state::TRACKING;
-    if cmd.has(flag::ONE) && me.flags & ODD == 0 && a.len() > 1 && t.depth == 0 && !t.aside && !t.alone() {
+    if t.open && t.depth == 0 && !fits(t, me, cmd) {
+        return later(t, me);
+    }
+    let usual = !t.open && !t.aside && t.depth == 0 && !t.alone();
+    if cmd.has(flag::ONE) && me.flags & ODD == 0 && a.len() > 1 && usual {
         run::<true>(t, me, cmd, a)
     } else {
         run::<false>(t, me, cmd, a)
@@ -828,6 +933,7 @@ fn run<const ONE: bool>(t: &mut Thread, me: &mut Client, cmd: &'static Command, 
     let sv = srv();
     let nested = !ONE && t.depth > 0;
     let start = if nested || t.last == 0 { clock::ticks() } else { t.last };
+    let lent = LENT.get();
     // Time stands still inside a script and EXEC.
     if !nested {
         t.tick(start);
@@ -856,6 +962,13 @@ fn run<const ONE: bool>(t: &mut Thread, me: &mut Client, cmd: &'static Command, 
         }
     };
     let hide = !ONE && (several || t.locks.len() > 1);
+    if !ONE && t.open && !nested && need != Need::Nothing {
+        let free = need != Need::World && sv.store.try_lock_all(&t.locks, need == Need::Writer, hide);
+        if !free {
+            t.ran -= 1;
+            return later(t, me);
+        }
+    }
     let token = !ONE && cmd.has(flag::SCRIPT) && matches!(need, Need::Shared | Need::Writer);
     if token && !sv.take_token(t.id, me.flags & state::PRIMARY != 0) {
         reject(t, me, Some(cmd), crate::gate::busy());
@@ -866,7 +979,9 @@ fn run<const ONE: bool>(t: &mut Thread, me: &mut Client, cmd: &'static Command, 
         Need::World => t.world = Some(sv.store.epochs.stop_world(t.id)),
         _ => {
             t.writes = need == Need::Writer;
-            sv.store.lock_all(t.id, &t.locks, t.writes, hide);
+            if ONE || !t.open {
+                sv.store.lock_all(t.id, &t.locks, t.writes, hide);
+            }
         }
     }
     if !nested {
@@ -889,8 +1004,13 @@ fn run<const ONE: bool>(t: &mut Thread, me: &mut Client, cmd: &'static Command, 
         crate::tracking::reads(t, me, cmd, a);
     }
     let mut c = Ctx { t, me, cmd, out, sv, s: &sv.store, db, now, at, held, dirty: 0, custom: false, block: None };
+    let closed = !ONE && cmd.has(flag::CLOSED);
+    let open = closed && epoch::open(false);
     let r = (cmd.run)(&mut c, a);
-    let Ctx { dirty, custom, block, mut out, .. } = c;
+    if closed {
+        epoch::open(open);
+    }
+    let Ctx { dirty, custom, block, mut out, held, .. } = c;
     for (i, n) in reads {
         db.head(&sv.store, &sv.store.key(a[i]), 0, held).inspect(|r| r.set_reads(n));
     }
@@ -934,7 +1054,7 @@ fn run<const ONE: bool>(t: &mut Thread, me: &mut Client, cmd: &'static Command, 
     if !nested && t.last != 0 {
         t.last = end;
     }
-    let took = end.wrapping_sub(start);
+    let took = end.wrapping_sub(start).saturating_sub(LENT.get().wrapping_sub(lent));
     let st = t.st.per(cmd.id);
     // A command that waits counts when it is served, with the time it took so far.
     if let Some(w) = &waits {
@@ -999,7 +1119,10 @@ fn purge_all(t: &mut Thread, cmd: &'static Command, a: Args, db: &'static Db, no
 /// Runs the commands of clients that wait for keys that changed.
 pub fn serve(t: &mut Thread) {
     t.serving = true;
+    // Keys whose clients have to wait until this thread may take any lock.
+    let mut rest = vec![];
     while let Some((db, key)) = t.ready.pop_front() {
+        let mut left = false;
         for w in srv().interest.waiters(db, &key) {
             let (kind, any) = match w.why {
                 Why::Pop(k) => (k, false),
@@ -1007,28 +1130,56 @@ pub fn serve(t: &mut Thread) {
                 _ => (Kind::Stream, true),
             };
             // Another type under this name is no reason to wake up.
-            let s = &srv().store;
-            let there = |t: &Thread| s.db(db as usize).head(s, &s.key(&key), t.now, false).map(|r| r.kind());
-            if (!any && there(t) != Some(kind)) || !w.take() {
+            let there = |t: &Thread| kind_now(t, db as usize, &key);
+            let Ok(now) = there(t) else {
+                left = true;
+                break;
+            };
+            if (!any && now != Some(kind)) || !w.take() {
                 continue;
             }
             loop {
-                if serve_one(t, &w) {
-                    w.finish();
-                    break;
+                match serve_one(t, &w) {
+                    Some(true) => {
+                        w.finish();
+                        break;
+                    }
+                    Some(false) => {}
+                    None => left = true,
                 }
                 if w.release() {
                     break;
                 }
             }
-            if matches!(w.why, Why::Pop(_)) && there(t).is_none() {
+            if left || matches!(w.why, Why::Pop(_)) && there(t) == Ok(None) {
                 break;
             }
         }
+        if left {
+            rest.push((db, key));
+        }
     }
+    t.ready.extend(rest);
     t.serving = false;
 }
-fn serve_one(t: &mut Thread, w: &Arc<Waiter>) -> bool {
+/// What a key holds. An error when this thread must not wait until it can tell.
+fn kind_now(t: &Thread, db: usize, key: &[u8]) -> Result<Option<Kind>, ()> {
+    let s = &srv().store;
+    let (db, k) = (s.db(db), s.key(key));
+    let kind = |held| db.head(s, &k, t.now, held).map(|r| r.kind());
+    if !t.open {
+        return Ok(kind(false));
+    }
+    let seg = &db.segments()[db.seg_of(k.h)];
+    if !seg.try_lock_shared() {
+        return Err(());
+    }
+    let r = kind(true);
+    seg.unlock_shared();
+    Ok(r)
+}
+/// Whether the client has its reply now. None: this thread could not try.
+fn serve_one(t: &mut Thread, w: &Arc<Waiter>) -> Option<bool> {
     let mut me = w.stand_in();
     let a: Vec<&[u8]> = w.args.iter().map(|x| &x[..]).collect();
     t.serves = me.id;
@@ -1041,6 +1192,10 @@ fn serve_one(t: &mut Thread, w: &Arc<Waiter>) -> bool {
         reject(t, &mut me, Some(w.cmd), &e);
     } else {
         call(t, &mut me, w.cmd, &a);
+        if me.flags & state::LATER != 0 {
+            crate::tracking::served(t, w, false);
+            return None;
+        }
         if me.flags & state::BLOCKED == 0 {
             t.st.per(w.cmd.id).ticks.add(w.ticks.load(Relaxed));
         }
@@ -1050,7 +1205,7 @@ fn serve_one(t: &mut Thread, w: &Arc<Waiter>) -> bool {
         w.reply(t, std::mem::take(&mut me.out.b), me.sent);
     }
     crate::tracking::served(t, w, done);
-    done
+    Some(done)
 }
 
 /// Entry for requests of clients. `cmd` is known when the caller looked it up already.

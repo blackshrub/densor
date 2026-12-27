@@ -4,6 +4,7 @@ use crate::config;
 use crate::exec::{Args, Ctx, NOT_INT, Res, SYNTAX, WRONG_TYPE};
 use crate::notify::{GENERIC, STRING};
 use crate::text;
+use densor_store::epoch::worked;
 use densor_store::value::{Text, View};
 
 pub const LIST: List = &[
@@ -64,7 +65,11 @@ fn count(b: &[u8], x: usize, y: usize) -> usize {
     let (a, z) = (x >> 3, y >> 3);
     let before = (b[a] & !(0xff >> (x & 7))).count_ones() as usize;
     let behind = (b[z] & (0x7f >> (y & 7))).count_ones() as usize;
-    ones(&b[a..=z]) - before - behind
+    let part = |b| {
+        worked(64);
+        ones(b)
+    };
+    b[a..=z].chunks(1 << 16).map(part).sum::<usize>() - before - behind
 }
 /// Place of the first bit with this value from `x` to `y`, both included.
 fn first(b: &[u8], one: bool, x: usize, y: usize) -> Option<usize> {
@@ -75,6 +80,9 @@ fn first(b: &[u8], one: bool, x: usize, y: usize) -> Option<usize> {
         i += 1;
         while i + 8 <= last && b[i..i + 8] == [flip; 8] {
             i += 8;
+            if i & 0xffff < 8 {
+                worked(64);
+            }
         }
         if i > last {
             return None;
@@ -188,6 +196,7 @@ fn bitop(c: &mut Ctx, a: Args) -> Res {
         if not {
             d.iter_mut().for_each(|b| *b = !*b);
         }
+        worked(64 * src.len() as u32);
     }
     drop(from);
     if n > 0 {

@@ -4,6 +4,7 @@ use crate::config;
 use crate::exec::{Args, Ctx, Fail, Res, WRONG_TYPE, locked};
 use crate::notify::STRING;
 use densor_store::bytes::Rng;
+use densor_store::epoch::worked;
 use densor_store::value::{Text, View};
 use std::borrow::Cow;
 
@@ -299,6 +300,7 @@ fn pfcount(c: &mut Ctx, a: Args) -> Res {
         let mut raw = [0; REGS];
         for k in &a[1..] {
             c.text(k, |_, v| v.map_or(Ok(()), |b| merge(&mut raw, check(b)?)))??;
+            worked(100);
         }
         c.out.int(estimate(&histogram(&raw)) as i64);
         return Ok(());
@@ -354,6 +356,7 @@ fn pfmerge(c: &mut Ctx, a: Args) -> Res {
                 merge(&mut raw, b)
             })
         })??;
+        worked(100);
     }
     let mut v = empty();
     if !dense && raw.iter().all(|r| *r <= SPARSE_MAX) {

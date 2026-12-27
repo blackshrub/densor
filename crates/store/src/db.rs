@@ -2,12 +2,13 @@
 use crate::arena::{Arena, BLOCK, Zeros};
 use crate::bytes::{Rng, hash, seed};
 use crate::chunk::Chunk;
-use crate::epoch::{Epochs, wait};
-use crate::index::{HEAPED, Hit, Segment, TAG_BITS, Table};
+use crate::epoch::{Epochs, wait_holding, wait_open, worked};
+use crate::index::{HEAPED, Hit, Segment, TAG_BITS, Table, prefetch};
 use crate::pack;
 use crate::record::{EDITED, EXP, HEAP, KeyCode, Kind, PACKED, Rec, SEEN, SEEN_ONE, flags, racy_copy, room, write};
 use crate::snap::Snapshots;
 use crate::value::{Form, Text, Typed, Value, View};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex};
 
@@ -29,6 +30,33 @@ pub struct Edit {
 pub struct Key<'a> {
     pub b: &'a [u8],
     pub h: u64,
+}
+
+/// A large value that a thread reads with no other lock than that of its key.
+struct Reading {
+    seg: *const Segment,
+    kind: Kind,
+    heap: u64,
+    /// Keeps the value alive since the lock was given back.
+    hold: Cell<Option<Value>>,
+    /// The same of the request that waits for the end of this one.
+    below: *const Reading,
+}
+thread_local! {
+    static READS: Cell<*const Reading> = const { Cell::new(std::ptr::null()) };
+}
+/// Gives back the lock of the large value that this thread reads right now, if there is one. The reader goes on with the
+/// value as it is at this moment, and whoever wants to change it makes a copy of what changes.
+pub fn let_go() {
+    // SAFETY: it lies on the stack of `Db::read_large`, which has not returned yet.
+    let Some(r) = (unsafe { READS.get().as_ref() }) else { return };
+    let mut hold = r.hold.take();
+    if hold.is_none() {
+        // SAFETY: the lock is still held, so the object is there. The record keeps its own hold.
+        hold = std::mem::ManuallyDrop::new(unsafe { Value::large(r.kind, r.heap) }).hold();
+        unsafe { &*r.seg }.unlock_shared();
+    }
+    r.hold.set(hold);
 }
 
 #[repr(align(64))]
@@ -323,11 +351,27 @@ impl Store {
                         self.epochs.step_aside(me);
                         continue 'again;
                     }
-                    wait(&mut n);
+                    if i == 0 { wait_open(&mut n) } else { wait_holding(&mut n) }
                 }
             }
             return;
         }
+    }
+    /// The same for a request in the middle of another one, which may hold some of these locks: soon gives all back
+    /// instead of waiting for one.
+    pub fn try_lock_all(&self, locks: &[(u32, u32)], write: bool, hide: bool) -> bool {
+        for (i, &(db, seg)) in locks.iter().enumerate() {
+            let (db, seg, mut n) = (self.db(db as usize), seg as usize, 0);
+            while !if write { db.try_lock(self, seg, hide, false) } else { db.segs[seg].try_lock_shared() } {
+                n += 1;
+                if n == 64 {
+                    self.unlock_all(&locks[..i], write, hide);
+                    return false;
+                }
+                std::hint::spin_loop();
+            }
+        }
+        true
     }
     pub fn unlock_all(&self, locks: &[(u32, u32)], write: bool, hidden: bool) {
         for &(db, seg) in locks {
@@ -457,6 +501,10 @@ impl Store {
             });
         }
     }
+    /// Gives back a hold on a value, see `Db::hold`.
+    pub fn let_loose(&self, v: Value) {
+        if v.is_shared() { drop(v) } else { self.free_value(v) }
+    }
     fn free_value(&self, v: Value) {
         // When very many wait already, whoever makes more frees them itself. Only the longest are left to the thread.
         if v.is_slow() && (self.lazy_count.load(Relaxed) < 1000 || v.pieces() > 20_000) {
@@ -562,12 +610,7 @@ impl Db {
         });
         match r {
             Some(r) if r.expired(now) => f(None),
-            Some(r) if r.has(HEAP) => {
-                seg.lock_shared();
-                let x = self.read_held(s, k, now, f);
-                seg.unlock_shared();
-                x
-            }
+            Some(r) if r.has(HEAP) => self.read_large(s, k, now, f),
             Some(r) if r.has(PACKED) => {
                 tmp.clear();
                 pack::unpack(r.val(), &mut tmp);
@@ -578,6 +621,38 @@ impl Db {
             Some(r) => f(Some((View::small(r.kind(), r.val()), r.exp))),
             None => f(None),
         }
+    }
+    /// Reads a value that was large a moment ago, with the lock of its key. When that takes long the lock goes back
+    /// before the end, see `let_go`.
+    fn read_large<R>(&self, s: &Store, k: &Key, now: u64, f: impl FnOnce(Option<(View, u64)>) -> R) -> R {
+        let (seg, mut tmp) = (self.seg(k.h), vec![]);
+        seg.lock_shared();
+        let Some(r) = self.find(s, k).map(|x| x.rec).filter(|r| !r.expired(now)) else {
+            seg.unlock_shared();
+            return f(None);
+        };
+        r.seen();
+        if !r.has(HEAP) {
+            let x = f(Some((r.small(&mut tmp), r.exp)));
+            seg.unlock_shared();
+            return x;
+        }
+        let here = Reading { seg, kind: r.kind(), heap: r.heap(), hold: Cell::new(None), below: READS.get() };
+        READS.set(&here);
+        // SAFETY: the lock keeps the object alive and unchanged, and after it the hold that took its place.
+        let x = f(Some((unsafe { View::large(r.kind(), r.heap(), &mut tmp) }, r.exp)));
+        READS.set(here.below);
+        match here.hold.into_inner() {
+            None => seg.unlock_shared(),
+            Some(v) => s.let_loose(v),
+        }
+        x
+    }
+    /// A hold on the large value of a record. The lock of its key is held, or the world stands still. Who wants to change
+    /// the value makes a copy of its own from now on.
+    pub fn hold(&self, r: &Rec) -> Option<Value> {
+        // SAFETY: the record keeps its own hold.
+        if r.has(HEAP) { std::mem::ManuallyDrop::new(unsafe { Value::large(r.kind(), r.heap()) }).hold() } else { None }
     }
     fn read_held<R>(&self, s: &Store, k: &Key, now: u64, f: impl FnOnce(Option<(View, u64)>) -> R) -> R {
         let mut tmp = vec![];
@@ -962,19 +1037,33 @@ impl Db {
             });
             g.unlock_shared();
             (seg, from) = next.map_or((seg + 1, 0), |n| (seg, n));
+            worked(8);
         }
         0
     }
     /// All records of some segments. Each segment is locked while it is walked.
     pub fn each(&self, s: &Store, segs: std::ops::Range<usize>, mut f: impl FnMut(&Rec)) {
         let mut at = segs.start;
-        while let Some(i) = self.next_busy(at).filter(|i| *i < segs.end) {
-            let g = &self.segs[i];
+        while let Some(seg) = self.next_busy(at).filter(|i| *i < segs.end) {
+            let g = &self.segs[seg];
             g.lock_shared();
+            // Records lie anywhere, so the next ones are fetched while this one is looked at.
+            let (mut near, mut i) = ([0u64; 16], 0);
             // SAFETY: as in `scan`.
-            g.each(|v| f(&unsafe { Rec::read(s.arena.at((v >> 24) as usize * 2)) }));
+            let mut f = |v: u64| f(&unsafe { Rec::read(s.arena.at((v >> 24) as usize * 2)) });
+            g.each(|v| {
+                prefetch(s.arena.at((v >> 24) as usize * 2));
+                let old = std::mem::replace(&mut near[i % 16], v);
+                i += 1;
+                if old != 0 {
+                    f(old);
+                }
+            });
+            (i..i + 16).map(|i| near[i % 16]).filter(|v| *v != 0).for_each(&mut f);
+            let n = g.len.load(Relaxed);
             g.unlock_shared();
-            at = i + 1;
+            worked(n + 1);
+            at = seg + 1;
         }
     }
     /// Some record, by chance.

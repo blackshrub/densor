@@ -5,6 +5,7 @@ use crate::command::conditions;
 use crate::exec::{Args, Ctx, Res, call};
 use crate::server::gate;
 use crate::{acl, client::Gate};
+use densor_store::epoch::worked;
 use std::sync::atomic::Ordering::*;
 
 pub const LIST: List = &[
@@ -130,6 +131,7 @@ fn exec(c: &mut Ctx, a: Args) -> Res {
             continue;
         }
         call(c.t, c.me, q.cmd, &a);
+        worked(4);
     }
     std::mem::swap(&mut c.out, &mut c.me.out);
     c.t.depth -= 1;

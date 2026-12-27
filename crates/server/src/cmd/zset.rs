@@ -6,11 +6,12 @@ use crate::notify::{GENERIC, ZSET as CLASS};
 use crate::resp::Out;
 use crate::text;
 use densor_store::bytes::{IntText, Item};
+use densor_store::epoch::worked;
+use densor_store::index::prefetch;
 use densor_store::map::SetRef;
 use densor_store::record::Kind;
 use densor_store::value::{Value, View};
 use densor_store::zset::{ZSet, ZSetRef};
-use std::collections::HashMap;
 
 pub const LIST: List = &[
     ("zadd", |c, a| zadd(c, a, false)),
@@ -143,11 +144,14 @@ pub const LIST: List = &[
             _ => return Err(SYNTAX),
         };
         let v = open(c, &a[2..2 + n])?;
-        let mut hits = 0;
-        inter(&sources(&v), |_, _| {
-            hits += 1;
-            hits != most
-        });
+        let hits = from_many(c, &a[2..2 + n], v, |src| {
+            let mut hits = 0;
+            inter(src, |_, _| {
+                hits += 1;
+                hits != most
+            });
+            hits
+        })?;
         c.out.count(hits);
         Ok(())
     }),
@@ -722,6 +726,20 @@ fn open(c: &mut Ctx, keys: &[&[u8]]) -> Res<Vec<Option<Opened>>> {
 fn sources(v: &[Option<Opened>]) -> Vec<Option<Source<'_>>> {
     v.iter().map(|x| x.as_ref().and_then(|x| source(x.view()))).collect()
 }
+/// Calculates something from opened keys. When there is much in them, others may use the keys meanwhile.
+fn from_many<T>(c: &mut Ctx, keys: Args, v: Vec<Option<Opened>>, f: impl Fn(&[Option<Source>]) -> T) -> Res<T> {
+    let src = sources(&v);
+    let apart = c.apart(keys, src.iter().flatten().map(|s| s.len()).sum());
+    let r = f(&src);
+    drop(src);
+    drop(v);
+    if c.again(keys, apart) {
+        // One of them has changed.
+        let v = open(c, keys)?;
+        return Ok(f(&sources(&v)));
+    }
+    Ok(r)
+}
 /// Calls `f` with each member that is in all sets and its scores in them, until it says false.
 fn inter(v: &[Option<Source>], mut f: impl FnMut(Item, &[f64]) -> bool) {
     if v.iter().any(|s| s.is_none()) {
@@ -742,6 +760,134 @@ fn inter(v: &[Option<Source>], mut f: impl FnMut(Item, &[f64]) -> bool) {
         }
         f(m, &s)
     });
+}
+/// Members of a result, each once, with their scores.
+#[derive(Default)]
+struct Rows {
+    /// The members as `Item::put` writes them.
+    text: Vec<u8>,
+    rows: Vec<Row>,
+}
+struct Row {
+    score: f64,
+    at: usize,
+    len: u32,
+    hash: u32,
+}
+impl Rows {
+    fn member(&self, r: &Row) -> Item<'_> {
+        Item::read(&self.text, &mut { r.at })
+    }
+    fn push(&mut self, m: Item, score: f64) {
+        let at = self.text.len();
+        m.put(&mut self.text);
+        self.rows.push(Row { score, at, len: (self.text.len() - at) as u32, hash: m.hash() });
+    }
+    /// All members of some sets. What several of them have is joined, in their order.
+    fn union(src: &[(Source, f64)], join: impl Fn(f64, f64) -> f64) -> Rows {
+        /// Members that are looked up at once, so that the memory they need is fetched next to each other.
+        const MANY: usize = 64;
+        // The last set needs no places: nothing is looked up after it.
+        let last = src.len().saturating_sub(1);
+        let known: usize = src[..last].iter().map(|s| s.0.len()).sum();
+        let mut u = Union { all: Rows::default(), places: vec![0; (known * 2).next_power_of_two()] };
+        for (i, (s, w)) in src.iter().enumerate() {
+            let mut some = Rows::default();
+            s.each(|m, x| {
+                some.push(m, real(x * w));
+                prefetch(u.place(some.rows.last().unwrap().hash) as *const u64 as *const u8);
+                if some.rows.len() == MANY {
+                    u.take(&mut some, i > 0, i < last, &join);
+                }
+                true
+            });
+            u.take(&mut some, i > 0, i < last, &join);
+        }
+        u.all
+    }
+    fn sort(&mut self) {
+        let text = &self.text;
+        let member = |r: &Row| Item::read(text, &mut { r.at });
+        // Whole sets come in order already, and the sort makes use of that.
+        self.rows.sort_by(|x, y| {
+            worked(1);
+            x.score.partial_cmp(&y.score).unwrap().then_with(|| member(x).cmp(&member(y)))
+        });
+    }
+    /// The rows are in order.
+    fn zset(&self) -> ZSet {
+        if self.rows.len() <= FEW {
+            let mut z = ZSet::default();
+            self.rows.iter().for_each(|r| {
+                self.member(r).with(|m| add(&mut z, m, r.score));
+            });
+            return z;
+        }
+        let long = |r: &Row| self.member(r).text_len() > config::ZSET_VALUE.size();
+        let enc = self.rows.len() > config::ZSET_ENTRIES.size() || self.rows.iter().any(long);
+        let rows = self.rows.iter().enumerate().map(|(i, r)| {
+            if let Some(r) = self.rows.get(i + 16) {
+                prefetch(self.text[r.at..].as_ptr());
+            }
+            (r.score, &self.text[r.at..][..r.len as usize], r.hash)
+        });
+        ZSet::of(rows, enc as u8)
+    }
+}
+/// Rows that are found by their members.
+struct Union {
+    all: Rows,
+    /// Hash of a member and the number of its row, counted from one, or 0. Its place follows from the hash. When that is
+    /// taken, the next free one does. At least half of them stay free.
+    places: Vec<u64>,
+}
+impl Union {
+    fn place(&self, hash: u32) -> &u64 {
+        &self.places[hash as usize & (self.places.len() - 1)]
+    }
+    /// Takes over members of one set, and empties `some`. `look`: other sets may have had them. `note`: they are looked
+    /// for later.
+    fn take(&mut self, some: &mut Rows, look: bool, note: bool, join: impl Fn(f64, f64) -> f64) {
+        let mask = self.places.len() - 1;
+        if look {
+            let near = |s: &Self, r: &Row| Some(*s.place(r.hash)).filter(|v| *v != 0 && v >> 32 == r.hash as u64);
+            for v in some.rows.iter().filter_map(|r| near(self, r)) {
+                prefetch(&self.all.rows[v as u32 as usize - 1] as *const Row as *const u8);
+            }
+            for v in some.rows.iter().filter_map(|r| near(self, r)) {
+                prefetch(self.all.text[self.all.rows[v as u32 as usize - 1].at..].as_ptr());
+            }
+        }
+        'row: for r in &some.rows {
+            let (m, mut p) = (&some.text[r.at..][..r.len as usize], r.hash as usize & mask);
+            while (look || note) && self.places[p] != 0 {
+                let v = self.places[p];
+                if look && v >> 32 == r.hash as u64 {
+                    let old = &mut self.all.rows[v as u32 as usize - 1];
+                    if self.all.text[old.at..][..old.len as usize] == *m {
+                        old.score = join(old.score, r.score);
+                        continue 'row;
+                    }
+                }
+                p = (p + 1) & mask;
+            }
+            if note {
+                self.places[p] = (r.hash as u64) << 32 | (self.all.rows.len() + 1) as u64;
+            }
+            let at = self.all.text.len();
+            self.all.text.extend_from_slice(m);
+            self.all.rows.push(Row { at, ..*r });
+        }
+        worked(some.rows.len() as u32 * 2);
+        some.rows.clear();
+        some.text.clear();
+    }
+}
+/// Results up to this size are made by adding one member after the other.
+pub const FEW: usize = 512;
+/// Infinity minus infinity, and infinity times zero, count as zero.
+fn real(x: f64) -> f64 {
+    if x.is_nan() { 0.0 } else { x }
 }
 fn combine(c: &mut Ctx, a: Args, op: Op, keep: bool) -> Res {
     let at = 1 + keep as usize;
@@ -772,57 +918,47 @@ fn combine(c: &mut Ctx, a: Args, op: Op, keep: bool) -> Res {
         }
         i += 1;
     }
-    // Infinity minus infinity, and infinity times zero, count as zero.
-    let real = |x: f64| if x.is_nan() { 0.0 } else { x };
     let join = |x: f64, y: f64| match how {
         0 => real(x + y),
         1 => x.min(y),
         _ => x.max(y),
     };
-    let src = sources(&v);
-    let mut all: Vec<(Vec<u8>, f64)> = vec![];
-    match op {
-        Op::Inter => inter(&src, |m, s| {
-            let s = s.iter().zip(&weights).map(|(s, w)| real(s * w)).reduce(join).unwrap();
-            all.push((m.to_vec(), s));
-            true
-        }),
-        Op::Diff => {
-            if let Some(first) = src[0] {
-                first.each(|m, s| {
-                    if !src[1..].iter().flatten().any(|o| o.score(m).is_some()) {
-                        all.push((m.to_vec(), s));
-                    }
-                    true
-                });
-            }
-        }
-        Op::Union => {
-            let mut m: HashMap<Vec<u8>, f64> = HashMap::new();
-            for (s, w) in src.iter().zip(&weights) {
-                if let Some(s) = s {
-                    s.each(|k, x| {
-                        let x = real(x * w);
-                        m.entry(k.to_vec()).and_modify(|o| *o = join(*o, x)).or_insert(x);
+    let (rows, new) = from_many(c, &a[from..from + n], v, |src| {
+        let mut all = Rows::default();
+        match op {
+            Op::Inter => inter(src, |m, s| {
+                all.push(m, s.iter().zip(&weights).map(|(s, w)| real(s * w)).reduce(join).unwrap());
+                true
+            }),
+            Op::Diff => {
+                if let Some(first) = src[0] {
+                    first.each(|m, s| {
+                        if !src[1..].iter().flatten().any(|o| o.score(m).is_some()) {
+                            all.push(m, s);
+                        }
                         true
                     });
                 }
             }
-            all.extend(m);
+            Op::Union => {
+                let there: Vec<_> =
+                    src.iter().zip(&weights).filter_map(|(s, w)| Some((s.as_ref().copied()?, *w))).collect();
+                all = Rows::union(&there, join);
+            }
         }
-    }
-    drop(src);
-    drop(v);
-    all.sort_by(|x, y| x.1.partial_cmp(&y.1).unwrap().then_with(|| x.0.cmp(&y.0)));
-    if keep {
-        let mut z = ZSet::default();
-        all.iter().for_each(|(m, s)| {
-            add(&mut z, m, *s);
-        });
+        all.sort();
+        let new = keep.then(|| all.zset());
+        (all, new)
+    })?;
+    if let Some(z) = new {
         store(c, a[1], z);
     } else {
-        c.out.array(if with && !c.out.v3 { all.len() * 2 } else { all.len() });
-        all.iter().for_each(|(m, s)| show(&mut c.out, Item::new(m), *s, with));
+        c.release();
+        c.out.array(if with && !c.out.v3 { rows.rows.len() * 2 } else { rows.rows.len() });
+        rows.rows.iter().for_each(|r| {
+            show(&mut c.out, rows.member(r), r.score, with);
+            worked(1);
+        });
     }
     Ok(())
 }

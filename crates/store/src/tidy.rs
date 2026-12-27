@@ -1410,7 +1410,19 @@ pub(crate) struct Visit {
 impl Visit {
     pub fn gather(from: usize) -> Visit {
         let (x, work, left) = (Seen::default(), pack::Work::new(), VISIT);
-        Visit { gather: true, moved: 0, left_there: 0, dict: 0, from, at_once: false, left, next: None, again: false, x, work }
+        Visit {
+            gather: true,
+            moved: 0,
+            left_there: 0,
+            dict: 0,
+            from,
+            at_once: false,
+            left,
+            next: None,
+            again: false,
+            x,
+            work,
+        }
     }
     fn value(&mut self, v: &mut Value, class: u16) {
         let done = match v {

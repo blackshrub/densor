@@ -476,7 +476,7 @@ pub fn line(i: &Info, now: u64) -> String {
     format!(
         "id={} addr={} laddr={} fd={} name={} age={} idle={} flags={} db={} sub={} psub={} ssub={} multi={} watch={} \
          qbuf={} qbuf-free={} argv-mem={} multi-mem={} rbs={room} rbp={room} obl={direct} oll={} omem={} tot-mem={} \
-         events={} cmd={cmd} user={} redir={} resp={} lib-name={} lib-ver={} tot-net-in={} tot-net-out={} tot-cmds={}",
+         events={} cmd={cmd} user={} redir={} resp={} lib-name={} lib-ver={} tot-net-in={} tot-net-out={} tot-cmds={} io-thread={}",
         i.id,
         i.addr,
         i.laddr,
@@ -507,6 +507,7 @@ pub fn line(i: &Info, now: u64) -> String {
         i.net_in.get(),
         i.net_out.get(),
         i.commands.get(),
+        i.thread.load(Relaxed),
     )
 }
 /// Which clients CLIENT LIST and CLIENT KILL mean. Every condition exists with `not-` in front as well.
@@ -671,7 +672,7 @@ fn kill(c: &mut Ctx, a: Args) -> Res {
             break;
         }
     }
-    if !replicas.is_empty() {
+    if !replicas.is_empty() && !c.t.open {
         crate::repl::wait_until_gone(&replicas);
     }
     match (old, n) {

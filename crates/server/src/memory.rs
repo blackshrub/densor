@@ -8,8 +8,8 @@ use densor_store::db::{Db, Local, Store};
 use densor_store::{gather, pack};
 use std::cell::Cell;
 use std::ptr::{NonNull, null_mut};
-use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::*};
+use std::sync::{Mutex, OnceLock};
 use tikv_jemalloc_sys as je;
 
 /// Bytes that one thread took from the allocator and gave back to it.
@@ -81,7 +81,9 @@ pub fn thread(name: &str, f: impl FnOnce() + Send + 'static) -> std::thread::Joi
         let _count = Counted::new();
         f();
     };
-    std::thread::Builder::new().name(name.into()).spawn(run).expect("the system gives no more threads")
+    // A request can run in the middle of another one, and memory that is never touched costs nothing.
+    let new = std::thread::Builder::new().name(name.into()).stack_size(8 << 20);
+    new.spawn(run).expect("the system gives no more threads")
 }
 /// What was in use when the server had just started.
 pub fn at_start() -> u64 {
@@ -187,7 +189,9 @@ pub struct Report {
 fn refresh() {
     let mut epoch = 1u64;
     // SAFETY: the setting is one number, which is only read during the call.
-    unsafe { je::mallctl(b"epoch\0".as_ptr() as *const _, null_mut(), null_mut(), &mut epoch as *mut u64 as *mut _, 8) };
+    unsafe {
+        je::mallctl(b"epoch\0".as_ptr() as *const _, null_mut(), null_mut(), &mut epoch as *mut u64 as *mut _, 8)
+    };
 }
 pub fn report() -> Report {
     let sv = srv();
@@ -229,7 +233,10 @@ pub fn background(mut on: bool) {
     // SAFETY: the setting is one bool, which is only read during the call.
     let r = unsafe { je::mallctl(name, null_mut(), null_mut(), &mut on as *mut bool as *mut _, size_of::<bool>()) };
     if r != 0 {
-        crate::log::warn(&format!("The allocator does not change its background threads: {}", crate::text::os(&std::io::Error::from_raw_os_error(r))));
+        crate::log::warn(&format!(
+            "The allocator does not change its background threads: {}",
+            crate::text::os(&std::io::Error::from_raw_os_error(r))
+        ));
     }
 }
 /// Room for `bytes` in a better place, if more than an eighth of the run of equal pieces around `p` is not in use.
@@ -247,14 +254,18 @@ fn better_place(p: *const u8, bytes: usize) -> Option<NonNull<u8>> {
     let name = NAME.get_or_init(|| {
         let (mut m, mut n) = ([0; 3], 3);
         // SAFETY: the name ends with a zero and has three parts.
-        unsafe { je::mallctlnametomib(b"experimental.utilization.query\0".as_ptr() as *const _, m.as_mut_ptr(), &mut n) };
+        unsafe {
+            je::mallctlnametomib(b"experimental.utilization.query\0".as_ptr() as *const _, m.as_mut_ptr(), &mut n)
+        };
         m
     });
     let (mut r, mut n) = (Run { filled: 0, free: 0, all: 0, size: 0, others: [0; 2] }, size_of::<Run>());
     let mut q = p;
     let (to, from) = (&mut r as *mut Run as *mut _, &mut q as *mut *const u8 as *mut _);
     // SAFETY: the answer has the form of `Run`, the question is an address that the allocator gave out.
-    if unsafe { je::mallctlbymib(name.as_ptr(), 3, to, &mut n, from, size_of::<*const u8>()) } != 0 || r.free * 8 <= r.all {
+    if unsafe { je::mallctlbymib(name.as_ptr(), 3, to, &mut n, from, size_of::<*const u8>()) } != 0
+        || r.free * 8 <= r.all
+    {
         return None;
     }
     // Not from the store of this thread, where the pieces wait that were just moved away.

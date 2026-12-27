@@ -177,7 +177,7 @@ fn look(ms: i32) {
     l.iter().filter(|l| p.iter().any(|p| p.fd == l.fd && p.revents != 0)).for_each(net::take_new);
 }
 /// While this thread waits for others: who is new may bring the command that ends the wait.
-fn meanwhile() {
+fn meanwhile(_: densor_store::epoch::Pause) -> bool {
     look(0);
     if let Some(e) = *REQUEST.lock().unwrap()
         && e.save == Some(false)
@@ -185,6 +185,7 @@ fn meanwhile() {
     {
         leave();
     }
+    false
 }
 /// The end while a script runs that cannot be stopped, and without a save.
 fn leave() -> ! {

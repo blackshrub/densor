@@ -10,7 +10,7 @@ use crate::exec::{self, Thread, Why};
 use crate::interest::Waiter;
 use crate::server::{gate, srv};
 use crate::{clock, config, latency, log, memory, net};
-use densor_store::epoch::wait_aside;
+use densor_store::epoch::{self, wait};
 use densor_store::evict::Rule;
 use densor_store::tidy::Help;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::*};
@@ -86,7 +86,10 @@ pub fn room() -> u64 {
 #[cold]
 fn look(t: &mut Thread, me: Option<&Client>) -> bool {
     let limit = config::MAX_MEMORY.size() as u64;
+    // What packs and removes is shared by all that this thread does.
+    let open = epoch::open(false);
     let (ok, room) = look_for(t, limit, me);
+    epoch::open(open);
     t.looked = memory::own(&t.l);
     if room == 0 {
         // This thread looks again before its next command.
@@ -114,6 +117,12 @@ fn look_for(t: &mut Thread, limit: u64, me: Option<&Client>) -> (bool, u64) {
     let want = if rule.is_some() { step } else { 0 };
     // First what others are about to free, then what is in use: so nothing they free meanwhile counts as missing.
     let (mut going, mut used) = (GOING.load(Relaxed), memory::counted());
+    // In the middle of another request nothing may wait, or take long.
+    let usual = !t.open;
+    if used + want > limit && sv.store.is_freeing() && !usual {
+        sv.store.tidy.wake();
+        return (true, 0);
+    }
     if used + want > limit && sv.store.is_freeing() {
         used = memory::apart(|| help(t, limit - want));
         if used + want > limit && sv.store.is_freeing() {
@@ -122,7 +131,7 @@ fn look_for(t: &mut Thread, limit: u64, me: Option<&Client>) -> (bool, u64) {
             return (true, 0);
         }
     }
-    if used + want > limit && config::CLIENT_MEMORY.on() {
+    if used + want > limit && config::CLIENT_MEMORY.on() && usual {
         // Clients that have to go come first. What they take is no longer counted then. The replies of the one at work
         // were not counted yet.
         if let Some(c) = me {
@@ -137,7 +146,11 @@ fn look_for(t: &mut Thread, limit: u64, me: Option<&Client>) -> (bool, u64) {
     let all = rule.is_none() || !TOO_MUCH.load(Relaxed) && sv.store.packs_much();
     // It begins a little earlier, so that what is written meanwhile has room.
     let early = if all { limit / 32 } else { 0 };
-    if used + want + early > limit && (all || sv.store.packing_pays()) {
+    if used + want > limit && (all || sv.store.packing_pays()) && !usual {
+        sv.store.tidy.hurry(t.now);
+        return (used <= limit, 0);
+    }
+    if used + want + early > limit && (all || sv.store.packing_pays()) && usual {
         sv.store.tidy.hurry(t.now);
         if all || sv.store.may_pack(&t.l, t.now) {
             // It was written faster than it is packed. No key has to go for that.
@@ -187,6 +200,12 @@ fn look_for(t: &mut Thread, limit: u64, me: Option<&Client>) -> (bool, u64) {
     // Another look with the next command.
     (ok, 0)
 }
+/// Waits a moment for other threads. What this one takes and frees now is not that of its clients, so it does not serve
+/// them meanwhile.
+fn stand_by(t: &Thread, n: &mut u32) {
+    srv().store.epochs.step_aside(t.id);
+    wait(n);
+}
 /// Frees what is dead already, until no more than `most` is in use or for as long as one command may take. Gives what is
 /// in use then.
 fn help(t: &mut Thread, most: u64) -> u64 {
@@ -198,7 +217,7 @@ fn help(t: &mut Thread, most: u64) -> u64 {
         s.epochs.renew(t.id);
         if !s.free_some(&t.l, QUICK) {
             // Another thread is at it, or was in the middle of its work when the memory became free.
-            wait_aside(&mut n);
+            stand_by(t, &mut n);
         }
         let used = memory::counted();
         if used <= most || !s.is_freeing() || clock::mono_ms() - begin > SLICE {
@@ -296,7 +315,10 @@ fn free(t: &mut Thread, (rule, timed): (Rule, bool), (want, looks): (u64, u64), 
         }
         GOING.fetch_sub(left(before) - left(freed), Relaxed);
         if p.is_empty() {
-            wait_aside(&mut n);
+            if t.open {
+                break false;
+            }
+            stand_by(t, &mut n);
         }
     };
     p.clear();

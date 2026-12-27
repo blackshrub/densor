@@ -661,6 +661,52 @@ fn a_script_and_a_new_log_keep_nobody_waiting() {
         assert_eq!(c.ask(&["config", "set", "appendonly", "no"]), "OK");
     }
 }
+/// The one thread of a server works for one client for a long time, and another one gets its replies meanwhile. It moves
+/// a member from one set to the other and back, which the long commands must see in exactly one of them.
+#[test]
+fn a_long_request_delays_only_its_sender() {
+    let s = Server::start(&["--threads", "1"]);
+    let mut c = s.client();
+    for k in ["a", "b"] {
+        let fill = "for i = 1, 200000, 1000 do local t = {} for j = i, i + 999 do t[#t + 1] = j t[#t + 1] = \
+                    KEYS[1] .. j end redis.call('zadd', KEYS[1], unpack(t)) end return redis.call('zcard', KEYS[1])";
+        assert_eq!(c.ask(&["eval", fill, "1", k]), "200000");
+    }
+    c.ask(&["zadd", "a", "7", "it"]);
+    let long: [(&[&str], &str); 5] = [
+        (&["zunionstore", "sum", "2", "a", "b"], "400001"),
+        (&["zunionstore", "sum", "2", "b", "a", "aggregate", "max"], "400001"),
+        (&["sort", "b", "alpha", "limit", "0", "200000", "store", "sorted"], "200000"),
+        (&["eval", "for i = 1, 3000000 do end return 'done'", "0"], "done"),
+        (&["eval", "for i = 1, 100000 do redis.call('incr', 'm') end return redis.call('getdel', 'm')", "0"], "100000"),
+    ];
+    for (words, reply) in long {
+        let (mut slow, done, mut n) = (s.client(), AtomicBool::new(false), 0);
+        slow.send(words);
+        scope(|x| {
+            x.spawn(|| {
+                let a = slow.answer().unwrap();
+                done.store(true, SeqCst);
+                assert_eq!(a, reply, "{words:?}");
+            });
+            while !done.load(SeqCst) {
+                let (from, to) = if n % 4 == 0 { ("a", "b") } else { ("b", "a") };
+                for w in [&["multi"][..], &["zrem", from, "it"], &["zadd", to, "7", "it"], &["exec"]] {
+                    c.send(w);
+                }
+                (0..3).for_each(|_| drop(c.answer()));
+                assert_eq!(c.answer().unwrap(), "1 1");
+                assert_eq!(c.ask(&["zcard", "b"]), if to == "b" { "200001" } else { "200000" });
+                n += 2;
+            }
+        });
+        if n % 4 != 0 {
+            c.ask(&["zrem", "b", "it"]);
+            c.ask(&["zadd", "a", "7", "it"]);
+        }
+        assert!(n >= 10, "only {n} requests of another client got a reply during {words:?}");
+    }
+}
 /// With a limit that leaves room for a few hundred keys only, no write is refused as long as a key may go.
 #[test]
 fn a_small_limit_refuses_nothing() {
@@ -686,14 +732,11 @@ fn news_come_before_replies() {
     let mut k = Keeper::new(&s, 0);
     // Who shares a thread with it?
     let (mut near, mut far) = (vec![], vec![]);
+    let thread = |info: String| info.trim().rsplit_once("io-thread=").unwrap().1.to_string();
+    let home = thread(s.client().ask(&["client", "list", "id", &k.ask(&["client", "id"])]));
     while near.len() < 2 || far.is_empty() {
         let mut c = s.client();
-        busy(&mut c, 40);
-        sleep(ms(10));
-        let since = Instant::now();
-        k.ask(&["ping"]);
-        let list = if since.elapsed() > ms(15) { &mut near } else { &mut far };
-        assert_eq!(c.answer().unwrap(), "done");
+        let list = if thread(c.ask(&["client", "info"])) == home { &mut near } else { &mut far };
         list.push(c);
         assert!(near.len() + far.len() < 50, "{} near, {} far", near.len(), far.len());
     }

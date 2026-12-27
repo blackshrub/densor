@@ -6,6 +6,7 @@ use crate::exec::{Args, Ctx, NOT_FLOAT, NOT_INT, Res, SYNTAX};
 use crate::notify::{GENERIC, STRING};
 use crate::text;
 use densor_store::bytes::IntText;
+use densor_store::epoch::worked;
 use densor_store::value::Text;
 
 pub const LIST: List = &[
@@ -113,6 +114,7 @@ fn msetex(c: &mut Ctx, a: Args) -> Res {
         };
         c.set(p[0], p[1], at);
         c.changed(STRING, "set", p[0]);
+        worked(4);
         if let Expiry::At(_) = exp {
             c.event(GENERIC, "expire", p[0]);
         }
@@ -289,6 +291,7 @@ fn mget(c: &mut Ctx, a: Args) -> Res {
             Some(densor_store::value::View::Str(v)) => o.bulk(v),
             _ => o.nil(),
         });
+        worked(2);
     }
     Ok(())
 }
@@ -444,6 +447,7 @@ fn many(c: &mut Ctx, a: Args, only_new: bool) -> Res<bool> {
     for p in a[1..].chunks(2) {
         c.set(p[0], p[1], 0);
         c.changed(STRING, "set", p[0]);
+        worked(4);
     }
     Ok(true)
 }
@@ -567,6 +571,7 @@ fn lcs(c: &mut Ctx, a: Args) -> Res {
                 best[at(i - 1, j)].max(best[at(i, j - 1)])
             };
         }
+        worked(m as u32 / 8);
     }
     let total = best[at(n, m)] as usize;
     if len {

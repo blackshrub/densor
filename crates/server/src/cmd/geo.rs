@@ -8,6 +8,7 @@ use crate::exec::{Args, Ctx, NOT_FLOAT, NOT_INT, Res, SYNTAX};
 use crate::resp::Out;
 use crate::text;
 use densor_store::bytes::Item;
+use densor_store::epoch::worked;
 use densor_store::record::Kind;
 use densor_store::zset::{ZSet, ZSetRef};
 use std::f64::consts::PI;
@@ -491,7 +492,10 @@ fn search(c: &mut Ctx, a: Args, kind: Way, may_store: bool) -> Res {
     let mut v = c.zset(key, |_, z| z.map_or(vec![], |z| collect(z, &mut f, if any { count } else { usize::MAX })))?;
     let n = if count == 0 { v.len() } else { v.len().min(count) };
     if let Some(down) = sort {
-        let by = |x: &Hit, y: &Hit| if down { y.far.total_cmp(&x.far) } else { x.far.total_cmp(&y.far) };
+        let by = |x: &Hit, y: &Hit| {
+            worked(1);
+            if down { y.far.total_cmp(&x.far) } else { x.far.total_cmp(&y.far) }
+        };
         if n < v.len() / 4 && n > 0 {
             v.select_nth_unstable_by(n - 1, by);
             v.truncate(n);

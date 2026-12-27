@@ -106,7 +106,12 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
             return false;
         }
         if full && no_oom {
-            reject(t, me, Some(cmd), OOM);
+            if t.open {
+                // The usual worker knows more ways to make room.
+                me.flags |= state::LATER;
+            } else {
+                reject(t, me, Some(cmd), OOM);
+            }
             return false;
         }
     }

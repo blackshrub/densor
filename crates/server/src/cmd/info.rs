@@ -571,7 +571,12 @@ fn about_work(p: &mut Page) {
     p.put("total_forks", done + sv.save.busy() as u64);
     p.put("migrate_cached_sockets", crate::migrate::idle());
     p.put("slave_expires_tracked_keys", sv.link.own_keys());
-    for (k, n) in [("hits", &gather::MOVED), ("misses", &gather::LEFT), ("key_hits", &gather::KEYS), ("key_misses", &gather::KEYS_LEFT)] {
+    for (k, n) in [
+        ("hits", &gather::MOVED),
+        ("misses", &gather::LEFT),
+        ("key_hits", &gather::KEYS),
+        ("key_misses", &gather::KEYS_LEFT),
+    ] {
         p.put(&format!("active_defrag_{k}"), n.load(Relaxed));
     }
     let runs = match gather::BEGAN.load(Relaxed) {

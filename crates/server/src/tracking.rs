@@ -75,7 +75,7 @@ pub struct Letter {
     pub news: News,
     _bytes: Moment,
 }
-fn letter(to: Vec<Target>, news: News) -> Mail {
+pub fn letter(to: Vec<Target>, news: News) -> Mail {
     // The list of mails has up to twice the room it needs.
     let bytes = 2 * size_of::<Mail>() + memory::real(to.capacity() * size_of::<Target>());
     Mail::Changed(Letter { to, news, _bytes: Moment::new(bytes) })

@@ -2,6 +2,7 @@
 //! id, and only values when their field names are the same.
 use crate::bytes::{Item, get_var, put_var, skip_item, var_len};
 use crate::chunk::Chunk;
+use crate::epoch::worked;
 use crate::seq::{At, Row, Seq};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -187,6 +188,7 @@ impl Stream {
             if !go {
                 return;
             }
+            worked(self.seq.slot(a).n);
             at = self.seq.next(a);
         }
     }
@@ -221,6 +223,7 @@ impl Stream {
                     return;
                 }
             }
+            worked(places.len() as u32);
             at = self.seq.prev(a);
         }
     }
@@ -277,6 +280,7 @@ impl Stream {
                     break;
                 }
                 self.seq.remove_pieces(at, self.seq.next(at));
+                worked(1 + n as u32 / 16);
                 continue;
             }
             if rough {

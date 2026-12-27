@@ -2,6 +2,7 @@
 //! key is found without walking. A copy shares every page and piece until it is changed.
 use crate::bytes::{get_score, skip_item};
 use crate::chunk::Chunk;
+use crate::epoch::worked;
 use std::sync::Arc;
 
 const PIECES: usize = 128;
@@ -173,6 +174,7 @@ impl<R: Row> Seq<R> {
     /// Changes a piece, then divides, joins or removes it as needed. `end` tells that the change was made at the end
     /// of the last piece, which is then left full.
     pub fn change<T>(&mut self, at: At, f: impl FnOnce(&mut Chunk) -> T) -> T {
+        worked(2);
         let page = &mut self.pages[at.0];
         let slots = Arc::make_mut(&mut page.slots);
         let slot = &mut slots[at.1];

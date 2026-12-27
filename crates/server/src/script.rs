@@ -10,6 +10,7 @@ use crate::resp::Out;
 use crate::server::{gate, srv};
 use crate::{acl, clock, cmd, config, log, net, repl, save, text};
 use densor_lua as lua;
+use densor_store::epoch::{self, Pause};
 use lua::{Func, Host, Limits, LuaError, TabRef, Value, Vm};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -507,7 +508,7 @@ const REPL: [(&str, f64); 5] =
 
 impl State {
     fn new(functions: bool) -> State {
-        let mut vm = Vm::new(Limits::default());
+        let mut vm = Vm::new(Limits { hook_interval: 10_000, ..Limits::default() });
         vm.seed_random(clock::now_us() as i32 ^ clock::ticks() as i32);
         let mut name = |s: &str| {
             let v = vm.string(s.as_bytes());
@@ -845,6 +846,7 @@ impl Run {
                 c.out.b.clear();
                 let fx = (t.fx.buf.len(), t.fx.parts.len());
                 exec::call(t, c, cmd, &args);
+                epoch::worked(8);
                 if self.quiet {
                     t.fx.buf.truncate(fx.0);
                     t.fx.parts.truncate(fx.1);
@@ -937,8 +939,14 @@ impl Run {
     }
 }
 impl Host for Run {
-    /// Comes about every hundred thousand instructions.
+    /// Comes about every ten thousand instructions.
     fn on_hook(&mut self) -> Result<(), String> {
+        if !self.busy {
+            // Others may use a part of the time, which does not count for this script.
+            let was = exec::lent();
+            epoch::breathe();
+            self.since += exec::lent() - was;
+        }
         let (sv, ms) = (srv(), self.ms());
         if let Some(l) = &self.lib {
             return if l.limit != 0 && ms > l.limit { Err("FUNCTION LOAD timeout".into()) } else { Ok(()) };
@@ -971,7 +979,7 @@ impl Host for Run {
             ));
         }
         if self.busy {
-            net::serve_others();
+            net::serve_others(Pause::Waits);
             // The clock that TIME shows goes on from here. Keys still expire as of the start of the script.
             // SAFETY: the thread that runs the script is the one that is here.
             let t = unsafe { &mut *self.t };

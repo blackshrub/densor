@@ -1,6 +1,7 @@
 //! Lists: one piece of bytes in a record while small, a `Seq` of pieces when long.
 use crate::bytes::{Item, skip_item};
 use crate::chunk::{Buf, Chunk};
+use crate::epoch::worked;
 use crate::map::{SMALL, head, set_head};
 use crate::seq::{At, Items, Row, Seq};
 use std::sync::Arc;
@@ -70,6 +71,7 @@ impl<'a> ListRef<'a> {
                         }
                         left -= 1;
                     }
+                    worked(slot.n);
                     (i, at) = (0, s.next(a));
                 }
             }
@@ -99,6 +101,7 @@ impl<'a> ListRef<'a> {
                     if !part(s.slot(a).c.open(&mut tmp), 0, n, left) {
                         return;
                     }
+                    worked(n as u32);
                     left -= n.min(left);
                     at = s.prev(a);
                     n = at.map_or(0, |a| s.slot(a).n as usize);

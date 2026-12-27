@@ -18,6 +18,10 @@ pub mod flag {
         PROTECTED "protected" NO_ASYNC_LOADING "no_async_loading" NO_MULTI "no_multi" MOVABLE "movablekeys"
         ALLOW_BUSY "allow_busy" ARBITRARY "touches_arbitrary_keys" ALL_DBS "all_dbs"
     }
+    /// Nobody else is served in the middle of it: it may hold what only one can have at a time.
+    pub const CLOSED: u64 = 1 << 47;
+    /// May have to wait for other threads, or needs what only the usual worker has.
+    pub const WAITS: u64 = 1 << 46;
     /// Runs while all other threads are stopped.
     pub const ALONE: u64 = 1 << 44;
     /// Goes through the database by itself, and so must not run while this thread holds locks.
@@ -428,11 +432,9 @@ impl Table {
 fn special(name: &str) -> u64 {
     match name {
         "flushall" | "flushdb" | "swapdb" | "debug" | "config|resetstat" | "acl|setuser" | "acl|deluser"
-        | "acl|setrole" | "acl|load" => flag::ALONE,
-        "keys"
-        | "scan"
-        | "randomkey"
-        | "clusterscan"
+        | "acl|setrole" | "acl|load" => flag::ALONE | flag::CLOSED,
+        "keys" | "scan" | "randomkey" => flag::WALKS,
+        "clusterscan"
         | "cluster|getkeysinslot"
         | "cluster|countkeysinslot"
         | "save"
@@ -444,7 +446,11 @@ fn special(name: &str) -> u64 {
         | "slaveof"
         | "client|pause"
         | "failover"
-        | "function|restore" => flag::WALKS,
+        | "function|restore" => flag::WALKS | flag::CLOSED,
+        "client|tracking" | "script|load" | "script|flush" | "function|load" | "function|delete" | "function|flush"
+        | "memory|purge" | "config|rewrite" | "acl|save" | "psync" | "sync" | "replconf" | "migrate" => {
+            flag::WAITS | flag::CLOSED
+        }
         "exec" => flag::EXEC | flag::SKIP_SLOWLOG,
         "georadius" | "georadiusbymember" => flag::GEO,
         "pfcount" | "mget" | "exists" | "touch" => flag::SINGLE,

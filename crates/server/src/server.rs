@@ -544,7 +544,7 @@ impl Server {
                 return false;
             }
             self.store.epochs.step_aside(me);
-            densor_store::epoch::wait(&mut n);
+            densor_store::epoch::wait_open(&mut n);
         }
         true
     }

@@ -2,6 +2,7 @@
 //! no header per entry, and a copy for a snapshot shares every bucket until it is changed.
 use crate::bytes::{Item, Rng, get_score, get_var, skip_item};
 use crate::chunk::{Chunk, TIMED};
+use crate::epoch::worked;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -119,6 +120,47 @@ impl<S: Shape> Dict<S> {
         let (pages, most) = (vec![Arc::new(vec![None])], AtomicU32::new(1));
         Dict { pages, buckets: 1, len: 0, bytes: 0, most, enc: 0, min_exp: u64::MAX, asked: false, shape: PhantomData }
     }
+    /// A table of `n` different entries that lie one behind the other, none with an expiry. That is much faster than
+    /// adding one after the other.
+    pub fn of(b: &[u8], n: usize) -> Self {
+        let buckets = (b.len() as u64).div_ceil(BYTES).max((n as u64).div_ceil(ENTRIES)).min(n as u64).max(1) as usize;
+        let mut d = Dict { pages: vec![], buckets, len: n as u64, bytes: b.len() as u64, ..Self::new() };
+        // Entries and bytes of each bucket first, and where each entry goes.
+        let (mut sizes, mut to, mut at) = (vec![(0u32, 0usize); buckets], Vec::with_capacity(n), 0);
+        while at < b.len() {
+            let (i, end) = (d.index(S::hash(b, at)), S::end(b, at, false));
+            sizes[i].0 += 1;
+            sizes[i].1 += end - at;
+            to.push(i as u32);
+            at = end;
+            worked(1);
+        }
+        debug_assert_eq!(to.len(), n);
+        let mut end = 0;
+        let start = |s: &(u32, usize)| {
+            end += s.1;
+            end - s.1
+        };
+        let mut next: Vec<usize> = sizes.iter().map(start).collect();
+        let (mut sorted, mut at) = (vec![0; b.len()], 0);
+        for i in to {
+            let (end, p) = (S::end(b, at, false), &mut next[i as usize]);
+            sorted[*p..*p + end - at].copy_from_slice(&b[at..end]);
+            *p += end - at;
+            at = end;
+            worked(1);
+        }
+        // Now `next` holds the end of each.
+        for (s, ends) in sizes.chunks(PAGE).zip(next.chunks(PAGE)) {
+            let row = |(s, end): (&(u32, usize), &usize)| {
+                Some(Chunk::new(&sorted[end - s.1..*end], s.0 as usize)).filter(|_| s.0 > 0)
+            };
+            d.pages.push(Arc::new(s.iter().zip(ends).map(row).collect()));
+            worked(PAGE as u32 * 4);
+        }
+        d.most = AtomicU32::new(sizes.iter().map(|s| s.0).max().unwrap_or(0).max(1));
+        d
+    }
     pub fn len(&self) -> usize {
         self.len as usize
     }
@@ -149,6 +191,7 @@ impl<S: Shape> Dict<S> {
     }
     /// Changes the bucket of `h` and keeps the books.
     pub fn change<R>(&mut self, h: u32, f: impl FnOnce(&mut Chunk) -> R) -> R {
+        worked(2);
         let i = self.index(h);
         let slot = self.slot(i);
         let c = slot.get_or_insert_with(|| Chunk::with_room(0));
@@ -238,6 +281,7 @@ impl<S: Shape> Dict<S> {
             if !f(c.open(&mut tmp), c.has(TIMED)) {
                 return;
             }
+            worked(c.count() as u32 + 1);
         }
     }
     pub fn each(&self, mut f: impl FnMut(&[u8], Found, bool) -> bool) {
@@ -274,6 +318,7 @@ impl<S: Shape> Dict<S> {
                     }
                     at = end;
                 }
+                worked(c.count() as u32);
             }
             cur = start + size;
             if cur >> 32 != 0 {

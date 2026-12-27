@@ -251,6 +251,18 @@ impl Value {
             _ => return None,
         })
     }
+    /// Somebody else has a hold on it as well.
+    pub fn is_shared(&self) -> bool {
+        match self {
+            Value::Str(Text::Big(c)) => c.is_shared(),
+            Value::List(List::Large(x)) => Arc::strong_count(x) > 1,
+            Value::Set(Map::Large(x)) => Arc::strong_count(x) > 1,
+            Value::ZSet(ZSet::Large(x)) => Arc::strong_count(x) > 1,
+            Value::Hash(Map::Large(x)) => Arc::strong_count(x) > 1,
+            Value::Stream(x) => Arc::strong_count(x) > 1,
+            _ => false,
+        }
+    }
     /// Collections do not exist without entries. A stream may be empty.
     pub fn is_gone(&self) -> bool {
         match self {
