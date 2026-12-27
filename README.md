@@ -19,8 +19,15 @@ records that look alike share what they have in common. One process then holds w
 
 ## Switching costs one address
 
-Your client library, your commands and your data stay. Start Densor beside the server you have. It copies everything while
-that server runs, and follows every change:
+Your client library, your commands and your data stay. Ask the server you have first. This reads, changes nothing, and tells
+you which of the commands your applications really use are missing here, which data cannot move, and how much memory yours
+would need:
+
+```sh
+densor-server --check 10.0.0.5:6379
+```
+
+Then start Densor beside it. It copies everything while that server runs, and follows every change:
 
 ```sh
 densor-server --port 6380 --replicaof 10.0.0.5 6379
@@ -231,9 +238,9 @@ densor-server --port 0 --tls-port 6379 \
 | `densor-crc64` | The checksum of those files |
 | `densor-lua` | Lua 5.1 with the libraries that scripts expect |
 
-All of it is Rust. The parsers for foreign files and the script engine forbid `unsafe` code. The index and the network
-use it in about 240 places, each marked, and nobody from outside has audited them yet. For comparison: 12 of the
-[17 advisories](https://github.com/valkey-io/valkey/security/advisories) that Valkey published in 2026 are about memory,
+All of it is Rust. The parsers for foreign files and the script engine forbid `unsafe` code. The index, the
+network and the checksum use it in about 240 places, each marked, and nobody from outside has audited them yet. For
+comparison: 12 of the [17 advisories](https://github.com/valkey-io/valkey/security/advisories) that Valkey published in 2026 are about memory,
 such as a pointer that is used after it was freed.
 
 What happens to answered writes is a test too. `cargo test --release -p densor-server --test server` kills a server that

@@ -14,7 +14,6 @@ Apache-2.0, without a licence key and without a limit on cores, memory, servers 
 
 [SWITCHING.md](SWITCHING.md) says for each product how to move over and back, and what was tried. Being built:
 
-- `--check`, which looks at a running server without changing it and says what would be missing here
 - `--takeover`, where the application changes its address first and the data follows, from every server that speaks the Redis
   protocol, managed ones included
 - a replica that follows all primaries of a cluster at once

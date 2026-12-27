@@ -19,6 +19,38 @@ differences are in [COMPATIBILITY.md](COMPATIBILITY.md).
 | [Memcached](#memcached) | planned | | |
 | [Hazelcast, Ignite, Aerospike, ScyllaDB](#products-with-a-protocol-of-their-own) | planned, and the application changes | | |
 
+## Look before you decide
+
+```sh
+densor-server --check 10.0.0.5:6379                # --user NAME, --pass and --tls as your server needs them
+```
+
+This connects to the server you have, reads for some seconds and changes nothing there. From a trial with Valkey 9.2.2:
+
+```
+Valkey 9.2.2 at 10.0.0.5:6379, 252,401 keys
+
+Commands   20 different ones used since its start, 2 missing
+           here: readonly (1 call), hotkeys|get (1 call)
+Data       string 78%, hash 15%, list 1%, zset 1%, set 1%,
+           stream under 1%, all of the 20,001 tried can move
+Memory     …
+Functions  1 library, it loads
+Settings   3 without effect here: rdma-completion-vector,
+           rdma-port, rdma-rx-size
+
+Next: densor-server --port 6380 --replicaof 10.0.0.5 6379
+```
+
+- **Commands** are those that your applications really used since the server was started, from its own statistics.
+- **Data** and **Memory** come from up to 20,000 of your own keys, which Densor loads into a server of its own on the machine
+  where you run this. Keys above 1 MB are counted and not copied. That server ends with the command, and nothing is sent
+  anywhere else.
+- The command ends with 0 when nothing is missing, with 1 when something is, and with 2 when the server did not let it see
+  everything.
+
+It was tried with Redis 8.12, Valkey 9.2 and Dragonfly 2.2.
+
 ## Try it without a decision
 
 Start Densor as a replica of the server you have. It copies the data, follows every change, and nothing of yours depends on
@@ -61,6 +93,9 @@ address.
 **Older servers get files they can read.** Redis 5.0 to 7.0 and KeyDB do not understand the files of today. They say
 nothing about it, they leave and ask again. Densor notices and writes the next copy in the older form. With much data set
 `rdb-save-version 9` (Redis 5.0 to 6.2) or `10` (Redis 7.0) before, and the first copy fits.
+
+**Redis and Valkey have grown apart.** Redis 8.12 does not start with a file of Valkey 9.2. Valkey 9.2 does not start with a
+file of Redis 8.12, and cannot follow it either. Densor reads the files of both, and both can follow it.
 
 **Sentinel** goes on as it is. Densor answers as Redis does, and Sentinels of Valkey 7.2 put a replica in the place of a
 dead primary in all 221 checks of their own test suite.
@@ -111,13 +146,6 @@ Your application uses Densor from the first second. A key that is not here yet i
 somebody asks for it, and the rest comes in the background. Every change also goes to the old server, so it stays complete
 and you can return by changing the address back. That works with everything that speaks the Redis protocol: Dragonfly,
 Garnet, Kvrocks, ElastiCache, MemoryDB, Redis Cloud, and clusters.
-
-A second tool looks at the running server before you begin and changes nothing there. It says which of the commands you
-really use are missing here, and how much memory your own values would need:
-
-```sh
-densor-server --check old-server:6379                     # not built yet
-```
 
 ### A cluster
 
