@@ -362,8 +362,12 @@ impl State {
     }
     /// The same for a log. After a time in a group it says that what follows is not the work of its leaders.
     pub fn line(&self) -> String {
-        match (self.on, self.rules().past.term()) {
-            (true, _) => format!("{LINE}{}\r\n", self.rules().past.text()),
+        let (term, text) = {
+            let r = self.rules();
+            (r.past.term(), r.past.text())
+        };
+        match (self.on, term) {
+            (true, _) => format!("{LINE}{text}\r\n"),
             (false, 0) => String::new(),
             _ => format!("{LINE}\r\n"),
         }

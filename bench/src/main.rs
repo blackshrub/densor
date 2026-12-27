@@ -1,4 +1,5 @@
 //! Load and measurements for servers that speak the protocol of Redis or memcached. See README.md in this folder.
+mod faults;
 mod load;
 mod replay;
 mod tools;
@@ -11,8 +12,9 @@ fn main() {
         "load" => load::load(&o),
         "fill" => load::fill(&o),
         "replay" => replay::replay(&o),
+        "faults" => faults::faults(&o),
         _ => {
-            eprintln!("{}\n\n{}", load::HELP, replay::HELP);
+            eprintln!("{}\n\n{}\n\n{}", load::HELP, replay::HELP, faults::HELP);
             std::process::exit(2);
         }
     }
