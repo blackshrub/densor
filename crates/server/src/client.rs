@@ -100,6 +100,8 @@ pub struct Info {
     pub addr: String,
     pub laddr: String,
     pub tls: bool,
+    /// It speaks Memcached's protocol.
+    pub mc: bool,
     pub since: u64,
     pub names: Mutex<Names>,
     /// Number of its user.

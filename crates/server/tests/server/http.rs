@@ -7,7 +7,7 @@ use std::net::{TcpListener, TcpStream, UdpSocket};
 
 /// Each port is given once: a server that is started again must find its own free. They lie below those that the system
 /// gives to connections, and below those of `Server::start`.
-fn free_ports<const N: usize>() -> [String; N] {
+pub fn free_ports<const N: usize>() -> [String; N] {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     std::array::from_fn(|_| {
         loop {
