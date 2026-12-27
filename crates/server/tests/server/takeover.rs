@@ -66,7 +66,12 @@ fn compare<R>(new: &Server, whole: &Server, steps: usize, f: impl FnOnce() -> R)
             };
             let many: [&[&str]; 6] = [&["multi"], &["incr", k], &["del", l], &["type", k], &["set", l, v], &["exec"]];
             for w in if one.is_empty() { many.to_vec() } else { vec![&one[..]] } {
-                assert_eq!(a.ask(w), b.ask(w), "{w:?}, number {i} of client {n}");
+                let (x, y) = (a.ask(w), b.ask(w));
+                if x != y {
+                    let mut left = |c: &mut Client| [c.ask(&["exists", k]), c.ask(&["pttl", k])];
+                    let (now, state) = ([left(&mut a), left(&mut b)], new.info("takeover_state"));
+                    panic!("{w:?}, number {i} of client {n}: {x}, not {y}. EXISTS and PTTL: {now:?}, {state}");
+                }
             }
             if i % 100 == 0 && new.info("takeover_state") != "done" {
                 early.fetch_add(100, SeqCst);

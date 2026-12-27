@@ -197,13 +197,13 @@ pub fn ready(t: &Thread, me: &Client, c: &Command, a: Args) -> Result<bool, Stri
         }
     }
     let marks = &srv().store.marks;
-    if script && l.iter().all(|(db, k)| settled(*db, k, false)) {
-        // The script itself looks only at the marks.
-        l.iter().filter(|x| x.0 < srv().store.dbs()).for_each(|(db, k)| marks.add(*db, k));
-        return Ok(true);
-    }
-    l.retain(|(db, k)| !settled(*db, k, false));
+    // One look at each key: between two looks another thread may bring it.
+    let (here, l): (Vec<Name>, Vec<Name>) = l.into_iter().partition(|(db, k)| settled(*db, k, false));
     if l.is_empty() {
+        if script {
+            // The script itself looks only at the marks.
+            here.iter().filter(|x| x.0 < srv().store.dbs()).for_each(|(db, k)| marks.add(*db, k));
+        }
         return Ok(true);
     }
     let (now, mut o) = (clock::mono_ms(), ORDERS.lock().unwrap());
