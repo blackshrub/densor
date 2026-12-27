@@ -945,7 +945,7 @@ impl Wire {
             log::note("MASTER <-> REPLICA sync: Flushing old data");
             r.t.now = clock::now_ms();
             let _alone = sv.store.epochs.stop_world(me);
-            crate::cmd::keys::empty_all(r.t, None, 0);
+            crate::cmd::keys::empty_all(r.t, None);
         }
         self.alive();
         log::note("MASTER <-> REPLICA sync: Loading DB in memory");
@@ -963,7 +963,7 @@ impl Wire {
                     log::note("MASTER <-> REPLICA sync: Discarding temporary DB in background");
                     sv.store.discard();
                 } else {
-                    crate::cmd::keys::empty_all(r.t, None, 0);
+                    crate::cmd::keys::empty_all(r.t, None);
                 }
                 sv.gate(gate::LOADING | gate::ASIDE, false);
                 return Err(self.why.take().unwrap_or(Stop::Lost(e)));

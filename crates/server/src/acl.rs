@@ -649,6 +649,10 @@ impl User {
         }
         o
     }
+    /// Whether some set of rules lets it read this key.
+    pub fn may_read(&self, key: &[u8]) -> bool {
+        self.rules().any(|r| r.all_keys || r.keys.iter().any(|k| k.rights & READS != 0 && k.fits(key)))
+    }
     pub fn may_hear(&self, name: &[u8], pattern: bool) -> bool {
         self.rules().any(|r| r.channel(name, pattern))
     }

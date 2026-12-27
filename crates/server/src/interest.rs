@@ -178,11 +178,10 @@ pub struct Waiter {
     pub nil: Nil,
     pub why: Why,
     pub info: Arc<Info>,
+    pub cache: Option<Arc<crate::tracking::Cache>>,
     user: Arc<crate::acl::User>,
     rules: u64,
     flags: u32,
-    /// Offset of the last change its command made, for WAIT.
-    pub sent: AtomicU64,
     /// Time its command took before it had to wait.
     pub ticks: AtomicU64,
 }
@@ -256,7 +255,7 @@ impl Waiter {
         c.id = self.info.id;
         c.db = self.db;
         c.out.v3 = self.v3;
-        c.info = self.info.clone();
+        (c.info, c.cache) = (self.info.clone(), self.cache.clone());
         (c.user, c.rules) = (self.user.clone(), self.rules);
         c.regate();
         // The rules may have changed while the client waited. Without a user nothing is allowed.
@@ -289,10 +288,10 @@ pub fn wait(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args, b: 
         nil: b.nil,
         why: b.why,
         info: me.info.clone(),
+        cache: me.cache.clone(),
         user: me.user.clone(),
         rules: me.rules,
         flags: me.flags,
-        sent: AtomicU64::new(0),
         ticks: AtomicU64::new(0),
     });
     for k in &w.keys {

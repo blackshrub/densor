@@ -8,7 +8,6 @@ use crate::text;
 use densor_store::bytes::{IntText, Item};
 use densor_store::db::Edit;
 use densor_store::map::{Entry, Hash, HashRef};
-use densor_store::value::View;
 use std::sync::atomic::Ordering::Relaxed;
 
 pub const LIST: List = &[
@@ -656,8 +655,4 @@ fn hscan(c: &mut Ctx, a: Args) -> Res {
         o.array(n);
         o.raw(&b.b);
     })
-}
-/// The hash in a view, for commands that look at several keys.
-pub fn of<'a>(v: &View<'a>) -> Option<HashRef<'a>> {
-    if let View::Hash(h) = v { Some(*h) } else { None }
 }

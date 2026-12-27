@@ -6,6 +6,7 @@ use crate::exec::{Nil, Thread, request};
 use crate::resp::{Limits, Out, Parsed, parse};
 use crate::server::{gate, helper, srv};
 use crate::{clock, config, feed, memory, repl, text};
+use densor_store::db::give_back;
 use densor_store::index::{Segment, prefetch};
 use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeSet, HashMap};
@@ -38,6 +39,8 @@ pub enum Mail {
         ids: Vec<u64>,
         b: Arc<[u8]>,
     },
+    /// Keys changed that these clients have in a cache.
+    Changed(crate::tracking::Letter),
     Kill {
         id: u64,
     },
@@ -167,6 +170,8 @@ pub struct Worker {
     args: Vec<&'static [u8]>,
     batch: Vec<(u32, u32, u32)>,
     hot: Vec<(&'static Segment, u64)>,
+    /// Room for replies. It goes from client to client: one that has nothing left to send keeps none.
+    page: Vec<u8>,
     checked: u64,
     /// When a read last filled `buf`.
     filled: u64,
@@ -223,6 +228,7 @@ impl Worker {
             args: vec![],
             batch: vec![],
             hot: vec![],
+            page: vec![],
             checked: 0,
             filled: 0,
             copies: id == srv().workers + helper::COPY,
@@ -373,6 +379,33 @@ impl Worker {
         }
         self.t.sync_clock();
         f(self);
+        loop {
+            self.finish();
+            if self.t.aside {
+                return;
+            }
+            // Buffers count as well, also those of clients whose request is not complete.
+            crate::evict::make_good(&mut self.t);
+            // Clients may have cached what had to go.
+            if self.t.own.is_empty() && self.t.changes.is_empty() {
+                break;
+            }
+        }
+        sv.store.epochs.leave(self.t.id);
+        sv.store.collect(&mut self.t.l, self.t.now);
+        if std::mem::take(&mut self.t.pushed) {
+            repl::wake();
+        }
+        let (st, took) = (self.t.st, clock::ticks().wrapping_sub(start));
+        st.turns.add(1);
+        st.busy.add(took);
+        st.longest.most(took);
+        st.fullest.most(self.t.ran - ran);
+    }
+
+    /// Passes on what the work of a turn led to, and writes the replies.
+    fn finish(&mut self) {
+        crate::tracking::broadcast(&mut self.t);
         while !self.t.own.is_empty() {
             for m in std::mem::take(&mut self.t.own) {
                 self.mail(m);
@@ -387,21 +420,6 @@ impl Worker {
             self.write(s, &mut c);
             self.keep(s, c);
         }
-        if self.t.aside {
-            return;
-        }
-        // Buffers count as well, also those of clients whose request is not complete.
-        crate::evict::make_room(&mut self.t);
-        sv.store.epochs.leave(self.t.id);
-        sv.store.collect(&mut self.t.l, self.t.now);
-        if std::mem::take(&mut self.t.pushed) {
-            repl::wake();
-        }
-        let (st, took) = (self.t.st, clock::ticks().wrapping_sub(start));
-        st.turns.add(1);
-        st.busy.add(took);
-        st.longest.most(took);
-        st.fullest.most(self.t.ran - ran);
     }
 
     // ---- mail
@@ -460,6 +478,18 @@ impl Worker {
                         c.out.raw(&b);
                         w.say(s, c);
                     });
+                }
+            }
+            Mail::Changed(l) => {
+                for x in l.to {
+                    let there = self.client(x.id, |w, s, c| {
+                        if crate::tracking::tell(c, &x, &l.news) {
+                            w.say(s, c);
+                        }
+                    });
+                    if !there && let Some((thread, m)) = crate::tracking::lost(x) {
+                        post(&mut self.t, thread, m);
+                    }
                 }
             }
             Mail::Kill { id } => {
@@ -603,6 +633,7 @@ impl Worker {
         c.unwatch();
         crate::cmd::pubsub::leave_all(&mut c);
         sv.tracking.forget(&mut c);
+        crate::tracking::sent(&mut c.net.hold);
         repl::gone(&mut c);
         if c.flags & state::MONITOR != 0 {
             crate::cmd::admin::end_monitor(c.id);
@@ -622,13 +653,16 @@ impl Worker {
     }
     fn ready(&mut self, s: u32, what: u32) {
         let Some(mut c) = self.conns().take(s) else { return };
+        let id = c.id;
         if what & OUT != 0 {
             self.write(s, &mut c);
         }
-        if what & !OUT != 0 {
-            self.read(s, &mut c);
-        }
+        let waits = what & !OUT != 0 && self.read(s, &mut c);
         self.keep(s, c);
+        if waits {
+            self.read_mail();
+            self.client(id, |w, s, c| w.go_on(s, c));
+        }
     }
     /// Makes the shared buffer larger after a read of `n` bytes that filled it.
     fn fit(&mut self, n: usize) {
@@ -646,7 +680,9 @@ impl Worker {
             n => (n / 64 / srv().workers).clamp(READ_FIRST, READ),
         }
     }
-    fn read(&mut self, s: u32, c: &mut Client) {
+    /// Reads requests and runs them. True: they have to wait for the mail. Who heard that a key changed or a message was
+    /// sent, and asks something then, gets that news before the reply.
+    fn read(&mut self, s: u32, c: &mut Client) -> bool {
         let rest = c.net.rest.len();
         // A long value goes to its place at once, without a detour through the shared buffer.
         if self.buf.is_empty() {
@@ -673,7 +709,7 @@ impl Worker {
                 c.flags |= state::CLOSING;
                 c.net.closing = false;
             }
-            return;
+            return false;
         }
         let n = n as usize;
         self.t.st.net_in.add(n as u64);
@@ -691,17 +727,18 @@ impl Worker {
         if full > config::QUERY_LIMIT.size() {
             crate::log::warn(&format!("Closing client that reached max query buffer length: {}", c.info.addr));
             c.flags |= state::CLOSING;
-            return;
+            return false;
         }
         if full > READ && config::CLIENT_MEMORY.on() {
             // Before the request runs, which may need as much again.
             c.show();
             if !crate::evict::client_fits(&mut self.t, &c.info) {
                 c.flags |= state::CLOSING;
-                return;
+                return false;
             }
         }
-        if rest == 0 && !direct && c.flags & state::STOPPED == 0 {
+        let mail = !self.t.aside && srv().mail[self.t.id].full.load(SeqCst);
+        if rest == 0 && !direct && c.flags & state::STOPPED == 0 && !mail {
             // The usual case: whole requests, nothing to copy.
             let buf = std::mem::take(&mut self.buf);
             c.net.fresh = n;
@@ -715,9 +752,13 @@ impl Worker {
                 c.net.rest.extend_from_slice(&self.buf[..n]);
                 self.fit(n);
             }
+            if mail {
+                return true;
+            }
             self.rest(c);
         }
         self.write(s, c);
+        false
     }
     /// Runs what was read before and could not run yet.
     fn rest(&mut self, c: &mut Client) {
@@ -745,6 +786,9 @@ impl Worker {
     /// Runs the requests in `data` and returns how many bytes are done with.
     fn requests(&mut self, c: &mut Client, data: &[u8]) -> usize {
         let mut at = 0;
+        if c.out.b.capacity() == 0 {
+            c.out.b = std::mem::take(&mut self.page);
+        }
         let mut places = std::mem::take(&mut self.places);
         let mut batch = std::mem::take(&mut self.batch);
         (c.net.need, c.net.head) = (0, 0);
@@ -852,6 +896,10 @@ impl Worker {
                 Some(Parsed::Done(_)) => unreachable!(),
             }
         }
+        // A command of very many words leaves long lists behind.
+        places.clear();
+        give_back(&mut places);
+        give_back(&mut self.args);
         self.places = places;
         self.batch = batch;
         at
@@ -911,11 +959,6 @@ impl Worker {
         {
             self.conns().ends.insert((w.until, c.id));
         }
-        if !self.t.own_news.is_empty() {
-            for b in std::mem::take(&mut self.t.own_news) {
-                c.out.raw(&b);
-            }
-        }
     }
     /// CLIENT REPLY OFF and SKIP: takes back the reply that was just written.
     fn after(&mut self, c: &mut Client, from: usize) {
@@ -946,11 +989,22 @@ impl Worker {
                 c.flags = c.flags & !state::REPLY_SKIP_NEXT | state::REPLY_SKIP;
             }
         }
+        if c.flags & state::CACHING != 0 && c.multi.is_none() && c.waiter.is_none() {
+            // CLIENT CACHING is for the next command, or for the next transaction as a whole.
+            let name = &srv().table.all[c.cmd.max(1) as usize - 1].name;
+            if !name.starts_with("client") {
+                c.flags &= !state::CACHING;
+            }
+        }
     }
 
     // ---- writing
 
     fn write(&mut self, s: u32, c: &mut Client) {
+        if !self.t.changes.is_empty() {
+            // Others hear of a change before the client that made it gets its reply.
+            crate::tracking::broadcast(&mut self.t);
+        }
         let copies = self.copies && c.copy.is_some();
         if c.net.tls.as_ref().is_some_and(|t| t.waits_to_write()) || copies {
             // Handshakes and alerts go out even without a reply, and replicas get more than replies.
@@ -996,11 +1050,16 @@ impl Worker {
                 }
             }
         }
+        crate::tracking::sent(&mut c.net.hold);
         if c.net.written == c.out.b.len() && !left {
             c.net.hold.drop_front(usize::MAX);
             c.net.written = 0;
             c.net.soft_since = 0;
-            if c.out.b.capacity() > 64 << 10 { c.out.b = vec![] } else { c.out.b.clear() }
+            let mut b = std::mem::take(&mut c.out.b);
+            if self.page.capacity() < b.capacity() && b.capacity() <= most_kept() {
+                b.clear();
+                self.page = b;
+            }
         } else if c.net.written > 1 << 20 {
             c.net.hold.drop_front(c.net.written);
             c.out.b.drain(..c.net.written);
@@ -1079,6 +1138,9 @@ impl Worker {
         if self.buf.len() > READ_FIRST && (now > self.filled + 10_000 || self.most() == READ_FIRST) {
             self.buf = vec![0; READ_FIRST];
         }
+        if self.page.capacity() > most_kept() {
+            self.page = vec![];
+        }
         let limit = config::TIMEOUT.get().max(0) as u64 * 1000;
         for id in self.clients() {
             self.client(id, |w, s, c| {
@@ -1095,18 +1157,13 @@ impl Worker {
                     w.say(s, c);
                 }
                 w.limit(c);
-                // Buffers of a client that is quiet for a while are given back.
-                let quiet = now.saturating_sub(c.info.last.load(Relaxed)) > 2000;
-                if quiet
-                    && c.out.b.is_empty()
-                    && c.out.b.capacity() > 0
-                    && !crate::cmd::debug::KEEP_BUFFERS.load(Relaxed)
-                {
-                    c.out.b = vec![];
-                }
             });
         }
     }
+}
+/// The largest reply buffer that a worker keeps.
+fn most_kept() -> usize {
+    crate::evict::room().min(64 << 10) as usize
 }
 /// Hands bytes to a connection. Tells how many it took, 0 when it is full, and None when it is gone.
 pub fn send(net: &mut Net, b: &[u8]) -> Option<usize> {

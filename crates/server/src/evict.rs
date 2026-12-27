@@ -19,6 +19,8 @@ use std::sync::{Arc, Mutex};
 const SLICE: u64 = 1;
 /// Memory is over the limit by more than one command wants to make good.
 static BEHIND: AtomicBool = AtomicBool::new(false);
+/// Bytes that threads are about to free. Two that look at the same time do not both make good all that is too much.
+static GOING: AtomicI64 = AtomicI64::new(0);
 /// Since when memory has been over the limit, and for how long before that.
 static OVER_SINCE: AtomicU64 = AtomicU64::new(0);
 static OVER_FOR: AtomicU64 = AtomicU64::new(0);
@@ -58,14 +60,27 @@ fn step(limit: u64) -> u64 {
 /// Makes sure that a command has room. False when memory is over the limit and nothing may go.
 #[inline(always)]
 pub fn make_room(t: &mut Thread) -> bool {
-    let room = ROOM.load(Relaxed);
-    let moved = memory::own(&t.l).wrapping_sub(t.looked);
-    (moved.wrapping_add(room as i64) as u64) < 2 * room || look(t)
+    has_room(t) || look(t, true)
+}
+/// The same at the end of a turn, for what the replies took.
+#[inline(always)]
+pub fn make_good(t: &mut Thread) {
+    let _ = has_room(t) || look(t, false);
+}
+#[inline(always)]
+fn has_room(t: &Thread) -> bool {
+    let (room, moved) = (room(), memory::own(&t.l).wrapping_sub(t.looked));
+    (moved.wrapping_add(room as i64) as u64) < 2 * room
+}
+/// So much each thread may take before it looks again.
+#[inline(always)]
+pub fn room() -> u64 {
+    ROOM.load(Relaxed)
 }
 #[cold]
-fn look(t: &mut Thread) -> bool {
+fn look(t: &mut Thread, next: bool) -> bool {
     let limit = config::MAX_MEMORY.size() as u64;
-    let (ok, room) = look_for(t, limit);
+    let (ok, room) = look_for(t, limit, next);
     t.looked = memory::own(&t.l);
     if room == 0 {
         // This thread looks again before its next command.
@@ -79,7 +94,8 @@ fn look(t: &mut Thread) -> bool {
     ok
 }
 /// Makes room if it has to. Tells whether there is some, and how much each thread may take before it looks again.
-fn look_for(t: &mut Thread, limit: u64) -> (bool, u64) {
+/// `next`: this thread is about to run a command.
+fn look_for(t: &mut Thread, limit: u64, next: bool) -> (bool, u64) {
     let sv = srv();
     if limit == 0 {
         return (true, NO_LIMIT);
@@ -110,7 +126,15 @@ fn look_for(t: &mut Thread, limit: u64) -> (bool, u64) {
         let most = (limit - used) / sv.workers as u64 / 2;
         return (true, (step << (most / step).max(1).ilog2()).min(1 << 20));
     }
-    let ok = rule.is_some_and(|(rule, timed)| free(t, rule, timed, used + want - limit, used)) || used <= limit;
+    // Others may be at it, but every thread makes room for its own command.
+    let least = if next { step } else { 0 };
+    let need = (used + want - limit).saturating_sub(GOING.load(Relaxed).max(0) as u64).max(least);
+    if need == 0 {
+        return (true, 0);
+    }
+    // Now and then it looks again whether that much has to go, if it is a lot.
+    let looks = if need > 4 * step { need / 4 } else { need };
+    let ok = rule.is_some_and(|r| free(t, r, (need, looks), (used, limit - want))) || used <= limit;
     if ok && !BEHIND.load(Relaxed) {
         return (true, step);
     }
@@ -154,9 +178,10 @@ pub fn over_for() -> (u64, u64) {
     let now = if since == 0 { 0 } else { clock::mono_ms().saturating_sub(since) };
     (OVER_FOR.load(Relaxed) + now, now)
 }
-/// Removes keys until `want` bytes are free. True when that worked, or when it is well under way: a background thread
-/// does the rest then. The thread is inside a turn and holds no lock.
-fn free(t: &mut Thread, rule: Rule, timed: bool, want: u64, used: u64) -> bool {
+/// Removes keys until `want` bytes are free, or no more than `most` is in use, which it looks up every `looks` bytes:
+/// more may go with a key than its record, such as notes for clients that keep it. True when that worked, or when it is
+/// well under way: a background thread does the rest then. The thread is inside a turn and holds no lock.
+fn free(t: &mut Thread, (rule, timed): (Rule, bool), (want, looks): (u64, u64), (used, most): (u64, u64)) -> bool {
     let sv = srv();
     let s = &sv.store;
     let all =
@@ -168,19 +193,28 @@ fn free(t: &mut Thread, rule: Rule, timed: bool, want: u64, used: u64) -> bool {
     let mut p = std::mem::take(&mut t.picks);
     p.average = (used.saturating_sub(memory::at_start()) / keys as u64).max(16);
     let begin = clock::mono_ms();
-    let (mut freed, mut n) = (0u64, 0);
+    let (mut freed, mut next_look, mut n) = (0, looks, 0);
+    GOING.fetch_add(want as i64, Relaxed);
+    let left = |freed: u64| want.saturating_sub(freed) as i64;
     let done = loop {
         if freed >= want {
             break true;
+        }
+        if freed >= next_look {
+            if memory::counted() <= most {
+                break true;
+            }
+            next_look = freed + looks;
         }
         let ms = clock::mono_ms() - begin;
         if ms >= SLICE && freed > 0 || ms >= 1000 {
             break false;
         }
-        let most = ((want - freed) / p.average + 1).min(64) as usize;
-        if !s.pick(&mut t.l, rule, timed, most, &mut p) {
+        let some = ((want - freed).min(looks) / p.average + 1).min(64) as usize;
+        if !s.pick(&mut t.l, rule, timed, some, &mut p) {
             break false;
         }
+        let before = freed;
         for i in 0..p.len() {
             let (db, k) = p.key(i);
             let Some(number) = s.owner(db).map(|d| d.number.load(Relaxed) as usize) else { continue };
@@ -194,10 +228,13 @@ fn free(t: &mut Thread, rule: Rule, timed: bool, want: u64, used: u64) -> bool {
             });
             freed += gone.unwrap_or(0);
         }
+        GOING.fetch_sub(left(before) - left(freed), Relaxed);
         if p.is_empty() {
             wait_aside(&mut n);
         }
     };
+    GOING.fetch_sub(left(freed), Relaxed);
+    p.clear();
     t.picks = p;
     if !t.ready.is_empty() {
         exec::serve(t);
@@ -218,7 +255,7 @@ pub fn behind(t: &mut Thread) -> bool {
     s.epochs.enter(t.id);
     t.sync_clock();
     let limit = config::MAX_MEMORY.size() as u64;
-    let more = look(t) && BEHIND.load(Relaxed) && limit != 0;
+    let more = look(t, false) && BEHIND.load(Relaxed) && limit != 0;
     s.epochs.leave(t.id);
     if !more {
         BEHIND.store(false, Relaxed);

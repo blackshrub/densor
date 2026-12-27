@@ -475,6 +475,7 @@ impl Server {
         self.denied.iter().for_each(|c| c.store(0, Relaxed));
         self.store.tidy.expired.store(0, Relaxed);
         self.store.tidy.expired_fields.store(0, Relaxed);
+        self.store.lazy_done.store(0, Relaxed);
         self.errors.lock().unwrap().clear();
         self.rates.clear();
         repl::forget();

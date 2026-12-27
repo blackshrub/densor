@@ -235,6 +235,10 @@ fn apply(c: &mut Ctx, name: &str) -> Result<(), String> {
         "port" | "tls-port" => net::relisten().map_err(|_| "Unable to listen on this port. Check server logs.".into()),
         "bind" => net::relisten().map_err(|_| "Failed to bind to specified addresses.".into()),
         "dir" => enter_dir(),
+        "tracking-table-max-keys" => {
+            sv.tracking.limit();
+            Ok(())
+        }
         "maxclients" => {
             let (want, most) = (config::MAX_CLIENTS.get(), cron::allow_files());
             if most < want {

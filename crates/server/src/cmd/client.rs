@@ -158,6 +158,58 @@ pub const LIST: List = &[
         c.out.int(done as i64);
         Ok(())
     }),
+    ("client|tracking", tracking),
+    ("client|caching", |c, a| {
+        let f = c.me.flags;
+        if f & state::TRACKING == 0 {
+            return Err(
+                "ERR CLIENT CACHING can be called only when the client is in tracking mode with OPTIN or OPTOUT \
+                        mode enabled"
+                    .into(),
+            );
+        }
+        match () {
+            _ if is(a[2], "yes") && f & state::OPT_IN == 0 => {
+                return Err("ERR CLIENT CACHING YES is only valid when tracking is enabled in OPTIN mode.".into());
+            }
+            _ if is(a[2], "no") && f & state::OPT_OUT == 0 => {
+                return Err("ERR CLIENT CACHING NO is only valid when tracking is enabled in OPTOUT mode.".into());
+            }
+            _ if is(a[2], "yes") || is(a[2], "no") => c.me.flags |= state::CACHING,
+            _ => return Err(SYNTAX),
+        }
+        c.out.ok();
+        Ok(())
+    }),
+    ("client|getredir", |c, _| {
+        c.out.int(c.me.info.redir.load(Relaxed));
+        Ok(())
+    }),
+    ("client|trackinginfo", |c, _| {
+        let f = c.me.flags;
+        let given = f & state::CACHING != 0;
+        let words = [
+            (true, if f & state::TRACKING != 0 { "on" } else { "off" }),
+            (f & state::BCAST != 0, "bcast"),
+            (f & state::OPT_IN != 0, "optin"),
+            (f & state::OPT_IN != 0 && given, "caching-yes"),
+            (f & state::OPT_OUT != 0, "optout"),
+            (f & state::OPT_OUT != 0 && given, "caching-no"),
+            (f & state::NO_LOOP != 0, "noloop"),
+            (f & state::BROKEN_REDIR != 0, "broken_redirect"),
+        ];
+        c.out.map(3);
+        c.out.text("flags");
+        c.out.set(words.iter().filter(|w| w.0).count());
+        words.iter().filter(|w| w.0).for_each(|w| c.out.text(w.1));
+        c.out.text("redirect");
+        c.out.int(c.me.info.redir.load(Relaxed));
+        c.out.text("prefixes");
+        let mut l = c.me.prefixes.clone();
+        l.sort();
+        c.out.texts(&l);
+        Ok(())
+    }),
     ("client|capa", |c, _| {
         // Every ability we do not know is left aside, as the protocol asks for.
         c.out.ok();
@@ -167,6 +219,83 @@ pub const LIST: List = &[
 pub fn end_after_reply(me: &mut Client) {
     me.flags |= state::CLOSING;
     me.net.closing = true;
+}
+fn tracking(c: &mut Ctx, a: Args) -> Res {
+    let (mut to, mut new, mut prefixes) = (None, 0, vec![]);
+    let mut i = 3;
+    while i < a.len() {
+        let more = i + 1 < a.len();
+        match () {
+            _ if is(a[i], "redirect") && more => {
+                i += 1;
+                if to.is_some() {
+                    return Err("ERR A client can only redirect to a single other client".into());
+                }
+                let id = text::int(a[i]).ok_or(NOT_INT)?;
+                let there = c.sv.client(id as u64).ok_or("ERR The client ID you want redirect to does not exist")?;
+                to = Some(there);
+            }
+            _ if is(a[i], "bcast") => new |= state::BCAST,
+            _ if is(a[i], "optin") => new |= state::OPT_IN,
+            _ if is(a[i], "optout") => new |= state::OPT_OUT,
+            _ if is(a[i], "noloop") => new |= state::NO_LOOP,
+            _ if is(a[i], "prefix") && more => {
+                i += 1;
+                prefixes.push(a[i]);
+            }
+            _ => return Err(SYNTAX),
+        }
+        i += 1;
+    }
+    if is(a[2], "off") {
+        c.sv.tracking.forget(c.me);
+        c.out.ok();
+        return Ok(());
+    } else if !is(a[2], "on") {
+        return Err(SYNTAX);
+    }
+    let now = c.me.flags;
+    let has = |f: u32, bits: u32| f & bits != 0;
+    if !has(new, state::BCAST) && !prefixes.is_empty() {
+        return Err("ERR PREFIX option requires BCAST mode to be enabled".into());
+    }
+    if has(now, state::TRACKING) && has(now, state::BCAST) != has(new, state::BCAST) {
+        return Err("ERR You can't switch BCAST mode on/off before disabling tracking for this client, and then \
+                    re-enabling it with a different mode."
+            .into());
+    }
+    if has(new, state::BCAST) && has(new, state::OPT_IN | state::OPT_OUT) {
+        return Err("ERR OPTIN and OPTOUT are not compatible with BCAST".into());
+    }
+    if has(new, state::OPT_IN) && has(new, state::OPT_OUT) {
+        return Err("ERR You can't specify both OPTIN mode and OPTOUT mode".into());
+    }
+    if has(new, state::OPT_IN) && has(now, state::OPT_OUT) || has(new, state::OPT_OUT) && has(now, state::OPT_IN) {
+        return Err("ERR You can't switch OPTIN/OPTOUT mode before disabling tracking for this client, and then \
+                    re-enabling it with a different mode."
+            .into());
+    }
+    let meets = |x: &[u8], y: &[u8]| x.starts_with(y) || y.starts_with(x);
+    for (i, x) in prefixes.iter().enumerate() {
+        let old = c.me.prefixes.iter().find(|y| meets(x, y)).map(|y| (&y[..], "an existing prefix"));
+        let twice = || prefixes[i + 1..].iter().find(|y| meets(x, y)).map(|y| (*y, "another provided prefix"));
+        if let Some((y, what)) = old.or_else(twice) {
+            let (x, y) = (text::lossy(x), text::lossy(y));
+            return Err(format!(
+                "ERR Prefix '{x}' overlaps with {what} '{y}'. Prefixes for a single client must not overlap."
+            )
+            .into());
+        }
+    }
+    if has(new, state::BCAST) && prefixes.is_empty() {
+        prefixes.push(b"");
+    }
+    let old = state::BROKEN_REDIR | state::BCAST | state::OPT_IN | state::OPT_OUT | state::NO_LOOP;
+    c.me.flags = now & !old | state::TRACKING | new;
+    // The reply waits until every thread knows that somebody wants to hear of changes.
+    c.t.settle |= c.sv.tracking.begin(c.me, to, &prefixes);
+    c.out.ok();
+    Ok(())
 }
 fn plain(b: &[u8]) -> bool {
     b.iter().all(|c| (b'!'..=b'~').contains(c))

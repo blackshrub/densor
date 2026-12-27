@@ -16,8 +16,6 @@ pub static NO_CRON: AtomicBool = AtomicBool::new(false);
 pub static PAUSE_BEFORE_PSYNC: AtomicBool = AtomicBool::new(false);
 /// For tests: every reply counts as one that fills a buffer.
 pub static FULL_BUFFERS: AtomicBool = AtomicBool::new(false);
-/// Output buffers of quiet clients stay as they are.
-pub static KEEP_BUFFERS: AtomicBool = AtomicBool::new(false);
 /// DEBUG SET-DISABLE-DENY-SCRIPTS.
 pub static ANY_COMMAND_IN_SCRIPTS: AtomicBool = AtomicBool::new(false);
 
@@ -229,6 +227,7 @@ fn debug(c: &mut Ctx, a: Args) -> Res {
         ("config-rewrite-force-all", 2) => {
             super::admin::rewrite(true).map_err(|e| format!("ERR CONFIG-REWRITE-FORCE-ALL failed: {e}"))?
         }
+        ("sweep-tracking-table", _) => c.sv.tracking.clean(usize::MAX),
         ("restart" | "crash-and-recover", _) => {
             return Err("ERR failed to restart the server. Check server logs.".into());
         }
@@ -238,16 +237,12 @@ fn debug(c: &mut Ctx, a: Args) -> Res {
             | "drop-cluster-packet-filter"
             | "close-cluster-link-on-packet-drop"
             | "pause-before-psync"
-            | "sweep-tracking-table"
             | "force-tls-write-error"
             | "cluster-publish-message-limit",
             _,
         )
-        | ("replybuffer", 4) => {
-            if is(a[1], "replybuffer") && is(a[2], "resizing") {
-                KEEP_BUFFERS.store(number(3)? == 0, SeqCst);
-            }
-        }
+        // Clients keep no buffer that could be resized.
+        | ("replybuffer", 4) => {}
         ("client-enforce-reply-list", 3) => FULL_BUFFERS.store(number(2)? != 0, SeqCst),
         ("protect-client", 3) => {
             // Nothing here points to a client that is gone.

@@ -1493,6 +1493,9 @@ fn run(c: &mut Ctx, a: Args, st: &mut State, sc: &mut Client, f: &Func, args: &[
         | state::ASKING;
     sc.flags = state::SCRIPT | state::NO_BLOCK | c.me.flags & SAME;
     sc.gate.0 = c.me.gate.0 & Gate::RULES;
+    if c.me.cache.is_some() || sc.cache.is_some() {
+        sc.cache = c.me.cache.clone();
+    }
     if sc.gate.0 != 0 {
         // The log of refused commands shows the client that called the script.
         c.me.show();

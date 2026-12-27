@@ -155,6 +155,7 @@ fn work() {
     save::cron();
     sv.log.cron();
     repl::cron();
+    sv.tracking.rest();
 }
 /// Takes new connections. Waits for them, or for a call to look around, at most this long.
 fn look(ms: i32) {

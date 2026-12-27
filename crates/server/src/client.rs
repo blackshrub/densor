@@ -114,6 +114,8 @@ pub struct Info {
     pub shards: AtomicU32,
     pub queued: AtomicI64,
     pub watched: AtomicU32,
+    /// Bytes of the prefixes it tracks.
+    pub prefixes: AtomicU64,
     pub unread: AtomicU64,
     pub unread_room: AtomicU64,
     /// Bytes of a request that is not complete, before its last long argument.
@@ -153,7 +155,12 @@ impl Info {
         let own = size_of::<Client>() + size_of::<Info>() + self.watched.load(Relaxed) as usize * 120;
         let topics = self.channels.load(Relaxed) + self.patterns.load(Relaxed) + self.shards.load(Relaxed);
         let read = self.unread.load(Relaxed) + self.unread_room.load(Relaxed) + self.args.load(Relaxed);
-        own as u64 + topics as u64 * 100 + read + self.multi_bytes.load(Relaxed) + self.out_room.load(Relaxed)
+        own as u64
+            + topics as u64 * 100
+            + self.prefixes.load(Relaxed)
+            + read
+            + self.multi_bytes.load(Relaxed)
+            + self.out_room.load(Relaxed)
     }
     /// Changes what the sum of its thread has for it.
     pub fn count(&self, bytes: i64) {
@@ -184,7 +191,10 @@ pub struct Client {
     pub channels: BTreeSet<Vec<u8>>,
     pub patterns: BTreeSet<Vec<u8>>,
     pub shards: BTreeSet<Vec<u8>>,
+    /// What it wants to hear about in broadcast mode.
     pub prefixes: Vec<Vec<u8>>,
+    /// It keeps keys that it read.
+    pub cache: Option<Arc<crate::tracking::Cache>>,
     pub info: Arc<Info>,
     pub waiter: Option<Arc<Waiter>>,
     /// Place in the feed behind the last change of this client.
@@ -228,6 +238,11 @@ pub struct Hold {
     last: u64,
     /// The worker has it in its list of clients that wait.
     pub listed: bool,
+    /// The last thing before this place tells the client that all its keys are void.
+    pub void: usize,
+    /// So many news about keys came since the output was empty, and so many bytes it grew for them that no write has seen.
+    pub news: u32,
+    pub fresh: usize,
 }
 impl Hold {
     /// The output ends at `end` now, and what is new in it waits for the change at `place`. The log has all changes
@@ -257,7 +272,12 @@ impl Hold {
     }
     /// The first `n` bytes of the output are gone.
     pub fn drop_front(&mut self, n: usize) {
-        [&mut self.free, &mut self.mid, &mut self.seen].into_iter().for_each(|x| *x = x.saturating_sub(n));
+        if n == usize::MAX {
+            self.news = 0;
+        }
+        [&mut self.free, &mut self.mid, &mut self.seen, &mut self.void]
+            .into_iter()
+            .for_each(|x| *x = x.saturating_sub(n));
     }
 }
 impl Client {
@@ -285,6 +305,7 @@ impl Client {
             patterns: BTreeSet::new(),
             shards: BTreeSet::new(),
             prefixes: vec![],
+            cache: None,
             info: Arc::new(info),
             waiter: None,
             sent: 0,

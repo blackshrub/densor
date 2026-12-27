@@ -1,10 +1,11 @@
 //! The server as a whole: started as a process of its own, and asked through a socket.
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::thread::{scope, sleep};
 use std::time::{Duration, Instant};
 
@@ -102,10 +103,13 @@ impl Client {
                 self.0.read_exact(&mut b).ok()?;
                 String::from_utf8_lossy(&b[..b.len() - 2]).into_owned()
             }
-            b'*' => {
-                let l: Option<Vec<_>> = (0..rest.parse().unwrap_or(0)).map(|_| self.answer()).collect();
+            b'*' if rest == "-1" => "(nil)".into(),
+            b'*' | b'>' | b'%' => {
+                let n = rest.parse().unwrap_or(0) * if kind == b'%' { 2 } else { 1 };
+                let l: Option<Vec<_>> = (0..n).map(|_| self.answer()).collect();
                 l?.join(" ")
             }
+            b'_' => "(nil)".into(),
             _ => rest.into(),
         })
     }
@@ -439,4 +443,239 @@ fn a_rewritten_file_says_the_same() {
     assert_eq!(ask(&mut c, "maxmemory-policy"), "maxmemory-policy allkeys-lru");
     assert_eq!(ask(&mut c, "replicaof"), format!("replicaof {host} 1"));
     assert!(std::fs::read_to_string(&file).unwrap().starts_with("# a comment"));
+}
+
+/// A client that keeps what it reads, and drops what the server says has changed.
+struct Keeper {
+    c: Client,
+    /// Another connection that hears the news for it.
+    news: Option<Client>,
+    asks: bool,
+    kept: HashMap<usize, String>,
+    told: usize,
+}
+impl Keeper {
+    fn new(s: &Server, kind: usize) -> Keeper {
+        let (mut c, mut news) = (s.client(), None);
+        c.ask(&["hello", "3"]);
+        let mut a = vec!["client", "tracking", "on"];
+        let id;
+        match kind {
+            0 => {}
+            1 => a.extend(["bcast", "prefix", "k:"]),
+            2 => a.push("optin"),
+            _ => {
+                let mut n = s.client();
+                id = n.ask(&["client", "id"]);
+                n.ask(&["subscribe", "__redis__:invalidate"]);
+                a.extend(["redirect", &id]);
+                news = Some(n);
+            }
+        }
+        assert_eq!(c.ask(&a), "OK");
+        Keeper { c, news, asks: kind == 2, kept: HashMap::new(), told: 0 }
+    }
+    fn hears(&mut self, words: &str) {
+        let keys = words.trim_start_matches("message __redis__:").strip_prefix("invalidate ").expect("news of keys");
+        self.told += 1;
+        if keys == "(nil)" {
+            return self.kept.clear();
+        }
+        for k in keys.split(' ') {
+            self.kept.remove(&k[2..].parse().unwrap());
+        }
+    }
+    /// The answer to a question. News that come before it count at once.
+    fn ask(&mut self, words: &[&str]) -> String {
+        self.c.send(words);
+        self.answer()
+    }
+    fn answer(&mut self) -> String {
+        while self.c.0.fill_buf().unwrap()[0] == b'>' {
+            let news = self.c.answer().unwrap();
+            self.hears(&news);
+        }
+        self.c.answer().unwrap()
+    }
+    /// After this it knows all that was answered to others before `f`.
+    fn listen<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        // The server may be busy with an earlier question when the one that counts comes in.
+        self.news.as_mut().unwrap_or(&mut self.c).send(&["ping", "first"]);
+        let r = f();
+        let Some(mut n) = self.news.take() else {
+            let last = self.ask(&["ping"]);
+            assert_eq!([last, self.answer()], ["first", "PONG"]);
+            return r;
+        };
+        n.send(&["ping"]);
+        loop {
+            let a = n.answer().unwrap();
+            match &a[..] {
+                "pong first" => {}
+                "pong " => break,
+                _ => self.hears(&a),
+            }
+        }
+        self.news = Some(n);
+        r
+    }
+    fn read(&mut self, i: usize) {
+        if self.kept.contains_key(&i) {
+            return;
+        }
+        if self.asks {
+            assert_eq!(self.ask(&["client", "caching", "yes"]), "OK");
+        }
+        // It may change again before the answer comes. Then this is gone by then.
+        self.kept.insert(i, String::new());
+        let v = self.ask(&["get", &format!("k:{i}")]);
+        if let Some(x) = self.kept.get_mut(&i) {
+            *x = v;
+        }
+    }
+}
+/// Keeps the thread of a client busy for so many milliseconds. Others go on.
+fn busy(c: &mut Client, ms: u32) {
+    let s = format!("local t = os.clock() while os.clock() < t + {} do end return 'done'", f64::from(ms) / 1000.0);
+    c.send(&["eval", &s, "0"]);
+}
+/// News of a change go out before the reply to whoever made it, and in before a question that was asked later.
+#[test]
+fn news_come_before_replies() {
+    let ms = Duration::from_millis;
+    let s = Server::start(&["--threads", "2"]);
+    let mut k = Keeper::new(&s, 0);
+    // Who shares a thread with it?
+    let (mut near, mut far) = (vec![], vec![]);
+    while near.len() < 2 || far.is_empty() {
+        let mut c = s.client();
+        busy(&mut c, 40);
+        sleep(ms(10));
+        let since = Instant::now();
+        k.ask(&["ping"]);
+        let list = if since.elapsed() > ms(15) { &mut near } else { &mut far };
+        assert_eq!(c.answer().unwrap(), "done");
+        list.push(c);
+        assert!(near.len() + far.len() < 50, "{} near, {} far", near.len(), far.len());
+    }
+    for i in 0..15 {
+        k.read(i);
+        // The thread finds two requests at once, and the first of them takes until after the change.
+        busy(&mut near[0], 20);
+        sleep(ms(5));
+        busy(&mut near[1], 20);
+        k.listen(|| {
+            near[0].answer();
+            sleep(ms(5));
+            far[0].ask(&["set", &format!("k:{i}"), "new"]);
+        });
+        assert!(!k.kept.contains_key(&i), "round {i}: it heard of the change after the reply");
+        near[1].answer();
+    }
+    // To tell of many keys takes a while.
+    let mut k = Keeper::new(&s, 1);
+    let words: Vec<String> = (0..20_000).flat_map(|i| [format!("k:{i}"), "new".into()]).collect();
+    let words: Vec<&str> = ["mset"].into_iter().chain(words.iter().map(|w| &w[..])).collect();
+    for i in 0..10 {
+        k.kept = (0..20_000).map(|i| (i, String::new())).collect();
+        // One of the two has another thread than the one that listens.
+        k.listen(|| if i % 2 == 0 { &mut near[0] } else { &mut far[0] }.ask(&words));
+        assert!(k.kept.is_empty(), "round {i}: {} keys were not told of before the reply", k.kept.len());
+    }
+}
+/// Whoever keeps what it read hears of every change, and before the reply to anything it asks after the change was
+/// answered.
+#[test]
+fn who_keeps_a_key_hears_of_every_change() {
+    const KEYS: usize = 64;
+    let s = Server::start(&["--maxmemory", "4mb", "--maxmemory-policy", "allkeys-lru"]);
+    // Each key has one writer, which counts its changes. The last one that was answered:
+    let latest: Vec<AtomicU64> = (0..KEYS).map(|_| AtomicU64::new(0)).collect();
+    let stop = AtomicBool::new(false);
+    let keepers: Vec<Keeper> = scope(|t| {
+        for w in 0..4 {
+            let (mut c, stop, latest) = (s.client(), &stop, &latest);
+            t.spawn(move || {
+                let other = format!("other:{w}");
+                for n in 1u64.. {
+                    if stop.load(Relaxed) {
+                        break;
+                    }
+                    let i = n as usize * 7 % (KEYS / 4) * 4 + w;
+                    let (k, v) = (format!("k:{i}"), format!("{n}:{}", "x".repeat(n as usize * 13 % 900)));
+                    // Another kind of change each time a key has its turn.
+                    let done = match (n + n / 16) % 8 {
+                        0 => c.ask(&["del", &k]),
+                        1 => {
+                            c.ask(&["multi"]);
+                            c.ask(&["set", &k, &v]);
+                            c.ask(&["exec"])
+                        }
+                        2 => c.ask(&["eval", "return redis.call('set', KEYS[1], ARGV[1])", "1", &k, &v]),
+                        3 => c.ask(&["set", &k, &v, "px", "2"]),
+                        4 => {
+                            c.ask(&["set", &other, &v]);
+                            c.ask(&["rename", &other, &k])
+                        }
+                        _ => c.ask(&["set", &k, &v]),
+                    };
+                    // What it renames may have had to go by then.
+                    if done != "ERR no such key" {
+                        latest[i].store(n, SeqCst);
+                    }
+                }
+            });
+        }
+        let (mut c, stop_) = (s.client(), &stop);
+        t.spawn(move || {
+            let v = "y".repeat(1000);
+            for n in 1.. {
+                c.ask(&["set", &format!("filler:{n}"), &v]);
+                if n % 30_000 == 0 {
+                    c.ask(&["flushall"]);
+                }
+                if stop_.load(Relaxed) {
+                    break;
+                }
+            }
+        });
+        let keepers: Vec<_> = (0..8)
+            .map(|kind| {
+                let (s, stop, latest) = (&s, &stop, &latest);
+                t.spawn(move || {
+                    let (mut k, mut x) = (Keeper::new(s, kind % 4), kind as u64 + 1);
+                    let mut any = || {
+                        (x ^= x << 13, x ^= x >> 7, x ^= x << 17);
+                        x as usize % KEYS
+                    };
+                    while !stop.load(Relaxed) {
+                        k.read(any());
+                        k.read(any());
+                        let i = any();
+                        let must = k.listen(|| latest[i].load(SeqCst));
+                        let has = k.kept.get(&i).and_then(|v| v.split(':').next()?.parse().ok());
+                        assert!(has.is_none_or(|n: u64| n >= must), "kind {kind} kept {has:?} of k:{i}, not {must}");
+                    }
+                    k
+                })
+            })
+            .collect();
+        sleep(Duration::from_secs(4));
+        stop.store(true, Relaxed);
+        keepers.into_iter().map(|k| k.join().unwrap()).collect()
+    });
+    let mut c = s.client();
+    let mut now = || (0..KEYS).map(|i| c.ask(&["get", &format!("k:{i}")])).collect::<Vec<_>>();
+    // What is over goes when somebody looks.
+    now();
+    let now = now();
+    let mut kept = 0;
+    for (kind, mut k) in keepers.into_iter().enumerate() {
+        k.listen(|| ());
+        assert!(k.told > 100, "kind {kind} heard {} times", k.told);
+        kept += k.kept.len();
+        k.kept.iter().for_each(|(i, v)| assert_eq!(*v, now[*i], "kind {kind} kept another k:{i}"));
+    }
+    println!("{kept} keys kept, evicted {}, expired {}", s.info("evicted_keys"), s.info("expired_keys"));
+    assert!(kept > 0 && s.info("evicted_keys") != "0" && s.info("expired_keys") != "0");
 }

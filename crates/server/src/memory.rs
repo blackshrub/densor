@@ -97,7 +97,12 @@ pub fn at_start() -> u64 {
 pub fn counted() -> u64 {
     let clients = if config::CLIENT_MEMORY.on() { crate::evict::leaving() + unsettled() } else { 0 };
     let (used, work) = sum();
-    used.saturating_sub(srv().feed.bytes() + clients + work)
+    used.saturating_sub(srv().feed.bytes() + clients + work + crate::tracking::on_the_way())
+}
+/// What the allocator really gives for so many bytes.
+pub fn real(bytes: usize) -> usize {
+    // SAFETY: a plain question, and the size is not zero.
+    if bytes == 0 { 0 } else { unsafe { je::nallocx(bytes, 0) } }
 }
 /// The calling thread is the one that packs and learns.
 pub fn enter_background() {
@@ -184,7 +189,6 @@ pub struct Report {
     pub replicas: u64,
     pub backlog: u64,
     pub log: u64,
-    pub scripts: u64,
     /// Everything that is not data.
     pub overhead: u64,
 }
@@ -222,7 +226,6 @@ pub fn report() -> Report {
         replicas,
         backlog,
         log,
-        scripts,
         overhead: overhead.min(used),
     }
 }

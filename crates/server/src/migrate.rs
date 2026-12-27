@@ -368,7 +368,7 @@ impl Source for Far<'_> {
                 continue;
             }
             s.db(self.db).remove(s, &mut self.t.l, &s.key(k));
-            exec::touched(self.t, self.db, k, 0, false);
+            exec::touched(self.t, self.db, k, 0);
             if config::NOTIFY.on() {
                 notify::event(self.t, self.db, notify::GENERIC, "del", k);
             }

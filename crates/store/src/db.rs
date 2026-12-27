@@ -435,7 +435,8 @@ impl Store {
         }
     }
     fn free_value(&self, v: Value) {
-        if v.is_slow() {
+        // When very many wait already, whoever makes more frees them itself. Only the longest are left to the thread.
+        if v.is_slow() && (self.lazy_count.load(Relaxed) < 1000 || v.pieces() > 20_000) {
             self.lazy_count.fetch_add(1, Relaxed);
             self.lazy.lock().unwrap().push(v);
             self.tidy.wake();

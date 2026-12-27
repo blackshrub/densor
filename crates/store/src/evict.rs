@@ -37,6 +37,8 @@ impl State {
         self.next.lock().unwrap().clear();
     }
 }
+/// No more records at a time once their keys take so many bytes.
+const KEYS: usize = 4 << 10;
 struct Pick {
     db: u32,
     h: u64,
@@ -62,6 +64,11 @@ impl Picks {
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
     }
+    /// The list counts as used memory: with long keys it must not be what others have to go for.
+    pub fn clear(&mut self) {
+        self.list.clear();
+        if self.keys.capacity() > 2 * KEYS { self.keys = vec![] } else { self.keys.clear() }
+    }
     /// The number of the database, the hash, and the key.
     pub fn key(&self, i: usize) -> (u32, Key<'_>) {
         let p = &self.list[i];
@@ -81,8 +88,7 @@ impl Store {
     /// Finds about `most` records that may go. False when there is no block to look through. The caller is inside a
     /// turn, holds no lock, and comes back when the list is empty, unless no key is left that may go.
     pub fn pick(&self, l: &mut Local, rule: Rule, timed: bool, most: usize, p: &mut Picks) -> bool {
-        p.list.clear();
-        p.keys.clear();
+        p.clear();
         for _ in 0..64 {
             let Some((seq, b)) = p.at.take().or_else(|| self.next_block_to_pass(l, rule, timed)) else { return false };
             if !self.claim(b) {
@@ -221,7 +227,7 @@ impl Store {
         let kept = m.kept.load(Relaxed) as u8;
         let until = self.evict.until.load(Relaxed);
         let mut at = m.passed.load(Relaxed).max(2) as usize;
-        while at < end && p.list.len() < most {
+        while at < end && p.list.len() < most && p.keys.len() < KEYS {
             let ptr = self.arena.at(start + at);
             prefetch(ptr.wrapping_add(320));
             // SAFETY: as in `some_ends`, and the block is not released while it is claimed.

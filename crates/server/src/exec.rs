@@ -101,8 +101,11 @@ pub struct Thread {
     pub ready: VecDeque<(u32, Vec<u8>)>,
     serving: bool,
     pub lua: Option<Box<crate::script::Lua>>,
-    /// Invalidations for the client whose command runs. They follow its reply.
-    pub own_news: Vec<Vec<u8>>,
+    /// Keys that changed, for clients that cache them.
+    pub changes: crate::tracking::Changes,
+    /// The client whose command runs here in its place, and the news it gets after the reply.
+    pub serves: u64,
+    pub later: Vec<(usize, crate::net::Mail)>,
     /// Mail of this thread for its own clients.
     pub own: Vec<crate::net::Mail>,
     /// The limit for memory was reached when the command started.
@@ -149,7 +152,9 @@ impl Thread {
             ready: VecDeque::new(),
             serving: false,
             lua: None,
-            own_news: vec![],
+            changes: Default::default(),
+            serves: 0,
+            later: vec![],
             own: vec![],
             full: false,
             looked: 0,
@@ -395,7 +400,7 @@ impl Ctx<'_> {
     }
     #[inline(always)]
     pub fn touched(&mut self, db: usize, key: &[u8]) {
-        touched(self.t, db, key, self.me.id, self.me.flags & state::NO_LOOP != 0)
+        touched(self.t, db, key, if self.me.flags & state::NO_LOOP != 0 { self.me.id } else { 0 })
     }
     #[inline(always)]
     pub fn event(&mut self, class: i64, event: &str, key: &[u8]) {
@@ -474,15 +479,16 @@ impl Ctx<'_> {
         }
     }
 }
-/// Tells those who watch, wait for or cache a key that it changed.
+/// Tells those who watch, wait for or cache a key that it changed. `by`: the client that does it, if it does not want to
+/// hear of what it changes itself.
 #[inline(always)]
-pub fn touched(t: &mut Thread, db: usize, key: &[u8], by: u64, no_loop: bool) {
+pub fn touched(t: &mut Thread, db: usize, key: &[u8], by: u64) {
     let sv = srv();
     if sv.interest.active() {
         sv.interest.touch(db as u32, key, false, &mut t.ready);
     }
     if sv.tracking.active() {
-        sv.tracking.changed(t, key, by, no_loop);
+        sv.tracking.changed(t, key, by);
     }
 }
 /// Removes a key whose time is over. The lock is held.
@@ -507,7 +513,7 @@ pub fn key_gone(t: &mut Thread, n: usize, key: &[u8], over: bool) {
         sv.interest.touch(n as u32, key, over, &mut t.ready);
     }
     if sv.tracking.active() {
-        sv.tracking.changed(t, key, 0, false);
+        sv.tracking.changed(t, key, 0);
     }
     if config::NOTIFY.on() {
         let (class, event) = if over { (notify::EXPIRED, "expired") } else { (notify::EVICTED, "evicted") };
@@ -563,7 +569,7 @@ pub fn fields_gone(t: &mut Thread, n: usize, key: &[u8], names: &[Vec<u8>], whol
         v.extend(names.iter().map(|x| &x[..]));
         t.fx.add(n, &v);
     }
-    touched(t, n, key, 0, false);
+    touched(t, n, key, 0);
     notify::event(t, n, notify::HASH, "hexpired", key);
     if whole {
         notify::event(t, n, notify::GENERIC, "del", key);
@@ -594,6 +600,9 @@ pub fn try_locked<R>(t: &mut Thread, n: usize, k: &Key, f: impl FnOnce(&mut Thre
 }
 /// Hands the collected changes to the log and to replicas. The locks of the keys are still held.
 pub fn commit(t: &mut Thread) -> u64 {
+    if t.changes.new() {
+        crate::tracking::look(t);
+    }
     if t.depth > 0 || t.fx.is_empty() {
         return 0;
     }
@@ -828,6 +837,9 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     let now = t.now;
     let quiet = me.flags & state::NO_TOUCH != 0 && cmd.has(flag::READONLY) && cmd.name != "touch";
     let reads = if quiet { reads(t, cmd, a, db, held) } else { vec![] };
+    if me.flags & state::TRACKING != 0 && cmd.has(flag::READONLY) {
+        crate::tracking::reads(t, me, cmd, a);
+    }
     let mut c = Ctx { t, me, cmd, out, sv, s: &sv.store, db, now, at, held, dirty: 0, custom: false, block: None };
     let r = (cmd.run)(&mut c, a);
     let Ctx { dirty, custom, block, mut out, .. } = c;
@@ -849,7 +861,7 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
             note_own(t, me.db, cmd, a);
         }
     }
-    if t.feeding {
+    if t.feeding || t.changes.new() {
         let at = commit(t);
         if at != 0 {
             me.sent = at;
@@ -858,9 +870,6 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     let waits = block.map(|b| crate::interest::wait(t, me, cmd, a, b));
     if !nested && t.world.take().is_some() {
         t.locks.clear();
-        if std::mem::take(&mut t.settle) {
-            sv.store.epochs.settle(t.id);
-        }
     } else if matches!(need, Need::Shared | Need::Writer) && !t.locks.is_empty() {
         sv.store.unlock_all(&t.locks, need == Need::Writer, hide);
         if t.held.noted > 0 {
@@ -869,6 +878,9 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     }
     if token {
         sv.give_token();
+    }
+    if !nested && std::mem::take(&mut t.settle) {
+        sv.store.epochs.settle(t.id);
     }
     let took = clock::ticks().wrapping_sub(start);
     let st = &t.st.per()[cmd.id];
@@ -966,6 +978,7 @@ pub fn serve(t: &mut Thread) {
 fn serve_one(t: &mut Thread, w: &Arc<Waiter>) -> bool {
     let mut me = w.stand_in();
     let a: Vec<&[u8]> = w.args.iter().map(|x| &x[..]).collect();
+    t.serves = me.id;
     if me.flags & state::CLOSING != 0 {
         reject(t, &mut me, Some(w.cmd), "NOPERM The user of this client does not exist any more");
     } else if me.gate.0 & Gate::RULES != 0
@@ -979,11 +992,12 @@ fn serve_one(t: &mut Thread, w: &Arc<Waiter>) -> bool {
             t.st.per()[w.cmd.id].ticks.add(w.ticks.load(Relaxed));
         }
     }
-    if me.flags & state::BLOCKED != 0 {
-        return false;
+    let done = me.flags & state::BLOCKED == 0;
+    if done {
+        w.reply(t, std::mem::take(&mut me.out.b), me.sent);
     }
-    w.reply(t, std::mem::take(&mut me.out.b), me.sent);
-    true
+    crate::tracking::served(t, w, done);
+    done
 }
 
 /// Entry for requests of clients. `cmd` is known when the caller looked it up already.

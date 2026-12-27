@@ -290,7 +290,7 @@ impl Value {
     }
     /// Freeing it takes long enough to leave it to a background thread.
     pub fn is_slow(&self) -> bool {
-        self.pieces() > 2000
+        self.pieces() > 500
     }
 }
 

@@ -7,7 +7,7 @@ use crate::notify::GENERIC;
 use crate::server::srv;
 use crate::text;
 use densor_store::bytes::IntText;
-use densor_store::record::{Kind, Rec};
+use densor_store::record::Rec;
 use densor_store::value::{Value, View};
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -497,11 +497,11 @@ fn flush(c: &mut Ctx, a: Args, one: Option<usize>) -> Res {
 }
 /// Empties one database or all. All other threads are stopped.
 pub fn empty(c: &mut Ctx, one: Option<usize>) {
-    empty_all(c.t, one, c.me.id);
+    empty_all(c.t, one);
     c.db = c.s.db(c.me.db);
 }
 /// The same without a command. `by`: the client that wants it.
-pub fn empty_all(t: &mut Thread, one: Option<usize>, by: u64) {
+pub fn empty_all(t: &mut Thread, one: Option<usize>) {
     let sv = srv();
     for n in 0..sv.store.dbs() {
         if one.is_none_or(|x| x == n) && sv.store.db_if(n).is_some() {
@@ -509,7 +509,7 @@ pub fn empty_all(t: &mut Thread, one: Option<usize>, by: u64) {
             sv.store.flush(n);
         }
     }
-    sv.tracking.flushed(t, by);
+    sv.tracking.flushed(t);
 }
 fn swap(c: &mut Ctx, a: Args) -> Res {
     if config::CLUSTER.on() {
@@ -532,6 +532,7 @@ fn swap(c: &mut Ctx, a: Args) -> Res {
         }
         s.swap(x, y);
         c.db = s.db(c.me.db);
+        sv.tracking.flushed(c.t);
     }
     c.dirty += 1;
     c.out.ok();
@@ -552,15 +553,11 @@ pub fn show_hidden(t: &mut Thread) {
         }
     }
     s.discard();
-    sv.tracking.flushed(t, 0);
+    sv.tracking.flushed(t);
 }
 /// When a key was used. The time is kept for a block of keys, reads for every key: one that was read counts as used just
 /// now.
 pub fn used_at(c: &Ctx, key: &[u8]) -> u64 {
     let at = |r: &Rec| if r.reads() > 0 { c.now } else { c.s.age(r).min(c.now) };
     c.db.head(c.s, &c.key(key), c.at, c.held).as_ref().map_or(c.now, at)
-}
-/// Kinds by the names clients use.
-pub fn kind_of(b: &[u8]) -> Option<Kind> {
-    Kind::ALL.into_iter().find(|k| is(b, k.name()))
 }
