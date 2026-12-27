@@ -10,6 +10,16 @@ Apache-2.0, without a licence key and without a limit on cores, memory, servers 
 3. Scripts on all cores.
 4. The rest of the list below, starting with what most makers sell.
 
+## Coming from another server
+
+[SWITCHING.md](SWITCHING.md) says for each product how to move over and back, and what was tried. Being built:
+
+- `--check`, which looks at a running server without changing it and says what would be missing here
+- `--takeover`, where the application changes its address first and the data follows, from every server that speaks the Redis
+  protocol, managed ones included
+- a replica that follows all primaries of a cluster at once
+- the text protocol of Memcached
+
 ## What others keep for a paid edition
 
 Read on 27 December 2026 on the pages of the makers. The names lead to the page that says so.

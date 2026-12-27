@@ -10,12 +10,54 @@
 Your clients, commands and files stay as they are. Your data stays in one piece: every core works on all of it, and
 records that look alike share what they have in common. One process then holds what takes a cluster elsewhere.
 
-[densor.io](https://densor.io) · [Start it](#start-it) · [Scoreboard](docs/SCOREBOARD.md) ·
+[densor.io](https://densor.io) · [Switching](#switching-costs-one-address) · [Start it](#start-it) · [Scoreboard](docs/SCOREBOARD.md) ·
 [How it works](docs/DESIGN.md) · [Roadmap](docs/ROADMAP.md) · [What is missing](#what-is-missing)
 
 > **Early.** Densor passes 3,291 of 3,363 tests from the suite of Valkey 7.2, and nobody has run it in production yet.
 > Start it as a replica beside the server you have and compare. Nothing changes for your application until you point it
 > there.
+
+## Switching costs one address
+
+Your client library, your commands and your data stay. Start Densor beside the server you have. It copies everything while
+that server runs, and follows every change:
+
+```sh
+densor-server --port 6380 --replicaof 10.0.0.5 6379
+```
+
+Look at it as long as you like. Your server has not changed, and nothing depends on Densor yet. When you want to use it,
+let it take over, and let the old server follow. Then you can return at any time:
+
+```sh
+valkey-cli -p 6380 replicaof no one                    # now your application uses port 6380
+valkey-cli -h 10.0.0.5 replicaof 10.0.0.6 6380         # the old server stays up to date
+```
+
+| You run | To Densor | Back again |
+|---|---|---|
+| Redis 5.0 to 8.12, Valkey 8.1 and 9.2, Redict 7.3, KeyDB 6.3 | **while it runs** | **while it runs** |
+| Dragonfly 2.2 | with a file, writes wait meanwhile | **while it runs** |
+| ElastiCache, Redis Cloud | with an exported `.rdb` file | with a file |
+| A cluster, Garnet, Kvrocks, any other server with the Redis protocol | next: the address first, the data follows | next |
+| Memcached | planned: its own protocol | planned |
+| Hazelcast, Ignite, Aerospike, ScyllaDB | planned, and the application changes | |
+
+We tried the first two lines with the real servers: all types of data, compared key by key after the copy, after more
+writes, and after the way back. [SWITCHING.md](docs/SWITCHING.md) has the steps for each of them, and what does not come
+over.
+
+The Sentinels you have can watch Densor too. When a primary dies, they put a replica in its place.
+
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/tests-phone-dark.svg">
+  <source media="(max-width: 600px)" srcset="docs/pictures/tests-phone-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/tests-dark.svg">
+  <img width="100%" src="docs/pictures/tests-light.svg" alt="One square for each test from the suite of Valkey 7.2: 3,291 pass, 72 fail.">
+</picture>
+
+[COMPATIBILITY.md](docs/COMPATIBILITY.md) names the tests that fail, the commands that are missing and everything that
+Densor does differently.
 
 ## Why you have a cluster
 
@@ -66,32 +108,6 @@ amount again.
 
 Two servers need less in one of these cases: Kvrocks for random bytes, because it keeps its data on disk, and Dragonfly
 for the short JSON records.
-
-## Move over while it runs, and back
-
-Densor follows your running server as a replica, and your old server can follow Densor afterwards. So the way back stays
-open:
-
-```sh
-densor-server --port 6380 --replicaof 127.0.0.1 6379     # copies everything, then follows every change
-valkey-cli -p 6380 info replication                      # wait for master_link_status:up
-valkey-cli -p 6380 replicaof no one                      # Densor takes writes, send your application to port 6380
-valkey-cli -p 6379 replicaof 127.0.0.1 6380              # the old server follows, in case you want to return
-```
-
-Tested in both directions with Redis 8.12.2 and Valkey 9.2.2, until both sides had the same digest over all their data.
-Densor reads and writes their `dump.rdb` and append-only files as well, and the Sentinels you have can watch it: when a
-primary dies, they put a replica in its place.
-
-<picture>
-  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/tests-phone-dark.svg">
-  <source media="(max-width: 600px)" srcset="docs/pictures/tests-phone-light.svg">
-  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/tests-dark.svg">
-  <img width="100%" src="docs/pictures/tests-light.svg" alt="One square for each test from the suite of Valkey 7.2: 3,291 pass, 72 fail.">
-</picture>
-
-[COMPATIBILITY.md](docs/COMPATIBILITY.md) names the tests that fail, the commands that are missing and everything that
-Densor does differently.
 
 ## What others charge for is free here
 
