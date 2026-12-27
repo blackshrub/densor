@@ -2,6 +2,7 @@
 mod acl;
 mod aof;
 mod certs;
+mod check;
 mod client;
 mod clock;
 mod cluster;
@@ -59,13 +60,15 @@ fn main() {
         }
         Some("-h" | "--help") => {
             println!(
-                "Usage: densor-server [FILE] [--SETTING VALUE ...]\n\n\
+                "Usage: densor-server [FILE] [--SETTING VALUE ...]\n       densor-server --check HOST:PORT\n\n\
                  FILE holds one setting on each line, in the form Redis and Valkey use. \"-\" reads it from standard \
-                 input.\n\nExamples:\n  densor-server\n  densor-server /etc/densor.conf\n  \
+                 input.\n\n--check looks at a running Redis, Valkey or Dragonfly, changes nothing there, and tells what of \
+                 it works here and how much memory its data needs. More: densor-server --check --help\n\nExamples:\n  densor-server\n  densor-server /etc/densor.conf\n  \
                  densor-server --port 7000 --maxmemory 4gb --save 300 100"
             );
             return;
         }
+        Some("--check") => std::process::exit(check::run(&args[1..])),
         _ => {}
     }
     let c = config::Config::default();

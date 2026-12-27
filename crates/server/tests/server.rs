@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::thread::{scope, sleep};
 use std::time::{Duration, Instant};
 
+#[path = "server/check.rs"]
+mod check;
 #[path = "server/tls.rs"]
 mod tls;
 

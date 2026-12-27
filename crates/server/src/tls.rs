@@ -332,9 +332,17 @@ pub struct Stream {
 impl Stream {
     /// `name`: of the other server, when the connection shall be encrypted.
     pub fn new(to: TcpStream, name: Option<&String>) -> std::io::Result<Stream> {
-        let mut s = Stream { to, tls: None, plain: vec![], at: 0 };
+        let s = Stream { to, tls: None, plain: vec![], at: 0 };
         let Some(name) = name else { return Ok(s) };
-        let (mut t, fd) = (Session::connect(name).map_err(std::io::Error::other)?, s.to.as_raw_fd());
+        s.greet(Session::connect(name).map_err(std::io::Error::other)?)
+    }
+    /// For who has no settings, only files with the certificates to trust, an own one and its key. Empty names: none.
+    pub fn visit(to: TcpStream, host: &str, files: &[String; 3]) -> std::io::Result<Stream> {
+        let t = guest(host, files).map_err(std::io::Error::other)?;
+        Stream { to, tls: None, plain: vec![], at: 0 }.greet(t)
+    }
+    fn greet(self, mut t: Session) -> std::io::Result<Stream> {
+        let (fd, mut s) = (self.to.as_raw_fd(), self);
         while !t.ready || t.waits_to_write() {
             if !t.flush(fd) {
                 return Err(std::io::Error::last_os_error());
@@ -535,6 +543,36 @@ fn load(c: &Config) -> Result<Keys, String> {
         ca,
         seen: look(c),
     })
+}
+/// Where systems keep the certificates of those that everybody trusts.
+const PUBLIC: [&str; 3] =
+    ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"];
+/// A client without settings. With certificates of the system the name of the server has to fit too, because anybody
+/// can get one of those for a name of their own. With others only the signature counts, as between servers.
+fn guest(host: &str, [ca, cert, key]: &[String; 3]) -> Result<Session, String> {
+    let provider = Arc::new(provider("", "", "")?);
+    let b = ClientConfig::builder_with_provider(provider.clone()).with_protocol_versions(&versions("")?);
+    let b = b.map_err(|e| e.to_string())?;
+    let b = if ca.is_empty() {
+        let f = PUBLIC.iter().find(|f| Path::new(f).exists()).ok_or("no certificates to trust, use --cacert FILE")?;
+        b.with_root_certificates(roots(f, "")?.0)
+    } else {
+        let roots = roots(ca, "")?.0;
+        b.dangerous().with_custom_certificate_verifier(Arc::new(Signed { roots, provider: provider.clone() }))
+    };
+    let config = match (cert.is_empty(), key.is_empty()) {
+        (true, true) => b.with_no_client_auth(),
+        (false, false) => {
+            let own = pair(&provider, cert, key, "")?;
+            b.with_client_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(own)))
+        }
+        _ => return Err("--cert and --key belong together".into()),
+    };
+    let name = ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
+    let c = UnbufferedClientConnection::new(Arc::new(config), name).map_err(|e| e.to_string())?;
+    let mut s = Session::new(End::Client(c));
+    s.open(&mut [], &mut vec![])?;
+    Ok(s)
 }
 fn versions(names: &str) -> Result<Vec<&'static SupportedProtocolVersion>, String> {
     let mut all: Vec<&SupportedProtocolVersion> = vec![];
