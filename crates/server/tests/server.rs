@@ -707,6 +707,25 @@ fn a_long_request_delays_only_its_sender() {
         assert!(n >= 10, "only {n} requests of another client got a reply during {words:?}");
     }
 }
+/// Whoever has seen the reply to QUIT can count on it that nobody finds that client any more.
+#[test]
+fn nobody_finds_a_client_after_quit() {
+    let s = Server::start(&["--threads", "4"]);
+    let (mut reader, mut writer) = (s.client(), s.client());
+    reader.ask(&["hello", "3"]);
+    for round in 0..500 {
+        let mut ears = s.client();
+        let id = ears.ask(&["client", "id"]);
+        assert_eq!(reader.ask(&["client", "tracking", "on", "redirect", &id]), "OK");
+        reader.ask(&["get", "k"]);
+        assert_eq!(ears.ask(&["quit"]), "OK");
+        writer.ask(&["set", "k", "1"]);
+        let news = reader.answer().unwrap();
+        assert_eq!(news, format!("tracking-redir-broken {id}"), "round {round}");
+        assert_eq!(writer.ask(&["client", "list", "id", &id]), "", "round {round}");
+        assert_eq!(reader.ask(&["client", "tracking", "off"]), "OK");
+    }
+}
 /// With a limit that leaves room for a few hundred keys only, no write is refused as long as a key may go.
 #[test]
 fn a_small_limit_refuses_nothing() {

@@ -216,9 +216,12 @@ pub const LIST: List = &[
         Ok(())
     }),
 ];
+/// The connection ends when the reply is out. The client may see the reply before this thread hears that it went out, and
+/// from then on nobody may find the client any more.
 pub fn end_after_reply(me: &mut Client) {
     me.flags |= state::CLOSING;
     me.net.closing = true;
+    me.info.dead.store(true, SeqCst);
 }
 fn tracking(c: &mut Ctx, a: Args) -> Res {
     let (mut to, mut new, mut prefixes) = (None, 0, vec![]);
@@ -593,7 +596,8 @@ impl Filter {
     }
     fn fits(&self, i: &Info, now: u64) -> bool {
         let id = i.id as i64;
-        if self.ids.as_ref().is_some_and(|l| !l.contains(&id))
+        if i.dead.load(SeqCst)
+            || self.ids.as_ref().is_some_and(|l| !l.contains(&id))
             || self.not_ids.contains(&id)
             || (self.skip_me && i.id == self.me)
         {

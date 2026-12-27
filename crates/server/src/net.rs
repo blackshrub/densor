@@ -1,6 +1,7 @@
 //! Connections. Every worker thread waits for its own clients, reads what they send, runs it, and writes the replies.
 //! A client stays with its thread. Other threads reach it through the mailbox of that thread.
 use crate::client::{Client, Info, Net, state};
+use crate::cmd::client::end_after_reply;
 use crate::command::{Command, flag};
 use crate::exec::{self, Nil, Thread, request};
 use crate::resp::{self, Limits, Out, Parsed};
@@ -1460,7 +1461,7 @@ impl Worker {
                 c.info.addr, c.info.laddr
             ));
             // It still hears why.
-            self.end_after_reply(c);
+            end_after_reply(c);
         } else if over {
             c.flags |= state::CLOSING;
             c.net.closing = false;
@@ -1633,7 +1634,7 @@ impl Worker {
                             let e = "ERR Protocol error: unbalanced quotes in request";
                             srv().failed(e);
                             c.out.error(e);
-                            self.end_after_reply(c);
+                            end_after_reply(c);
                             break;
                         }
                         Some(w) if w.is_empty() => {}
@@ -1658,7 +1659,7 @@ impl Worker {
                     let e = format!("ERR {e}");
                     srv().failed(&e);
                     c.out.error(&e);
-                    self.end_after_reply(c);
+                    end_after_reply(c);
                     break;
                 }
                 Some(Parsed::Done(_)) => unreachable!(),
@@ -1685,10 +1686,6 @@ impl Worker {
         }
         self.conns().paused.push(c.id);
         srv().interest.blocked.fetch_add(1, Relaxed);
-    }
-    fn end_after_reply(&mut self, c: &mut Client) {
-        c.flags |= state::CLOSING;
-        c.net.closing = true;
     }
     /// Finds the commands of a batch, and asks the processor to fetch what they will need.
     fn look_ahead(&mut self, c: &Client, args: &[&[u8]], batch: &mut [Request]) {
