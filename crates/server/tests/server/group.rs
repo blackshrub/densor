@@ -79,3 +79,89 @@ fn a_group_keeps_what_it_answered() {
         });
     }
 }
+/// Sends a signal to a server.
+fn signal(s: &Server, name: &str) {
+    assert!(Command::new("kill").args([name, &s.p.id().to_string()]).status().unwrap().success());
+}
+/// A leader that stood still does not know that another one took its place. It must not answer with what it has.
+#[test]
+fn a_leader_that_stood_still_says_nothing_old() {
+    let g = Three::start(&[]);
+    for round in 0..4 {
+        let old = g.leader(|_| true);
+        assert_eq!(g.0[old].client().ask(&["set", "x", "old"]), "OK");
+        g.agree("x");
+        // Its last answer is over, so nothing waits there that could hold up others.
+        let mut there = g.0[old].client();
+        assert_eq!(there.ask(&["get", "x"]), "old");
+        signal(&g.0[old], "-STOP");
+        let new = g.leader(|i| i != old);
+        assert_eq!(g.0[new].client().ask(&["set", "x", "new"]), "OK");
+        // These come after the answer to that. The second one asks in a way that only a leader answers.
+        let mut late = g.0[old].client();
+        assert!(there.send(&["get", "x"]) && late.send(&["getex", "x"]));
+        signal(&g.0[old], "-CONT");
+        let a = [there.answer(), late.answer().filter(|a| !a.starts_with("READONLY"))];
+        assert_eq!(a, [None, None], "round {round}");
+        g.agree("x");
+        assert_eq!(g.0[old].client().ask(&["get", "x"]), "new");
+    }
+}
+/// With a log everything that was answered is there again after all servers died, also when only two of them come back.
+/// Without one, two servers cannot know what the third one confirmed.
+#[test]
+fn two_servers_know_what_all_three_had() {
+    for log in ["yes", "no"] {
+        let mut g = Three::start(&["--appendonly", log]);
+        let mut c = g.0[g.leader(|_| true)].client();
+        for i in 0..200 {
+            assert_eq!(c.ask(&["incr", "n"]), (i + 1).to_string());
+        }
+        g.0.iter_mut().for_each(|s| s.p.kill().unwrap());
+        g.0.iter_mut().take(2).for_each(Server::crash);
+        if log == "yes" {
+            let l = g.leader(|i| i < 2);
+            assert_eq!(g.0[l].client().ask(&["incr", "n"]), "201");
+            g.0[2].crash();
+            g.agree("n");
+            assert_eq!(g.0[2].client().ask(&["get", "n"]), "201");
+        } else {
+            sleep(Duration::from_millis(1500));
+            assert!(g.0.iter().take(2).all(|s| group(s, "role") == "waits"));
+            g.0[2].crash();
+            // Nothing is left anywhere, and all three together know that.
+            g.leader(|_| true);
+        }
+    }
+}
+/// Servers join one after the other. A list that differs too much from the last one is refused.
+#[test]
+fn a_group_changes_step_by_step() {
+    let ports = free_ports::<5>();
+    let name = |i: usize| format!("127.0.0.1:{}", ports[i]);
+    let list = |l: &[usize]| l.iter().map(|i| name(*i)).collect::<Vec<_>>().join(" ");
+    let start = |i: usize, l: &[usize]| {
+        Server::at(ports[i].parse().ok(), &["--group", &list(l), "--group-patience", "300", "--appendonly", "yes"])
+    };
+    let mut l: Vec<Server> = (0..3).map(|i| start(i, &[0, 1, 2])).collect();
+    let leads = |l: &[Server]| l.iter().position(|s| group(s, "role") == "leader");
+    until("somebody leads", || leads(&l).is_some());
+    assert_eq!(l[leads(&l).unwrap()].client().ask(&["set", "a", "1"]), "OK");
+    // Two of three others at once: this server alone may not know everything.
+    let mut c = l[0].args.clone();
+    let at = c.iter().position(|a| a == "--group").unwrap() + 1;
+    c[at] = list(&[0, 3, 4]);
+    l[0].p.kill().unwrap();
+    l[0].p.wait().unwrap();
+    let mut p = Server::run(&l[0].dir, &c);
+    assert!(!p.wait().unwrap().success());
+    let log = std::fs::read_to_string(l[0].dir.join("log")).unwrap();
+    assert!(log.contains("add, remove or replace one server"), "{log}");
+    // One more is fine. Those with the new list decide as soon as they are enough.
+    for i in 0..3 {
+        l[i].args[at] = list(&[0, 1, 2, 3]);
+        l[i].crash();
+    }
+    l.push(start(3, &[0, 1, 2, 3]));
+    until("all have it", || l.iter().all(|s| s.client().ask(&["get", "a"]) == "1" && group(s, "whole") == "1"));
+}

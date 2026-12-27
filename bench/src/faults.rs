@@ -10,12 +10,13 @@ use std::thread::{scope, sleep};
 use std::time::{Duration, Instant};
 
 pub const HELP: &str = "densor-bench faults --servers A,B,C --do SCRIPT [--seconds 60] [--clients 16] [--faults kill,stop,cut]
-  [--seed 1] [--wait N] [--pause MICROSECONDS] [--name NAME]
+  [--seed 1] [--wait N] [--pause MICROSECONDS] [--readers N] [--timeout MS] [--name NAME]
     Clients count in keys that they share, read them, and add their own numbers to lists. Meanwhile one server after the
     other is killed (kill -9), stands still or loses its network: `SCRIPT kill|start|stop|cont|cut|heal NUMBER` does it.
     More faults: `mute` and `deaf` (it is cut in one direction), and `all` (all servers are killed at once).
     Then: which answered changes are gone, which answers were older than others that came before them, and how long nobody
-    got an answer. `--wait N`: a change counts as answered when `WAIT N 400` says so.";
+    got an answer. `--wait N`: a change counts as answered when `WAIT N 400` says so. `--readers N`: more clients that only read, and
+    go from server to server all the time. They find one that still answers after another one took its place.";
 
 /// Counters that all clients share.
 const SHARED: u64 = 4;
@@ -33,11 +34,10 @@ enum Answer {
 }
 struct Conn(BufReader<TcpStream>);
 impl Conn {
-    fn to(a: &SocketAddr) -> Option<Conn> {
+    fn to(a: &SocketAddr, patience: u64) -> Option<Conn> {
         let c = TcpStream::connect_timeout(a, Duration::from_millis(300)).ok()?;
         c.set_nodelay(true).ok()?;
-        // Long enough for every answer of a server that works, short enough to see how long a fault lasts.
-        c.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
+        c.set_read_timeout(Some(Duration::from_millis(patience))).ok()?;
         Some(Conn(BufReader::new(c)))
     }
     fn send(&mut self, words: &[&str]) -> Option<()> {
@@ -93,26 +93,30 @@ struct Plan {
     start: Instant,
     wait: u64,
     pause: Duration,
+    /// Milliseconds for an answer: enough for a server that works, and little enough to see how long a fault lasts.
+    timeout: u64,
     seed: u64,
 }
 impl Plan {
     fn now(&self) -> u64 {
         self.start.elapsed().as_nanos() as u64
     }
-    fn client(&self, id: usize, stop: &AtomicBool) -> Story {
+    fn client(&self, id: usize, reads: bool, stop: &AtomicBool) -> Story {
         let (mut s, mut r) = (Story::default(), Random::new(self.seed ^ (id as u64 + 1) << 20));
-        let (mut at, mut conn, mut n) = (id % self.servers.len(), None, 0);
+        let (mut at, mut conn, mut n, mut asked) = (id % self.servers.len(), None, 0, 0);
+        let other =
+            |at: usize, r: &mut Random| (at + 1 + r.below(self.servers.len() as u64 - 1) as usize) % self.servers.len();
         let list = format!("list:{id}");
         while !stop.load(Relaxed) {
             let Some(c) = &mut conn else {
-                conn = Conn::to(&self.servers[at]);
+                conn = Conn::to(&self.servers[at], self.timeout);
                 if conn.is_none() {
-                    at = (at + 1) % self.servers.len();
+                    at = other(at, &mut r);
                     sleep(Duration::from_millis(5));
                 }
                 continue;
             };
-            let what = r.below(4);
+            let what = if reads { 2 } else { r.below(4) };
             let key = r.below(SHARED);
             let (name, from) = (format!("count:{key}"), self.now());
             let mut a = match what {
@@ -136,12 +140,12 @@ impl Plan {
                     if what == 3 {
                         s.no.push(n);
                     }
-                    (conn, at) = (None, (at + 1) % self.servers.len());
+                    (conn, at) = (None, other(at, &mut r));
                     sleep(Duration::from_millis(5));
                 }
                 None => {
                     s.open += (what != 2) as u64;
-                    (conn, at) = (None, (at + 1) % self.servers.len());
+                    (conn, at) = (None, other(at, &mut r));
                 }
                 Some(a) => {
                     let value = match a {
@@ -159,7 +163,11 @@ impl Plan {
                     }
                 }
             }
-            if !self.pause.is_zero() {
+            asked += 1;
+            if reads && asked % 100 == 0 {
+                (conn, at) = (None, other(at, &mut r));
+            }
+            if !self.pause.is_zero() && !reads {
                 sleep(self.pause);
             }
         }
@@ -168,10 +176,7 @@ impl Plan {
     /// The server that takes changes now.
     fn leader(&self) -> Option<usize> {
         let takes = |a: &SocketAddr| {
-            let a = Conn::to(a).and_then(|mut c| {
-                c.0.get_mut().set_read_timeout(Some(Duration::from_millis(300))).ok()?;
-                c.ask(&["GETEX", "count:0"])
-            });
+            let a = Conn::to(a, 300).and_then(|mut c| c.ask(&["GETEX", "count:0"]));
             matches!(a, Some(Answer::Text(_) | Answer::Nothing))
         };
         self.servers.iter().position(takes)
@@ -193,7 +198,7 @@ impl Plan {
     fn agree(&self, clients: usize, most: usize) -> Option<(Vec<Vec<u64>>, Vec<i64>)> {
         for n in 0..most {
             if n % 10 == 0
-                && let Some(mut c) = self.leader().and_then(|i| Conn::to(&self.servers[i]))
+                && let Some(mut c) = self.leader().and_then(|i| Conn::to(&self.servers[i], 500))
             {
                 c.ask(&["INCRBY", "count:0", "0"]);
             }
@@ -207,8 +212,7 @@ impl Plan {
     }
     /// What a server has: the lists of all clients, and the shared counters.
     fn all(&self, i: usize, clients: usize) -> Option<(Vec<Vec<u64>>, Vec<i64>)> {
-        let mut c = Conn::to(&self.servers[i])?;
-        c.0.get_mut().set_read_timeout(Some(Duration::from_secs(20))).ok()?;
+        let mut c = Conn::to(&self.servers[i], 20_000)?;
         // Replicas of a cluster answer only who says this.
         c.ask(&["READONLY"])?;
         let text = |a: Answer| match a {
@@ -298,8 +302,10 @@ pub fn faults(o: &Options) {
         start: Instant::now(),
         wait: o.get("--wait", 0),
         pause: Duration::from_micros(o.get("--pause", 200)),
+        timeout: o.get("--timeout", 500),
         seed: o.get("--seed", 1),
     };
+    let readers: usize = o.get("--readers", 0);
     let (clients, seconds, script) = (o.get("--clients", 16), o.get("--seconds", 60), o.text("--do").expect("--do"));
     let kinds: Vec<&str> = o.text("--faults").unwrap_or("kill,stop,cut").split(',').filter(|k| !k.is_empty()).collect();
     let act = |verb: &str, i: usize| {
@@ -312,11 +318,11 @@ pub fn faults(o: &Options) {
     // A day begins with servers that follow each other.
     p.agree(1, 600).expect("three servers with the same data");
     let stories: Vec<Story> = scope(|t| {
-        let all: Vec<_> = (0..clients)
+        let all: Vec<_> = (0..clients + readers)
             .map(|id| {
                 t.spawn({
                     let (p, stop) = (&p, &stop);
-                    move || p.client(id, stop)
+                    move || p.client(id, id >= clients, stop)
                 })
             })
             .collect();
@@ -353,7 +359,7 @@ pub fn faults(o: &Options) {
     let leader = p.wait_for_leader();
     let (lists, counts) = p.all(leader, clients).expect("the data of the server that leads");
     let (mut lost, mut again, mut lies) = (0, 0, 0);
-    for (id, s) in stories.iter().enumerate() {
+    for (id, s) in stories.iter().enumerate().take(clients) {
         let there: HashSet<u64> = lists[id].iter().copied().collect();
         again += lists[id].len() - there.len();
         let gone: Vec<_> = s.yes.iter().filter(|n| !there.contains(n)).collect();

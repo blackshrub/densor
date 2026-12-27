@@ -275,7 +275,7 @@ impl Copy {
     }
     /// Ends its connection.
     pub fn end(&self) {
-        kill(&self.info);
+        end(&self.info);
     }
     fn ip(&self) -> String {
         if !self.ip.is_empty() {
@@ -317,14 +317,15 @@ impl Copy {
 fn all() -> Vec<Arc<Copy>> {
     srv().repl.list.lock().unwrap().clone()
 }
-fn kill(i: &Info) {
+/// Ends the connection of a client at once.
+pub fn end(i: &Info) {
     i.dead.store(true, SeqCst);
     i.hang_up();
     srv().mail[i.thread()].put(Mail::Kill { id: i.id });
 }
 /// Ends the connections of all replicas. They come back and ask under the name that counts then.
 pub fn part_with_all() {
-    all().iter().for_each(|r| kill(&r.info));
+    all().iter().for_each(|r| end(&r.info));
 }
 pub fn count() -> usize {
     srv().repl.list.lock().unwrap().len()
@@ -1153,12 +1154,12 @@ pub fn cron() {
             _ => continue,
         };
         log::warn(&format!("Disconnecting timedout replica ({what} sync): {}", r.name()));
-        kill(&r.info);
+        end(&r.info);
     }
     // What they heard about this server is not true any more. They come back and ask again.
     if list.iter().any(|r| !r.told.is_empty()) {
         let own = Address::own().line();
-        list.iter().filter(|r| r.online() && !r.told.is_empty() && r.told != own).for_each(|r| kill(&r.info));
+        list.iter().filter(|r| r.online() && !r.told.is_empty() && r.told != own).for_each(|r| end(&r.info));
     }
     look_at_good();
     let (ttl, lonely) = (sv.config.num("repl-backlog-ttl") as u64, sv.repl.lonely.load(SeqCst));

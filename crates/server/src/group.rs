@@ -4,6 +4,7 @@
 //! The rules are in the crate `densor-group`. Here is what they need to live: a clock, messages to the others, a file, and
 //! the roles of this server. The thread `group` does all of that, in order. Other threads only tell what they have.
 //! Nobody stops the other threads while it holds the rules, because workers ask for them inside of a turn.
+use crate::client::Info;
 use crate::exec::{Args, Ctx, Res, Thread};
 use crate::migrate::{Answer, Wire};
 use crate::resp::encode;
@@ -149,7 +150,7 @@ impl State {
             told: 0.into(),
             level: MEMORY.into(),
             said: MEMORY.into(),
-            era: 0.into(),
+            era: 1.into(),
             news: false.into(),
             file: Default::default(),
             fails: false.into(),
@@ -206,7 +207,9 @@ impl State {
     fn show(&self, r: &Rules) {
         let Some(g) = &r.group else { return };
         self.safe.store(g.safe(), SeqCst);
-        self.lease.store(if g.leads() { g.lease() } else { u64::MAX }, SeqCst);
+        // Between the end of its time and `wait` nothing goes out: those are answers of a leader.
+        let ends = if g.leads() || !srv().has(gate::REPLICA) { g.lease() } else { u64::MAX };
+        self.lease.store(ends, SeqCst);
         // Also when only the lease is new: it may have been over when they looked.
         srv().log.call();
     }
@@ -468,9 +471,13 @@ impl State {
                 self.new_era();
             }
         }
+        self.show(&self.rules());
         if led {
             log::warn("This server does not lead the group any more.");
             link::unblock(t);
+            if !config::CLUSTER.on() {
+                part_with_clients();
+            }
         }
         link::changed_roles();
     }
@@ -581,6 +588,16 @@ fn boot() -> String {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map_or("?".into(), |s| s.trim().into())
 }
 
+/// Who spoke to the leader would get older data here from now on, and nothing would tell: see `Hold::touch`. Those who are
+/// quiet hear at once that they have to come back.
+fn part_with_clients() {
+    let sv = srv();
+    let other = |i: &Info| match i.cmd.load(Relaxed) {
+        0 => true,
+        n => sv.table.all[n as usize - 1].name != "group|hear",
+    };
+    sv.all_clients().iter().filter(|i| other(i)).for_each(|i| repl::end(i));
+}
 /// What the head of a file with data says about the leaders that wrote it.
 pub fn of_head(k: &[u8], v: &[u8]) -> Option<Past> {
     (k == HEAD.as_bytes()).then(|| std::str::from_utf8(v).ok().and_then(Past::from_text)).flatten()

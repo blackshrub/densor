@@ -262,16 +262,17 @@ pub struct Hold {
     pub news: u32,
     pub fresh: usize,
     /// In a group: a request looked at data since the last write. What the output needs before it may go, 0 if nothing.
-    /// And the era of both: in another one the data may be other data.
+    /// And the era in which this client began to look at data, 0 if it did not yet: in another one it may be other data.
     touched: bool,
     needs: u64,
     era: u64,
 }
 impl Hold {
-    /// The client learns something about the data.
+    /// The client learns something about the data. The node of a cluster says itself that it does not lead any more. With
+    /// any other server a client that goes on would not notice that the data is older now, so its connection ends.
     #[inline(always)]
     pub fn touch(&mut self, era: u64) {
-        if !self.touched && self.needs == 0 {
+        if self.era == 0 || !self.touched && self.needs == 0 && crate::config::CLUSTER.on() {
             self.era = era;
         }
         self.touched = true;
