@@ -1,6 +1,7 @@
 //! Encrypted connections. Each test makes its own certificates.
 use super::*;
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair, date_time_ymd};
+use rcgen::{PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_44, PKCS_ML_DSA_65, PKCS_ML_DSA_87, SignatureAlgorithm};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::version::{TLS12, TLS13};
 use rustls::{
@@ -10,7 +11,7 @@ use std::net::TcpStream;
 use std::sync::Arc;
 
 /// Somebody who signs certificates. All have the same name, but not the same key.
-struct Signer(CertifiedIssuer<'static, KeyPair>);
+struct Signer(CertifiedIssuer<'static, KeyPair>, &'static SignatureAlgorithm);
 struct Pair {
     cert: CertificateDer<'static>,
     key: Vec<u8>,
@@ -19,17 +20,21 @@ struct Pair {
 }
 impl Signer {
     fn new() -> Signer {
+        Signer::with(&PKCS_ECDSA_P256_SHA256)
+    }
+    /// Its own key is of this kind, and the keys it signs as well.
+    fn with(kind: &'static SignatureAlgorithm) -> Signer {
         let mut p = CertificateParams::default();
         p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         p.distinguished_name.push(DnType::CommonName, "signer");
-        Signer(CertifiedIssuer::self_signed(p, KeyPair::generate().unwrap()).unwrap())
+        Signer(CertifiedIssuer::self_signed(p, KeyPair::generate_for(kind).unwrap()).unwrap(), kind)
     }
     /// A certificate that ends with this year.
     fn signs(&self, name: &str, year: i32) -> Pair {
         let mut p = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
         p.distinguished_name.push(DnType::CommonName, name);
         p.not_after = date_time_ymd(year, 12, 31);
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(self.1).unwrap();
         let cert = p.signed_by(&key, &self.0).unwrap();
         Pair { files: [cert.pem(), key.serialize_pem()], cert: cert.der().clone(), key: key.serialize_der() }
     }
@@ -56,8 +61,11 @@ impl Server {
     fn secret(&self, v: &'static SupportedProtocolVersion, ca: &Signer, mine: Option<&Pair>) -> Secret {
         let mut roots = RootCertStore::empty();
         roots.add(ca.0.der().clone()).unwrap();
-        let all = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let c = ClientConfig::builder_with_provider(all).with_protocol_versions(&[v]).unwrap();
+        let mut all = rustls::crypto::aws_lc_rs::default_provider();
+        all.kx_groups.push(rustls::crypto::aws_lc_rs::kx_group::MLKEM1024);
+        // An old client does not name what came after it.
+        all.cipher_suites.retain(|x| x.tls13().is_some() == (v.version == ProtocolVersion::TLSv1_3));
+        let c = ClientConfig::builder_with_provider(Arc::new(all)).with_protocol_versions(&[v]).unwrap();
         let c = c.with_root_certificates(roots);
         let c = match mine {
             None => c.with_no_client_auth(),
@@ -146,6 +154,42 @@ fn a_certificate_decides_who_comes_in() {
         assert_eq!(comes(Some(&me)), yes());
         assert_eq!(s.client().ask(&["acl", "deluser", "me"]), "1");
         s.set(&["tls-auth-clients-user", "off"]);
+    }
+}
+
+/// Neither the keys of a connection nor the certificates on both sides can be broken with a quantum computer. Whoever
+/// does not know such certificates yet gets the other one of the server.
+#[test]
+fn certificates_that_outlast_quantum_computers() {
+    for kind in [&PKCS_ML_DSA_44, &PKCS_ML_DSA_65, &PKCS_ML_DSA_87] {
+        let ca = Signer::with(kind);
+        let (s, me) = (Server::encrypted(&ca), ca.signs("me", 2099));
+        let mut c = s.secret(&TLS13, &ca, Some(&me));
+        assert_eq!(c.ask(&["ping"]), "PONG");
+        let group = c.0.get_ref().conn.negotiated_key_exchange_group().unwrap().name();
+        assert_eq!(group, NamedGroup::X25519MLKEM768);
+        assert!(s.secret(&TLS13, &ca, Some(&Signer::with(kind).signs("me", 2099))).try_ask(&["ping"]).is_none());
+        s.set(&["tls-groups", "mlkem1024"]);
+        let mut c = s.secret(&TLS13, &ca, Some(&me));
+        assert_eq!(c.ask(&["ping"]), "PONG");
+        assert_eq!(c.0.get_ref().conn.negotiated_key_exchange_group().unwrap().name(), NamedGroup::MLKEM1024);
+        s.set(&["tls-groups", ""]);
+
+        let old = Signer::new();
+        let (cert, known) = (old.signs("server", 2099), old.signs("me", 2099));
+        std::fs::write(s.dir.join("old.crt"), &cert.files[0]).unwrap();
+        std::fs::write(s.dir.join("old.key"), &cert.files[1]).unwrap();
+        std::fs::write(s.dir.join("both.crt"), ca.0.pem() + &old.0.pem()).unwrap();
+        s.set(&["tls-ca-cert-file", "both.crt", "tls-alt-cert-file", "old.crt", "tls-alt-key-file", "old.key"]);
+        assert_eq!(s.secret(&TLS12, &old, Some(&known)).ask(&["ping"]), "PONG");
+        assert_eq!(s.secret(&TLS13, &ca, Some(&me)).ask(&["ping"]), "PONG");
+
+        let r = Server::encrypted(&ca);
+        [&s, &r].iter().for_each(|s| s.set(&["tls-replication", "yes"]));
+        assert_eq!(s.client().ask(&["set", "k", "v"]), "OK");
+        assert_eq!(r.client().ask(&["replicaof", "127.0.0.1", &s.port.to_string()]), "OK");
+        until("the replica is there", || r.info("master_link_status") == "up");
+        assert_eq!(r.client().ask(&["get", "k"]), "v");
     }
 }
 

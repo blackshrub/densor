@@ -599,6 +599,8 @@ fn provider(old: &str, new: &str, groups: &str) -> Result<CryptoProvider, String
         suites.extend(if some.is_empty() { offered } else { some });
     }
     p.cipher_suites = suites;
+    // Those that stand up to a quantum computer come first.
+    p.kx_groups = aws_lc_rs::ALL_KX_GROUPS.to_vec();
     if !groups.trim().is_empty() {
         let mut some: Vec<&'static dyn SupportedKxGroup> = vec![];
         for w in groups.split([':', ',', ' ']).filter(|w| !w.is_empty()) {
@@ -608,6 +610,7 @@ fn provider(old: &str, new: &str, groups: &str) -> Result<CryptoProvider, String
             some.push(match w.to_ascii_lowercase().as_str() {
                 "x25519mlkem768" => X25519MLKEM768,
                 "secp256r1mlkem768" => SECP256R1MLKEM768,
+                "secp384r1mlkem1024" => SECP384R1MLKEM1024,
                 "mlkem768" => MLKEM768,
                 "mlkem1024" => MLKEM1024,
                 "x25519" => X25519,
