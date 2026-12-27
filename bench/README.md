@@ -90,7 +90,8 @@ done twice or out of order shows. Then it compares every key of both.
 | Script | Question |
 |---|---|
 | `kill.sh` | How many changes that a client has an answer for are gone after `kill -9`? |
-| `faults.sh` | Three servers on a bad day: one is killed, stands still or loses its network while clients write. How many answered changes are gone, how many answers are older than one before, and how long does nobody answer? `--timeline FILE` writes it down for each tenth of a second. |
+| `group.sh` | Three servers: how many writes a second does a second server confirm before the answer, and how long does one take? |
+| `faults.sh`, `days.sh` | Three servers on a bad day: one is killed, stands still or loses its network while clients write. How many answered changes are gone, how many answers are older than one before, and how long does nobody answer? `--timeline FILE` writes it down for each tenth of a second. |
 | `keep.sh` | With the same limit for memory, how many of 20 million records are still there, and how many requests find one? |
 | `pause.sh` | How long do others wait while one client sends `KEYS`, deletes two million members or runs a long script? |
 | `restart.sh` | How long does a copy of everything on disk take, and how long until the server answers again after a restart? |

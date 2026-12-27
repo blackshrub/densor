@@ -22,6 +22,8 @@ densor-bench load --port PORT
   --one-key        all requests ask for the same key
   --rate N         requests a second. The time of each one counts from when it was due, so a pause is not hidden
   --warm 0.5       seconds before the measurement begins
+  --wait N         after the writes that went out at once, WAIT asks that N other servers confirm them. The time of a request
+                   then ends with this answer. It is an error when fewer confirm within a second
   --late MS        also prints when requests took longer than this, and on which connections (their local ports)
   --memcached      speaks the text protocol of memcached
 densor-bench fill  writes every key once: --port --threads --keys --size --lines --memcached
@@ -43,6 +45,8 @@ struct Plan {
     rate: f64,
     /// Requests that take longer are noted one by one.
     late: Duration,
+    /// So many servers have to confirm each write.
+    wait: i64,
     lines: Vec<Vec<u8>>,
     any: bool,
 }
@@ -69,6 +73,7 @@ impl Plan {
             zipf: o.text("--zipf").map(|_| Zipf::new(keys, o.get("--zipf", 0.99))),
             rate: o.get("--rate", 0.0),
             late: o.text("--late").map_or(Duration::MAX, |_| Duration::from_secs_f64(o.get("--late", 0.0) / 1000.0)),
+            wait: o.get("--wait", 0),
             lines,
             any: o.has("--any-line"),
         }
@@ -95,9 +100,10 @@ impl Plan {
             n => &self.lines[key as usize % n],
         }
     }
-    /// Writes the next requests of a connection.
-    fn requests(&self, b: &mut Vec<u8>, r: &mut Random, room: &mut Vec<u8>) {
+    /// Writes the next requests of a connection. Says if a WAIT stands behind them.
+    fn requests(&self, b: &mut Vec<u8>, r: &mut Random, room: &mut Vec<u8>) -> bool {
         b.clear();
+        let mut writes = false;
         for _ in 0..self.pipe {
             let n = match &self.zipf {
                 _ if self.one => 0,
@@ -106,10 +112,17 @@ impl Plan {
             };
             if r.part() < self.write {
                 self.words.set(b, &Plan::key(n), self.value(n, r, room));
+                writes = true;
             } else {
                 self.words.get(b, &Plan::key(n));
             }
         }
+        let waits = writes && self.wait > 0;
+        if waits {
+            let n = self.wait.to_string();
+            b.extend_from_slice(format!("*3\r\n$4\r\nWAIT\r\n${}\r\n{n}\r\n$4\r\n1000\r\n", n.len()).as_bytes());
+        }
+        waits
     }
 }
 struct Counts {
@@ -130,8 +143,9 @@ struct Conn {
     s: TcpStream,
     replies: Replies,
     b: Vec<u8>,
-    /// Requests without a reply so far.
+    /// Requests without a reply so far, and if the last one is a WAIT.
     open: usize,
+    waits: bool,
     /// When they were sent, or should have been.
     since: Instant,
 }
@@ -227,13 +241,13 @@ fn one_thread(p: &Plan, id: usize, counts: &AtomicBool, stop: &AtomicBool) -> Co
             let mut e = libc::epoll_event { events: libc::EPOLLIN as u32, u64: i as u64 };
             unsafe { libc::epoll_ctl(poll, libc::EPOLL_CTL_ADD, s.as_raw_fd(), &mut e) };
             let turn = (i * p.threads + id) as f64 / (p.conns * p.threads) as f64;
-            Conn { s, replies: Replies::default(), b: vec![], open: 0, since: now + gap.mul_f64(turn) }
+            Conn { s, replies: Replies::default(), b: vec![], open: 0, waits: false, since: now + gap.mul_f64(turn) }
         })
         .collect();
     let mut room = vec![];
     let mut send = |c: &mut Conn, r: &mut Random| {
-        p.requests(&mut c.b, r, &mut room);
-        c.open = p.pipe;
+        c.waits = p.requests(&mut c.b, r, &mut room);
+        c.open = p.pipe + usize::from(c.waits);
         let mut b = &c.b[..];
         while !b.is_empty() {
             match c.s.write(b) {
@@ -267,10 +281,13 @@ fn one_thread(p: &Plan, id: usize, counts: &AtomicBool, stop: &AtomicBool) -> Co
                 Err(_) => continue,
             };
             let on = counts.load(Relaxed);
-            let (open, c) = (&mut conn.open, &mut c);
+            let (open, waits, c) = (&mut conn.open, conn.waits, &mut c);
             conn.replies.read(&buf[..n], |x| {
                 *open = open.checked_sub(1).expect("not more replies than requests");
-                if on {
+                if waits && *open == 0 {
+                    let enough = matches!(x, Reply::Number(n) if n >= p.wait);
+                    c.errors += u64::from(on && !enough);
+                } else if on {
                     c.done += 1;
                     c.misses += u64::from(x == Reply::None);
                     c.errors += u64::from(x == Reply::Error);

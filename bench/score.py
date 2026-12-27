@@ -109,6 +109,30 @@ group("10 million keys on disk and back, seconds", "less", "s",
       [("from the start of the program to the first answer", medians(back, lambda r: number(r["back"]) / 1000)),
        ("`SAVE`", medians([r for r in back if r["server"] != "kvrocks"], lambda r: number(r["save"]) / 1000))])
 
+# Three servers. An answer to a write says that a second one has it: with Densor always, with the others after WAIT 1.
+sure = rows("group.tsv")
+group("Requests per second, each write confirmed by a second server", "more", "count",
+      tests("group.tsv", ops, {"p1w": "one at a time, only writes", "p16w": "16 at once, only writes", "p1": "one at a time, 1 of 10 writes"}))
+group("Milliseconds for a confirmed write, 100,000 of them a second", "less", "ms",
+      [(words, medians([r for r in sure if r["test"] == "r100kw" and (ops(r) or 0) > 98_000], lambda r: number(r[column])))
+       for column, words in (("p50", "median"), ("p99", "p99"), ("p999", "p99.9"))])
+days = rows("days.tsv")
+SETUPS = {"": "settings as they come", "-min": "`min-replicas-to-write 1`", "-wait": "the same, and `WAIT 1` after each change"}
+
+
+def bad(value):
+    """For each way to set up the others: what `value` makes of all days of a server."""
+    of = lambda s, end: [r for r in days if r["setup"] == s + (end if s != "densor" else "")]
+    return [(words, {s: value(mine) for s in NAMES if (mine := of(s, end))}) for end, words in SETUPS.items()]
+
+
+share = lambda what, of: lambda mine: sum(number(r[c]) for r in mine for c in what) * 1e6 / sum(number(r[of]) for r in mine)
+group("Servers are killed, stand still, are cut off: answered changes that are gone, for each million", "less", "gone",
+      bad(share(["lost", "counter_lost"], "answered")))
+group("The same days: answers that are older than one before, for each million", "less", "gone", bad(share(["old_answers"], "reads")))
+group("The same days: longest time without an answer, milliseconds", "less", "ms",
+      bad(lambda mine: statistics.median(number(r["longest_gap_ms"]) for r in mine)))
+
 
 def show(v, unit):
     if v is None:
