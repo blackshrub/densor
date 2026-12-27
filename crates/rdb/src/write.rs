@@ -539,7 +539,7 @@ impl Writer {
         w
     }
 
-    /// Without header, for a thread that prepares records which another writer adds with [`Writer::append`].
+    /// Without header, for a thread that prepares records which another writer counts with [`Writer::pass`].
     pub fn fragment(opt: Options) -> Self {
         Writer { enc: Encoder::new(opt), out: vec![], crc: 0, total: 0 }
     }
@@ -618,9 +618,12 @@ impl Writer {
         Ok(())
     }
 
-    /// Adds whole records made by [`Writer::fragment`] with the same options.
-    pub fn append(&mut self, records: &[u8]) {
-        self.out.extend_from_slice(records);
+    /// Counts whole records made by [`Writer::fragment`] with the same options, which the caller writes out himself
+    /// behind everything before. No other bytes may wait here.
+    pub fn pass(&mut self, records: &[u8]) {
+        debug_assert!(self.out.is_empty());
+        self.crc = crc64(self.crc, records);
+        self.total += records.len() as u64;
     }
 
     /// Adds the end mark and the checksum.
@@ -634,9 +637,10 @@ impl Writer {
         &self.out
     }
 
-    /// Takes the bytes of a fragment, to hand them to another writer. It keeps no checksum.
-    pub fn take(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.out)
+    /// Forgets the bytes of a fragment, which has no checksum, and keeps the room for the next ones.
+    pub fn reset(&mut self) {
+        self.out.clear();
+        self.out.shrink_to(4 << 20);
     }
 
     /// Forgets the bytes, which the caller has written out, and keeps the checksum over them.

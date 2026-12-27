@@ -1007,7 +1007,7 @@ impl Acl {
     pub fn save(&self, file: &str) -> Result<(), String> {
         let b = self.lines().iter().map(|l| for_file(l) + "\n").collect::<String>().into_bytes();
         let tmp = format!("{file}.tmp-{}-{}", std::process::id(), crate::clock::now_ms());
-        crate::save::replace(&file.into(), &tmp.into(), |put| put(&b).map_err(|e| text::os(&e)))
+        crate::save::replace(&file.into(), &tmp.into(), |f| f.add(&b).map_err(|e| text::os(&e)))
     }
     /// Takes the users and roles from the settings. Before the first client connects.
     pub fn start(&self, lines: &[Vec<String>], file: &str, t: &Table) -> Result<(), String> {

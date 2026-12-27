@@ -139,7 +139,7 @@ pub const LIST: List = &[
     ("function|dump", |c, _| {
         let mut w = rdb::Writer::fragment(save::options());
         script::libraries().iter().for_each(|l| w.function(l));
-        let mut b = w.take();
+        let mut b = w.bytes().to_vec();
         b.extend((rdb::Target::Common.version() as u16).to_le_bytes());
         b.extend(rdb::crc64(0, &b).to_le_bytes());
         c.out.bulk(&b);

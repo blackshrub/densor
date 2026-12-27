@@ -884,7 +884,10 @@ fn copy(list: &[Arc<Copy>], direct: bool) -> Result<(), String> {
     }
     let write = |put: save::Put| match list[0].no_data {
         true => save::write_head(&file_head(at), &libs, opt, put),
-        false => save::write_snapshot(&snap, &file_head(at), &libs, &sv.repl.stop, opt, put),
+        false => {
+            let to = save::To::Stream(put);
+            save::write_snapshot(&snap, &file_head(at), &libs, &sv.repl.stop, opt, save::helpers(), to)
+        }
     };
     let r = if direct {
         let mark = random_name(40);
@@ -907,7 +910,10 @@ fn copy(list: &[Arc<Copy>], direct: bool) -> Result<(), String> {
     r
 }
 /// Writes the data to a file without a name, which is gone when nobody reads it any more.
-fn file_copy(write: &dyn Fn(save::Put) -> Result<(), String>, alone: &dyn Fn() -> bool) -> Result<(File, u64), String> {
+fn file_copy(
+    write: &dyn Fn(save::Put) -> Result<(), String>,
+    alone: &(dyn Fn() -> bool + Sync),
+) -> Result<(File, u64), String> {
     use std::io::Write;
     let name = format!("temp-{}.copy.rdb", std::process::id());
     let why = |e: std::io::Error| text::os(&e);

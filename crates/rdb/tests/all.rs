@@ -168,7 +168,10 @@ fn round_trips() {
             }
             part.key(b"part", ValueRef::Str(b"1"), None, Access::Unknown).unwrap();
             want.push((b"part".to_vec(), Value::Str(b"1".to_vec()), None, Access::Unknown));
-            w.append(part.bytes());
+            file.extend_from_slice(w.bytes());
+            w.clear();
+            w.pass(part.bytes());
+            file.extend_from_slice(part.bytes());
             w.end();
             file.extend_from_slice(w.bytes());
             assert_eq!(w.total(), file.len() as u64);

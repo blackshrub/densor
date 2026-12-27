@@ -414,7 +414,7 @@ pub fn rewrite(all: bool) -> Result<(), String> {
     }
     let to = std::path::PathBuf::from(&path);
     let tmp = std::path::PathBuf::from(format!("{path}.{}", std::process::id()));
-    save::replace(&to, &tmp, |put| put(text.as_bytes()).map_err(|e| text::os(&e)))
+    save::replace(&to, &tmp, |f| f.add(text.as_bytes()).map_err(|e| text::os(&e)))
 }
 
 // ---- MONITOR

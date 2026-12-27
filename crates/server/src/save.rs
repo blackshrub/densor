@@ -1,6 +1,7 @@
 //! Saves to disk and loads what was saved, in the file format that Redis and Valkey share.
 //!
-//! A save reads a snapshot while all commands go on. Several threads turn records into file form, one writes them.
+//! A save reads a snapshot while all commands go on. Several threads turn records into file form, and each writes what
+//! it made to a place of its own in the file.
 use crate::exec::Thread;
 use crate::server::{gate, helper, srv};
 use crate::{clock, cmd, config, feed, latency, log, memory, repl, script, text};
@@ -13,10 +14,11 @@ use densor_store::snap::Snapshot;
 use densor_store::stream::{Consumer, Group, Id, Pending, Stream};
 use densor_store::value::{Text, Value, View};
 use std::collections::BTreeMap;
-use std::io::{BufRead, Read, Write};
+use std::fs::File;
+use std::io::{self, BufRead, Read};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering::*};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 
 /// Work that needs a snapshot. Only one of these runs at a time.
 pub const SAVE: u8 = 1;
@@ -302,9 +304,9 @@ pub fn leaving() -> Options {
 /// What turns records into the bytes of a file. Every thread that helps has its own.
 pub trait Form {
     fn add(&mut self, db: usize, r: &Rec, v: View) -> Result<(), String>;
-    fn size(&self) -> usize;
-    /// The bytes so far. What follows does not count on them.
-    fn take(&mut self) -> Vec<u8>;
+    fn bytes(&self) -> &[u8];
+    /// Forgets the bytes, which are written now. What follows does not count on them.
+    fn clear(&mut self);
 }
 struct Packer {
     w: Writer,
@@ -327,12 +329,12 @@ impl Form for Packer {
         let exp = (r.exp != 0).then_some(r.exp);
         lend(&v, |x| self.w.key(&self.key, x, exp, Access::Unknown)).map_err(|e| e.to_string())
     }
-    fn size(&self) -> usize {
-        self.w.bytes().len()
+    fn bytes(&self) -> &[u8] {
+        self.w.bytes()
     }
-    fn take(&mut self) -> Vec<u8> {
+    fn clear(&mut self) {
         self.db = None;
-        self.w.take()
+        self.w.reset();
     }
 }
 /// Extra words at the start of a file.
@@ -345,18 +347,39 @@ fn head(w: &mut Writer, extra: &Head, libs: &[Vec<u8>]) {
     extra.iter().for_each(|(k, v)| w.aux(k.as_bytes(), v.as_bytes()));
     libs.iter().for_each(|c| w.function(c));
 }
-pub type Put<'a> = &'a mut dyn FnMut(&[u8]) -> std::io::Result<()>;
+pub type Put<'a> = &'a mut (dyn FnMut(&[u8]) -> io::Result<()> + Send);
+/// Where a save goes.
+pub enum To<'a> {
+    /// To replicas, one part after the other.
+    Stream(Put<'a>),
+    /// Every thread writes its own parts.
+    File(&'a NewFile),
+}
+impl To<'_> {
+    fn put(&mut self, b: &[u8]) -> Result<(), String> {
+        let r = match self {
+            To::Stream(put) => put(b),
+            To::File(f) => f.add(b),
+        };
+        r.map_err(|e| text::os(&e))
+    }
+}
+/// How many threads write a snapshot while nobody waits for it. Most processors stay with the commands.
+pub fn helpers() -> usize {
+    (srv().workers / 4).clamp(1, 8)
+}
 pub const STOPPED: &str = "it was stopped";
 /// The work that runs shall fail, as if somebody killed the process of its own that it has in other servers. For tests.
 pub static KILLED: AtomicBool = AtomicBool::new(false);
-/// Writes a snapshot in file form. `put` gets the bytes.
+/// Writes a snapshot in file form.
 pub fn write_snapshot(
     snap: &Snapshot,
     extra: &Head,
     libs: &[Vec<u8>],
     stop: &AtomicBool,
     opt: Options,
-    put: Put,
+    threads: usize,
+    mut to: To,
 ) -> Result<(), String> {
     let mut w = Writer::new(opt);
     head(&mut w, extra, libs);
@@ -364,24 +387,24 @@ pub fn write_snapshot(
         w.select(n as u32);
         w.resize(keys as u64, timed as u64);
     }
+    to.put(w.bytes())?;
+    w.clear();
 
-    let mut flush = |w: &mut Writer| {
-        let r = put(w.bytes()).map_err(|e| text::os(&e));
-        w.clear();
-        r
+    let out = Mutex::new((w, to));
+    let part = |b: &[u8]| {
+        let mut o = out.lock().unwrap();
+        let (w, to) = &mut *o;
+        // The checksum takes the parts in the order of their places, so one thread at a time gets both.
+        w.pass(b);
+        let To::File(f) = *to else { return to.put(b) };
+        let at = f.place(b.len());
+        drop(o);
+        f.write(b, at).map_err(|e| text::os(&e))
     };
-    each_part(
-        snap,
-        stop,
-        || Packer::new(Writer::fragment(opt)),
-        |b| {
-            w.append(&b);
-            let full = w.bytes().len() > 1 << 20 || config::SAVE_DELAY.get() != 0;
-            if full { flush(&mut w) } else { Ok(()) }
-        },
-    )?;
+    each_part(snap, stop, threads, || Packer::new(Writer::fragment(opt)), part)?;
+    let (mut w, mut to) = out.into_inner().unwrap();
     w.end();
-    flush(&mut w)
+    to.put(w.bytes())
 }
 /// What comes before the data, and no data.
 pub fn write_head(extra: &Head, libs: &[Vec<u8>], opt: Options, put: Put) -> Result<(), String> {
@@ -394,12 +417,13 @@ pub fn write_head(extra: &Head, libs: &[Vec<u8>], opt: Options, put: Put) -> Res
 pub fn write_empty(put: Put) -> Result<(), String> {
     write_head(&vec![("aof-base", "1".into())], &[], options(), put)
 }
-/// Several threads turn a snapshot into bytes, and `take` gets them in pieces.
+/// Several threads turn a snapshot into bytes. Each hands its parts to `put`, in any order.
 pub fn each_part<F: Form>(
     snap: &Snapshot,
     stop: &AtomicBool,
+    threads: usize,
     new: impl Fn() -> F + Sync,
-    mut take: impl FnMut(Vec<u8>) -> Result<(), String>,
+    put: impl Fn(&[u8]) -> Result<(), String> + Sync,
 ) -> Result<(), String> {
     let sv = srv();
     let state = &sv.save;
@@ -407,43 +431,40 @@ pub fn each_part<F: Form>(
     state.total.store(snap.sizes().iter().map(|s| s.1 as u64).sum(), Relaxed);
     // What runs already keeps its pace when the setting changes.
     let delay = config::SAVE_DELAY.get();
-    let threads = if delay != 0 { 1 } else { (sv.workers / 4).clamp(1, 8) };
+    let threads = if delay != 0 { 1 } else { threads };
     let failed: Mutex<Option<String>> = Mutex::new(None);
     let fail = |e: String| {
         failed.lock().unwrap().get_or_insert(e);
     };
     let ends = || stop.load(Relaxed) || KILLED.load(Relaxed) || failed.lock().unwrap().is_some();
-    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(threads * 2);
-    std::thread::scope(|x| {
-        for _ in 0..threads {
-            let (tx, fail, ends, new) = (tx.clone(), &fail, &ends, &new);
-            x.spawn(move || {
-                let _count = memory::Counted::new();
-                let mut p = new();
-                let mut go = true;
-                while go && !ends() {
-                    let mut n = 0;
-                    go = snap.next(&sv.store, |db, r, v| {
-                        if let Err(e) = p.add(db, r, v) {
-                            fail(e);
-                        }
-                        n += 1;
-                        if delay != 0 {
-                            pause(delay, &|| ends());
-                        }
-                    });
-                    state.done.fetch_add(n, Relaxed);
-                    if p.size() > 512 << 10 || (p.size() > 0 && (!go || delay != 0)) {
-                        let _ = tx.send(p.take());
-                    }
+    let work = || {
+        let _count = memory::Counted::new();
+        let mut p = new();
+        let mut go = true;
+        while go && !ends() {
+            let mut n = 0;
+            go = snap.next(&sv.store, |db, r, v| {
+                if let Err(e) = p.add(db, r, v) {
+                    fail(e);
+                }
+                n += 1;
+                if delay != 0 {
+                    pause(delay, &ends);
                 }
             });
-        }
-        drop(tx);
-        for b in rx {
-            if let Err(e) = take(b) {
-                fail(e);
+            state.done.fetch_add(n, Relaxed);
+            let size = p.bytes().len();
+            if size > 512 << 10 || (size > 0 && (!go || delay != 0)) {
+                if let Err(e) = put(p.bytes()) {
+                    fail(e);
+                }
+                p.clear();
             }
+        }
+    };
+    std::thread::scope(|x| {
+        for _ in 0..threads {
+            x.spawn(work);
         }
     });
     if stop.load(Relaxed) {
@@ -489,15 +510,33 @@ pub fn paths() -> (PathBuf, PathBuf) {
 }
 /// Held while a save puts its file in place.
 static LAST_STEP: Mutex<()> = Mutex::new(());
+/// A file that is being written. Several threads may do that at the same time.
+pub struct NewFile {
+    file: File,
+    size: AtomicU64,
+}
+impl NewFile {
+    /// Adds bytes behind all others.
+    pub fn add(&self, b: &[u8]) -> io::Result<()> {
+        self.write(b, self.place(b.len()))
+    }
+    /// Keeps a place for so many bytes behind all others.
+    fn place(&self, n: usize) -> u64 {
+        self.size.fetch_add(n as u64, Relaxed)
+    }
+    /// Fills a place.
+    fn write(&self, b: &[u8], at: u64) -> io::Result<()> {
+        use std::os::{fd::AsRawFd, unix::fs::FileExt};
+        self.file.write_all_at(b, at)?;
+        let (fd, at, n) = (self.file.as_raw_fd(), at as i64, b.len() as i64);
+        // SAFETY: starts to write back a part of our file. Without this the end takes long.
+        unsafe { libc::sync_file_range(fd, at, n, libc::SYNC_FILE_RANGE_WRITE) };
+        Ok(())
+    }
+}
 /// Writes a file through a second name, so that the old one stays whole until the new one is.
-pub fn replace<R>(
-    to: &PathBuf,
-    tmp: &PathBuf,
-    f: impl FnOnce(&mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> Result<R, String>,
-) -> Result<R, String> {
-    use std::os::fd::AsRawFd;
-    let why = |e: std::io::Error| text::os(&e);
-    let mut file = std::fs::File::create(tmp).map_err(|e| {
+pub fn replace<R>(to: &PathBuf, tmp: &PathBuf, f: impl FnOnce(&NewFile) -> Result<R, String>) -> Result<R, String> {
+    let file = File::create(tmp).map_err(|e| {
         let dir = std::env::current_dir().map_or(String::new(), |d| d.display().to_string());
         format!(
             "Failed opening the temp file {} (in server root dir {dir}) for saving: {}",
@@ -505,20 +544,9 @@ pub fn replace<R>(
             text::os(&e)
         )
     })?;
-    let fd = file.as_raw_fd();
-    let (mut at, mut sent) = (0i64, 0i64);
-    let r = f(&mut |b| {
-        file.write_all(b)?;
-        at += b.len() as i64;
-        if at - sent > 4 << 20 {
-            // SAFETY: starts to write back a part of our file. Without this the end takes long.
-            unsafe { libc::sync_file_range(fd, sent, at - sent, libc::SYNC_FILE_RANGE_WRITE) };
-            sent = at;
-        }
-        Ok(())
-    });
-    let r = r.and_then(|r| {
-        file.sync_all().map_err(why)?;
+    let new = NewFile { file, size: AtomicU64::new(0) };
+    let r = f(&new).and_then(|r| {
+        new.file.sync_all().map_err(|e| text::os(&e))?;
         rename(tmp, to)?;
         Ok(r)
     });
@@ -532,8 +560,8 @@ fn rename(from: &PathBuf, to: &PathBuf) -> Result<(), String> {
     let dir = to.parent().filter(|p| !p.as_os_str().is_empty()).map_or(PathBuf::from("."), |p| p.into());
     std::fs::rename(from, to).and_then(|()| std::fs::File::open(dir)?.sync_all()).map_err(|e| text::os(&e))
 }
-/// Saves with a snapshot. The caller began the job and is thread `me`, which holds no locks.
-fn save(me: usize) -> Result<(), String> {
+/// Saves with a snapshot and so many threads. The caller began the job and is thread `me`, which holds no locks.
+fn save(me: usize, threads: usize) -> Result<(), String> {
     let sv = srv();
     sv.save.stop.store(false, SeqCst);
     let (to, tmp) = paths();
@@ -548,7 +576,8 @@ fn save(me: usize) -> Result<(), String> {
     part.set_extension("part");
     // Only a save that nobody stopped may take the place of the last one.
     let (stop, opt) = (&sv.save.stop, leaving());
-    let r = replace(&tmp, &part, |put| write_snapshot(&snap, &extra, &libs, stop, opt, put)).and_then(|()| {
+    let write = |f: &NewFile| write_snapshot(&snap, &extra, &libs, stop, opt, threads, To::File(f));
+    let r = replace(&tmp, &part, write).and_then(|()| {
         let _one = LAST_STEP.lock().unwrap();
         let r = if stop.load(SeqCst) { Err(STOPPED.into()) } else { rename(&tmp, &to) };
         if r.is_err() {
@@ -569,7 +598,7 @@ pub fn save_alone() -> Result<(), String> {
     tmp.set_extension("alone");
     sv.save.stop.store(true, SeqCst);
     let _one = LAST_STEP.lock().unwrap();
-    replace(&to, &tmp, |put| {
+    replace(&to, &tmp, |f| {
         let mut w = Writer::new(leaving());
         head(&mut w, &vec![], &script::libraries());
         let mut p = Packer::new(w);
@@ -580,14 +609,14 @@ pub fn save_alone() -> Result<(), String> {
                     r = p.add(n, rec, v);
                 }
                 if p.w.bytes().len() > 1 << 20 {
-                    r = r.clone().and(put(p.w.bytes()).map_err(|e| e.to_string()));
+                    r = r.clone().and(f.add(p.w.bytes()).map_err(|e| e.to_string()));
                     p.w.clear();
                 }
             });
         }
         r?;
         p.w.end();
-        put(p.w.bytes()).map_err(|e| e.to_string())
+        f.add(p.w.bytes()).map_err(|e| e.to_string())
     })?;
     sv.unsaved_from.store(sv.sum(|s| &s.dirty), Relaxed);
     Ok(())
@@ -598,7 +627,8 @@ pub fn now(me: usize) -> Option<Result<(), String>> {
     if !st.begin(SAVE) {
         return None;
     }
-    let r = save(me);
+    // Somebody waits for this one, so every processor may help.
+    let r = save(me, srv().workers.min(32));
     st.count.fetch_add(1, Relaxed);
     st.end();
     // Who asked hears about an error. It does not stop other clients from writing.
@@ -635,7 +665,7 @@ pub fn background() -> bool {
     log::note("Background saving started");
     memory::thread("save", move || {
         let t = clock::mono_ms();
-        let r = save(sv.workers + helper::SAVE);
+        let r = save(sv.workers + helper::SAVE, helpers());
         st.took.store(((clock::mono_ms() - t) / 1000) as i64, Relaxed);
         st.count.fetch_add(1, Relaxed);
         ended(&r);

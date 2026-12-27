@@ -552,9 +552,12 @@ impl Log {
         let pid = std::process::id();
         let part = PathBuf::from(format!("temp-rewriteaof-{pid}.aof"));
         let tmp = PathBuf::from(format!("temp-rewriteaof-bg-{pid}.aof"));
-        let r = save::replace(&tmp, &part, |put| match rdb {
-            true => save::write_snapshot(&snap, &head, &libs, &self.stop, save::options(), put),
-            false => rewrite::write(&snap, &libs, &self.stop, put),
+        let r = save::replace(&tmp, &part, |f| match rdb {
+            true => {
+                let to = save::To::File(f);
+                save::write_snapshot(&snap, &head, &libs, &self.stop, save::options(), save::helpers(), to)
+            }
+            false => rewrite::write(&snap, &libs, &self.stop, f),
         });
         sv.store.end_snapshot(me, snap);
         let r = r.and_then(|()| {
@@ -913,8 +916,8 @@ impl Log {
         let rdb = srv().config.on("aof-use-rdb-preamble");
         let name = list.new_base(p, rdb);
         log::note(&format!("Creating AOF base file {name} on server start"));
-        save::replace(&p.file(&name), &p.file(&format!("temp-{name}")), |put| match rdb {
-            true => save::write_empty(put),
+        save::replace(&p.file(&name), &p.file(&format!("temp-{name}")), |f| match rdb {
+            true => save::write_empty(&mut |b| f.add(b)),
             false => Ok(()),
         })
         .map(|()| None)

@@ -1,6 +1,6 @@
 //! Data as commands, for a log whose base is not an RDB file.
 use crate::resp::Out;
-use crate::save::{self, Form, Put};
+use crate::save::{self, Form, NewFile};
 use crate::server::srv;
 use crate::{clock, text};
 use densor_store::record::Rec;
@@ -157,22 +157,23 @@ impl Form for Commands {
         }
         Ok(())
     }
-    fn size(&self) -> usize {
-        self.o.b.len()
+    fn bytes(&self) -> &[u8] {
+        &self.o.b
     }
-    fn take(&mut self) -> Vec<u8> {
+    fn clear(&mut self) {
         self.db = None;
-        std::mem::take(&mut self.o.b)
+        self.o.b.clear();
+        self.o.b.shrink_to(4 << 20);
     }
 }
 /// Writes a snapshot as commands.
-pub fn write(snap: &Snapshot, libs: &[Vec<u8>], stop: &AtomicBool, put: Put) -> Result<(), String> {
+pub fn write(snap: &Snapshot, libs: &[Vec<u8>], stop: &AtomicBool, to: &NewFile) -> Result<(), String> {
     let mut c = Commands::default();
     if srv().config.on("aof-timestamp-enabled") {
         c.o.raw(format!("#TS:{}\r\n", clock::now_ms() / 1000).as_bytes());
     }
     libs.iter().for_each(|l| c.o.texts::<&[u8]>(&[b"FUNCTION", b"LOAD", l]));
-    let mut put = |b: &[u8]| put(b).map_err(|e| text::os(&e));
-    put(&c.take())?;
-    save::each_part(snap, stop, Commands::default, |b| put(&b))
+    let put = |b: &[u8]| to.add(b).map_err(|e| text::os(&e));
+    put(c.bytes())?;
+    save::each_part(snap, stop, save::helpers(), Commands::default, put)
 }
