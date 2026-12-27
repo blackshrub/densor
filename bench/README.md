@@ -77,6 +77,14 @@ The records are real: `data.sh` fetches four hours of [GH Archive](https://www.g
 The table shows the memory of the process (RSS) for each record, what the server counts itself, and the bytes that were
 stored. Data that nobody can make smaller belongs to the test as well: the case `small` has random values.
 
+## Does a server come over without a loss?
+
+`switch.py` starts the server you name, fills it with all types of data, lets Densor follow it, and moves the writes to
+Densor and back while eight clients write. Every client appends its own numbers to a list of its own, so a write that is lost,
+done twice or out of order shows. Then it compares every key of both.
+
+    bench/switch.py "valkey-server" "target/release/densor-server"
+
 ## Other questions
 
 | Script | Question |
