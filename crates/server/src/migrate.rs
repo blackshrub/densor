@@ -169,7 +169,7 @@ impl Wire {
                 return Ok(l);
             }
             from = self.b.len();
-            let mut more = [0; 4096];
+            let mut more = [0; 16384];
             match self.s.read(&mut more)? {
                 0 => return Err(ErrorKind::UnexpectedEof.into()),
                 n => self.b.extend_from_slice(&more[..n]),

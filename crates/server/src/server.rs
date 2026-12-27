@@ -393,10 +393,12 @@ pub mod helper {
     pub const COPY: usize = 4;
     /// Hands keys over to other servers.
     pub const MOVE: usize = 5;
-    /// Fetches keys that clients wait for from an older server, and all others.
+    /// Fetches keys that clients wait for from an older server.
     pub const FETCH: usize = 6;
+    /// Finds all others there. The threads from `BRING` on bring them.
     pub const FILL: usize = 7;
-    pub const ALL: usize = 8;
+    pub const BRING: usize = 8;
+    pub const ALL: usize = 12;
 }
 impl Server {
     /// Makes the one server of this process.

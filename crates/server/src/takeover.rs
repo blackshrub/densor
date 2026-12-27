@@ -19,6 +19,10 @@ use std::time::Duration;
 const BATCH: usize = 128;
 /// So many milliseconds a key is not asked for again after the other server refused to give it.
 const PAUSE: u64 = 1000;
+/// Keys of the background copy that are asked for together at most, and about how many bytes these may have: the other
+/// server makes all of them before it serves somebody else.
+const PART: usize = 500;
+const BYTES: usize = 1 << 20;
 
 /// Number of the database, and key.
 type Name = (usize, Vec<u8>);
@@ -38,6 +42,17 @@ static ORDERS: LazyLock<Mutex<Orders>> = LazyLock::new(Default::default);
 static BELL: Condvar = Condvar::new();
 static STATE: Mutex<&str> = Mutex::new("connecting");
 static KEYS: AtomicU64 = AtomicU64::new(0);
+/// What the background copy found and did not bring yet.
+#[derive(Default)]
+struct Rest {
+    keys: VecDeque<Name>,
+    /// So many more are on their way.
+    busy: usize,
+    /// Why one of them did not come.
+    bad: Option<String>,
+}
+static REST: LazyLock<Mutex<Rest>> = LazyLock::new(Default::default);
+static MOVED: Condvar = Condvar::new();
 
 fn source() -> Result<Option<(String, u16)>, String> {
     let v = srv().config.text("takeover");
@@ -78,6 +93,7 @@ pub fn start() -> Result<(), String> {
     sv.gate(gate::TAKEOVER, true);
     drop(memory::thread("fetch", fetch));
     drop(memory::thread("fill", fill));
+    (0..helper::ALL - helper::BRING).for_each(|n| drop(memory::thread("bring", move || carry(n))));
     Ok(())
 }
 /// State and number of keys that came.
@@ -111,6 +127,8 @@ fn finish(state: &'static str) {
     drop(s);
     *ORDERS.lock().unwrap() = Orders::default();
     BELL.notify_all();
+    REST.lock().unwrap().keys.clear();
+    MOVED.notify_all();
     sv.mail[..sv.workers].iter().for_each(|m| m.put(Mail::Resume));
 }
 
@@ -242,14 +260,14 @@ fn ask(w: &mut Wire, l: &[&[u8]]) -> Result<Answer, Error> {
     }
 }
 /// Asks for some keys and puts each into its place as it comes. `done` gets the key, what was wrong with it, and whether
-/// more is here already.
+/// more is here already. Returns how many bytes the values had.
 fn bring(
     t: &mut Thread,
     w: &mut Wire,
     l: &[Name],
     done: &mut dyn FnMut(&Name, Option<String>, bool),
-) -> Result<(), Error> {
-    let (mut b, mut at, sent) = (vec![], w.db, clock::now_ms());
+) -> Result<usize, Error> {
+    let (mut b, mut at, mut size, sent) = (vec![], w.db, 0, clock::now_ms());
     for (db, k) in l {
         if at != Some(*db as i64) {
             encode(&mut b, &[b"SELECT", db.to_string().as_bytes()]);
@@ -272,13 +290,14 @@ fn bring(
             (Answer::Error(e), _) | (_, Answer::Error(e)) => return Err(refused(e)),
             (_, Answer::Nil) => install(t, x, None),
             (Answer::Int(n), Answer::Bulk(v)) => {
+                size += v.len();
                 install(t, x, Some((v, if n < 0 { 0 } else { sent + n.max(1) as u64 })))
             }
             _ => return Err(ErrorKind::InvalidData.into()),
         };
         done(x, r.err().map(|e| format!("ERR The other server does not give this key: {e}")), w.more());
     }
-    Ok(())
+    Ok(size)
 }
 /// Puts a value into its place, or a mark, unless the key was settled meanwhile.
 fn install(t: &mut Thread, (db, key): &Name, got: Option<(Vec<u8>, u64)>) -> Result<(), String> {
@@ -373,7 +392,64 @@ fn fetch() {
         sv.store.collect(&mut t.l, clock::now_ms());
     }
 }
-/// Brings all others, and ends the mode when nothing is left.
+/// One of the threads that bring all others. A cut costs nothing but a new connection.
+fn carry(n: usize) {
+    let sv = srv();
+    let (mut t, mut wire) = (Thread::new(sv.workers + helper::BRING + n), None);
+    let (mut mean, mut told) = (BYTES / 64, String::new());
+    while sv.store.marks.on() {
+        let l: Vec<Name> = {
+            let r = REST.lock().unwrap();
+            let (mut r, _) = MOVED.wait_timeout_while(r, Duration::from_secs(1), |r| r.keys.is_empty()).unwrap();
+            let n = r.keys.len().min((BYTES / mean).clamp(1, PART));
+            r.busy += n;
+            r.keys.drain(..n).collect()
+        };
+        if l.is_empty() {
+            continue;
+        }
+        let (mut n, mut bad, fresh) = (0, None, wire.is_none());
+        let r = wire.take().map_or_else(open, Ok).and_then(|mut w| {
+            let size = bring(&mut t, &mut w, &l, &mut |_, e, _| {
+                n += 1;
+                bad = e.or(bad.take());
+            })?;
+            Ok((w, size))
+        });
+        let mut rest = REST.lock().unwrap();
+        rest.busy -= l.len();
+        rest.bad = bad.or(rest.bad.take());
+        let mut wrong = None;
+        match r {
+            Ok((w, size)) => (wire, mean) = (Some(w), (mean * 3 + size / l.len()) / 4 + 1),
+            Err(e) => {
+                l[n..].iter().rev().for_each(|k| rest.keys.push_front(k.clone()));
+                wrong = Some(e.to_string());
+            }
+        }
+        drop(rest);
+        MOVED.notify_all();
+        if let Some(e) = wrong {
+            if e != told {
+                log::warn(&format!("The copy goes on with a new connection to the other server: {e}"));
+                told = e;
+            }
+            if fresh {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+        sv.store.collect(&mut t.l, clock::now_ms());
+    }
+}
+/// Waits until no more than so many keys are left to bring. With 0, none is on its way either.
+fn room(most: usize) -> std::sync::MutexGuard<'static, Rest> {
+    let mut r = REST.lock().unwrap();
+    while srv().store.marks.on() && (r.keys.len() > most || most == 0 && r.busy > 0) {
+        r = MOVED.wait_timeout(r, Duration::from_secs(1)).unwrap().0;
+    }
+    r
+}
+/// Finds all others, and ends the mode when nothing is left.
 fn fill() {
     let sv = srv();
     let (mut t, mut told) = (Thread::new(sv.workers + helper::FILL), String::new());
@@ -400,10 +476,13 @@ fn fill() {
         std::thread::sleep(Duration::from_secs(1));
     }
 }
-/// Goes through all databases of the other server. Returns why a key did not come. After a cut it begins anew: the other
+/// Goes through all databases of the other server, ahead of those that bring the keys. Returns why one did not come. After a cut it begins anew: the other
 /// server may have started again, and its cursors are worth nothing then.
 fn all(t: &mut Thread) -> Result<Option<String>, Error> {
-    let (s, mut w, mut bad) = (&srv().store, open()?, None);
+    let (s, mut w) = (&srv().store, open()?);
+    let mut r = REST.lock().unwrap();
+    (r.keys.clear(), r.bad = None);
+    drop(r);
     let list = ask(&mut w, &[b"INFO", b"keyspace"]);
     if let Ok(Answer::Bulk(b)) = &list {
         let number = |l: &str| l.strip_prefix("db")?.split_once(':')?.0.parse::<usize>().ok();
@@ -438,7 +517,8 @@ fn all(t: &mut Thread) -> Result<Option<String>, Error> {
             let keys: Vec<Name> = keys.iter().filter_map(name).filter(|x| !settled(db, &x.1, false)).collect();
             s.epochs.leave(t.id);
             if !keys.is_empty() {
-                bring(t, &mut w, &keys, &mut |_, e, _| bad = e.or(bad.take()))?;
+                room(4 * PART).keys.extend(keys);
+                MOVED.notify_all();
             }
             s.collect(&mut t.l, clock::now_ms());
             if next == b"0" || !s.marks.on() {
@@ -447,5 +527,5 @@ fn all(t: &mut Thread) -> Result<Option<String>, Error> {
             cursor = next.clone();
         }
     }
-    Ok(bad)
+    Ok(room(0).bad.take())
 }
