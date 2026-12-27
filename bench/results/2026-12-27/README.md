@@ -1,7 +1,7 @@
 # 27 December 2026
 
-Densor `383d00d` against nine other servers, on a machine that was rented for this and did nothing else. The table with all 41 lines
-is in [docs/SCOREBOARD.md](../../../docs/SCOREBOARD.md).
+Densor `383d00d` against nine other servers, on a machine that was rented for this and did nothing else. This was the first run,
+with 41 lines. [The second one](../2026-12-27-2) of the same day has 62 and is the one in [docs/SCOREBOARD.md](../../../docs/SCOREBOARD.md).
 
 | | |
 |---|---|

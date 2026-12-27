@@ -1,0 +1,91 @@
+2026-12-27 16:47 UTC
+Linux 6.8.0-139-generic x86_64
+"Ubuntu 24.04.5 LTS"
+Architecture:                            x86_64
+CPU op-mode(s):                          32-bit, 64-bit
+Address sizes:                           46 bits physical, 57 bits virtual
+Byte Order:                              Little Endian
+CPU(s):                                  96
+On-line CPU(s) list:                     0-95
+Vendor ID:                               GenuineIntel
+BIOS Vendor ID:                          Intel(R) Corporation
+Model name:                              Intel(R) Xeon(R) Gold 6336Y CPU @ 2.40GHz
+BIOS Model name:                         Intel(R) Xeon(R) Gold 6336Y CPU @ 2.40GHz  CPU @ 2.4GHz
+BIOS CPU family:                         179
+CPU family:                              6
+Model:                                   106
+Thread(s) per core:                      2
+Core(s) per socket:                      24
+Socket(s):                               2
+Stepping:                                6
+CPU(s) scaling MHz:                      31%
+CPU max MHz:                             3600.0000
+CPU min MHz:                             800.0000
+BogoMIPS:                                4800.00
+Flags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts acpi mmx fxsr sse sse2 ss ht tm pbe syscall nx pdpe1gb rdtscp lm constant_tsc art arch_perfmon pebs bts rep_good nopl xtopology nonstop_tsc cpuid aperfmperf pni pclmulqdq dtes64 monitor ds_cpl vmx smx est tm2 ssse3 sdbg fma cx16 xtpr pdcm pcid dca sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand lahf_lm abm 3dnowprefetch cpuid_fault epb cat_l3 intel_ppin ssbd mba ibrs ibpb stibp ibrs_enhanced tpr_shadow flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid cqm rdt_a avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb intel_pt avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves cqm_llc cqm_occup_llc cqm_mbm_total cqm_mbm_local split_lock_detect wbnoinvd dtherm ida arat pln pts hwp hwp_act_window hwp_epp hwp_pkg_req vnmi avx512vbmi umip pku ospke avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg tme avx512_vpopcntdq la57 rdpid fsrm md_clear pconfig flush_l1d arch_capabilities
+Virtualization:                          VT-x
+L1d cache:                               2.3 MiB (48 instances)
+L1i cache:                               1.5 MiB (48 instances)
+L2 cache:                                60 MiB (48 instances)
+L3 cache:                                72 MiB (2 instances)
+NUMA node(s):                            2
+NUMA node0 CPU(s):                       0-23,48-71
+NUMA node1 CPU(s):                       24-47,72-95
+Vulnerability Gather data sampling:      Mitigation; Microcode
+Vulnerability Indirect target selection: Mitigation; Aligned branch/return thunks
+Vulnerability Itlb multihit:             Not affected
+Vulnerability L1tf:                      Not affected
+Vulnerability Mds:                       Not affected
+Vulnerability Meltdown:                  Not affected
+Vulnerability Mmio stale data:           Mitigation; Clear CPU buffers; SMT vulnerable
+Vulnerability Reg file data sampling:    Not affected
+Vulnerability Retbleed:                  Not affected
+Vulnerability Spec rstack overflow:      Not affected
+Vulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl
+Vulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization
+Vulnerability Spectre v2:                Mitigation; Enhanced / Automatic IBRS; IBPB conditional; PBRSB-eIBRS SW sequence; BHI SW loop, KVM SW loop
+Vulnerability Srbds:                     Not affected
+Vulnerability Tsa:                       Not affected
+Vulnerability Tsx async abort:           Not affected
+Vulnerability Vmscape:                   Not affected
+               total        used        free      shared  buff/cache   available
+Mem:             125           7         112           0           6         117
+Swap:              0           0           0
+NAME    MODEL                 SIZE ROTA
+nvme1n1 INTEL SSDPE2KX010T8 931.5G    0
+nvme0n1 INTEL SSDPE2KX010T8 931.5G    0
+Filesystem                Type 1K-blocks     Used Available Use% Mounted on
+/dev/mapper/vgroot-lvroot ext4 959777840 20053184 890896856   3% /
+kernel options: BOOT_IMAGE=/boot/vmlinuz-6.8.0-139-generic  ro nvme_core.multipath=0
+/sys/devices/system/cpu/vulnerabilities/gather_data_sampling:Mitigation: Microcode
+/sys/devices/system/cpu/vulnerabilities/indirect_target_selection:Mitigation: Aligned branch/return thunks
+/sys/devices/system/cpu/vulnerabilities/itlb_multihit:Not affected
+/sys/devices/system/cpu/vulnerabilities/l1tf:Not affected
+/sys/devices/system/cpu/vulnerabilities/mds:Not affected
+/sys/devices/system/cpu/vulnerabilities/meltdown:Not affected
+/sys/devices/system/cpu/vulnerabilities/mmio_stale_data:Mitigation: Clear CPU buffers; SMT vulnerable
+/sys/devices/system/cpu/vulnerabilities/reg_file_data_sampling:Not affected
+/sys/devices/system/cpu/vulnerabilities/retbleed:Not affected
+/sys/devices/system/cpu/vulnerabilities/spec_rstack_overflow:Not affected
+/sys/devices/system/cpu/vulnerabilities/spec_store_bypass:Mitigation: Speculative Store Bypass disabled via prctl
+/sys/devices/system/cpu/vulnerabilities/spectre_v1:Mitigation: usercopy/swapgs barriers and __user pointer sanitization
+/sys/devices/system/cpu/vulnerabilities/spectre_v2:Mitigation: Enhanced / Automatic IBRS; IBPB: conditional; PBRSB-eIBRS: SW sequence; BHI: SW loop, KVM: SW loop
+/sys/devices/system/cpu/vulnerabilities/srbds:Not affected
+/sys/devices/system/cpu/vulnerabilities/tsa:Not affected
+/sys/devices/system/cpu/vulnerabilities/tsx_async_abort:Not affected
+/sys/devices/system/cpu/vulnerabilities/vmscape:Not affected
+speed: performance
+large pages: always [madvise] never
+server on 0,1,2,3,4,5,6,7, its load on 8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71
+bff850dddc9e51ba4711c84e0873f0cc94877f09ff337a80b04d473cd43e52c5  densor-server: Densor server v=0.1.0 speaks=7.2.4 bits=64
+7827af436d47748209cd4f9722d5b0a499f79105679a93a16ee025c479324d3d  redis-server: Redis server v=8.12.2 sha=330a0bb6:0 malloc=jemalloc-5.3.0 bits=64 build=6d5f3179cdce03ab
+052861caa2c7304b396b62f25b9996e5acd65c6ed913b97ca8dc8cfeec1b4f24  valkey-server: Valkey server v=9.2.2 sha=c9494773:0 malloc=jemalloc-5.3.0 bits=64 build=83b4473162623f6d
+3e674952196b819d719b3720f39e0a8de98b997dfe683c0b8e7f5d3f4d01245c  redict-server: Redict server v=7.3.6 sha=330a0bb6:0 malloc=jemalloc-5.3.0 bits=64 build=dac3098d1677113a
+8c7e73251fdcb7fbe22c1d21b01a0239994319758d01fc4dcaae95982fe49b43  dragonfly: dragonfly [0;32mv2.2.1-1b5888b7ebf9bd95c5d8b720f131c688c33a1f62[m
+ee0fbf57301da79ac9e88c8758458f65e41988561cd8de747437d5bada101c27  memcached: memcached 1.6.47
+f0ca0bd62375a43b525e78cfc0d3c0f18c593a0cb2eb0a184b4e3fcdad62a204  pogocache: pogocache 
+c57435924ca6c68f746ac287bd3a43a2df631e7e4bc326d645c0af0f68c2a8f7  keydb-server: KeyDB server v=6.3.4 sha=7e7e5e57:1 malloc=jemalloc-5.2.1 bits=64 build=bb8fc59400781b64
+04226c71d11d9381a74af31d7e955cf827a178e42641821b3b653e4389cdab43  garnet-server: GarnetServer 2.2.15+5d2fe0b28d59d6ba448aefa9a36fb1bb3879e8d9
+b362f0569071dbc30315f55604e519a3d26e0a7277efb0214c699434ddcc7eee  kvrocks: kvrocks version 2.17.0 (commit 185d4221)
+images and archives: get-servers.sh
+commit: 330a0bb6c43af9e0b14286b5834dbea427e1818a
