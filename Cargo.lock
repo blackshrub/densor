@@ -155,6 +155,7 @@ name = "densor-server"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "densor-crc64",
  "densor-group",
  "densor-lua",
  "densor-rdb",

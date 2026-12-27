@@ -426,8 +426,12 @@ fn keys() -> Option<Arc<Keys>> {
 }
 /// Whether anything here uses TLS.
 pub fn wanted(c: &Config) -> bool {
-    let http = c.num("http-port") != 0 && c.on("http-tls");
-    http || c.num("tls-port") != 0 || c.on("tls-replication") || c.on("tls-cluster")
+    let on = |port, tls| c.num(port) != 0 && c.on(tls);
+    on("http-port", "http-tls")
+        || on("memcached-port", "memcached-tls")
+        || c.num("tls-port") != 0
+        || c.on("tls-replication")
+        || c.on("tls-cluster")
 }
 /// Reads the settings and files. When something is wrong with them the log says what, and all stays as it was.
 pub fn configure() -> bool {

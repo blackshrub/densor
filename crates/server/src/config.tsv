@@ -145,6 +145,7 @@ maxmemory-policy	e	noeviction	volatile-lru,volatile-lfu,volatile-random,volatile
 maxmemory-samples	i	5	1..64
 maxmemory-scripts	m	0	-100..9223372036854775807	%
 memcached-port	i	0	0..65535
+memcached-tls	b	no
 min-io-threads-avoid-copy-reply	i	7	0..2147483647	H
 min-replicas-max-lag/min-slaves-max-lag	i	10	0..2147483647
 min-replicas-to-write/min-slaves-to-write	i	0	0..2147483647

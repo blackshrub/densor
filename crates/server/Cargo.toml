@@ -9,6 +9,7 @@ publish.workspace = true
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 densor-group = { path = "../group" }
 densor-store = { path = "../store" }
+densor-crc64 = { path = "../crc64" }
 densor-lua = { path = "../lua" }
 densor-rdb = { path = "../rdb" }
 io-uring = "0.7"

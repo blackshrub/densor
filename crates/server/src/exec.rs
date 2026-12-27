@@ -345,6 +345,29 @@ impl Ctx<'_> {
         self.seen(&k, hit);
         r
     }
+    /// Reads a string together with its expiry, 0 for none. `count`: this is a lookup of the client's.
+    #[inline]
+    pub fn text_until<R>(
+        &mut self,
+        key: &[u8],
+        count: bool,
+        f: impl FnOnce(&mut Out, Option<(&[u8], u64)>) -> R,
+    ) -> Res<R> {
+        let k = self.key(key);
+        let (out, mut hit) = (&mut self.out, false);
+        let r = self.db.read(self.s, &k, self.at, self.held, |v| {
+            hit = v.is_some();
+            match v {
+                None => Ok(f(out, None)),
+                Some((View::Str(v), exp)) => Ok(f(out, Some((v, exp)))),
+                _ => Err(WRONG_TYPE),
+            }
+        });
+        if count {
+            self.seen(&k, hit);
+        }
+        r
+    }
     looks! {
         text Str &[u8];
         list List ListRef;

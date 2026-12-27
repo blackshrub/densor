@@ -1782,7 +1782,8 @@ impl Worker {
                     break;
                 }
                 Parsed::Say { text, end, close } => {
-                    c.out.raw(text.as_bytes());
+                    let stranger = !c.authed && !close && !text.is_empty();
+                    c.out.raw(if stranger { "CLIENT_ERROR unauthenticated\r\n" } else { text }.as_bytes());
                     if close {
                         end_after_reply(c);
                     }
@@ -1792,18 +1793,41 @@ impl Worker {
                     web(c);
                     break;
                 }
-                Parsed::Get { keys, cas, end } => {
-                    let run = |k: &&[u8]| {
-                        let words: [&[u8]; 3] = [b"mc.get", k, b"cas"];
-                        self.line(c, from, false, &words[..2 + cas as usize])
+                Parsed::Get { keys, cas, exptime, end } => {
+                    let run = |k: &&[u8]| match exptime {
+                        Some(exptime) => {
+                            let words: [&[u8]; 4] = [b"mc.gat", k, exptime, b"cas"];
+                            self.line(c, from, false, &words[..3 + cas as usize])
+                        }
+                        None => {
+                            let words: [&[u8]; 3] = [b"mc.get", k, b"cas"];
+                            self.line(c, from, false, &words[..2 + cas as usize])
+                        }
                     };
                     if keys.iter().all(run) {
                         c.out.raw(b"END\r\n");
                     }
                     end
                 }
-                Parsed::Run { words, quiet, end } => {
-                    self.line(c, from, quiet, &words);
+                Parsed::Run { mut words, mut says, quiet, end } => {
+                    if !c.authed && words[..3.min(words.len())].iter().step_by(2).eq([&b"mc.store"[..], b"set"].iter())
+                    {
+                        // Who has to log in sends user and password as the value of any key.
+                        let data = words[5];
+                        words = match data.iter().position(|b| *b == b' ') {
+                            Some(i) => vec![b"auth", &data[..i], &data[i + 1..]],
+                            None => vec![b"auth", data],
+                        };
+                        says = "STORED\r\n";
+                    }
+                    if self.line(c, from, quiet, &words) && !says.is_empty() && !quiet {
+                        c.out.b.truncate(from);
+                        c.out.raw(says.as_bytes());
+                    }
+                    end
+                }
+                Parsed::Meta { words, end } => {
+                    self.meta(c, from, &words);
                     end
                 }
             };
@@ -1821,6 +1845,37 @@ impl Worker {
         }
         self.t.known = (0, 0, 0);
         at
+    }
+    /// Runs a meta command of Memcached's protocol.
+    fn meta(&mut self, c: &mut Client, from: usize, words: &[&[u8]]) {
+        let (first, key);
+        let mut words = words.to_vec();
+        // A key that is no text comes in base64.
+        first = 2 + (words[0] == b"mc.ms") as usize;
+        if words[first..].contains(&&b"b"[..]) {
+            key = crate::certs::base64(words[1]).filter(|k| !k.is_empty());
+            let Some(key) = &key else { return c.out.raw(b"CLIENT_ERROR error decoding key\r\n") };
+            words[1] = key;
+        }
+        if words[0] == b"mc.me" {
+            // It has no other flags.
+            words.truncate(2);
+        }
+        self.line(c, from, false, &words);
+        if c.out.b[from..] != *b"~" {
+            return;
+        }
+        // The key has to change: its value is out of date, and this client may be the one that brings a new one.
+        c.out.b.truncate(from);
+        words[0] = b"mc.mgw";
+        if !self.line(c, from, false, &words) && c.flags & (state::PAUSED | state::LATER) == 0 {
+            // It must not change anything here. So another one will do that.
+            c.out.b.truncate(from);
+            words[0] = b"mc.mg";
+            // No client can send a word like this.
+            words.push(b" ");
+            self.line(c, from, false, &words);
+        }
     }
     /// Runs a command for a request whose answer begins at `from`. False: an error is the whole answer, or it was not run.
     fn line(&mut self, c: &mut Client, from: usize, quiet: bool, a: &[&[u8]]) -> bool {
@@ -2355,7 +2410,8 @@ pub fn relisten() -> Result<(), String> {
     let c = &srv().config;
     let mut want = vec![];
     // Whether it is encrypted, and whether it is for Memcached clients.
-    for (item, kind) in [("port", (false, false)), ("tls-port", (true, false)), ("memcached-port", (false, true))] {
+    let memcached = (c.on("memcached-tls"), true);
+    for (item, kind) in [("port", (false, false)), ("tls-port", (true, false)), ("memcached-port", memcached)] {
         let port = c.num(item) as u16;
         for (ip, optional) in addresses(c).into_iter().filter(|_| port != 0) {
             want.push((format!("{ip} {port}"), kind, optional));

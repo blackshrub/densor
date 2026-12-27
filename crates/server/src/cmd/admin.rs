@@ -232,7 +232,12 @@ fn config_set(c: &mut Ctx, a: Args) -> Res {
 fn apply(c: &mut Ctx, name: &str) -> Result<(), String> {
     let sv = c.sv;
     match name {
-        "port" | "memcached-port" => {
+        "port" => net::relisten().map_err(|_| "Unable to listen on this port. Check server logs.".into()),
+        "memcached-port" | "memcached-tls" => {
+            // It may be the first that needs the certificates.
+            if !crate::tls::configure() {
+                return Err("Unable to update TLS configuration. Check server logs.".into());
+            }
             net::relisten().map_err(|_| "Unable to listen on this port. Check server logs.".into())
         }
         "tls-auto-reload-interval" => Ok(()),
