@@ -29,7 +29,7 @@ fn raw(to: &str, text: &str) -> String {
     all
 }
 /// Status, head and body of a page. `more`: lines for the head of the request.
-fn get(port: &str, path: &str, more: &str) -> (u16, String, String) {
+pub fn get(port: &str, path: &str, more: &str) -> (u16, String, String) {
     let ask = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{more}\r\n");
     parts(&raw(&format!("127.0.0.1:{port}"), &ask))
 }
