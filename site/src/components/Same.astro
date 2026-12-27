@@ -39,8 +39,8 @@ const strokes = (v: number, unit: number, width: number) => {
     <h3>Two keys in one command</h3>
     <p>In a cluster they have to lie in the same piece. So applications carry hash tags in their keys and take commands apart by themselves. Without pieces there is nothing to take care of.</p>
   </div>
-  <Terminal read label="Valkey 9.2.2 as a cluster" text={`Valkey 9.2.2, cluster\n$ valkey-cli -c mset stock:17 4 cart:9 17\nCROSSSLOT Keys in request don't hash to the same slot`} />
-  <Terminal read label="Densor" text={`Densor\n$ valkey-cli mset stock:17 4 cart:9 17\nOK`} />
+  <Terminal label="Valkey 9.2.2 as a cluster" text={`Valkey 9.2.2, cluster\n$ valkey-cli -c mset stock:17 4 cart:9 17\nCROSSSLOT Keys in request don't hash to the same slot`} />
+  <Terminal label="Densor" text={`Densor\n$ valkey-cli mset stock:17 4 cart:9 17\nOK`} />
 </div>
 
 <style>

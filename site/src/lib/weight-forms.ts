@@ -4,7 +4,9 @@ export type Shown = (typeof SHOWN)[number]
 export type Weights = Record<Shown, number>
 
 export const COUNT = 500
-/** The most that Redis, by its own word, lets one process grow to. */
+/** Dollars for a GiB and month: Amazon ElastiCache for Valkey, cache.r7g.large in us-east-1, price list of 24 December 2026. */
+export const PRICE = 9.79
+/** The most that Redis Ltd., by its own word, lets one process grow to on its own platform. */
 const PROCESS = 25e9
 /** All were measured with 8 threads. In Dragonfly each of them has its own part of the keys. */
 export const THREADS = 8

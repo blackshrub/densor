@@ -3,7 +3,8 @@
 
 Prints one table for each group of tests. With a document it replaces what stands there between the two comment lines
 `<!-- measured -->` and `<!-- /measured -->`. The state is computed here and nowhere else: Densor is ahead or behind when its
-median differs by more than 5% from the best of the others, anything closer is a tie."""
+median differs by more than 5% from the best of the others, anything closer is a tie. Times are written down in thousandths of a
+millisecond, and two of them are no difference either."""
 import csv
 import glob
 import json
@@ -42,16 +43,18 @@ def group(title, better, unit, lines):
     """lines: (what, {server: median})."""
     lines = [(what, got) for what, got in lines if "densor" in got and len(got) > 1]
     if lines:
-        groups.append({"title": title, "better": better, "unit": unit, "lines": [judge(what, got, better) for what, got in lines]})
+        groups.append({"title": title, "better": better, "unit": unit, "lines": [judge(what, got, better, unit) for what, got in lines]})
 
 
-def judge(what, got, better):
+def judge(what, got, better, unit):
     own, others = got["densor"], {s: v for s, v in got.items() if s != "densor"}
     best = (max if better == "more" else min)(others, key=others.get)
     a, b = (own, others[best]) if better == "more" else (others[best], own)
     # Nothing to divide by: as good as it gets, for one of them or for both.
     ratio = 1 if a == b else a / b if b else 1e9
     state = "ahead" if ratio > 1.05 else "behind" if ratio < 1 / 1.05 else "tie"
+    if unit == "ms" and abs(a - b) < 0.0021:
+        state = "tie"
     return {"what": what, "state": state, "ratio": float(f"{ratio:.4g}"), "best": best, "values": got}
 
 
@@ -84,7 +87,7 @@ rates = {"r100k": 100_000, "r300k": 300_000, "r1m": 1_000_000}
 steady = rows("steady.tsv")
 group("Milliseconds for a request at an even rate", "less", "ms",
       [(f"{n:,} requests a second, {words}", medians([r for r in steady if r["test"] == t and (ops(r) or 0) > 0.98 * n], lambda r: number(r[column])))
-       for t, n in rates.items() for column, words in (("p50", "median"), ("p99", "99% took less"), ("p999", "99.9% took less"))])
+       for t, n in rates.items() for column, words in (("p50", "median"), ("p99", "p99"), ("p999", "p99.9"))])
 group("Processor time for a request, microseconds", "less", "us",
       [(what, got) for what, got in tests("race.tsv", lambda r: number(r["cpu_ms"]) * 1e6 / (ops(r) * number(r["wall_ms"])) if ops(r) else None)])
 killed = rows("kill.tsv")

@@ -24,7 +24,6 @@ export const paid: { what: string; who: [name: string, link: string, more?: stri
   {
     what: 'A copy in another data centre',
     who: [
-      ['Redis', `${redis}rs/databases/import-export/replica-of/`],
       ['Aerospike', aerospike],
       ['Hazelcast', hazelcast],
       ['GridGain', gridgain],

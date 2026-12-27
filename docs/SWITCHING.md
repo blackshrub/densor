@@ -2,16 +2,25 @@
 
 Your client library, your commands and your data stay. The address in your configuration changes.
 
-Everything called "works" on this page was tried on 27 December 2026 with the real program of the other side: 1,504 keys of
-every type, copied while it ran, compared one by one, then changed and compared again. The list of commands and the
-differences are in [COMPATIBILITY.md](COMPATIBILITY.md).
+Everything called "works" on this page was tried on 27 December 2026 with the real program of the other side: all types of
+data, copied while it ran, and every key compared, on the way over and on the way back. You can repeat it with the server
+you have:
+
+```sh
+bench/switch.py "valkey-server" "densor-server"
+```
+
+The list of commands and the differences are in [COMPATIBILITY.md](COMPATIBILITY.md).
+
+> An OK of Densor does not yet mean that a second server has your write. Until that is built, keep nothing in it that you
+> cannot load again from somewhere else.
 
 | You run | The way over | Who stands still | The way back |
 |---|---|---|---|
-| [Redis 5.0, 6.2, 7.0, 7.4 and 8.12](#redis-valkey-redict-keydb) | works, while it runs | nobody | works, while it runs |
-| [Valkey 8.1 and 9.2](#redis-valkey-redict-keydb) | works, while it runs | nobody | works, while it runs |
-| [Redict 7.3](#redis-valkey-redict-keydb) | works, while it runs | nobody | works, while it runs |
-| [KeyDB 6.3](#redis-valkey-redict-keydb) | works, while it runs | nobody | works, while it runs |
+| [Redis 5.0, 6.2, 7.0, 7.4 and 8.12](#redis-valkey-redict-keydb) | works, while it runs | writes, for a moment | works, while it runs |
+| [Valkey 8.1 and 9.2](#redis-valkey-redict-keydb) | works, while it runs | writes, for a moment | works, while it runs |
+| [Redict 7.3](#redis-valkey-redict-keydb) | works, while it runs | writes, for a moment | works, while it runs |
+| [KeyDB 6.3](#redis-valkey-redict-keydb) | works, while it runs | writes, for a moment | works, while it runs |
 | [Dragonfly 2.2](#dragonfly) | works, with a file | writes, while the file is written and read | works, while it runs |
 | [Amazon ElastiCache, Redis Cloud](#managed-services) | with an exported `.rdb` file | writes, while it is exported and read | with a file |
 | [A cluster of Redis or Valkey](#a-cluster) | next | | |
@@ -73,22 +82,53 @@ changed.
 
 ## Redis, Valkey, Redict, KeyDB
 
+Densor runs on 10.0.0.6 here, and the server you have on 10.0.0.5.
+
 ```sh
 # 1. Densor copies and follows. Add --masterauth, --masteruser or --tls-replication if your server asks for them.
 densor-server --port 6380 --replicaof 10.0.0.5 6379
+valkey-cli -h 10.0.0.6 -p 6380 info replication | grep link      # wait for master_link_status:up
 
-# 2. When master_link_status is up, Densor takes over. Send your application to the new address.
-valkey-cli -p 6380 replicaof no one
+# 2. The old server hands over the writes and follows Densor from now on.
+valkey-cli -h 10.0.0.5 -p 6379 failover to 10.0.0.6 6380 timeout 5000
 
-# 3. The old server follows Densor, so that you can return at any time.
-valkey-cli -h 10.0.0.5 -p 6379 replicaof 10.0.0.6 6380
+# 3. Change the address in your application.
 ```
 
-Between steps 2 and 3 both servers take writes. Writes that still reach the old one are lost at step 3, so send the
-application over first, or stop writes on the old server with `CLIENT PAUSE 5000 WRITE` just before step 2.
+`FAILOVER` belongs to every one of these servers since Redis 6.2. The old server holds all writes, waits until Densor has
+everything, and gives it the role. Then it answers writes with `READONLY`, so an application that still has the old address
+sees an error, and no write is lost unseen. If Densor does not catch up within these 5,000 milliseconds, the old server takes
+writes again and nothing has changed. `failover abort` does the same at once.
 
-To return, do the same in the other direction: `replicaof no one` on the old server, and the application back to its
-address.
+Eight clients wrote while that happened, each its own numbers one after the other:
+
+| Server | Answered writes over | and back | Lost, twice or out of order |
+|---|---|---|---|
+| Redis 6.2.24 | 29,746 | 34,358 | 0 |
+| Redis 7.0.15 | 26,837 | 26,868 | 0 |
+| Redis 7.4.12 | 27,746 | 27,052 | 0 |
+| Redis 8.12.2 | 31,577 | 25,488 | 0 |
+| Valkey 8.1.13 | 23,628 | 27,689 | 0 |
+| Valkey 9.2.2 | 17,785 | 23,889 | 0 |
+| Redict 7.3.6 | 26,927 | 27,809 | 0 |
+| KeyDB 6.3.4 | 21,962 | 20,960 | 0 |
+| Redis 5.0.14, with the four commands below | 34,027 | 31,616 | 0 |
+
+**The way back** is the same command, given to Densor. The old server follows it all the time and stays complete:
+
+```sh
+valkey-cli -h 10.0.0.6 -p 6380 failover to 10.0.0.5 6379 timeout 5000
+```
+
+**Redis 5.0 and 6.0** do not know `FAILOVER`. There, writes get an error for the moment of the change:
+
+```sh
+redis-cli -h 10.0.0.5 config set min-replicas-to-write 99        # writes get the error NOREPLICAS from now on
+redis-cli -h 10.0.0.5 info replication | grep offset             # wait until both numbers are the same
+redis-cli -h 10.0.0.6 -p 6380 replicaof no one
+redis-cli -h 10.0.0.5 replicaof 10.0.0.6 6380
+redis-cli -h 10.0.0.5 config set min-replicas-to-write 0         # or what it was before
+```
 
 **Older servers get files they can read.** Redis 5.0 to 7.0 and KeyDB do not understand the files of today. They say
 nothing about it, they leave and ask again. Densor notices and writes the next copy in the older form. With much data set
@@ -109,16 +149,27 @@ Dragonfly does not serve replicas of other makers, and follows them itself. So t
 the way back does not.
 
 ```sh
-redis-cli -h old client pause 60000 write          # writes wait
-redis-cli -h old save rdb                          # Dragonfly writes dump-DATE.rdb into its folder
-densor-server --port 6380 --dbfilename dump-DATE.rdb
+# 1. Writes wait, for one hour at most, and reads go on. Then Dragonfly writes densor.rdb into its folder.
+redis-cli -h 10.0.0.5 client pause 3600000 write
+redis-cli -h 10.0.0.5 save rdb densor
+
+# 2. On the machine of Densor: take the file and start with it.
+scp 10.0.0.5:/data/densor.rdb /data/dump.rdb
+densor-server --port 6380 --dir /data
+
+# 3. Both must name the same number of keys. Then change the address in your application.
+redis-cli -h 10.0.0.6 -p 6380 dbsize
+redis-cli -h 10.0.0.5 dbsize
+
+# 4. Dragonfly follows Densor, so that you can return at any time.
+redis-cli -h 10.0.0.5 replicaof 10.0.0.6 6380
 ```
 
-The way back while Densor runs:
+If something is wrong before step 4, `redis-cli -h 10.0.0.5 client unpause` lets the writes go on, and nothing has changed.
+To return later, give Dragonfly `replicaof no one` and change the address back.
 
-```sh
-redis-cli -h old replicaof 10.0.0.6 6380           # Dragonfly follows Densor
-```
+Tried with exactly these commands and Dragonfly 2.2.1: 2,001,503 keys, compared one by one, no difference. With much data the
+writes wait as long as it takes to write, copy and load the file. Do it once without the pause, and you know how long that is.
 
 ## Managed services
 
@@ -131,8 +182,15 @@ They keep the commands a replica needs to themselves: ElastiCache
 - **Redis Cloud** [exports a database](https://redis.io/docs/latest/operate/rc/databases/back-up-data/) in RDB format,
   one file for each shard. Free plans cannot.
 
-Densor loads such a file at its start. We have not tried it with a file from these two services yet. What changed between
-the export and the switch is missing, which is fine for a cache. For everything else see the next part.
+Densor loads such a file at its start:
+
+```sh
+densor-server --port 6380 --dir /data --dbfilename backup.rdb
+valkey-cli -h 10.0.0.6 -p 6380 dbsize                            # must fit the backup
+```
+
+We have not tried it with a file from these two services yet. What changed between the export and the switch is missing,
+which is fine for a cache. For everything else see the next part.
 
 ## What comes next: change the address first, the data follows
 

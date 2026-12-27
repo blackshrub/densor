@@ -213,8 +213,8 @@
      }
     },
     {
-     "what": "100,000 requests a second, 99% took less",
-     "state": "ahead",
+     "what": "100,000 requests a second, p99",
+     "state": "tie",
      "ratio": 1.057,
      "best": "memcached",
      "values": {
@@ -231,8 +231,8 @@
      }
     },
     {
-     "what": "100,000 requests a second, 99.9% took less",
-     "state": "ahead",
+     "what": "100,000 requests a second, p99.9",
+     "state": "tie",
      "ratio": 1.053,
      "best": "pogocache",
      "values": {
@@ -250,7 +250,7 @@
     },
     {
      "what": "300,000 requests a second, median",
-     "state": "ahead",
+     "state": "tie",
      "ratio": 1.077,
      "best": "memcached",
      "values": {
@@ -267,7 +267,7 @@
      }
     },
     {
-     "what": "300,000 requests a second, 99% took less",
+     "what": "300,000 requests a second, p99",
      "state": "tie",
      "ratio": 1,
      "best": "pogocache",
@@ -285,7 +285,7 @@
      }
     },
     {
-     "what": "300,000 requests a second, 99.9% took less",
+     "what": "300,000 requests a second, p99.9",
      "state": "tie",
      "ratio": 1,
      "best": "pogocache",
@@ -304,7 +304,7 @@
     },
     {
      "what": "1,000,000 requests a second, median",
-     "state": "ahead",
+     "state": "tie",
      "ratio": 1.088,
      "best": "memcached",
      "values": {
@@ -316,7 +316,7 @@
      }
     },
     {
-     "what": "1,000,000 requests a second, 99% took less",
+     "what": "1,000,000 requests a second, p99",
      "state": "behind",
      "ratio": 0.001254,
      "best": "pogocache",
@@ -329,7 +329,7 @@
      }
     },
     {
-     "what": "1,000,000 requests a second, 99.9% took less",
+     "what": "1,000,000 requests a second, p99.9",
      "state": "behind",
      "ratio": 0.0005864,
      "best": "pogocache",

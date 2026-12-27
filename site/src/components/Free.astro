@@ -2,6 +2,10 @@
 import { paid, read } from '../lib/paid'
 import State from './State.astro'
 const says = { live: 'works', file: 'works', next: 'next', planned: 'planned' }
+const parts = [
+  ['Works today', paid.filter((p) => p.state === 'live')],
+  ['Not built yet', paid.filter((p) => p.state !== 'live')],
+] as const
 ---
 
 <table>
@@ -9,25 +13,30 @@ const says = { live: 'works', file: 'works', next: 'next', planned: 'planned' }
   <thead class="small soft">
     <tr><th scope="col"><span class="hide">Capability</span></th><th scope="col">Others keep it for a paid edition or service</th><th scope="col">In Densor</th></tr>
   </thead>
-  <tbody>
-    {
-      paid.map((p) => (
-        <tr class={p.state}>
-          <th scope="row">{p.what}</th>
-          <td class="who">
-            {p.who.map(([name, link, more], i) => (
-              <Fragment>
-                {i > 0 && ', '}<a href={link}>{name}</a>{more && ` ${more}`}
-              </Fragment>
-            ))}
-          </td>
-          <td class="ours"><State state={p.state}>{says[p.state]}</State></td>
+  {
+    parts.map(([title, list]) => (
+      <tbody>
+        <tr class="part">
+          <th colspan="3" scope="rowgroup">{title}</th>
         </tr>
-      ))
-    }
-  </tbody>
+        {list.map((p) => (
+          <tr class={p.state}>
+            <th scope="row">{p.what}</th>
+            <td class="who">
+              {p.who.map(([name, link, more], i) => (
+                <Fragment>
+                  {i > 0 && ', '}<a href={link}>{name}</a>{more && ` ${more}`}
+                </Fragment>
+              ))}
+            </td>
+            <td class="ours"><State state={p.state}>{says[p.state]}</State></td>
+          </tr>
+        ))}
+      </tbody>
+    ))
+  }
 </table>
-<p class="small soft">Read on their pages on {read}. Some of it is free elsewhere too, and <a href="https://github.com/blackshrub/densor/blob/main/docs/ROADMAP.md">the roadmap</a> says where, and how each part will be better than the original.</p>
+<p class="small soft">Read on their pages on {read}. Some of it is free elsewhere too, and <a href="https://github.com/blackshrub/densor/blob/main/docs/ROADMAP.md">the roadmap</a> says where.</p>
 
 <style>
   table {
@@ -46,6 +55,13 @@ const says = { live: 'works', file: 'works', next: 'next', planned: 'planned' }
   thead th {
     padding-block: 0 8px;
     border-bottom: 2px solid var(--ink);
+  }
+  table .part th {
+    width: auto;
+    padding-top: clamp(22px, 2.6vw, 36px);
+    font-size: 1rem;
+    font-weight: 700;
+    border-bottom-color: var(--soft);
   }
   tbody th {
     width: 44%;
