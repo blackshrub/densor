@@ -22,6 +22,7 @@ densor-bench load --port PORT
   --one-key        all requests ask for the same key
   --rate N         requests a second. The time of each one counts from when it was due, so a pause is not hidden
   --warm 0.5       seconds before the measurement begins
+  --late MS        also prints when requests took longer than this, and on which connections (their local ports)
   --memcached      speaks the text protocol of memcached
 densor-bench fill  writes every key once: --port --threads --keys --size --lines --memcached
 
@@ -40,6 +41,8 @@ struct Plan {
     one: bool,
     zipf: Option<Zipf>,
     rate: f64,
+    /// Requests that take longer are noted one by one.
+    late: Duration,
     lines: Vec<Vec<u8>>,
     any: bool,
 }
@@ -65,6 +68,7 @@ impl Plan {
             one: o.has("--one-key"),
             zipf: o.text("--zipf").map(|_| Zipf::new(keys, o.get("--zipf", 0.99))),
             rate: o.get("--rate", 0.0),
+            late: o.text("--late").map_or(Duration::MAX, |_| Duration::from_secs_f64(o.get("--late", 0.0) / 1000.0)),
             lines,
             any: o.has("--any-line"),
         }
@@ -113,6 +117,14 @@ struct Counts {
     done: u64,
     misses: u64,
     errors: u64,
+    late: Vec<Late>,
+}
+/// A request that took too long.
+struct Late {
+    /// When its reply came, from the beginning of the load.
+    at: Duration,
+    took: Duration,
+    port: u16,
 }
 struct Conn {
     s: TcpStream,
@@ -158,12 +170,31 @@ pub fn load(o: &Options) {
         let took = since.elapsed();
         (threads.into_iter().map(|t| t.join().expect("a thread that sends")).collect::<Vec<_>>(), took)
     });
-    let mut sum = Counts { times: Histogram::new(), done: 0, misses: 0, errors: 0 };
+    let mut sum = Counts { times: Histogram::new(), done: 0, misses: 0, errors: 0, late: vec![] };
     for c in &all {
         sum.times.join(&c.times);
         (sum.done, sum.misses, sum.errors) = (sum.done + c.done, sum.misses + c.misses, sum.errors + c.errors);
     }
+    print_late(all.into_iter().flat_map(|c| c.late).collect(), warm);
     print(&sum, took);
+}
+/// One line for each twentieth of a second that had late requests.
+fn print_late(all: Vec<Late>, warm: Duration) {
+    let mut parts = std::collections::BTreeMap::<u128, Vec<Late>>::new();
+    all.into_iter().for_each(|l| parts.entry(l.at.as_millis() / 50).or_default().push(l));
+    for (part, l) in parts {
+        let mut ports: Vec<_> = l.iter().map(|l| l.port).collect();
+        ports.sort_unstable();
+        ports.dedup();
+        println!(
+            "late at {:.2} s: requests={} longest={:.1} connections={} ports={}",
+            part as f64 / 20.0 - warm.as_secs_f64(),
+            l.len(),
+            l.iter().map(|l| l.took).max().unwrap_or_default().as_secs_f64() * 1000.0,
+            ports.len(),
+            ports.iter().take(64).map(u16::to_string).collect::<Vec<_>>().join(",")
+        );
+    }
 }
 fn print(c: &Counts, took: Duration) {
     let t = &c.times;
@@ -180,7 +211,7 @@ fn print(c: &Counts, took: Duration) {
 }
 fn one_thread(p: &Plan, id: usize, counts: &AtomicBool, stop: &AtomicBool) -> Counts {
     let mut r = Random::new(id as u64 + 1);
-    let mut c = Counts { times: Histogram::new(), done: 0, misses: 0, errors: 0 };
+    let mut c = Counts { times: Histogram::new(), done: 0, misses: 0, errors: 0, late: vec![] };
     // SAFETY: plain system calls. The structures live as long as they are used.
     let poll = unsafe { libc::epoll_create1(0) };
     let now = Instant::now();
@@ -246,14 +277,18 @@ fn one_thread(p: &Plan, id: usize, counts: &AtomicBool, stop: &AtomicBool) -> Co
                 }
             });
             if conn.open == 0 {
-                let now = Instant::now();
+                let done = Instant::now();
+                let took = done - conn.since;
                 if on {
-                    c.times.add((now - conn.since).as_nanos() as u64);
+                    c.times.add(took.as_nanos() as u64);
+                }
+                if took > p.late {
+                    c.late.push(Late { at: done - now, took, port: conn.s.local_addr().map_or(0, |a| a.port()) });
                 }
                 if p.rate > 0.0 {
                     conn.since += gap;
                 } else {
-                    conn.since = now;
+                    conn.since = done;
                     send(conn, &mut r);
                 }
             }
