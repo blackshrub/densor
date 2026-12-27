@@ -29,6 +29,19 @@ impl Signer {
         p.distinguished_name.push(DnType::CommonName, "signer");
         Signer(CertifiedIssuer::self_signed(p, KeyPair::generate_for(kind).unwrap()).unwrap(), kind)
     }
+    /// The settings of a server that has a certificate of this signer, with files in a folder of this name.
+    pub(super) fn settings(&self, name: &str) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!("densor-test-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = self.signs("server", 2099);
+        let all = [("ca-cert", self.0.pem()), ("cert", p.files[0].clone()), ("key", p.files[1].clone())];
+        let one = |(what, text): (&str, String)| {
+            let file = dir.join(what);
+            std::fs::write(&file, text).unwrap();
+            [format!("--tls-{what}-file"), file.display().to_string()]
+        };
+        all.into_iter().flat_map(one).collect()
+    }
     /// A certificate that ends with this year.
     fn signs(&self, name: &str, year: i32) -> Pair {
         let mut p = CertificateParams::new(vec!["localhost".to_string()]).unwrap();

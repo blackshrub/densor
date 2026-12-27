@@ -336,6 +336,7 @@ pub fn fields(f: &mut dyn FnMut(&str, &dyn Display)) {
         [about_server, about_clients, about_memory, about_disk, about_work, about_cpu, about_tls];
     all.iter().for_each(|about| about(p));
     crate::repl::info(&mut |k, v| p.put(k, v));
+    crate::group::info().into_iter().for_each(|(k, v)| p.put(&k, v));
 }
 /// The commands that somebody sent: calls, microseconds, failures and refusals.
 pub fn commands() -> Vec<(String, [u64; 4])> {

@@ -229,6 +229,9 @@ pub fn page(open: bool) -> String {
         }
     }
     replication(&mut o, &get);
+    if sv.group.on() {
+        group(&mut o, &get);
+    }
     keys(&mut o);
     commands(&mut o);
     o.gauge("densor_build_info", "The version of Densor.", &[("version", get("densor_version"))], 1);
@@ -270,6 +273,28 @@ fn replication<'a>(o: &mut Out, get: &dyn Fn(&str) -> &'a str) {
             let at = [("slave_ip", &r.ip[..]), ("slave_port", &port[..]), ("slave_state", &r.state[..])];
             if lag { o.sample(name, &at, r.lag) } else { o.sample(name, &at, r.offset) }
         }
+    }
+}
+/// The group this server belongs to, as this server sees it.
+fn group<'a>(o: &mut Out, get: &dyn Fn(&str) -> &'a str) {
+    let leads = (get("group_role") == "leader") as u8;
+    o.gauge("densor_group_leads", "Whether this server leads. In a group exactly one server does.", &[], leads);
+    let led = !get("group_leader").is_empty() as u8;
+    o.gauge("densor_group_has_leader", "Whether this server knows who leads.", &[], led);
+    for (k, help) in [
+        ("term", "Goes up by one or more with each new leader."),
+        ("whole", "Whether this server is known to have everything that was answered."),
+        ("offset", "The end of the changes that this server has."),
+        ("safe_offset", "The end of the changes that more than half of the servers have."),
+    ] {
+        // While it loads its data it takes no part.
+        let v = Some(get(&format!("group_{k}"))).filter(|v| !v.is_empty()).unwrap_or("0");
+        o.gauge(&format!("densor_group_{k}"), help, &[], v);
+    }
+    let seats = srv().group.seats();
+    o.metric("densor_group_member_up", false, "Whether the leader hears this server, as far as is known here.");
+    for s in &seats {
+        o.sample("densor_group_member_up", &[("member", &format!("{}:{}", s.host, s.port))], s.alive as u8);
     }
 }
 fn keys(o: &mut Out) {

@@ -1,6 +1,7 @@
 //! Servers that agree which of them leads.
 use super::*;
 use crate::http::free_ports;
+use crate::tls::Signer;
 
 /// Three servers that are a group.
 struct Three(Vec<Server>);
@@ -163,7 +164,8 @@ fn a_group_changes_step_by_step() {
         l[i].crash();
     }
     l.push(start(3, &[0, 1, 2, 3]));
-    until("all have it", || l.iter().all(|s| s.client().ask(&["get", "a"]) == "1" && group(s, "whole") == "1"));
+    let has = |s: &Server| s.client().try_ask(&["get", "a"]).is_some_and(|a| a == "1");
+    until("all have it", || l.iter().all(|s| has(s) && group(s, "whole") == "1"));
 }
 /// Asks the servers like a client that knows Sentinels: each of them tells where the leader is.
 fn sought(g: &Three, name: &str) -> Option<usize> {
@@ -348,14 +350,15 @@ fn clients_of_a_cluster_find_the_leader() {
     until("it leads", || group(&g.0[f], "role") == "leader");
     g.0[l].p.kill().unwrap();
     g.0[l].p.wait().unwrap();
-    let port = g.0[l].port.to_string();
+    // The number alone would not do: a port can be the same as the last slot.
+    let there = format!(" 127.0.0.1 {} ", g.0[l].port);
     for i in (0..3).filter(|i| *i != l) {
-        until("nobody is sent there", || !g.0[i].client().ask(&["cluster", "slots"]).contains(&port));
+        until("nobody is sent there", || !g.0[i].client().ask(&["cluster", "slots"]).contains(&there));
         let nodes = g.0[i].client().ask(&["cluster", "nodes"]);
         assert!(nodes.lines().find(|x| x.starts_with(&ids[l])).unwrap().contains("slave,fail"), "{nodes}");
     }
     g.0[l].crash();
-    until("it is back", || g.0.iter().all(|s| s.client().ask(&["cluster", "slots"]).contains(&port)));
+    until("it is back", || g.0.iter().all(|s| s.client().ask(&["cluster", "slots"]).contains(&there)));
 }
 /// A load balancer needs one page to find the leader.
 #[test]
@@ -377,6 +380,12 @@ fn a_page_tells_who_leads() {
         let (word, codes) = if i == l { ("leader", (200, 503)) } else { ("follower", (503, 200)) };
         assert_eq!(page("/leader"), (codes.0, word.into()));
         assert_eq!(page("/follower"), (codes.1, word.into()));
+        let all = page("/metrics").1;
+        let has = |line: String| assert!(all.lines().any(|l| l == line), "{line} is not in {all}");
+        has(format!("densor_group_leads {}", (i == l) as u8));
+        has("densor_group_has_leader 1".into());
+        has("densor_group_whole 1".into());
+        ports.iter().for_each(|p| has(format!("densor_group_member_up{{member=\"127.0.0.1:{p}\"}} 1")));
     }
 }
 /// After an orderly end two servers are enough to begin again: they know that nothing is missing.
@@ -454,4 +463,37 @@ fn nobody_loses_the_data_it_had_before() {
             .any(|e| e.unwrap().file_name().to_string_lossy().starts_with("dump.rdb.before-group-"))
     };
     assert!(kept(&l[2].dir) && !kept(&l[1].dir));
+}
+/// The servers of a group log in, and what they say to each other is encrypted, as between a primary and its replicas.
+#[test]
+fn a_group_talks_encrypted_and_logs_in() {
+    let (ca, ports) = (Signer::new(), free_ports::<6>());
+    let list = ports[..3].iter().map(|p| format!("127.0.0.1:{p}")).collect::<Vec<_>>().join(" ");
+    let start = |i: usize| {
+        let files = ca.settings(&format!("group-{}", ports[i]));
+        let rights = ["--user", "default", "on", "nopass", "~*", "&*", "+@all", "-psync", "-group|hear"];
+        let friend = ["--user", "friend", "on", ">secret", "+psync", "+replconf", "+ping", "+group"];
+        let login = ["--primaryuser", "friend", "--primaryauth", "secret"];
+        let all = ["--group", &list, "--group-patience", "300", "--tls-port", &ports[i], "--tls-replication", "yes"];
+        let files = files.iter().map(|s| s.as_str()).collect::<Vec<_>>();
+        Server::at(ports[i + 3].parse().ok(), &[&all[..], &rights, &friend, &login, &files].concat())
+    };
+    let mut g = Three((0..3).map(start).collect());
+    let first = g.leader(|_| true);
+    let mut p = std::mem::replace(&mut g.0[first].p, Command::new("true").spawn().unwrap());
+    let last = count(&g.0[first], || {
+        sleep(Duration::from_millis(200));
+        p.kill().unwrap();
+        p.wait().unwrap();
+    });
+    let next = g.leader(|i| i != first);
+    for (i, n) in last.iter().enumerate() {
+        let now: i64 = g.0[next].client().ask(&["get", &format!("count:{i}")]).parse().unwrap();
+        assert!(*n > 0 && (*n..=*n + 1).contains(&now), "client {i}: {n} answered, {now} there");
+    }
+    // Nobody else has a say in who leads.
+    let a = g.0[next].client().ask(&["group", "hear", "x", "127.0.0.1:1", "9", "1", "1", "hello"]);
+    assert!(a.starts_with("NOPERM"), "{a}");
+    g.0[first].crash();
+    g.agree("count:0");
 }
