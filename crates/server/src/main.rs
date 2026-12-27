@@ -1,6 +1,7 @@
 //! The server.
 mod acl;
 mod aof;
+mod audit;
 mod certs;
 mod check;
 mod client;
@@ -63,15 +64,16 @@ fn main() {
         }
         Some("-h" | "--help") => {
             println!(
-                "Usage: densor-server [FILE] [--SETTING VALUE ...]\n       densor-server --check HOST:PORT\n\n\
+                "Usage: densor-server [FILE] [--SETTING VALUE ...]\n       densor-server --check HOST:PORT\n       densor-server --check-audit FILE [KEY]\n\n\
                  FILE holds one setting on each line, in the form Redis and Valkey use. \"-\" reads it from standard \
                  input.\n\n--check looks at a running Redis, Valkey or Dragonfly, changes nothing there, and tells what of \
-                 it works here and how much memory its data needs. More: densor-server --check --help\n\nExamples:\n  densor-server\n  densor-server /etc/densor.conf\n  \
+                 it works here and how much memory its data needs. More: densor-server --check --help\n\n--check-audit tells whether somebody changed the record that --audit-file wrote.\n\nExamples:\n  densor-server\n  densor-server /etc/densor.conf\n  \
                  densor-server --port 7000 --maxmemory 4gb --save 300 100"
             );
             return;
         }
         Some("--check") => std::process::exit(check::run(&args[1..])),
+        Some("--check-audit") => std::process::exit(audit::run(&args[1..])),
         _ => {}
     }
     let c = config::Config::default();
@@ -251,6 +253,9 @@ fn run(c: config::Config) {
     }
     if c.extra.read().unwrap().iter().any(|l| l[0].eq_ignore_ascii_case("loadmodule")) {
         end("Modules cannot be loaded. Remove the loadmodule lines from the settings.".into());
+    }
+    if let Err(e) = audit::start(&c.text("audit-file")) {
+        end(format!("audit-file: {e}"));
     }
     if let Err(e) = link::at_start() {
         end(format!("replicaof: {e}"));

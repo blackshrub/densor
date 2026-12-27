@@ -187,5 +187,23 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
         queue(me, cmd, a);
         return false;
     }
+    if any & flag::ADMIN != 0 && crate::audit::on() {
+        record(me, cmd, a);
+    }
     true
+}
+/// Administrative commands stand in the audit file, those of a transaction when EXEC comes.
+#[cold]
+fn record(me: &Client, cmd: &Command, a: Args) {
+    let who = (&me.user.name[..], &me.info.addr[..], me.id);
+    // A replica tells all the time how far it is.
+    if cmd.has(flag::ADMIN) && !(cmd.name == "replconf" && me.flags & state::REPLICA != 0) {
+        crate::audit::command(who, a, |i| crate::cmd::admin::secret(cmd, a, i));
+    }
+    if cmd.has(flag::EXEC) {
+        for q in me.multi.iter().flat_map(|m| &m.queue).filter(|q| q.cmd.has(flag::ADMIN)) {
+            let a: Vec<&[u8]> = q.args.iter().map(|x| &x[..]).collect();
+            crate::audit::command(who, &a, |i| crate::cmd::admin::secret(q.cmd, &a, i));
+        }
+    }
 }

@@ -137,6 +137,7 @@ pub static BUSY: AtomicU64 = AtomicU64::new(0);
 /// Ten times in a second.
 fn tick() {
     let start = clock::ticks();
+    crate::audit::tick();
     work();
     BUSY.fetch_add(clock::ticks().wrapping_sub(start), Relaxed);
 }
@@ -189,6 +190,7 @@ fn meanwhile(_: densor_store::epoch::Pause) -> bool {
 }
 /// The end while a script runs that cannot be stopped, and without a save.
 fn leave() -> ! {
+    crate::audit::end();
     remove_files();
     log::warn("Densor is now ready to exit, bye bye...");
     std::process::exit(0)
@@ -292,6 +294,7 @@ fn finish(e: Ending, me: usize) -> bool {
             log::warn("Error trying to save the DB. Exit anyway.");
         }
     }
+    crate::audit::end();
     remove_files();
     true
 }

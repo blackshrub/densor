@@ -1229,7 +1229,8 @@ pub fn request(t: &mut Thread, me: &mut Client, cmd: Option<&'static Command>, a
             }
         }
     }
-    if gated(me, sv) || t.aside || cmd.has(flag::PROTECTED) {
+    // Administrative commands always go there: the audit file has to see them.
+    if gated(me, sv) || t.aside || cmd.has(flag::PROTECTED | flag::ADMIN) {
         if !crate::gate::pass(t, me, cmd, a) {
             return;
         }

@@ -22,6 +22,7 @@ appenddirname	s	appendonlydir		I
 appendfilename	s	appendonly.aof		I
 appendfsync	e	everysec	everysec,always,no
 appendonly	b	no		L
+audit-file	s			I
 auto-aof-rewrite-min-size	m	67108864	0..9223372036854775807
 auto-aof-rewrite-percentage	i	100	0..2147483647
 availability-zone	s

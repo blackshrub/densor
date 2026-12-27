@@ -615,6 +615,7 @@ fn about_work(p: &mut Page) {
     for (k, n) in ["auth", "cmd", "key", "channel", "db", "tls_cert"].iter().zip(&sv.denied) {
         p.put(&format!("acl_access_denied_{k}"), n.load(Relaxed));
     }
+    p.put("audit_errors", crate::audit::ERRORS.load(Relaxed));
 }
 fn about_tls(p: &mut Page) {
     for (what, serial, secs) in crate::tls::facts() {

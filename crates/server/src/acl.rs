@@ -1066,8 +1066,10 @@ impl Acl {
         if real.is_none() {
             me.show();
         }
-        let client = crate::cmd::client::line(real.as_ref().unwrap_or(&me.info), now);
+        let who = real.as_ref().unwrap_or(&me.info);
+        let client = crate::cmd::client::line(who, now);
         let reason = REASONS[reason];
+        crate::audit::denied((user, &who.addr[..], who.id), reason, object);
         let mut log = self.log.lock().unwrap();
         let same = |e: &Entry| {
             e.reason == reason

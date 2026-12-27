@@ -331,6 +331,7 @@ fn login(c: &mut Ctx, word: &[u8], user: &[u8], pass: &[u8]) -> Res {
         Some(u) => {
             c.me.out.v3 = c.out.v3;
             c.me.login(u);
+            crate::audit::login((&c.me.user.name[..], &c.me.info.addr[..], c.me.id));
             Ok(())
         }
         None => {
