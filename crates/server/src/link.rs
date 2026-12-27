@@ -384,6 +384,8 @@ fn work() {
             (Stop::Lost(e), _) => log::warn(&e),
         }
         if was == UP {
+            // A transaction that cut the link goes to its end before the link comes back.
+            drop(sv.store.epochs.turn(me));
             link.down.store(clock::now_ms(), SeqCst);
             log::note("Caching the disconnected master state.");
             tries = 0;

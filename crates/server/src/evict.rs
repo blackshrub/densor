@@ -135,12 +135,14 @@ fn look_for(t: &mut Thread, limit: u64, me: Option<&Client>) -> (bool, u64) {
     // Before a write is refused all that may get smaller does, and most of it before the first key goes. A cache that lets
     // keys go all the time does not wait for that.
     let all = rule.is_none() || !TOO_MUCH.load(Relaxed) && sv.store.packs_much();
-    if used + want > limit && (all || sv.store.packing_pays()) {
+    // It begins a little earlier, so that what is written meanwhile has room.
+    let early = if all { limit / 32 } else { 0 };
+    if used + want + early > limit && (all || sv.store.packing_pays()) {
         sv.store.tidy.hurry(t.now);
         if all || sv.store.may_pack(&t.l, t.now) {
             // It was written faster than it is packed. No key has to go for that.
             let more;
-            (used, more) = memory::apart(|| pack(t, limit - want, all));
+            (used, more) = memory::apart(|| pack(t, limit - want, early, all));
             if used + want > limit && more {
                 return (true, 0);
             }
@@ -204,9 +206,10 @@ fn help(t: &mut Thread, most: u64) -> u64 {
         }
     }
 }
-/// Packs values until no more than `most` is in use or for as long as one command may take. Gives what is in use then,
-/// and whether there will be more room soon. `all`: it does everything that may help, and waits for what others are at.
-fn pack(t: &mut Thread, most: u64, all: bool) -> (u64, bool) {
+/// Packs values until `early` less than `most` is in use or for as long as one command may take, which is longer above
+/// `most`. Gives what is in use then, and whether there will be more room soon. `all`: it does everything that may help,
+/// and waits for what others are at.
+fn pack(t: &mut Thread, most: u64, early: u64, all: bool) -> (u64, bool) {
     let (s, begin) = (&srv().store, clock::mono_ms());
     loop {
         // A turn with many commands would take long now, and others wait for its end. This thread looks at nothing.
@@ -219,7 +222,8 @@ fn pack(t: &mut Thread, most: u64, all: bool) -> (u64, bool) {
             more = true;
         }
         let used = memory::counted();
-        if !more || used <= most || clock::mono_ms() - begin > SLICE {
+        let slice = if used > most { 10 * SLICE } else { SLICE };
+        if !more || used + early <= most || clock::mono_ms() - begin > slice {
             return (used, more);
         }
     }
