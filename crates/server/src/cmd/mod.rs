@@ -40,6 +40,7 @@ pub mod hll;
 pub mod info;
 pub mod keys;
 pub mod list;
+pub mod memcached;
 pub mod multi;
 pub mod pubsub;
 pub mod repl;
@@ -67,6 +68,7 @@ pub fn handlers() -> HashMap<&'static str, Handler> {
         info::LIST,
         keys::LIST,
         list::LIST,
+        memcached::LIST,
         multi::LIST,
         pubsub::LIST,
         repl::LIST,

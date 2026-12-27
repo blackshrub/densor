@@ -26,6 +26,7 @@ mod latency;
 mod link;
 mod log;
 mod manifest;
+mod memcached;
 mod memory;
 mod metrics;
 mod migrate;
@@ -278,7 +279,9 @@ fn run(c: config::Config) {
     if !path.is_empty() {
         let mode = u32::from_str_radix(&c.text("unixsocketperm"), 8).unwrap_or(0);
         match net::listen_unix(&path, mode, c.num("tcp-backlog") as i32) {
-            Ok(fd) => net::LISTENERS.lock().unwrap().push(net::Listener { name: path, fd, tls: false, unix: true }),
+            Ok(fd) => {
+                net::LISTENERS.lock().unwrap().push(net::Listener { name: path, fd, tls: false, mc: false, unix: true })
+            }
             Err(e) => end(format!("Failed opening Unix socket: bind: {}", text::os(&e))),
         }
     }

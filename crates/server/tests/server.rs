@@ -17,6 +17,8 @@ mod cluster;
 mod http;
 #[path = "server/load.rs"]
 mod load;
+#[path = "server/memcached.rs"]
+mod memcached;
 #[path = "server/tls.rs"]
 mod tls;
 

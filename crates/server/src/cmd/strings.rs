@@ -297,7 +297,7 @@ fn mget(c: &mut Ctx, a: Args) -> Res {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum If<'a> {
+pub(super) enum If<'a> {
     Always,
     Absent,
     Present,
@@ -307,7 +307,7 @@ enum If<'a> {
     Not(&'a [u8]),
 }
 #[derive(Clone, Copy, PartialEq)]
-enum Expiry {
+pub(super) enum Expiry {
     None,
     Keep,
     At(u64),
@@ -335,7 +335,7 @@ fn expiry(c: &Ctx, b: &[u8], unit: i64, from_now: bool) -> Res<u64> {
     at.map(|v| v as u64).ok_or_else(|| format!("ERR invalid expire time in '{}' command", c.cmd.name).into())
 }
 /// Stores a string. False: the condition does not hold. `as_sent`: replicas and the log get the command as it is.
-fn store(c: &mut Ctx, key: &[u8], val: &[u8], exp: Expiry, cond: If, as_sent: bool) -> Res<bool> {
+pub(super) fn store(c: &mut Ctx, key: &[u8], val: &[u8], exp: Expiry, cond: If, as_sent: bool) -> Res<bool> {
     let ok = match cond {
         If::Always => true,
         If::Absent => !c.exists(key),

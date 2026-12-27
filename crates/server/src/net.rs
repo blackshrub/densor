@@ -1562,6 +1562,9 @@ impl Worker {
 
     /// Runs the requests in `data` and returns how many bytes are done with.
     fn requests(&mut self, c: &mut Client, data: &[u8]) -> usize {
+        if c.info.mc {
+            return self.lines(c, data);
+        }
         // SAFETY: the words are dropped below, before `data` goes away.
         let data: &'static [u8] = unsafe { std::mem::transmute(data) };
         let mut at = 0;
@@ -1692,6 +1695,96 @@ impl Worker {
         self.args = args;
         self.batch = batch;
         at
+    }
+    /// `requests` for a client that speaks Memcached's protocol.
+    fn lines(&mut self, c: &mut Client, data: &[u8]) -> usize {
+        use crate::memcached::{Parsed, parse};
+        if c.out.b.capacity() == 0 {
+            c.out.b = self.page();
+        }
+        let open = epoch::open(!self.t.aside && !self.copies);
+        (c.net.need, c.net.head) = (0, 0);
+        // Clients that did not log in may send small requests only.
+        let limit = if c.authed { config::MAX_BULK.size() } else { 16 << 10 };
+        let mut at = 0;
+        while at < data.len() && c.flags & state::STOPPED == 0 {
+            if at > 0 && self.is_over() {
+                c.flags |= state::LATER;
+                self.put_aside(c);
+                break;
+            }
+            if crate::acl::outdated(c) && !crate::acl::renew(c) {
+                c.flags |= state::CLOSING;
+                break;
+            }
+            let from = c.out.at();
+            let next = match parse(&data[at..], limit) {
+                Parsed::More(need) => {
+                    c.net.need = need;
+                    break;
+                }
+                Parsed::Say { text, end, close } => {
+                    c.out.raw(text.as_bytes());
+                    if close {
+                        end_after_reply(c);
+                    }
+                    end
+                }
+                Parsed::Get { keys, cas, end } => {
+                    let run = |k: &&[u8]| {
+                        let words: [&[u8]; 3] = [b"mc.get", k, b"cas"];
+                        self.line(c, from, false, &words[..2 + cas as usize])
+                    };
+                    if keys.iter().all(run) {
+                        c.out.raw(b"END\r\n");
+                    }
+                    end
+                }
+                Parsed::Run { words, quiet, end } => {
+                    self.line(c, from, quiet, &words);
+                    end
+                }
+            };
+            if c.flags & (state::PAUSED | state::LATER) != 0 {
+                // It was not run, and comes again.
+                self.put_aside(c);
+                break;
+            }
+            at += next;
+        }
+        epoch::open(open);
+        if c.out.b.is_empty() {
+            let b = std::mem::take(&mut c.out.b);
+            self.keep_page(b);
+        }
+        self.t.known = (0, 0, 0);
+        at
+    }
+    /// Runs a command for a request whose answer begins at `from`. False: an error is the whole answer, or it was not run.
+    fn line(&mut self, c: &mut Client, from: usize, quiet: bool, a: &[&[u8]]) -> bool {
+        let (cmd, at) = (srv().table.find(a[0]), c.out.at());
+        if !cmd.is_some_and(|c| c.has(flag::QUICK)) {
+            // Others need not wait for it.
+            self.flush();
+        }
+        self.t.last = clock::ticks();
+        BEGAN.set((self.t.last, exec::lent()));
+        if quiet {
+            c.flags |= state::REPLY_SKIP;
+        }
+        self.one(c, cmd, 0, a);
+        self.t.last = 0;
+        if c.flags & (state::PAUSED | state::LATER) != 0 {
+            c.out.b.truncate(from);
+            return false;
+        }
+        if c.out.b.get(at) != Some(&b'-') {
+            return true;
+        }
+        let e = crate::memcached::error(&c.out.b[at..]);
+        c.out.b.truncate(from);
+        c.out.raw(&e);
+        false
     }
     /// The client goes on when a pause is over, or the request in the middle of which its own came.
     fn put_aside(&mut self, c: &mut Client) {
@@ -2185,18 +2278,20 @@ pub fn is_stranger(addr: &str) -> bool {
     let near = addr.starts_with("127.") || addr.starts_with("[::1]");
     config::PROTECTED.on() && !near && srv().acl.default_user().logs_in_alone()
 }
-/// Opens the sockets that `bind`, `port` and `tls-port` ask for, keeps those that are open and closes the others.
+/// Opens the sockets that `bind`, `port`, `tls-port` and `memcached-port` ask for, keeps those that are open and closes
+/// the others.
 pub fn relisten() -> Result<(), String> {
     let c = &srv().config;
     let mut want = vec![];
-    for (item, tls) in [("port", false), ("tls-port", true)] {
+    // Whether it is encrypted, and whether it is for Memcached clients.
+    for (item, kind) in [("port", (false, false)), ("tls-port", (true, false)), ("memcached-port", (false, true))] {
         let port = c.num(item) as u16;
         for (ip, optional) in addresses(c).into_iter().filter(|_| port != 0) {
-            want.push((format!("{ip} {port}"), tls, optional));
+            want.push((format!("{ip} {port}"), kind, optional));
         }
     }
     let mut l = LISTENERS.lock().unwrap();
-    let stays = |x: &Listener| x.unix || want.iter().any(|w| w.0 == x.name && w.1 == x.tls);
+    let stays = |x: &Listener| x.unix || want.iter().any(|w| w.0 == x.name && w.1 == (x.tls, x.mc));
     let (mut now, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut *l).into_iter().partition(stays);
     // SAFETY: the sockets are ours, and the main thread uses them only with the lock.
     let close = |l: &[Listener]| {
@@ -2206,18 +2301,18 @@ pub fn relisten() -> Result<(), String> {
         }
     };
     close(&gone);
-    let open = |name: &str, tls: bool| {
+    let open = |name: &str, (tls, mc): (bool, bool)| {
         let (ip, port) = name.split_once(' ').unwrap();
         let addr = resolve(ip, port.parse().unwrap())?;
         let fd = listen(addr, c.num("tcp-backlog") as i32)?;
-        Ok::<_, std::io::Error>(Listener { fd, tls, unix: false, name: name.into() })
+        Ok::<_, std::io::Error>(Listener { fd, tls, mc, unix: false, name: name.into() })
     };
     let mut new = vec![];
-    for (name, tls, optional) in &want {
-        if now.iter().chain(&new).any(|x: &Listener| x.name == *name && x.tls == *tls) {
+    for (name, kind, optional) in &want {
+        if now.iter().chain(&new).any(|x: &Listener| x.name == *name && (x.tls, x.mc) == *kind) {
             continue;
         }
-        match open(name, *tls) {
+        match open(name, *kind) {
             Ok(x) => new.push(x),
             Err(e) => {
                 let text = text::os(&e);
@@ -2227,7 +2322,7 @@ pub fn relisten() -> Result<(), String> {
                 let at = name.replace(' ', ":");
                 crate::log::warn(&format!("Warning: Could not create server TCP listening socket {at}: {text}"));
                 close(&new);
-                now.extend(gone.iter().filter_map(|x| open(&x.name, x.tls).ok()));
+                now.extend(gone.iter().filter_map(|x| open(&x.name, (x.tls, x.mc)).ok()));
                 *l = now;
                 crate::cron::wake();
                 return Err(text);
@@ -2252,6 +2347,8 @@ pub struct Listener {
     pub name: String,
     pub fd: i32,
     pub tls: bool,
+    /// For clients that speak Memcached's protocol.
+    pub mc: bool,
     pub unix: bool,
 }
 fn check(n: i32) -> std::io::Result<i32> {
@@ -2396,6 +2493,7 @@ pub fn take_new(l: &Listener) {
             names(fd)
         };
         let refuse = |s: &str| {
+            let s = if l.mc { crate::memcached::error(s.as_bytes()) } else { s.into() };
             // Nobody could read this before the handshake of an encrypted connection.
             let n = if l.tls { 0 } else { s.len() };
             // SAFETY: a new descriptor that nobody else knows.
@@ -2434,6 +2532,7 @@ pub fn take_new(l: &Listener) {
             queued: (-1).into(),
             redir: (-1).into(),
             tls: l.tls,
+            mc: l.mc,
             ..Default::default()
         };
         sv.mail[thread].put(Mail::Accept(Box::new(info)));
