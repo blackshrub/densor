@@ -95,5 +95,6 @@ done twice or out of order shows. Then it compares every key of both.
 | `keep.sh` | With the same limit for memory, how many of 20 million records are still there, and how many requests find one? |
 | `pause.sh` | How long do others wait while one client sends `KEYS`, deletes two million members or runs a long script? |
 | `restart.sh` | How long does a copy of everything on disk take, and how long until the server answers again after a restart? |
+| `big.sh` | 500 million JSON records in one server: what do they need, and how long until it answers after a restart? |
 
 Results are in [results](results), with the raw data of each run.
