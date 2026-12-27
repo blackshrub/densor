@@ -5,7 +5,7 @@ use crate::db::{Local, Store};
 use crate::tidy::Visit;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Asks the allocator: room for so many bytes, if the piece at this address lies in a run with much room that nobody
 /// uses, and the new room does not. The room goes back in the usual way.
@@ -16,7 +16,9 @@ pub static MOVED: AtomicU64 = AtomicU64::new(0);
 pub static LEFT: AtomicU64 = AtomicU64::new(0);
 pub static KEYS: AtomicU64 = AtomicU64::new(0);
 pub static KEYS_LEFT: AtomicU64 = AtomicU64::new(0);
-pub static RUNS: AtomicBool = AtomicBool::new(false);
+/// When the pass that runs now began, in milliseconds (0: none runs), and how long all passes before it took.
+pub static BEGAN: AtomicU64 = AtomicU64::new(0);
+pub static TOOK: AtomicU64 = AtomicU64::new(0);
 /// Segments of the index that one step looks through.
 const SEGMENTS: usize = 16;
 

@@ -314,7 +314,7 @@ fn run(c: config::Config) {
             let pause = if load.is_high(sv) && !sv.store.tidy.hurries(clock::now_ms()) { 50 } else { 0 };
             sv.store.tidy.pause.store(pause, std::sync::atomic::Ordering::Relaxed);
             let mut more = evict::behind(&mut t) | sv.store.tidy(&mut t.l, clock::now_ms());
-            more |= !more && gather.work(&sv.store, &mut t.l, clock::now_ms());
+            more |= !more && gather.work(&sv.store, &mut t.l, clock::mono_ms().max(1));
             sv.link.expire_own(&mut t);
             sv.failover.look(&mut t);
             exec::after_gone();

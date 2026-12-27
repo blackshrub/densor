@@ -278,7 +278,6 @@ fn loose() -> (u64, u64) {
 #[derive(Default)]
 pub struct Gather {
     pass: Option<gather::Pass>,
-    began: u64,
     next: u64,
     /// Room that the last pass could not free.
     left: u64,
@@ -298,20 +297,21 @@ impl Gather {
                 return false;
             }
             let _ = gather::BETTER.set(better_place);
-            (self.pass, self.began) = (Some(gather::Pass::default()), now);
-            gather::RUNS.store(true, Relaxed);
+            self.pass = Some(gather::Pass::default());
+            gather::BEGAN.store(now, Relaxed);
         }
         let p = self.pass.as_mut().unwrap();
         if s.gather(l, p) {
             return true;
         }
         self.pass = None;
-        gather::RUNS.store(false, Relaxed);
+        let took = now - gather::BEGAN.swap(0, Relaxed);
+        gather::TOOK.fetch_add(took, Relaxed);
         // SAFETY: a command without arguments. Pieces that were moved away wait in the store of this thread.
         unsafe { je::mallctl(b"thread.tcache.flush\0".as_ptr() as *const _, null_mut(), null_mut(), null_mut(), 0) };
         self.left = loose().1;
         // It takes a tenth of the time of this thread at most.
-        self.next = now + (10 * (now - self.began)).max(1000);
+        self.next = now + (10 * took).max(1000);
         false
     }
 }

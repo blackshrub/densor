@@ -483,7 +483,7 @@ fn about_memory(p: &mut Page) {
     p.put("mem_cluster_links", 0);
     p.put("mem_aof_buffer", r.log);
     p.put("mem_allocator", "jemalloc-5.3.0");
-    p.put("active_defrag_running", gather::RUNS.load(Relaxed) as u64);
+    p.put("active_defrag_running", (gather::BEGAN.load(Relaxed) != 0) as u64);
     p.put("lazyfree_pending_objects", sv.store.lazy_count.load(Relaxed));
     p.put("lazyfreed_objects", sv.store.lazy_done.load(Relaxed));
 }
@@ -574,8 +574,12 @@ fn about_work(p: &mut Page) {
     for (k, n) in [("hits", &gather::MOVED), ("misses", &gather::LEFT), ("key_hits", &gather::KEYS), ("key_misses", &gather::KEYS_LEFT)] {
         p.put(&format!("active_defrag_{k}"), n.load(Relaxed));
     }
-    p.put("total_active_defrag_time", 0);
-    p.put("current_active_defrag_time", 0);
+    let runs = match gather::BEGAN.load(Relaxed) {
+        0 => 0,
+        began => clock::mono_ms().saturating_sub(began),
+    };
+    p.put("total_active_defrag_time", gather::TOOK.load(Relaxed) + runs);
+    p.put("current_active_defrag_time", runs);
     let [keys, items, prefixes] = sv.tracking.sizes();
     p.put("tracking_total_keys", keys);
     p.put("tracking_total_items", items);

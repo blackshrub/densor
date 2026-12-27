@@ -428,6 +428,13 @@ fn the_process_gets_smaller_too() {
         sleep(Duration::from_millis(500));
     }
     assert_eq!(c.ask(&["debug", "digest"]), digest);
+    let threads = || std::fs::read_dir(format!("/proc/{}/task", s.p.id())).unwrap().count();
+    let all = threads();
+    assert_eq!(c.ask(&["config", "set", "jemalloc-bg-thread", "no"]), "OK");
+    until("the threads of the allocator are gone", || threads() < all);
+    let few = threads();
+    assert_eq!(c.ask(&["config", "set", "jemalloc-bg-thread", "yes"]), "OK");
+    until("one of them is back", || threads() > few);
 }
 /// FLUSHALL SYNC answers when the memory is free, and other clients are served all the time.
 #[test]

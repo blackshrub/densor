@@ -284,6 +284,10 @@ fn apply(c: &mut Ctx, name: &str) -> Result<(), String> {
             sv.store.tidy.plain.store(!config::PACK_VALUES.on(), Relaxed);
             Ok(())
         }
+        "jemalloc-bg-thread" => {
+            crate::memory::background(sv.config.on("jemalloc-bg-thread"));
+            Ok(())
+        }
         "appendonly" => sv.log.switch(c),
         "aof-disable-auto-gc" => {
             sv.log.clean();
