@@ -14,8 +14,9 @@ Apache-2.0, without a licence key and without a limit on cores, memory, servers 
 
 [SWITCHING.md](SWITCHING.md) says for each product how to move over and back, and what was tried. Being built:
 
-- `--takeover`, where the application changes its address first and the data follows, from every server that speaks the Redis
-  protocol, managed ones included
+- `--takeover` for clusters and for Garnet, which does not know `DUMP`, and a trial with the managed services. It works with
+  single servers of Valkey, Redis and Dragonfly.
+- an old server that stays complete while Densor stands in front of it
 - a replica that follows all primaries of a cluster at once
 - the text protocol of Memcached
 

@@ -65,9 +65,9 @@ densor-server --check 10.0.0.5:6379
 |---|---|---|
 | Redis 6.2 to 8.12, Valkey 8.1 and 9.2, Redict 7.3, KeyDB 6.3 | **while it runs, one command** | **the same command** |
 | Redis 5.0 and 6.0 | while it runs, four commands | the same four |
-| Dragonfly 2.2 | with a file, writes wait meanwhile | while it runs |
+| Dragonfly 2.2 | **while it runs: the address first, the data follows** | while it runs |
 | ElastiCache, Redis Cloud | with an exported `.rdb` file | with a file |
-| A cluster, Garnet, Kvrocks, any other server with the Redis protocol | next: the address first, the data follows | next |
+| A cluster, Garnet, Kvrocks | next: the address first, the data follows | next |
 | Memcached | planned: its own protocol | planned |
 | Hazelcast, Ignite, Aerospike, ScyllaDB | planned, and the application changes | |
 
