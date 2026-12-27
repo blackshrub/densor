@@ -453,6 +453,25 @@ fn a_replica_says_soon_that_it_has_everything() {
     // A replica that tells it once a second would need ten.
     assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
 }
+/// Sends a signal to a server.
+fn signal(s: &Server, name: &str) {
+    assert!(Command::new("kill").args([name, &s.p.id().to_string()]).status().unwrap().success());
+}
+/// Ending a server while its log gets the first base would lose data, so it refuses that once. Whoever insists is obeyed.
+#[test]
+fn an_end_that_was_refused_can_be_forced() {
+    let mut s = Server::start(&[]);
+    let mut c = s.client();
+    (0..3).for_each(|i| assert_eq!(c.ask(&["set", &i.to_string(), "x"]), "OK"));
+    assert_eq!(c.ask(&["config", "set", "rdb-key-save-delay", "10000000", "appendonly", "yes"]), "OK");
+    until("the first base is on its way", || s.info("aof_rewrite_in_progress") == "1");
+    signal(&s, "-TERM");
+    until("it refuses", || std::fs::read_to_string(s.dir.join("log")).unwrap().contains("can't exit"));
+    until("it goes on", || s.client().try_ask(&["set", "after", "1"]).is_some_and(|a| a == "OK"));
+    assert_eq!(s.client().ask(&["config", "set", "shutdown-on-sigterm", "force"]), "OK");
+    signal(&s, "-TERM");
+    until("it ends", || s.p.try_wait().unwrap().is_some());
+}
 #[test]
 fn a_planned_failover_loses_nothing() {
     let (s, r) = (Server::start(&["--repl-diskless-sync-delay", "0"]), Server::start(&[]));

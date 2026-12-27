@@ -5,18 +5,23 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::Command;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::thread::{scope, sleep};
 use std::time::{Duration, Instant};
 
 pub const HELP: &str = "densor-bench faults --servers A,B,C --do SCRIPT [--seconds 60] [--clients 16] [--faults kill,stop,cut]
-  [--seed 1] [--wait N] [--pause MICROSECONDS] [--readers N] [--timeout MS] [--name NAME]
+    [--seed 1] [--wait N] [--pause MICROSECONDS] [--readers N] [--timeout MS] [--name NAME] [--sentinels PORT] [--inside A,B,C]
+
     Clients count in keys that they share, read them, and add their own numbers to lists. Meanwhile one server after the
     other is killed (kill -9), stands still or loses its network: `SCRIPT kill|start|stop|cont|cut|heal NUMBER` does it.
     More faults: `mute` and `deaf` (it is cut in one direction), and `all` (all servers are killed at once).
     Then: which answered changes are gone, which answers were older than others that came before them, and how long nobody
     got an answer. `--wait N`: a change counts as answered when `WAIT N 400` says so. `--readers N`: more clients that only read, and
-    go from server to server all the time. They find one that still answers after another one took its place.";
+        go from server to server all the time. They find one that still answers after another one took its place.
+    Clients try one server after the other until one takes their changes. With `--sentinels PORT` they ask the Sentinels that listen
+    there on each server, all of them and all the time, and move to the leader with the highest epoch at once. `--inside`: the
+    addresses that the servers use among themselves, when those differ.";
 
 /// Counters that all clients share.
 const SHARED: u64 = 4;
@@ -96,10 +101,43 @@ struct Plan {
     /// Milliseconds for an answer: enough for a server that works, and little enough to see how long a fault lasts.
     timeout: u64,
     seed: u64,
+    /// The addresses as the servers know them, and the port of the Sentinels when clients ask those.
+    inside: Vec<String>,
+    sentinels: Option<u16>,
+    /// What each Sentinel said last: the epoch and the number of the leader.
+    said: Mutex<Vec<(u64, usize)>>,
 }
 impl Plan {
     fn now(&self) -> u64 {
         self.start.elapsed().as_nanos() as u64
+    }
+    /// Asks the Sentinel of a server who leads.
+    fn hears(&self, c: &mut Conn) -> Option<(u64, usize)> {
+        let Answer::Several(a) = c.ask(&["SENTINEL", "GET-MASTER-ADDR-BY-NAME", "mymaster"])? else { return None };
+        let Answer::Several(about) = c.ask(&["SENTINEL", "MASTER", "mymaster"])? else { return None };
+        let text =
+            |a: &Answer| if let Answer::Text(b) = a { String::from_utf8_lossy(b).into_owned() } else { String::new() };
+        let address = a.iter().map(text).collect::<Vec<_>>().join(":");
+        let epoch = about.chunks(2).find(|x| text(&x[0]) == "config-epoch").and_then(|x| text(x.get(1)?).parse().ok());
+        Some((epoch?, self.inside.iter().position(|a| *a == address)?))
+    }
+    fn sentinel(&self, i: usize) -> Option<Conn> {
+        Conn::to(&SocketAddr::new(self.servers[i].ip(), self.sentinels?), 300)
+    }
+    /// Asks one Sentinel again and again.
+    fn listen(&self, i: usize, stop: &AtomicBool) {
+        let mut conn = None;
+        while !stop.load(Relaxed) {
+            match conn.as_mut().and_then(|c| self.hears(c)) {
+                Some(x) => self.said.lock().unwrap()[i] = x,
+                None => conn = self.sentinel(i),
+            }
+            sleep(Duration::from_millis(10));
+        }
+    }
+    /// The leader that the newest word names.
+    fn named(l: &[(u64, usize)]) -> Option<usize> {
+        l.iter().filter(|x| x.1 != ALL).max_by_key(|x| x.0).map(|x| x.1)
     }
     fn client(&self, id: usize, reads: bool, stop: &AtomicBool) -> Story {
         let (mut s, mut r) = (Story::default(), Random::new(self.seed ^ (id as u64 + 1) << 20));
@@ -108,6 +146,11 @@ impl Plan {
             |at: usize, r: &mut Random| (at + 1 + r.below(self.servers.len() as u64 - 1) as usize) % self.servers.len();
         let list = format!("list:{id}");
         while !stop.load(Relaxed) {
+            if self.sentinels.is_some()
+                && let Some(i) = Plan::named(&self.said.lock().unwrap()).filter(|i| *i != at)
+            {
+                (conn, at) = (None, i);
+            }
             let Some(c) = &mut conn else {
                 conn = Conn::to(&self.servers[at], self.timeout);
                 if conn.is_none() {
@@ -179,7 +222,12 @@ impl Plan {
             let a = Conn::to(a, 300).and_then(|mut c| c.ask(&["GETEX", "count:0"]));
             matches!(a, Some(Answer::Text(_) | Answer::Nothing))
         };
-        self.servers.iter().position(takes)
+        if self.sentinels.is_none() {
+            return self.servers.iter().position(takes);
+        }
+        let ask = |i| self.sentinel(i).and_then(|mut c| self.hears(&mut c)).unwrap_or((0, ALL));
+        let l: Vec<_> = (0..self.servers.len()).map(ask).collect();
+        Plan::named(&l).filter(|i| takes(&self.servers[*i]))
     }
     fn wait_for_leader(&self) -> usize {
         let from = Instant::now();
@@ -296,9 +344,13 @@ struct Fault {
     to: u64,
 }
 pub fn faults(o: &Options) {
-    let servers = o.text("--servers").expect("--servers").split(',').map(|a| a.parse().expect("an address"));
+    let servers = o.text("--servers").expect("--servers");
+    let inside: Vec<_> = o.text("--inside").unwrap_or(servers).split(',').map(String::from).collect();
     let p = Plan {
-        servers: servers.collect(),
+        servers: servers.split(',').map(|a| a.parse().expect("an address")).collect(),
+        said: vec![(0, ALL); inside.len()].into(),
+        inside,
+        sentinels: o.text("--sentinels").map(|p| p.parse().expect("a port")),
         start: Instant::now(),
         wait: o.get("--wait", 0),
         pause: Duration::from_micros(o.get("--pause", 200)),
@@ -318,6 +370,10 @@ pub fn faults(o: &Options) {
     // A day begins with servers that follow each other.
     p.agree(1, 600).expect("three servers with the same data");
     let stories: Vec<Story> = scope(|t| {
+        for i in (0..p.servers.len()).filter(|_| p.sentinels.is_some()) {
+            let (p, stop) = (&p, &stop);
+            t.spawn(move || p.listen(i, stop));
+        }
         let all: Vec<_> = (0..clients + readers)
             .map(|id| {
                 t.spawn({

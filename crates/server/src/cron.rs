@@ -54,7 +54,10 @@ pub fn left() -> Option<u64> {
 fn stay() {
     let sv = srv();
     UNTIL.store(0, Relaxed);
+    // The next signal counts like the first one, also when it is here already.
+    let _ = SIGNAL.compare_exchange(-1, 0, SeqCst, SeqCst);
     sv.pause.end(clock::now_ms(), Some(Pause::END));
+    sv.log.go_on();
     sv.group.reopen();
     let mine = |i: &Info| i.waiter.lock().unwrap().clone().filter(|w| w.why == Why::End);
     for i in sv.all_clients() {
@@ -223,7 +226,9 @@ pub fn run() -> ! {
             next = now.max(next + 100);
         }
         let r = *REQUEST.lock().unwrap();
-        if let Some(e) = r {
+        // What a signal asked for belongs to the work that DEBUG PAUSE-CRON holds up.
+        let held = SIGNAL.load(SeqCst) == -1 && cmd::debug::NO_CRON.load(Relaxed);
+        if let Some(e) = r.filter(|_| !held) {
             try_to_end(e);
         }
     }
@@ -266,7 +271,6 @@ fn try_to_end(e: Ending) {
     }
     log::warn("Errors trying to shut down the server. Check the logs for more information.");
     REQUEST.lock().unwrap().take();
-    SIGNAL.store(0, SeqCst);
     stay();
 }
 fn finish(e: Ending, me: usize) -> bool {

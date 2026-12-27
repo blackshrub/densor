@@ -71,6 +71,8 @@ pub struct Log {
     /// The rewrite that runs shall end.
     stop: AtomicBool,
     pub scheduled: AtomicBool,
+    /// The server ends: no rewrite begins any more.
+    ends: AtomicBool,
     error: Mutex<Option<String>>,
     failing: AtomicBool,
     /// The system lost something that was written. Only new files help.
@@ -103,6 +105,7 @@ impl Default for Log {
             thread: Default::default(),
             stop: Default::default(),
             scheduled: Default::default(),
+            ends: Default::default(),
             error: Default::default(),
             failing: Default::default(),
             broken: Default::default(),
@@ -474,16 +477,25 @@ impl Log {
     }
     /// Ends the rewrite that runs, and waits for that.
     pub fn stop_rewrite(&self) {
+        // Without its first base the log would begin the next one at once.
+        self.ends.store(true, SeqCst);
         while self.rewriting() {
-            self.scheduled.store(false, SeqCst);
             self.stop.store(true, SeqCst);
             std::thread::sleep(Duration::from_micros(200));
         }
+    }
+    /// The server does not end after all.
+    pub fn go_on(&self) {
+        self.ends.store(false, SeqCst);
     }
     /// Starts a rewrite. False when one runs, or a save.
     fn rewrite_now(&'static self) -> bool {
         let sv = srv();
         if !sv.save.begin(save::REWRITE) {
+            return false;
+        }
+        if self.ends.load(SeqCst) {
+            sv.save.end();
             return false;
         }
         self.scheduled.store(false, SeqCst);
@@ -515,9 +527,11 @@ impl Log {
                     self.scheduled.store(true, SeqCst);
                 }
                 // Somebody switched the log on again meanwhile: the next one starts before anybody sees a pause.
-                if !(self.stop.swap(false, SeqCst) && self.scheduled.swap(false, SeqCst)) {
+                let again = self.stop.swap(false, SeqCst) && self.scheduled.load(SeqCst);
+                if !again || self.ends.load(SeqCst) {
                     break;
                 }
+                self.scheduled.store(false, SeqCst);
                 rdb = sv.config.on("aof-use-rdb-preamble");
             }
             sv.save.end();

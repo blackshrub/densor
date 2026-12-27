@@ -82,8 +82,8 @@ case $kind in valkey|redis)
   if [ ! -f server.conf ]; then
     echo "replica-announce-ip 10.9.1.\$i" >server.conf
     [ \$i = 1 ] || echo "replicaof 10.9.1.1 6379" >>server.conf
-    printf '%s\n' "port 26379" "protected-mode no" "sentinel announce-ip 10.9.1.\$i" "sentinel monitor it 10.9.1.1 6379 2" \\
-      "sentinel down-after-milliseconds it 1000" "sentinel failover-timeout it 5000" >sentinel.conf
+    printf '%s\n' "port 26379" "protected-mode no" "sentinel announce-ip 10.9.1.\$i" "sentinel monitor mymaster 10.9.1.1 6379 2" \\
+      "sentinel down-after-milliseconds mymaster 1000" "sentinel failover-timeout mymaster 5000" >sentinel.conf
   fi
   there $BIN/$kind-server sentinel.conf --sentinel >>sentinel.log 2>&1 </dev/null & echo \$! >sentinel.pid
   more=server.conf ;;
@@ -96,7 +96,10 @@ END
 chmod +x "$OUT/run"
 for i in 1 2 3; do "$OUT/run" $i; done
 export IN_DO=yes OUT BIN
-"$LOAD" faults --servers 10.9.2.1:6379,10.9.2.2:6379,10.9.2.3:6379 --do "$here/faults.sh" --name "$kind" "$@"
+# The clients of the others ask the Sentinels. Those of a group may do the same: --sentinels 6379.
+case $kind in densor*) ;; *) set -- --sentinels 26379 "$@" ;; esac
+"$LOAD" faults --servers 10.9.2.1:6379,10.9.2.2:6379,10.9.2.3:6379 --inside 10.9.1.1:6379,10.9.1.2:6379,10.9.1.3:6379 \
+  --do "$here/faults.sh" --name "$kind" "$@"
 e=$?
 echo "logs: $OUT" >&2
 exit $e

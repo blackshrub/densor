@@ -80,10 +80,6 @@ fn a_group_keeps_what_it_answered() {
         });
     }
 }
-/// Sends a signal to a server.
-fn signal(s: &Server, name: &str) {
-    assert!(Command::new("kill").args([name, &s.p.id().to_string()]).status().unwrap().success());
-}
 /// A leader that stood still does not know that another one took its place. It must not answer with what it has.
 #[test]
 fn a_leader_that_stood_still_says_nothing_old() {
