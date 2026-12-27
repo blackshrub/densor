@@ -3,6 +3,7 @@
 //!
 //! One worker serves all replicas, so they cost the others nothing. It sends the stream from where it lies in memory.
 use crate::client::{Client, Info, state};
+use crate::cluster::Address;
 use crate::exec::{Ctx, Res, Thread, Why};
 use crate::feed::{self, Reader};
 use crate::interest::Waiter;
@@ -148,7 +149,10 @@ pub struct Side {
     /// It says which version it has, or it is KeyDB, which reads files only up to those of Redis 6.2.
     pub known: bool,
     pub keydb: bool,
-    copy: Option<Arc<Copy>>,
+    /// What it said about its address, and what it heard about ours. Empty: it did not ask.
+    pub address: Option<Address>,
+    pub told: String,
+    pub copy: Option<Arc<Copy>>,
     /// The piece that is on its way, and how much of it is gone.
     piece: Option<Piece>,
     at: u64,
@@ -193,6 +197,8 @@ pub struct Copy {
     /// The stream may follow.
     streams: AtomicBool,
     reader: OnceLock<Arc<Reader>>,
+    pub address: Mutex<Option<Address>>,
+    told: String,
 }
 impl Side {
     /// Something came from it, if only an empty line while it loads.
@@ -235,6 +241,8 @@ impl Copy {
             queued: 0.into(),
             streams: false.into(),
             reader: OnceLock::new(),
+            address: Mutex::new(side.address.clone()),
+            told: side.told.clone(),
         }
     }
     fn state(&self) -> u8 {
@@ -245,6 +253,14 @@ impl Copy {
     }
     fn online(&self) -> bool {
         self.state() == ONLINE
+    }
+    /// Where it listens.
+    pub fn place(&self) -> (String, u16) {
+        (self.ip(), self.port)
+    }
+    /// Ends its connection.
+    pub fn end(&self) {
+        kill(&self.info);
     }
     fn ip(&self) -> String {
         if !self.ip.is_empty() {
@@ -657,8 +673,10 @@ pub fn sync(c: &mut Ctx, from: Option<(&[u8], &[u8])>) -> Res {
     if c.me.flags & state::REPLICA != 0 {
         return Ok(());
     }
-    if c.sv.failover.runs() {
-        return Err("NOMASTERLINK Can't SYNC while failing over".into());
+    // Who was here and lost the link may come back: this server may be waiting for exactly that one.
+    let roles_change = || Err("NOMASTERLINK Can't SYNC while failing over".into());
+    if c.sv.failover.goes() {
+        return roles_change();
     }
     if c.sv.has(gate::REPLICA) && !linked() {
         return Err("NOMASTERLINK Can't SYNC while not connected with my master".into());
@@ -686,6 +704,10 @@ pub fn sync(c: &mut Ctx, from: Option<(&[u8], &[u8])>) -> Res {
         if go_on(c, &r, id, at) {
             return Ok(());
         }
+    }
+    // Writes would wait for the whole copy.
+    if c.sv.failover.runs() {
+        return roles_change();
     }
     c.sv.repl.syncs[0].fetch_add(1, Relaxed);
     enlist(c, r);
@@ -1100,6 +1122,11 @@ pub fn cron() {
         log::warn(&format!("Disconnecting timedout replica ({what} sync): {}", r.name()));
         kill(&r.info);
     }
+    // What they heard about this server is not true any more. They come back and ask again.
+    if list.iter().any(|r| !r.told.is_empty()) {
+        let own = Address::own().line();
+        list.iter().filter(|r| r.online() && !r.told.is_empty() && r.told != own).for_each(|r| kill(&r.info));
+    }
     look_at_good();
     let (ttl, lonely) = (sv.config.num("repl-backlog-ttl") as u64, sv.repl.lonely.load(SeqCst));
     let over = ttl != 0 && lonely != 0 && now.saturating_sub(lonely) > ttl * 1000;
@@ -1119,11 +1146,20 @@ pub fn cron() {
 pub struct Replica {
     pub ip: String,
     pub port: u16,
+    pub tls: bool,
     pub offset: u64,
     pub online: bool,
+    pub address: Option<Address>,
 }
 pub fn replicas() -> Vec<Replica> {
-    let one = |r: &Arc<Copy>| Replica { ip: r.ip(), port: r.port, offset: r.ack.load(SeqCst), online: r.online() };
+    let one = |r: &Arc<Copy>| Replica {
+        ip: r.ip(),
+        port: r.port,
+        tls: r.info.tls,
+        offset: r.ack.load(SeqCst),
+        online: r.online(),
+        address: r.address.lock().unwrap().clone(),
+    };
     all().iter().map(one).collect()
 }
 

@@ -1,9 +1,10 @@
 //! What replicas send, and commands that wait for replicas.
 use super::{List, is};
 use crate::client::state;
+use crate::cluster::Address;
 use crate::exec::{Args, Ctx, NOT_INT, Res, SYNTAX};
 use crate::server::gate;
-use crate::{clock, config, link, log, repl, text};
+use crate::{acl, clock, link, log, repl, text};
 
 pub const LIST: List = &[
     ("failover", failover),
@@ -53,9 +54,6 @@ fn port(b: &[u8]) -> Res<u16> {
 }
 /// FAILOVER: a replica becomes the primary, and this server follows it.
 fn failover(c: &mut Ctx, a: Args) -> Res {
-    if config::CLUSTER.on() {
-        return Err("ERR FAILOVER not allowed in cluster mode. Use CLUSTER FAILOVER command instead.".into());
-    }
     if a.len() == 2 && is(a[1], "abort") {
         if !c.sv.failover.stop(c.t, "Failover manually aborted") {
             return Err("ERR No failover in progress.".into());
@@ -82,7 +80,33 @@ fn failover(c: &mut Ctx, a: Args) -> Res {
             return Err(SYNTAX);
         }
     }
-    c.sv.failover.begin(c, to, ms as u64, force)
+    c.sv.failover.begin(c, to, ms as u64, force)?;
+    c.out.ok();
+    Ok(())
+}
+/// What CLUSTER FAILOVER at a replica brings here: it wants the role of this server, or has it already. The replica
+/// reads no answers, so a refusal stands only in the log here, also when its user may not use FAILOVER. The client
+/// that asked the replica had its OK before.
+fn role(c: &mut Ctx, v: &[u8], r: &repl::Copy) -> Res {
+    let (cmd, a) = (c.sv.table.find(b"failover").expect("a known command"), [&b"failover"[..]]);
+    acl::check(c.me, cmd, &a).map_err(|e| acl::why(&c.me.user, cmd, &a, e, true))?;
+    let (ip, port) = r.place();
+    if is(v, "hand-over") {
+        let ms = c.sv.config.num("cluster-manual-failover-timeout") as u64;
+        return c.sv.failover.begin(c, Some((ip, port)), ms, false);
+    }
+    if !is(v, "taken-over") {
+        return Err("ERR Unknown word in REPLCONF densor-role".into());
+    }
+    c.sv.failover.stop(c.t, "A replica has taken the role already");
+    if c.sv.has(gate::REPLICA) {
+        return Err("ERR This server is a replica itself".into());
+    }
+    link::follow(c.t, &ip, port);
+    log::note(&format!("The replica at {ip}:{port} has taken the role of this server, which follows it from now on."));
+    // It waits for this, to be sure that the message arrived.
+    r.end();
+    Ok(())
 }
 /// The primary of this server asks it to take over.
 fn take_over(c: &mut Ctx, a: Args) -> Res {
@@ -101,9 +125,6 @@ fn take_over(c: &mut Ctx, a: Args) -> Res {
 }
 /// REPLICAOF: copies from another server, or stops that.
 fn replicaof(c: &mut Ctx, a: Args) -> Res {
-    if config::CLUSTER.on() {
-        return Err("ERR REPLICAOF not allowed in cluster mode.".into());
-    }
     if c.sv.has(gate::TAKEOVER) {
         return Err("ERR REPLICAOF not allowed while data comes from another server.".into());
     }
@@ -154,10 +175,18 @@ fn tell(c: &mut Ctx, a: Args) -> Res {
         if is(what, "getack") {
             return Ok(());
         }
-        if c.me.flags & state::REPLICA != 0 {
+        let streams = c.me.flags & state::REPLICA != 0;
+        if streams && !is(what, "densor-address") && !is(what, "densor-role") {
             continue;
         }
         let side = c.me.copy.get_or_insert_default();
+        if let (true, true, Some(r)) = (streams, is(what, "densor-role"), side.copy.clone()) {
+            if let Err(e) = role(c, v, &r) {
+                let ((ip, port), v) = (r.place(), text::lossy(v));
+                log::warn(&format!("The replica at {ip}:{port} asked for a change of roles ({v}): {}", e.0));
+            }
+            return Ok(());
+        }
         match () {
             _ if is(what, "listening-port") => side.port = number()? as u16,
             _ if is(what, "ip-address") => {
@@ -175,6 +204,23 @@ fn tell(c: &mut Ctx, a: Args) -> Res {
             }
             // Which version the replica has. Who says it reads the files of today.
             _ if is(what, "version") => side.known = true,
+            // Where clients find it, and in return where they find this server.
+            _ if is(what, "densor-address") => {
+                let told = Address::read(v);
+                if let (true, Some(r)) = (streams, &side.copy) {
+                    // It gets no answers any more, only changes.
+                    *r.address.lock().unwrap() = told;
+                    return Ok(());
+                }
+                if told.is_none() {
+                    return Err("ERR Invalid address in REPLCONF densor-address".into());
+                }
+                let own = Address::own();
+                c.out.status(&format!("OK {}", own.line()));
+                side.told = own.for_asker(told.as_ref()).line();
+                side.address = told;
+                return Ok(());
+            }
             _ if is(what, "rdb-only") => match number()? {
                 n @ (0 | 1) => side.copy_only = n == 1,
                 _ => return Err("ERR value is out of range, value must between 0 and 1".into()),

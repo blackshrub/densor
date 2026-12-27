@@ -216,7 +216,7 @@ fn hand_over(p: &Plan, from: &mut dyn Source) -> Result<usize, String> {
         let _ = (w.s.to.set_read_timeout(Some(p.wait)), w.s.to.set_write_timeout(Some(p.wait)));
     };
     set(&w);
-    let restore: &[u8] = if srv().has(gate::CLUSTER) { b"RESTORE-ASKING" } else { b"RESTORE" };
+    let restore: &[u8] = if crate::config::CLUSTER.on() { b"RESTORE-ASKING" } else { b"RESTORE" };
     // `again`: the other server has an older value of these.
     let (mut todo, mut later, mut again) = (VecDeque::from(p.keys.clone()), vec![], 0);
     let (mut count, mut error, mut may_retry, mut body) = (0, None, true, vec![]);
