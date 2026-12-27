@@ -134,6 +134,21 @@ fn modules() {
     assert_eq!((got.0.len(), &got.1[..]), (1, &["without scdtype00".into(), "db0".to_string()][..]));
     let refused = read(&mut &file(&[b"\xfe\x00", &document])[..], &mut Got::default(), true).unwrap_err();
     assert_eq!(refused.to_string(), "not supported in RDB data: module type ReJSON-RL");
+    // The same with pieces, wherever the input buffer ends. The keys before the refused value come all the same.
+    let key = &b"\x00\x01k\x01v"[..];
+    let whole = file(&[b"\xfe\x00", key, &beside, key]);
+    let bad = file(&[b"\xfe\x00", key, &beside, key, &document, key]);
+    for size in 1..100 {
+        let (end, got) = flat(&whole, size, true, true);
+        assert_eq!(
+            (end, got.keys.len(), got.other),
+            (Ok(whole.len() as u64), 2, vec![b"scdtype00".to_vec()]),
+            "{size}"
+        );
+        assert!(!got.sizes.is_empty());
+        let (end, got) = flat(&bad, size, true, true);
+        assert_eq!((end, got.keys.len()), (Err(refused.to_string()), 2), "{size}");
+    }
 }
 
 /// What is left of a value in a file of an older version.
@@ -401,6 +416,9 @@ impl Sink for Flat {
     fn select(&mut self, db: u32) -> Result<(), Error> {
         self.db = db;
         Ok(())
+    }
+    fn left_out(&mut self, module: &str) {
+        self.other.push(module.into());
     }
     fn function(&mut self, c: &[u8]) -> Result<(), Error> {
         self.other.push(c.to_vec());
