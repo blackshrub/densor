@@ -446,6 +446,8 @@ fn special(name: &str) -> u64 {
         | "slaveof"
         | "client|pause"
         | "failover"
+        | "cluster|failover"
+        | "cluster|replicate"
         | "function|restore" => flag::WALKS | flag::CLOSED,
         "client|tracking" | "script|load" | "script|flush" | "function|load" | "function|delete" | "function|flush"
         | "memory|purge" | "config|rewrite" | "acl|save" | "psync" | "sync" | "replconf" | "migrate" => {

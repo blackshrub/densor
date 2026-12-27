@@ -1,8 +1,9 @@
 //! CLUSTER, for clients that expect many servers with a part of the keys each. This one has all slots.
-use super::List;
+use super::{List, is};
 use crate::cluster::{self, Node, SLOTS};
-use crate::exec::{Args, Ctx, NOT_INT, Res};
-use crate::{client::state, config, text};
+use crate::exec::{Args, Ctx, NOT_INT, Res, SYNTAX};
+use crate::server::gate;
+use crate::{client::state, clock, config, link, log, repl, text};
 
 const OFF: &str = "ERR This instance has cluster support disabled";
 const FIXED: &str = "ERR This server holds all slots by itself: slots and nodes cannot be changed";
@@ -29,7 +30,7 @@ pub const LIST: List = &[
     }),
     ("cluster|delslots", fixed),
     ("cluster|delslotsrange", fixed),
-    ("cluster|failover", fixed),
+    ("cluster|failover", failover),
     ("cluster|flushslot", missing),
     ("cluster|flushslots", fixed),
     ("cluster|forget", fixed),
@@ -57,6 +58,8 @@ pub const LIST: List = &[
             &[
                 "COUNTKEYSINSLOT <slot>",
                 "    Return the number of keys in <slot>.",
+                "FAILOVER [FORCE|TAKEOVER]",
+                "    Make this replica the primary. FORCE and TAKEOVER do not ask the old one.",
                 "GETKEYSINSLOT <slot> <count>",
                 "    Return key names in a slot.",
                 "INFO",
@@ -72,6 +75,8 @@ pub const LIST: List = &[
                 "    <id> <ip:port@bus-port[,hostname]> <flags> <primary> <pings> <pongs> <epoch> <link> <slot> ...",
                 "REPLICAS <node-id>",
                 "    Return <node-id> replicas.",
+                "REPLICATE <node-id>",
+                "    Follow this node. Sent to the primary with the id of a replica, the two change roles.",
                 "SLOTS",
                 "    Return the range of slots with the addresses, ports and ids of the primary and its replicas.",
                 "SHARDS",
@@ -117,7 +122,7 @@ pub const LIST: List = &[
         Ok(())
     }),
     ("cluster|replicas", replicas),
-    ("cluster|replicate", fixed),
+    ("cluster|replicate", replicate),
     ("cluster|reset", fixed),
     ("cluster|saveconfig", fixed),
     ("cluster|set-config-epoch", fixed),
@@ -178,6 +183,54 @@ fn replicas(c: &mut Ctx, a: Args) -> Res {
     }
     c.out.array(l.len() - 1);
     l[1..].iter().for_each(|n| c.out.text(&n.line(tls, &l[0].id)));
+    Ok(())
+}
+/// This replica becomes the primary. OK says that it goes on, not that it is done, as in Valkey.
+fn failover(c: &mut Ctx, a: Args) -> Res {
+    on()?;
+    // Nobody votes here, so both words mean the same.
+    let force = a.len() == 3 && (is(a[2], "force") || is(a[2], "takeover"));
+    if a.len() > 2 && !force {
+        return Err(SYNTAX);
+    }
+    if c.sv.failover.runs() {
+        return Err("ERR CLUSTER FAILOVER not allowed while failing over.".into());
+    }
+    if !c.sv.has(gate::REPLICA) {
+        return Err("ERR You should send CLUSTER FAILOVER to a replica".into());
+    }
+    if force {
+        let by = super::client::line(&c.me.info, clock::now_ms());
+        link::take(c.t);
+        log::note(&format!("MASTER MODE enabled (CLUSTER FAILOVER without the primary from '{by}')"));
+    } else {
+        link::ask_role()?;
+    }
+    c.out.ok();
+    Ok(())
+}
+/// There is one primary, so a replica follows the right one already, and the primary can only change roles.
+fn replicate(c: &mut Ctx, a: Args) -> Res {
+    on()?;
+    if a.len() != 3 {
+        // NO ONE empties the server in Valkey.
+        return Err(FIXED.into());
+    }
+    let (l, i) = node(c, a[2])?;
+    if l[i].me {
+        return Err("ERR Can't replicate myself".into());
+    }
+    if !l[i].primary {
+        if !l[0].me {
+            return Err("ERR I can only replicate a master, not a replica.".into());
+        }
+        // Not the address in the list: that one is for clients.
+        let r = repl::replicas().into_iter().find(|r| cluster::id_of(&r.ip, r.port) == l[i].id);
+        let r = r.ok_or("ERR The replica is not connected any more")?;
+        let ms = c.sv.config.num("cluster-manual-failover-timeout") as u64;
+        c.sv.failover.begin(c, Some((r.ip, r.port)), ms, false)?;
+    }
+    c.out.ok();
     Ok(())
 }
 fn slots(c: &mut Ctx, _: Args) -> Res {

@@ -86,12 +86,15 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
         return false;
     }
     // A primary has all slots. What the server loads from its own disk is not for others.
-    if gates & gate::REPLICA != 0
-        && !obeyed
-        && me.id != 0
-        && config::CLUSTER.on()
-        && let Err(e) = crate::cluster::route(me, cmd, a, write)
-    {
+    let routed = gates & gate::REPLICA != 0 && !obeyed && me.id != 0 && config::CLUSTER.on();
+    if routed && crate::server::srv().failover.goes() {
+        // The other server does not lead yet and would send the client back. Nothing changes until it does: who wants to
+        // change something waits, and all others get their answer here.
+        if write || may_send {
+            me.flags |= state::PAUSED;
+            return false;
+        }
+    } else if routed && let Err(e) = crate::cluster::route(me, cmd, a, write) {
         if cmd.has(flag::EXEC) {
             me.end_multi();
         }

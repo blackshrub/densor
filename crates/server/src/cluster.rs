@@ -134,7 +134,7 @@ pub fn is_here(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(|i| i.is_loopback())
 }
 /// The name of a replica. Both sides can work it out, so nobody has to store or send it.
-fn id_of(ip: &str, port: u16) -> String {
+pub fn id_of(ip: &str, port: u16) -> String {
     let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, format!("{ip}:{port}").as_bytes());
     text::hex(&d.as_ref()[..20])
 }
@@ -185,25 +185,33 @@ pub fn nodes(client: &Info) -> Vec<Node> {
     }
     l
 }
+/// A message reaches everybody only from the primary: replicas get it from there, and nothing goes the other way.
+fn sends(cmd: &Command) -> bool {
+    matches!(cmd.name.as_str(), "publish" | "spublish")
+}
 fn slot_of(cmd: &Command, a: Args) -> Option<u16> {
+    if sends(cmd) {
+        return Some(slot(a[1]));
+    }
     let mut l = vec![];
     cmd.keys(a, &mut l).ok()?;
     l.first().map(|p| slot(a[p.at]))
 }
 /// Asked on a replica only. Err: the primary has to answer this.
 pub fn route(me: &Client, cmd: &Command, a: Args, write: bool) -> Result<(), String> {
-    // A message reaches everybody only from the primary: replicas get it from there, and nothing goes the other way.
-    let send = matches!(cmd.name.as_str(), "publish" | "spublish");
+    // This server can have been the primary when the commands of a transaction came.
+    let queue = || me.multi.iter().filter(|_| cmd.has(flag::EXEC)).flat_map(|m| &m.queue);
+    let send = sends(cmd) || queue().any(|q| sends(q.cmd));
     if !send && (me.flags & state::READONLY != 0 && !write || cmd.acl & category::PUBSUB != 0) {
         return Ok(());
     }
     let queued = || {
-        me.multi.iter().filter(|_| cmd.has(flag::EXEC)).flat_map(|m| &m.queue).find_map(|q| {
+        queue().find_map(|q| {
             let a: Vec<&[u8]> = q.args.iter().map(|x| &x[..]).collect();
             slot_of(q.cmd, &a)
         })
     };
-    let hit = if send { Some(slot(a[1])) } else { slot_of(cmd, a).or_else(queued) };
+    let hit = slot_of(cmd, a).or_else(queued);
     let (Some(slot), l) = (hit, nodes(&me.info)) else { return Ok(()) };
     if l[0].me {
         return Ok(());

@@ -1,9 +1,10 @@
 //! Clients of a cluster and one server that has all slots.
-use super::{Client, Server, until};
+use super::{Client, Server, same, until};
 use std::io::BufReader;
 use std::net::TcpStream;
-use std::thread::sleep;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::thread::{scope, sleep};
+use std::time::{Duration, Instant};
 
 const ON: [&str; 2] = ["--cluster-enabled", "yes"];
 const FIXED: &str = "ERR This server holds all slots by itself: slots and nodes cannot be changed";
@@ -64,7 +65,7 @@ fn one_server_has_all_slots() {
     assert_eq!(ask("CLUSTER COUNTKEYSINSLOT 12182"), "2");
     assert_eq!(ask("CLUSTER GETKEYSINSLOT 12182 1").split(' ').count(), 1);
     for l in
-        ["ADDSLOTS 1", "DELSLOTS 1", "SETSLOT 1 STABLE", "MEET ::1 1", "RESET SOFT", "FLUSHSLOTS", "FAILOVER FORCE"]
+        ["ADDSLOTS 1", "DELSLOTS 1", "SETSLOT 1 STABLE", "MEET ::1 1", "RESET SOFT", "FLUSHSLOTS", "REPLICATE NO ONE"]
     {
         assert_eq!(ask(&format!("CLUSTER {l}")), FIXED, "{l}");
     }
@@ -188,4 +189,165 @@ fn without_cluster_mode_all_of_it_is_refused() {
         assert_eq!(c.ask(&words(l)), "ERR This instance has cluster support disabled", "{l}");
     }
     assert!(c.ask(&["CLUSTER", "HELP"]).starts_with("CLUSTER <subcommand>"));
+}
+
+fn start(args: &[&str]) -> Server {
+    Server::start(&[&ON[..], &["--repl-diskless-sync-delay", "0"], args].concat())
+}
+/// A primary and its replica.
+fn pair() -> (Server, Server) {
+    let p = start(&[]);
+    let r = start(&["--replicaof", "127.0.0.1", &p.port.to_string()]);
+    follows(&r, &p);
+    (p, r)
+}
+fn follows(r: &Server, p: &Server) {
+    until("the one leads and the other follows", || {
+        (r.info("role"), p.info("role")) == ("slave".into(), "master".into())
+            && r.info("master_port") == p.port.to_string()
+            && r.info("master_link_status") == "up"
+            && p.info("slave0").contains("state=online")
+    });
+}
+/// Gives an order to one server, after which `first` leads and `second` follows it.
+fn change(at: &Server, order: &[&str], first: &Server, second: &Server) {
+    assert_eq!(tcp(at).ask(order), "OK", "{order:?}");
+    follows(second, first);
+    sleep(Duration::from_millis(100));
+}
+/// Asks like a client of a cluster: it goes where a server sends it and stays there. Some give up after three times.
+fn go(c: &mut Client<TcpStream>, a: &[&str]) -> String {
+    let mut l = c.ask(a);
+    for _ in 0..3 {
+        let Some(to) = l.strip_prefix("MOVED ") else { break };
+        let port: u16 = to.rsplit_once(':').unwrap().1.parse().unwrap();
+        *c = Client(BufReader::new(TcpStream::connect(("127.0.0.1", port)).unwrap()));
+        l = c.ask(a);
+    }
+    l
+}
+/// Clients count while `f` changes the roles. `all`: no write that was answered may be lost.
+fn writers(s: &Server, all: bool, f: impl FnOnce()) {
+    let (over, end) = (AtomicBool::new(false), Instant::now() + Duration::from_secs(60));
+    scope(|t| {
+        for i in 0..4 {
+            let (over, mut c) = (&over, tcp(s));
+            t.spawn(move || {
+                let (mut last, key) = (0, format!("count:{i}"));
+                while !over.load(SeqCst) && Instant::now() < end {
+                    let l = go(&mut c, &["INCR", &key]);
+                    let n: usize = l.parse().unwrap_or_else(|_| panic!("{l}"));
+                    assert!(!all || n == last + 1, "{key}: {n} after {last}");
+                    last = n;
+                    sleep(Duration::from_millis(1));
+                }
+                assert_eq!(go(&mut c, &["GET", &key]), last.to_string());
+            });
+        }
+        f();
+        over.store(true, SeqCst);
+    });
+}
+#[test]
+fn roles_change_and_cluster_clients_lose_nothing() {
+    let (p, r) = pair();
+    writers(&p, true, || {
+        // The replica asks for the role, then the primary gives it away in three ways.
+        change(&r, &["CLUSTER", "FAILOVER"], &r, &p);
+        change(&r, &["FAILOVER"], &p, &r);
+        change(&p, &["FAILOVER", "TO", "127.0.0.1", &r.port.to_string()], &r, &p);
+        let id = tcp(&p).ask(&["CLUSTER", "MYID"]);
+        change(&r, &["CLUSTER", "REPLICATE", &id], &p, &r);
+    });
+    same(&p, &r);
+    let (mut a, mut b) = (tcp(&p), tcp(&r));
+    until("both tell the same", || a.ask(&["CLUSTER", "SLOTS"]) == b.ask(&["CLUSTER", "SLOTS"]));
+}
+/// A primary that is alive follows as soon as it hears of it, and a dead one is not missed.
+#[test]
+fn a_replica_takes_the_role_by_force() {
+    let (p, r) = pair();
+    assert_eq!(tcp(&p).ask(&["CLUSTER", "FAILOVER", "FORCE"]), "ERR You should send CLUSTER FAILOVER to a replica");
+    assert_eq!(tcp(&r).ask(&["CLUSTER", "FAILOVER", "NOW"]), "ERR syntax error");
+    writers(&p, false, || {
+        change(&r, &["CLUSTER", "FAILOVER", "FORCE"], &r, &p);
+        change(&p, &["CLUSTER", "FAILOVER", "TAKEOVER"], &p, &r);
+    });
+    same(&p, &r);
+    drop(p);
+    until("the replica misses its primary", || r.info("master_link_status") == "down");
+    let mut c = tcp(&r);
+    assert_eq!(c.ask(&["CLUSTER", "FAILOVER"]), "ERR Master is down or failed, please use CLUSTER FAILOVER FORCE");
+    assert!(c.ask(&["SET", "foo", "1"]).starts_with("MOVED "));
+    assert_eq!(c.ask(&["CLUSTER", "FAILOVER", "FORCE"]), "OK");
+    assert_eq!((c.ask(&["SET", "foo", "1"]), r.info("role")), ("OK".into(), "master".into()));
+}
+#[test]
+fn replicaof_changes_the_roles_by_hand() {
+    let (p, r) = pair();
+    let mut c = tcp(&p);
+    assert_eq!(c.ask(&["SET", "foo", "1"]), "OK");
+    same(&p, &r);
+    assert_eq!(tcp(&r).ask(&["REPLICAOF", "NO", "ONE"]), "OK");
+    // Nobody told the primary to follow.
+    sleep(Duration::from_millis(300));
+    assert_eq!((p.info("role"), r.info("role")), ("master".into(), "master".into()));
+    change(&p, &["REPLICAOF", "127.0.0.1", &r.port.to_string()], &r, &p);
+    assert_eq!(go(&mut c, &["INCR", "foo"]), "2");
+    same(&r, &p);
+}
+/// A user that may only copy cannot change who leads. The replica cannot know that, so it says OK.
+#[test]
+fn a_user_for_copies_does_not_get_the_role() {
+    let p = start(&[]);
+    assert_eq!(p.client().ask(&["ACL", "SETUSER", "copy", "on", ">x", "+psync", "+replconf", "+ping"]), "OK");
+    let port = p.port.to_string();
+    let r = start(&["--replicaof", "127.0.0.1", &port, "--primaryuser", "copy", "--primaryauth", "x"]);
+    follows(&r, &p);
+    assert_eq!(tcp(&r).ask(&["CLUSTER", "FAILOVER"]), "OK");
+    sleep(Duration::from_millis(500));
+    follows(&r, &p);
+    assert_eq!(p.info("master_failover_state"), "no-failover");
+    assert_eq!(tcp(&r).ask(&["CLUSTER", "FAILOVER", "FORCE"]), "OK");
+    sleep(Duration::from_millis(1500));
+    assert_eq!((p.info("role"), r.info("role")), ("master".into(), "master".into()));
+}
+#[test]
+fn other_replicas_follow_the_new_primary() {
+    let (p, first) = pair();
+    let second = start(&["--replicaof", "127.0.0.1", &p.port.to_string()]);
+    let both = || p.info("connected_slaves") == "2" && p.info("slave1").contains("state=online");
+    until("both are there", || both() && second.info("master_link_status") == "up");
+    let id = |s: &Server| tcp(s).ask(&["CLUSTER", "MYID"]);
+    let (own, other) = (id(&p), id(&first));
+    assert_eq!(tcp(&first).ask(&["CLUSTER", "REPLICATE", &own]), "OK");
+    assert_eq!(tcp(&p).ask(&["CLUSTER", "REPLICATE", &own]), "ERR Can't replicate myself");
+    assert_eq!(tcp(&p).ask(&["CLUSTER", "REPLICATE", "x"]), "ERR Unknown node x");
+    change(&p, &["CLUSTER", "REPLICATE", &other], &first, &p);
+    follows(&second, &first);
+    assert_eq!(go(&mut tcp(&second), &["SET", "foo", "1"]), "OK");
+    until("both follow", || first.info("connected_slaves") == "2");
+    change(&second, &["CLUSTER", "FAILOVER"], &second, &first);
+    follows(&p, &second);
+    assert_eq!(go(&mut tcp(&p), &["INCR", "foo"]), "2");
+}
+/// A transaction that began before the roles changed goes to the new primary as a whole.
+#[test]
+fn a_transaction_ends_only_where_the_primary_is() {
+    let (p, r) = pair();
+    let mut open = vec![];
+    for a in [&["SET", "foo", "1"][..], &["PUBLISH", "news", "1"], &["SPUBLISH", "news", "1"]] {
+        for reads in [false, true] {
+            let mut c = tcp(&p);
+            assert_eq!(c.ask(&[if reads { "READONLY" } else { "READWRITE" }]), "OK");
+            assert_eq!((c.ask(&["MULTI"]), c.ask(a)), ("OK".into(), "QUEUED".into()));
+            open.push((a, reads, c));
+        }
+    }
+    change(&r, &["CLUSTER", "FAILOVER"], &r, &p);
+    for (a, reads, c) in &mut open {
+        let l = c.ask(&["EXEC"]);
+        assert!(l.starts_with("MOVED ") && l.ends_with(&format!(":{}", r.port)), "{a:?} {reads}: {l}");
+    }
+    assert_eq!(tcp(&r).ask(&["EXISTS", "foo"]), "0");
 }

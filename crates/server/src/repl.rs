@@ -254,6 +254,14 @@ impl Copy {
     fn online(&self) -> bool {
         self.state() == ONLINE
     }
+    /// Where it listens.
+    pub fn place(&self) -> (String, u16) {
+        (self.ip(), self.port)
+    }
+    /// Ends its connection.
+    pub fn end(&self) {
+        kill(&self.info);
+    }
     fn ip(&self) -> String {
         if !self.ip.is_empty() {
             return self.ip.clone();

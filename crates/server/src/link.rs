@@ -58,7 +58,13 @@ pub struct Link {
     has_own: AtomicBool,
     /// What the primary tells its replicas in cluster mode about itself. None: it does not know these words.
     told: Mutex<Option<Address>>,
+    /// What the primary still has to hear about its role.
+    role: AtomicU8,
 }
+/// It shall give its role to this server.
+const HAND_OVER: u8 = 1;
+/// This server has taken it.
+const TAKEN: u8 = 2;
 impl Link {
     /// A client wrote a key while this server follows another one.
     pub fn note_own(&self, end: u64, db: usize, key: &[u8]) {
@@ -159,7 +165,7 @@ pub fn follow(t: &mut Thread, host: &str, port: u16) {
             link.db.store(0, SeqCst);
             link.known.store(known, SeqCst);
         }
-        go_to(Some((host.into(), port)), CONNECT);
+        go_to(Some((host.into(), port)), CONNECT, NONE);
         sv.gate(gate::REPLICA, true);
         t.feeding = false;
     }
@@ -172,13 +178,36 @@ pub fn follow(t: &mut Thread, host: &str, port: u16) {
 }
 /// Follows nobody any more. The history goes on under a name of its own.
 pub fn lead(t: &mut Thread) {
+    part(t, NONE);
+}
+/// The same, and the primary hears that it has to follow this server now. Writes that did not arrive here yet are lost,
+/// as in Valkey. While the link is down the primary hears nothing. If it is alive there are two of them until somebody
+/// tells the old one, as with TAKEOVER in Valkey.
+pub fn take(t: &mut Thread) {
+    part(t, TAKEN);
+}
+/// Asks the primary to give its role to this server, without losing a write. It answers by doing it.
+pub fn ask_role() -> Result<(), &'static str> {
+    let link = &srv().link;
+    let _to = link.to.lock().unwrap();
+    if link.now() != UP {
+        return Err("ERR Master is down or failed, please use CLUSTER FAILOVER FORCE");
+    }
+    if link.told.lock().unwrap().is_none() {
+        return Err("ERR The primary cannot be asked for its role. Use FAILOVER there, or CLUSTER FAILOVER FORCE here");
+    }
+    link.role.store(HAND_OVER, SeqCst);
+    call();
+    Ok(())
+}
+fn part(t: &mut Thread, role: u8) {
     let sv = srv();
     if !sv.has(gate::REPLICA) {
         return;
     }
     {
         let _alone = (!t.alone()).then(|| sv.store.epochs.stop_world(t.id));
-        go_to(None, NONE);
+        go_to(None, NONE, role);
         repl::rename(random_name(40));
         let n = sv.repl.names.lock().unwrap().clone();
         log::note(&format!(
@@ -202,10 +231,12 @@ pub fn lead(t: &mut Thread) {
     }
     call();
 }
-fn go_to(to: Option<(String, u16)>, s: u8) {
+fn go_to(to: Option<(String, u16)>, s: u8, role: u8) {
     let link = &srv().link;
     let mut l = link.to.lock().unwrap();
     *l = to;
+    // The thread of the link looks at this as soon as it sees another version.
+    link.role.store(role, SeqCst);
     link.version.fetch_add(1, SeqCst);
     link.state.store(s, SeqCst);
     link.owes.store(0, SeqCst);
@@ -247,7 +278,7 @@ pub fn at_start() -> Result<(), String> {
     }
     let (host, port) = v.rsplit_once(' ').ok_or("wrong number of arguments for 'replicaof'")?;
     let port = port.parse().map_err(|_| "Invalid master port")?;
-    go_to(Some((host.into(), port)), CONNECT);
+    go_to(Some((host.into(), port)), CONNECT, NONE);
     sv.gate(gate::REPLICA, true);
     Ok(())
 }
@@ -448,6 +479,8 @@ fn attempt(r: &mut Runner, version: u64, host: &str, port: u16) -> Stop {
     let e = (|| {
         let link = &srv().link;
         link.set(version, CONNECTING)?;
+        // Who asked before the old connection ended asks again.
+        link.role.store(NONE, SeqCst);
         log::note(&format!("Connecting to MASTER {host}:{port}"));
         log::note("MASTER <-> REPLICA sync started");
         let s = std::net::TcpStream::from(connect(host, port, version)?);
@@ -468,7 +501,11 @@ fn attempt(r: &mut Runner, version: u64, host: &str, port: u16) -> Stop {
             }
         }
         link.set(version, UP)?;
-        w.stream(r)
+        let e = w.stream(r);
+        if matches!(e, Err(Stop::Changed)) && link.role.load(SeqCst) == TAKEN && !w.mine.is_empty() {
+            w.part();
+        }
+        e
     })();
     match e {
         Ok(never) => match never {},
@@ -1203,6 +1240,10 @@ impl Wire {
         self.ack(r)?;
         let mut next = clock::now_ms() + 1000;
         loop {
+            if link.role.load(SeqCst) == HAND_OVER {
+                link.role.store(NONE, SeqCst);
+                self.ask(&[b"REPLCONF", b"densor-role", b"hand-over"])?;
+            }
             let need = self.run(r)?;
             let (now, owes) = (clock::now_ms(), link.owes.load(SeqCst));
             let synced = owes != 0 && sv.log.whole() && sv.log.synced() >= owes;
@@ -1231,6 +1272,39 @@ impl Wire {
             if clock::now_ms() > link.heard.load(Relaxed) + timeout() {
                 return Err(Stop::Late);
             }
+        }
+    }
+    /// Tells the primary that this server has its role now, and throws away what still comes until it ends the
+    /// connection. Ending it here with something unread could take the message along.
+    fn part(&mut self) {
+        let mut b = vec![];
+        encode(&mut b, &[b"REPLCONF", b"densor-role", b"taken-over"]);
+        let (mut at, end) = (0, clock::now_ms() + 1000);
+        let later = |e: &Error| matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted);
+        while clock::now_ms() < end {
+            let mut events = libc::POLLIN;
+            if at < b.len() || self.tls.as_ref().is_some_and(|t| t.waits_to_write()) {
+                match self.push(&b[at..]) {
+                    Ok(n) => {
+                        at += n;
+                        continue;
+                    }
+                    Err(e) if later(&e) => events |= libc::POLLOUT,
+                    Err(_) => return,
+                }
+            }
+            self.b.clear();
+            self.at = 0;
+            self.b.reserve(READ);
+            match self.recv() {
+                Ok(0) => return,
+                Ok(_) => continue,
+                Err(e) if later(&e) => {}
+                Err(_) => return,
+            }
+            // Only empties the mail: it says every time that this link is not wanted any more.
+            let _ = self.look();
+            self.wait(events, end.saturating_sub(clock::now_ms()));
         }
     }
     /// Tells how far we are.

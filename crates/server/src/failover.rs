@@ -42,6 +42,7 @@ impl Failover {
             _ => "waiting-for-sync",
         }
     }
+    /// Gives no answer: a replica that asked for this reads none.
     pub fn begin(&self, c: &mut Ctx, to: Option<(String, u16)>, ms: u64, force: bool) -> Res {
         {
             let mut p = self.plan.lock().unwrap();
@@ -78,7 +79,6 @@ impl Failover {
         if self.stage.compare_exchange(STARTS, WAITS, SeqCst, SeqCst).is_err() {
             c.sv.pause.end(c.now, Some(Pause::FAILOVER));
         }
-        c.out.ok();
         Ok(())
     }
     /// Goes on when a replica has everything, or the time is over. The thread holds no lock.
