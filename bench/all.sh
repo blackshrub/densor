@@ -66,7 +66,7 @@ steady() { TESTS="r100k r300k r1m" SECS=$((SECS * 2)) near "$HERE/race.sh" $FEWE
 json() { TESTS="j1 j16" near "$HERE/race.sh" $FEWER "$ALL" "$OUT/json.tsv"; table json; }
 grow() {
   local n
-  for n in 1 2 4 8 16 32; do
+  for n in 1 2 4 8 16 24 32; do
     [ $n -le $(half) ] || break
     THREADS=$n CONNS=512 LOAD_THREADS=64 TESTS="p1 p16" SERVER_CORES=$(cores first $n) LOAD_CORES=$(cores other) \
       "$HERE/race.sh" $FEWER "$(of densor redis valkey keydb dragonfly garnet memcached pogocache)" "$OUT/grow.tsv"
