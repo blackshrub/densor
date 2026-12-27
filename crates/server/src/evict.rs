@@ -68,6 +68,15 @@ fn step(limit: u64) -> u64 {
 pub fn make_room(t: &mut Thread, me: &Client) -> bool {
     has_room(t) || look(t, Some(me))
 }
+/// A replica leaves it to its primary which keys go.
+fn ignores() -> bool {
+    srv().has(gate::REPLICA) && srv().config.on("replica-ignore-maxmemory")
+}
+/// What counts for the limit, when that is more than the limit and this server keeps to it.
+pub fn over() -> Option<u64> {
+    let limit = config::MAX_MEMORY.size() as u64;
+    if limit == 0 || ignores() { None } else { Some(memory::counted()).filter(|n| *n > limit) }
+}
 /// The same at the end of a turn, for what the replies took.
 #[inline(always)]
 pub fn make_good(t: &mut Thread) {
@@ -110,7 +119,7 @@ fn look_for(t: &mut Thread, limit: u64, me: Option<&Client>) -> (bool, u64) {
         return (true, NO_LIMIT);
     }
     // A script that this thread runs may hold the locks of any key.
-    if t.aside || sv.has(gate::PAUSED) || sv.has(gate::REPLICA) && sv.config.on("replica-ignore-maxmemory") {
+    if t.aside || sv.has(gate::PAUSED) || ignores() {
         return (true, 0);
     }
     let (rule, step) = (rule(), step(limit));
