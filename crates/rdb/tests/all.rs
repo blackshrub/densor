@@ -111,6 +111,29 @@ impl Sink for Got {
         self.1.push(String::from_utf8_lossy(c).into());
         Ok(())
     }
+    fn left_out(&mut self, module: &str) {
+        self.1.push(format!("without {module}"));
+    }
+}
+
+/// A server with modules writes what they keep beside the keys, and that must not stop the keys. A value of a module
+/// is refused, because without it a key would be missing.
+#[test]
+fn modules() {
+    // The number of a module type holds its name in 54 bits, here "scdtype00" and "ReJSON-RL" as Redis 8 writes them.
+    let number = |name: &str| {
+        const SET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let id = name.chars().fold(0, |n, c| n << 6 | SET.find(c).unwrap() as u64) << 10 | 1;
+        [&[0x81][..], &id.to_be_bytes()].concat()
+    };
+    let beside = [&[247][..], &number("scdtype00"), &[2, 1, 2, 7, 0]].concat();
+    let document = [&b"\x07\x03doc"[..], &number("ReJSON-RL"), b"\x05\x07{\"a\":1}\x00"].concat();
+    let file = |parts: &[&[u8]]| [b"REDIS0011", &parts.concat()[..], &[255], &[0; 8]].concat();
+    let mut got = Got::default();
+    read(&mut &file(&[&beside, b"\xfe\x00\x00\x01k\x01v"])[..], &mut got, true).unwrap();
+    assert_eq!((got.0.len(), &got.1[..]), (1, &["without scdtype00".into(), "db0".to_string()][..]));
+    let refused = read(&mut &file(&[b"\xfe\x00", &document])[..], &mut Got::default(), true).unwrap_err();
+    assert_eq!(refused.to_string(), "not supported in RDB data: module type ReJSON-RL");
 }
 
 /// What is left of a value in a file of an older version.

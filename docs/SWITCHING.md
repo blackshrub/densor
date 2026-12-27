@@ -147,5 +147,9 @@ Here the application changes, and we want that to be a line of configuration whe
 
 ## What does not come over
 
-Data of modules: JSON documents, search indexes, vectors, time series and Bloom filters of Redis 8 or Redis Stack. Densor
-refuses a file that holds them and says why, instead of leaving them out.
+Values of modules: JSON documents, vectors, time series and Bloom filters of Redis 8 or Redis Stack. Densor refuses a file
+or a copy that holds one and names it, instead of leaving it out.
+
+What a module keeps beside the keys, such as the definition of a search index, is left out, and the log says so. The official
+image of Redis 8 loads five modules. It was tried with 8.12: all keys come over and go back, also when there is an index.
+Valkey 9.2.2 does not start with a file from such a server.

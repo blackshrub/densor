@@ -795,6 +795,9 @@ impl rdb::Sink for Loader<'_> {
     fn version(&mut self, v: u32) -> Result<(), Error> {
         readable(v)
     }
+    fn left_out(&mut self, module: &str) {
+        log::warn(&format!("Left out what the module type {module} keeps beside the keys, such as an index"));
+    }
     fn key(&mut self, key: Vec<u8>, value: rdb::Value, exp: Option<u64>, _: Access) -> Result<(), Error> {
         let (sv, s) = (srv(), &srv().store);
         if self.now != 0 && exp.is_some_and(|e| e <= self.now) {

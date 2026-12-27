@@ -29,6 +29,8 @@ pub trait Sink {
     fn aux(&mut self, _key: &[u8], _value: &[u8]) -> Result<(), Error> {
         Ok(())
     }
+    /// What a module type keeps beside the keys, such as the definition of an index, was passed over.
+    fn left_out(&mut self, _module: &str) {}
     /// Number of keys and of keys with expiry that follow. Only a hint, never reserve memory from it unchecked.
     fn resize(&mut self, _keys: u64, _expires: u64) -> Result<(), Error> {
         Ok(())
@@ -188,6 +190,12 @@ fn unique<'a>(n: usize, items: impl Iterator<Item = &'a [u8]> + Clone) -> Result
     if dup { Err(DUP) } else { Ok(()) }
 }
 
+/// The nine letters that a module type has as its name, which its number holds.
+fn module(id: u64) -> String {
+    const SET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    (1..=9).map(|i| SET[(id >> (64 - 6 * i) & 63) as usize] as char).collect()
+}
+
 enum Event {
     Key(Vec<u8>, Value),
     Expire(Option<u64>),
@@ -198,7 +206,7 @@ enum Event {
     Aux(Vec<u8>, Vec<u8>),
     Function(Vec<u8>),
     Template(u64, Vec<Vec<u8>>),
-    Skip,
+    LeftOut(String),
     End,
 }
 
@@ -246,7 +254,7 @@ pub fn read(input: &mut dyn BufRead, sink: &mut dyn Sink, check_crc: bool) -> Re
             Event::Aux(k, v) => sink.aux(&k, &v)?,
             Event::Function(code) => sink.function(&code)?,
             Event::Template(id, names) => drop(p.templates.insert(id, names)),
-            Event::Skip => {}
+            Event::LeftOut(module) => sink.left_out(&module),
             Event::End => return Ok(false),
         }
         Ok(true)
@@ -323,9 +331,9 @@ impl Parser {
             249 => Event::Access(Access::Freq(byte(s)?)),
             248 => Event::Access(Access::IdleSecs(len(s)?)),
             247 => {
-                len(s)?;
+                let id = len(s)?;
                 self.skip_module(s)?;
-                Event::Skip
+                Event::LeftOut(module(id))
             }
             245 => Event::Function(self.string(s)?),
             244 => Event::Slot(len(s)?, len(s)?, len(s)?),
@@ -427,12 +435,7 @@ impl Parser {
                 Value::Hash(v)
             }
             (6, _) => return Err(Error::Unsupported("module type of a Redis 4 release candidate".into())),
-            (7, _) => {
-                const SET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-                let id = len(s)?;
-                let name: String = (1..=9).map(|i| SET[(id >> (64 - 6 * i) & 63) as usize] as char).collect();
-                return Err(Error::Unsupported(format!("module type {name}")));
-            }
+            (7, _) => return Err(Error::Unsupported(format!("module type {}", module(len(s)?)))),
             (9, _) => {
                 let mut v = vec![];
                 zipmap(&self.blob(s)?, |k, x| {
