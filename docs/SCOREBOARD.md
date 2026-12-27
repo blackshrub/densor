@@ -123,9 +123,9 @@ Less is better.
 
 | What | State |
 |---|---|
-| The tests of Valkey 7.2.17, without those for the cluster and for C modules: 3,312 pass, 72 fail. Most of the failures look at the inside of the original: its child process for saving, its buffers, its encodings | the list of skipped and failed tests with reasons is still to be written |
+| The tests of Valkey 7.2.17, without those for the cluster and for C modules: 3,310 pass, 68 fail. Most of the failures look at the inside of the original: its child process for saving, its buffers, its encodings | each one with its reason in [COMPATIBILITY.md](COMPATIBILITY.md) |
 | The tests of Sentinel that come with Valkey 7.2.17, with real Sentinels and Densor servers | all 221 pass |
-| 368 of the 425 commands and subcommands of Valkey 9.2.2 | most of the missing ones belong to the cluster |
+| 404 of the 425 commands and subcommands of Valkey 9.2.2 | twelve of the missing ones belong to its path hash type |
 | Replication with Valkey 9.2.2 and Redis 8.12.2 in both directions | same `DEBUG DIGEST` on both sides, script still to be published |
 
 ## Open

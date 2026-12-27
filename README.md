@@ -15,9 +15,9 @@ records that look alike share what they have in common. One process then holds w
 [densor.io](https://densor.io) · [Switching](#switching-costs-one-address) · [Start it](#start-it) · [Scoreboard](docs/SCOREBOARD.md) ·
 [How it works](docs/DESIGN.md) · [Roadmap](docs/ROADMAP.md) · [What is missing](#what-is-missing)
 
-> **Early.** Densor passes 3,291 of 3,363 tests from the suite of Valkey 7.2, and nobody has run it in production yet.
-> Start it as a replica beside the server you have and compare. Nothing changes for your application until you point it
-> there.
+> **On the way to 1.0.** Densor passes 3,310 of 3,378 tests from the suite of Valkey 7.2. It gets the number 1.0 when an `OK`
+> means that a second server has your write, and when the rest of the [roadmap](docs/ROADMAP.md) works. Until then, start it
+> as a replica beside the server you have and compare. Nothing changes for your application until you point it there.
 
 ## Switching costs one address
 
@@ -80,7 +80,7 @@ The Sentinels you have can watch Densor too. When a primary dies, they put a rep
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/tests-phone-dark.svg">
   <source media="(max-width: 600px)" srcset="docs/pictures/tests-phone-light.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/tests-dark.svg">
-  <img width="100%" src="docs/pictures/tests-light.svg" alt="One square for each test from the suite of Valkey 7.2: 3,291 pass, 72 fail.">
+  <img width="100%" src="docs/pictures/tests-light.svg" alt="One square for each test from the suite of Valkey 7.2: 3,310 pass, 68 fail.">
 </picture>
 
 [COMPATIBILITY.md](docs/COMPATIBILITY.md) names the tests that fail, the commands that are missing and everything that
@@ -147,14 +147,14 @@ than the original.
 | All cores, all memory | [Dragonfly][d] above 100 vCPU, [Redis Software][rk] by shard, [Aerospike][al] above 8 servers | **works** |
 | Encryption, login with a certificate | [Aerospike][a], [Hazelcast][h] | **works** |
 | Users, roles and rights | [Aerospike][a], [Hazelcast][h] | **works** |
-| A copy in another data centre | [Redis][rr], [Aerospike][a], [Hazelcast][h], [GridGain][g], [AWS][wg] | **works** |
+| A copy in another data centre | [Aerospike][a], [Hazelcast][h], [GridGain][g], [AWS][wg] | **works** |
 | A confirmed write survives the loss of a server | [Aerospike][a], [Hazelcast][h], [AWS][wm] | next |
 | Several data centres that all accept writes | [Redis][ro], [Aerospike][ax], [Hazelcast][h], [AWS][wr] | planned |
 | Backups to object storage, return to any moment | [Redis][rb], [Hazelcast][h], [GridGain][g] | planned |
 | Encrypted files | [Aerospike][a] | planned |
 | Audit record, single sign-on | [Redis][ra], [Aerospike][aa], [Hazelcast][h] | planned |
 | More data than memory | [Redis][rc], [AWS][wt] | planned |
-| Kubernetes operator, metrics, console | [Redis][rm], [Aerospike][a], [Hazelcast][h], [GridGain][g] | planned |
+| Kubernetes operator, metrics, console | [Redis][rm], [Aerospike][a], [Hazelcast][h], [GridGain][g] | [metrics](docs/MONITORING.md) **work**, the rest is planned |
 
 Read on their pages on 27 December 2026. Some of it is free elsewhere too, and the roadmap says where.
 
@@ -200,8 +200,9 @@ when the server dies in that moment, a write you were told about is gone. Densor
 which two must have the write before the answer goes out are what we build next. Until then, keep nothing in Densor that
 you cannot load again from somewhere else.
 
-- A cluster over several machines. Today it is one server with replicas, and Sentinel for the failover.
-- 57 of the 425 commands of Valkey 9.2.2, most of them for the cluster.
+- A cluster over several machines. Today it is one server with replicas, and Sentinel for the failover. Clients in cluster
+  mode find all slots in that one server (`cluster-enabled yes`).
+- 21 of the 425 commands of Valkey 9.2.2, twelve of them for its path hash type.
 - Modules, search, vectors, time series, commands for JSON documents.
 - Scripts on several cores at once.
 - Packages, container images, and a test on ARM64.
@@ -212,9 +213,8 @@ you cannot load again from somewhere else.
 You need Linux on x86-64, a current [Rust toolchain](https://rustup.rs), a C compiler and CMake.
 
 ```sh
-git clone https://github.com/blackshrub/densor && cd densor
-cargo build --release
-./target/release/densor-server --port 6379
+cargo install --locked --git https://github.com/blackshrub/densor densor-server
+densor-server --port 6379
 ```
 
 Then use the client you have:
@@ -294,7 +294,6 @@ only to say what was compared, and Densor belongs to none of them.
 [rk]: https://redis.io/docs/latest/operate/rs/clusters/configure/license-keys/
 [rm]: https://redis.io/docs/latest/operate/rs/monitoring/metrics_stream_engine/
 [ro]: https://redis.io/docs/latest/operate/
-[rr]: https://redis.io/docs/latest/operate/rs/databases/import-export/replica-of/
 [wg]: https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Redis-Global-Datastore.html
 [wm]: https://docs.aws.amazon.com/memorydb/latest/devguide/what-is-memorydb.html
 [wr]: https://docs.aws.amazon.com/memorydb/latest/devguide/multi-region.html

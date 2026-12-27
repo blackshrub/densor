@@ -1150,15 +1150,24 @@ pub struct Replica {
     pub offset: u64,
     pub online: bool,
     pub address: Option<Address>,
+    pub state: &'static str,
+    /// How many seconds ago it confirmed something.
+    pub lag: u64,
 }
 pub fn replicas() -> Vec<Replica> {
-    let one = |r: &Arc<Copy>| Replica {
-        ip: r.ip(),
-        port: r.port,
-        tls: r.info.tls,
-        offset: r.ack.load(SeqCst),
-        online: r.online(),
-        address: r.address.lock().unwrap().clone(),
+    let now = clock::now_ms();
+    let one = |r: &Arc<Copy>| {
+        let online = r.online();
+        Replica {
+            ip: r.ip(),
+            port: r.port,
+            tls: r.info.tls,
+            offset: r.ack.load(SeqCst),
+            online,
+            address: r.address.lock().unwrap().clone(),
+            state: r.word(),
+            lag: if online { r.lag(now) } else { 0 },
+        }
     };
     all().iter().map(one).collect()
 }
@@ -1183,17 +1192,15 @@ pub fn forget() {
 }
 /// The fields of INFO about replication.
 pub fn info(f: &mut dyn FnMut(&str, String)) {
-    let (sv, now) = (srv(), clock::now_ms());
+    let sv = srv();
     link::info(f);
-    let list = all();
+    let list = replicas();
     f("connected_slaves", list.len().to_string());
     if config::MIN_REPLICAS.get() > 0 && config::MIN_LAG.get() > 0 {
         f("min_slaves_good_slaves", sv.repl.good.load(Relaxed).to_string());
     }
-    for (i, r) in list.iter().enumerate() {
-        let lag = if r.online() { r.lag(now) } else { 0 };
-        let (ip, port, state, ack) = (r.ip(), r.port, r.word(), r.ack.load(SeqCst));
-        f(&format!("slave{i}"), format!("ip={ip},port={port},state={state},offset={ack},lag={lag}"));
+    for (i, Replica { ip, port, offset, state, lag, .. }) in list.iter().enumerate() {
+        f(&format!("slave{i}"), format!("ip={ip},port={port},state={state},offset={offset},lag={lag}"));
     }
     if let Some((state, keys, trouble)) = crate::takeover::info() {
         f("takeover_state", state.into());

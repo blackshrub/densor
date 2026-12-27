@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 mod check;
 #[path = "server/cluster.rs"]
 mod cluster;
+#[path = "server/http.rs"]
+mod http;
 #[path = "server/load.rs"]
 mod load;
 #[path = "server/takeover.rs"]

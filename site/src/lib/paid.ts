@@ -67,7 +67,7 @@ export const paid: { what: string; who: [name: string, link: string, more?: stri
     state: 'planned',
   },
   {
-    what: 'Operator for Kubernetes, metrics, console',
+    what: 'Operator for Kubernetes, console',
     who: [['Redis', `${redis}rs/monitoring/metrics_stream_engine/`], ['Aerospike', aerospike], ['Hazelcast', hazelcast], ['GridGain', gridgain]],
     state: 'planned',
   },

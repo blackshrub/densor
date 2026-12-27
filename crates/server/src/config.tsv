@@ -97,6 +97,8 @@ hll-sparse-max-bytes	m	3000	0..9223372036854775807
 hotkeys-sampling-percentage	i	1	1..100
 hotkeys-top-k	i	0	0..1000
 hotkeys-window-seconds	i	1	1..300
+http-port	i	0	0..65535
+http-tls	b	no
 hz	i	10	0..2147483647
 ignore-warnings	s
 import-mode	b	no		D

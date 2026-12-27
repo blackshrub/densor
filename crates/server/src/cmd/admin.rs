@@ -243,7 +243,17 @@ fn apply(c: &mut Ctx, name: &str) -> Result<(), String> {
                 _ => Ok(()),
             }
         }
-        "bind" => net::relisten().map_err(|_| "Failed to bind to specified addresses.".into()),
+        "bind" => {
+            net::relisten().map_err(|_| "Failed to bind to specified addresses.")?;
+            crate::http::relisten()
+        }
+        "http-port" | "http-tls" => {
+            // It may be the first that needs the certificates.
+            if !crate::tls::configure() {
+                return Err("Unable to update TLS configuration. Check server logs.".into());
+            }
+            crate::http::relisten()
+        }
         "dir" => enter_dir(),
         "tracking-table-max-keys" => {
             sv.tracking.limit();

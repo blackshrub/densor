@@ -11,15 +11,15 @@ use std::net::TcpStream;
 use std::sync::Arc;
 
 /// Somebody who signs certificates. All have the same name, but not the same key.
-struct Signer(CertifiedIssuer<'static, KeyPair>, &'static SignatureAlgorithm);
-struct Pair {
+pub(super) struct Signer(CertifiedIssuer<'static, KeyPair>, &'static SignatureAlgorithm);
+pub(super) struct Pair {
     cert: CertificateDer<'static>,
     key: Vec<u8>,
     /// Both as they stand in files.
     files: [String; 2],
 }
 impl Signer {
-    fn new() -> Signer {
+    pub(super) fn new() -> Signer {
         Signer::with(&PKCS_ECDSA_P256_SHA256)
     }
     /// Its own key is of this kind, and the keys it signs as well.
@@ -41,7 +41,7 @@ impl Signer {
 }
 impl Server {
     /// One whose port understands TLS only, with a certificate of this signer.
-    fn encrypted(ca: &Signer) -> Server {
+    pub(super) fn encrypted(ca: &Signer) -> Server {
         Server::encrypted_with(ca, &[])
     }
     fn encrypted_with(ca: &Signer, args: &[&str]) -> Server {
@@ -61,7 +61,7 @@ impl Server {
         assert_eq!(self.client().ask(&[&["config", "set"], words].concat()), "OK", "{words:?}");
     }
     /// A connection that is encrypted, of a client that trusts this signer and shows this certificate.
-    fn secret(&self, v: &'static SupportedProtocolVersion, ca: &Signer, mine: Option<&Pair>) -> Secret {
+    pub(super) fn secret(&self, v: &'static SupportedProtocolVersion, ca: &Signer, mine: Option<&Pair>) -> Secret {
         let mut roots = RootCertStore::empty();
         roots.add(ca.0.der().clone()).unwrap();
         let mut all = rustls::crypto::aws_lc_rs::default_provider();

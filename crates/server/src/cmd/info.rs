@@ -183,10 +183,11 @@ fn role(c: &mut Ctx, _: Args) -> Res {
 
 // ---- INFO
 
-struct Page(String);
-impl Page {
+/// Takes the numbers, each with its name.
+struct Page<'a>(&'a mut dyn FnMut(&str, &dyn Display));
+impl Page<'_> {
     fn put(&mut self, k: &str, v: impl Display) {
-        let _ = write!(self.0, "{k}:{v}\r\n");
+        (self.0)(k, &v);
     }
     fn size(&mut self, k: &str, v: u64) {
         self.put(k, v);
@@ -229,7 +230,7 @@ pub fn info(c: &Ctx, words: &[&[u8]]) -> String {
     let words: Vec<String> = words.iter().map(|w| text::lossy(w).to_ascii_lowercase()).collect();
     let has = |w: &str| words.iter().any(|x| x == w);
     let everything = has("everything");
-    let mut p = Page(String::new());
+    let mut o = String::new();
     for s in ALL.into_iter().chain(["debug"]) {
         let usual = words.is_empty() || has("default");
         let on = has(s)
@@ -238,30 +239,29 @@ pub fn info(c: &Ctx, words: &[&[u8]]) -> String {
             || (everything && s != "debug")
             || (s == "module_list" && has("modules"));
         if on {
-            if !p.0.is_empty() {
-                p.0.push_str("\r\n");
+            if !o.is_empty() {
+                o.push_str("\r\n");
             }
-            section(c, s, &mut p);
+            section(c, s, &mut o);
         }
     }
-    p.0
+    o
 }
-fn section(c: &Ctx, name: &str, p: &mut Page) {
+fn section(c: &Ctx, name: &str, o: &mut String) {
     let mut title = name[..1].to_uppercase() + &name[1..];
     title = match name {
         "cpu" | "tls" => name.to_uppercase(),
         "module_list" => "Modules".into(),
         _ => title,
     };
-    let _ = write!(p.0, "# {title}\r\n");
+    let _ = write!(o, "# {title}\r\n");
+    let mut line = |k: &str, v: &dyn Display| {
+        let _ = write!(o, "{k}:{v}\r\n");
+    };
+    let p = &mut Page(&mut line);
     match name {
         "server" => about_server(p),
-        "tls" => {
-            for (what, serial, secs) in crate::tls::facts() {
-                p.put(&format!("tls_{what}_serial"), serial);
-                p.put(&format!("tls_{what}_expires_in_seconds"), secs);
-            }
-        }
+        "tls" => about_tls(p),
         "clients" => about_clients(p),
         "memory" => about_memory(p),
         "persistence" => about_disk(p),
@@ -277,17 +277,12 @@ fn section(c: &Ctx, name: &str, p: &mut Page) {
             p.put("eventloop_cmd_per_cycle_max", most(|s| &s.fullest).unwrap_or(0));
         }
         "commandstats" => {
-            for (cmd, n) in c.sv.table.all.iter().map(|x| (x, totals(x.id))).filter(|x| x.1[0] + x.1[2] + x.1[3] > 0) {
-                let name = cmd.name.replace(['#', ':', '\n', '\r'], "_");
-                let us = clock::to_us(n[1]);
+            for (name, [calls, us, failed, refused]) in commands() {
+                let each = us as f64 / calls.max(1) as f64;
                 p.put(
                     &format!("cmdstat_{name}"),
                     format_args!(
-                        "calls={},usec={us},usec_per_call={:.2},rejected_calls={},failed_calls={}",
-                        n[0],
-                        us as f64 / n[0].max(1) as f64,
-                        n[3],
-                        n[2]
+                        "calls={calls},usec={us},usec_per_call={each:.2},rejected_calls={refused},failed_calls={failed}"
                     ),
                 );
             }
@@ -326,6 +321,20 @@ fn section(c: &Ctx, name: &str, p: &mut Page) {
         _ => {}
     }
 }
+/// Everything that needs no client to ask for it, by the names that INFO uses.
+pub fn fields(f: &mut dyn FnMut(&str, &dyn Display)) {
+    let p = &mut Page(f);
+    let all: [fn(&mut Page); 7] =
+        [about_server, about_clients, about_memory, about_disk, about_work, about_cpu, about_tls];
+    all.iter().for_each(|about| about(p));
+    crate::repl::info(&mut |k, v| p.put(k, v));
+}
+/// The commands that somebody sent: calls, microseconds, failures and refusals.
+pub fn commands() -> Vec<(String, [u64; 4])> {
+    let used = srv().table.all.iter().map(|x| (x, totals(x.id))).filter(|x| x.1[0] + x.1[2] + x.1[3] > 0);
+    let name = |n: &str| n.replace(['#', ':', '\n', '\r'], "_");
+    used.map(|(x, [calls, ticks, failed, no])| (name(&x.name), [calls, clock::to_us(ticks), failed, no])).collect()
+}
 /// Calls, ticks, failures and refusals of a command, over all threads.
 fn totals(id: usize) -> [u64; 4] {
     let mut n = [0; 4];
@@ -338,12 +347,12 @@ fn totals(id: usize) -> [u64; 4] {
     n
 }
 /// How often a command took how long. None when it never ran.
-fn times(id: usize) -> Option<Vec<u64>> {
+pub fn times(id: usize) -> Option<Vec<u64>> {
     let mut h = vec![0; BUCKETS];
     srv().stats.iter().filter_map(|s| s.known(id)).for_each(|x| x.times(&mut h));
     h.iter().any(|n| *n > 0).then_some(h)
 }
-fn percentile(h: &[u64], q: f64) -> u64 {
+pub fn percentile(h: &[u64], q: f64) -> u64 {
     let all: u64 = h.iter().sum();
     let want = ((all as f64 * q / 100.0).ceil() as u64).max(1);
     let mut n = 0;
@@ -605,6 +614,12 @@ fn about_work(p: &mut Page) {
     p.put("instantaneous_eventloop_duration_usec", busy / turns.max(1));
     for (k, n) in ["auth", "cmd", "key", "channel", "db", "tls_cert"].iter().zip(&sv.denied) {
         p.put(&format!("acl_access_denied_{k}"), n.load(Relaxed));
+    }
+}
+fn about_tls(p: &mut Page) {
+    for (what, serial, secs) in crate::tls::facts() {
+        p.put(&format!("tls_{what}_serial"), serial);
+        p.put(&format!("tls_{what}_expires_in_seconds"), secs);
     }
 }
 fn about_cpu(p: &mut Page) {

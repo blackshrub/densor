@@ -38,7 +38,7 @@ pub fn parts(text: &[u8]) -> Vec<Part> {
     }
     all
 }
-fn base64(text: &[u8]) -> Option<Vec<u8>> {
+pub fn base64(text: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() / 4 * 3);
     let (mut bits, mut n) = (0u32, 0);
     for c in text.iter().filter(|c| **c != b'=') {
