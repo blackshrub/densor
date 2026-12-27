@@ -85,13 +85,20 @@ pub(crate) fn drop_dict(id: usize) {
     // SAFETY: made by `add_dict`. Only the thread that tried it had it, and that uses it no longer.
     drop(unsafe { Box::from_raw(p) });
 }
+/// From now on this thread shares no dictionaries with others, and nobody counts what it takes.
+pub(crate) fn alone() {
+    UNCOUNTED.set(true);
+}
 /// Runs `f` in a thread of its own that lets others go first. Nobody counts the memory it takes, so all of it has to
 /// be given back in the end, and what comes from another thread has to be given back there.
 pub(crate) fn aside<T: Send + 'static>(name: &str, f: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
     let run = move || {
-        UNCOUNTED.set(true);
+        alone();
         // SAFETY: a plain call for this thread alone.
-        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
+        #[cfg(unix)]
+        unsafe {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 10)
+        };
         f()
     };
     std::thread::Builder::new().name(name.into()).spawn(run).expect("the system gives no more threads")

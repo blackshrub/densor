@@ -5,6 +5,7 @@ use crate::chunk::{COOL, Chunk, DENSE, PACKED as PACKED_PIECE};
 use crate::db::{Db, Dead, Key, Local, Store};
 use crate::dict::{Dict, Shape};
 use crate::index::prefetch;
+use crate::learn::{LARGEST, Samples};
 use crate::list::List;
 use crate::map::{Hash, Map};
 use crate::pack;
@@ -37,8 +38,6 @@ const FRESH: u64 = 2000;
 const CLASSES: usize = 256 * 8;
 /// The first dictionary of a class is made from this many bytes, later ones each time from 8 times as many.
 const FIRST: u64 = 2 << 20;
-/// The largest dictionary.
-const LARGEST: usize = 112 << 10;
 /// So many bytes of a large value are packed at a time: its lock is held.
 const VISIT: isize = 48 << 10;
 /// An open block with this many bytes is taken from its thread when most of them are dead, or when they could be packed
@@ -155,13 +154,6 @@ impl Help {
     /// Whatever may give some room.
     pub const PACK_ALL: Help = Help { clean: false, pack: true, again: true, now: true };
     pub const ALL: Help = Help { clean: true, pack: true, again: true, now: false };
-}
-/// What a dictionary is made from: samples that lie one after the other, and their sizes. `out` has room for it.
-struct Samples {
-    all: Vec<u8>,
-    sizes: Vec<usize>,
-    volume: u64,
-    out: Vec<u8>,
 }
 /// A dictionary that is being made, for the values of this class. The thread that does it gives all memory back to
 /// the one that took it.
@@ -1328,40 +1320,6 @@ impl Store {
             }
         });
         db.unlock(seg, false);
-    }
-}
-impl Samples {
-    /// Makes dictionaries, and puts the best into `out` if it beats the one in use on samples that it has not seen. True
-    /// when it is so much better than `base` that values packed with that one are worth the work again.
-    fn teach(&mut self, old: usize, base: usize) -> bool {
-        let Samples { all, sizes, volume, out: result } = self;
-        let known = sizes.len() - sizes.len() / 10;
-        let split = sizes[..known].iter().sum();
-        let size = (*volume as usize / 100).min(split / 8).clamp(4 << 10, LARGEST);
-        let mut out = vec![];
-        let mut total = |id: usize| {
-            let (mut at, mut sum) = (split, 0);
-            for n in &sizes[known..] {
-                out.clear();
-                // Without a dictionary nothing is packed.
-                sum += if id != 0 && pack::pack(id, &all[at..at + n], &mut out) { out.len() } else { *n };
-                at += n;
-            }
-            sum
-        };
-        let (mut best, much) = (total(old) * 97 / 100, total(base) * 9 / 10);
-        for k in [300, 1000, 100, 2000].into_iter().take(if all.len() > 1 << 20 { 4 } else { 2 }) {
-            let Some(d) = pack::train(&all[..split], &sizes[..known], size, k) else { continue };
-            let Some(id) = pack::add_dict(d) else { continue };
-            let n = total(id);
-            if n < best {
-                best = n;
-                result.clear();
-                result.extend_from_slice(pack::raw(id));
-            }
-            pack::drop_dict(id);
-        }
-        !result.is_empty() && best < much
     }
 }
 /// Copies the value of a record that a command may write right now. A mix of both does no harm to the caller.

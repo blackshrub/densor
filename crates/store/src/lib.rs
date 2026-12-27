@@ -8,6 +8,7 @@ pub mod epoch;
 pub mod evict;
 pub mod gather;
 pub mod index;
+pub mod learn;
 pub mod list;
 pub mod map;
 pub mod pack;
