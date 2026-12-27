@@ -216,6 +216,44 @@ fn same(s: &Server, r: &Server) {
     }
 }
 
+/// A server that cannot read a copy leaves without a word. It gets older files then, and KeyDB gets them at once.
+#[test]
+fn who_cannot_read_a_copy_gets_an_older_one() {
+    let s = Server::start(&["--repl-diskless-sync-delay", "0"]);
+    s.client().ask(&["RPUSH", "l", "a", "b"]);
+    let copy = |port: &str, more: &[&str]| {
+        let mut c = s.client();
+        c.ask(&["REPLCONF", "listening-port", port]);
+        c.ask(more);
+        c.ask(&["REPLCONF", "capa", "eof", "capa", "psync2"]);
+        assert!(c.send(&["PSYNC", "?", "-1"]));
+        let mut l = String::new();
+        while !l.starts_with("$EOF:") {
+            l.clear();
+            c.0.read_line(&mut l).unwrap();
+        }
+        let (mark, mut all) = (l.trim_end()[5..].as_bytes().to_vec(), vec![]);
+        while !all.ends_with(&mark) {
+            let mut b = [0];
+            c.0.read_exact(&mut b).unwrap();
+            all.push(b[0]);
+        }
+        until("the server sent all", || s.info("slave0").contains("state=online"));
+        drop(c);
+        until("the replica is gone", || s.info("connected_slaves") == "0");
+        String::from_utf8_lossy(&all[..9]).into_owned()
+    };
+    let nothing = ["REPLCONF", "capa", "eof"];
+    let seen: Vec<String> = (0..4).map(|_| copy("7001", &nothing)).collect();
+    assert_eq!(seen, ["REDIS0011", "REDIS0010", "REDIS0009", "REDIS0011"]);
+    assert_eq!(copy("7002", &["REPLCONF", "uuid", "x"]), "REDIS0009");
+    // Who names its version reads what this server writes.
+    let seen: Vec<String> = (0..2).map(|_| copy("7003", &["REPLCONF", "version", "9.2.2"])).collect();
+    assert_eq!(seen, ["REDIS0011", "REDIS0011"]);
+    s.client().ask(&["CONFIG", "SET", "rdb-save-version", "9"]);
+    assert_eq!(copy("7001", &nothing), "REDIS0009");
+}
+
 #[test]
 fn answered_writes_survive_a_kill() {
     let mut s = Server::start(&["--appendonly", "yes", "--appendfsync", "everysec"]);

@@ -553,7 +553,7 @@ impl Log {
         let part = PathBuf::from(format!("temp-rewriteaof-{pid}.aof"));
         let tmp = PathBuf::from(format!("temp-rewriteaof-bg-{pid}.aof"));
         let r = save::replace(&tmp, &part, |put| match rdb {
-            true => save::write_snapshot(&snap, &head, &libs, &self.stop, put),
+            true => save::write_snapshot(&snap, &head, &libs, &self.stop, save::options(), put),
             false => rewrite::write(&snap, &libs, &self.stop, put),
         });
         sv.store.end_snapshot(me, snap);

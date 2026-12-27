@@ -10,9 +10,10 @@ use crate::link::{self, linked};
 use crate::net::{self, Mail};
 use crate::resp::Out;
 use crate::server::{gate, helper, random_name, srv};
+use densor_rdb::Target;
 
 use crate::{clock, config, log, memory, save, script, text};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::*, fence};
 use std::sync::{Arc, Mutex, Once, OnceLock};
@@ -104,6 +105,8 @@ pub struct Repl {
     bytes_out: AtomicU64,
     /// Errors that went to another server.
     pub odd: AtomicU64,
+    /// Replicas that got a whole copy and left without a word, and which files they get next.
+    left: Mutex<HashMap<(String, u16), Target>>,
 }
 impl Default for Repl {
     fn default() -> Repl {
@@ -123,6 +126,7 @@ impl Default for Repl {
             bytes_in: Default::default(),
             bytes_out: Default::default(),
             odd: Default::default(),
+            left: Default::default(),
         }
     }
 }
@@ -141,6 +145,9 @@ pub struct Side {
     pub copy_only: bool,
     pub no_data: bool,
     pub no_functions: bool,
+    /// It says which version it has, or it is KeyDB, which reads files only up to those of Redis 6.2.
+    pub known: bool,
+    pub keydb: bool,
     copy: Option<Arc<Copy>>,
     /// The piece that is on its way, and how much of it is gone.
     piece: Option<Piece>,
@@ -166,6 +173,10 @@ pub struct Copy {
     copy_only: bool,
     no_data: bool,
     no_functions: bool,
+    /// It never says whether it can read a file.
+    silent: bool,
+    /// The files it gets, when they have to be older than today's.
+    files: Option<Target>,
     state: AtomicU8,
     since: u64,
     /// The copy goes out while it is made, so its length is not known, and it ends with a mark.
@@ -211,6 +222,8 @@ impl Copy {
             copy_only: side.copy_only,
             no_data: side.no_data,
             no_functions: side.no_functions,
+            silent: !side.known && !side.keydb,
+            files: side.keydb.then_some(Target::Redis5),
             state: WAITS.into(),
             since: now,
             mark: false.into(),
@@ -587,7 +600,7 @@ pub fn wait_until_gone(ids: &[u64]) {
 pub fn gone(c: &mut Client) {
     let Some(r) = c.copy.take().and_then(|x| x.copy) else { return };
     let sv = srv();
-    r.state.store(GONE, SeqCst);
+    let was = r.state.swap(GONE, SeqCst);
     if let Some(x) = r.reader.get() {
         sv.feed.end_reader(x);
     }
@@ -599,7 +612,37 @@ pub fn gone(c: &mut Client) {
         }
     }
     log::note(&format!("Connection with replica {} lost.", r.name()));
+    if r.silent && !r.copy_only && was == ONLINE && !r.old {
+        older_files(&r);
+    }
     look_at_good();
+}
+/// A server that cannot read the copy says nothing: it leaves, and asks again. So it gets older files the next time, first
+/// those of Redis 7.0, then those of Redis 6.2, as long as nothing is lost by it.
+fn older_files(r: &Copy) {
+    let mut left = srv().repl.left.lock().unwrap();
+    let who = (r.ip(), r.port);
+    if r.ack.load(SeqCst) > 0 || srv().config.text("rdb-save-version") != "auto" {
+        left.remove(&who);
+        return;
+    }
+    let (next, name) = match r.files {
+        None => (Target::Redis70, "Redis 7.0"),
+        Some(Target::Redis70) if script::libraries().is_empty() => (Target::Redis5, "Redis 6.2"),
+        _ => {
+            left.remove(&who);
+            return;
+        }
+    };
+    if save::fields_expire() {
+        return;
+    }
+    log::note(&format!("Replica {} left after the copy. It gets the next one as {name} writes files.", r.name()));
+    // Nobody makes this list long by asking from many ports.
+    if left.len() >= 1000 {
+        left.clear();
+    }
+    left.insert(who, next);
 }
 
 // ---- requests of replicas
@@ -619,7 +662,12 @@ pub fn sync(c: &mut Ctx, from: Option<(&[u8], &[u8])>) -> Res {
         return Err("ERR SYNC and PSYNC are invalid with pending output".into());
     }
     let side = c.me.copy.take().unwrap_or_default();
-    let r = Arc::new(Copy::new(c.me, &side, from.is_none()));
+    let mut r = Copy::new(c.me, &side, from.is_none());
+    // What the setting says counts more than what happened before.
+    if r.files.is_none() && c.sv.config.text("rdb-save-version") == "auto" {
+        r.files = c.sv.repl.left.lock().unwrap().get(&(r.ip(), r.port)).copied();
+    }
+    let r = Arc::new(r);
     c.me.copy = Some(side);
     if (r.no_data || r.no_functions) && !r.eof {
         return Err("ERR Filtered replica requires EOF capability".into());
@@ -733,7 +781,7 @@ fn start(asked: bool) {
     let list = sv.repl.list.lock().unwrap();
     let Some(first) = list.iter().find(|r| r.state() == WAITS) else { return };
     let direct = first.eof && sv.config.on("repl-diskless-sync");
-    let wish = |r: &Copy| (r.no_data, r.no_functions);
+    let wish = |r: &Copy| (r.no_data, r.no_functions, r.files);
     let same = |r: &&Arc<Copy>| r.state() == WAITS && wish(r) == wish(first) && (r.eof || !direct);
     let same: Vec<Arc<Copy>> = list.iter().filter(same).cloned().collect();
     if direct {
@@ -830,9 +878,13 @@ fn copy(list: &[Arc<Copy>], direct: bool) -> Result<(), String> {
         alone || sv.repl.stop.load(SeqCst)
     };
     let libs = if list[0].no_functions { vec![] } else { libs };
+    let mut opt = save::leaving();
+    if let Some(older) = list[0].files {
+        opt.target = older;
+    }
     let write = |put: save::Put| match list[0].no_data {
-        true => save::write_head(&file_head(at), &libs, put),
-        false => save::write_snapshot(&snap, &file_head(at), &libs, &sv.repl.stop, put),
+        true => save::write_head(&file_head(at), &libs, opt, put),
+        false => save::write_snapshot(&snap, &file_head(at), &libs, &sv.repl.stop, opt, put),
     };
     let r = if direct {
         let mark = random_name(40);

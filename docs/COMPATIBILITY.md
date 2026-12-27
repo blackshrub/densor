@@ -10,7 +10,8 @@ differ, Redis 7.2 decides. This page lists what is missing, what is different, a
 | Test suite of Valkey 7.2.17 with Densor in place of the server, 80 files, 27 December 2026 | 3,291 pass, 72 fail |
 | Its file for encrypted connections, run with TLS | 6 pass, 3 fail |
 | Its tests for Sentinel, with five Densor servers and five Sentinels of Valkey | 221 of 221 pass |
-| Replication with Redis 8.12.2 and Valkey 9.2.2, in both directions | the same `DEBUG DIGEST` on both sides |
+| Replication with Redis 5.0.14, 6.2.24, 7.0.15, 7.4.12 and 8.12.2, Valkey 8.1.13 and 9.2.2, Redict 7.3.6 and KeyDB 6.3.4: 1,504 keys of every type copied from them, changed, and copied back ([how](SWITCHING.md)) | no difference, key by key |
+| Dragonfly 2.2.1: its file read by Densor, then Dragonfly as a replica of Densor | no difference, key by key |
 | `dump.rdb` and `appendonlydir` of Redis 8.12.2 and Valkey 9.2.2, read by Densor, and the other way | the same `DEBUG DIGEST` |
 
 Two parts of the suite are not in the number. The tests for the cluster (`unit/cluster`) need the cluster, which Densor does not
@@ -46,6 +47,11 @@ data itself is stored in another way.
 **Files.** The log of changes keeps the layout of Redis 7, with a base and parts. When it is switched on and only a `dump.rdb`
 exists, the server loads that file, where Redis starts empty. With `appendfsync everysec` the log is written before the
 replies go out, so a killed process loses no answered write. A power cut can still cost the last second.
+
+`rdb-save-version` is a setting that others do not have. `auto` writes files as Redis 7.2 and later do, `10` as Redis 7.0 and
+`9` as Redis 5.0 to 6.2. With `auto` a replica that leaves with a complete copy, because it cannot read it, gets the next one
+in an older form. Functions and hash fields that expire do not exist in the older forms. When they would be lost, the copy
+stays in the form of today.
 
 **Replication.** `redis.set_repl` cannot send a change only to the log or only to the replicas, because both read the same
 stream. What a client writes on a replica with `replica-read-only no` does not go into that replica's log.

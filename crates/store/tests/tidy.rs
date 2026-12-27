@@ -225,6 +225,10 @@ fn idle_threads_pack() {
 /// moved change, or go. The snapshot still holds what was there when it began.
 #[test]
 fn a_snapshot_keeps_large_values_whose_records_move() {
+    // The cleaner may just have finished a block when the snapshot begins, and then it moves nothing until the end of it.
+    assert!((0..20).any(|_| cleaned_during_a_snapshot()), "no record was moved while the snapshot ran");
+}
+fn cleaned_during_a_snapshot() -> bool {
     const LARGE: usize = 200;
     let s = Store::new(1, 1, 1 << 30, false);
     let mut l = s.local(0);
@@ -259,7 +263,10 @@ fn a_snapshot_keeps_large_values_whose_records_move() {
     let before = places(&l);
     let (snap, _) = s.snapshot(0, || ()).unwrap();
     clean(&s, &mut l);
-    assert!(moved(&before, &places(&l)) > 0, "no record was moved while the snapshot ran");
+    if moved(&before, &places(&l)) == 0 {
+        s.end_snapshot(0, snap);
+        return false;
+    }
     for i in 0..LARGE {
         if i % 2 == 0 {
             grow(&mut l, i, 500..520)
@@ -275,4 +282,5 @@ fn a_snapshot_keeps_large_values_whose_records_move() {
     }) {}
     s.end_snapshot(0, snap);
     assert_eq!(sizes, vec![500; LARGE], "the snapshot holds what came after it");
+    true
 }

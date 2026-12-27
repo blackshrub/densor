@@ -158,6 +158,7 @@ proto-max-bulk-len	m	536870912	1048576..9223372036854775807	D
 rdb-del-sync-files	b	no
 rdb-key-save-delay	i	0	-2147483648..2147483647	H
 rdb-save-incremental-fsync	b	yes
+rdb-save-version	e	auto	auto,9,10
 rdb-version-check	e	strict	strict,relaxed
 rdbchecksum	b	yes		I
 rdbcompression	e	yes	no,yes,lzf,lz4,zstd

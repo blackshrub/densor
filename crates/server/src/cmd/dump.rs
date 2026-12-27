@@ -35,11 +35,13 @@ pub const LIST: List = &[
         Ok(())
     }),
 ];
-/// A value as DUMP gives it. Only hashes with fields that expire need the newer form.
+/// A value as DUMP gives it. Only hashes with fields that expire need the newer form, and older servers an older one.
 pub fn dump(v: &densor_store::value::View) -> Result<Vec<u8>, String> {
-    let mut opt = save::options();
+    let mut opt = save::leaving();
     let newer = matches!(v, densor_store::value::View::Hash(h) if h.min_exp() != u64::MAX);
-    opt.target = if newer { rdb::Target::Valkey } else { rdb::Target::Common };
+    if opt.target.version() >= 11 {
+        opt.target = if newer { rdb::Target::Valkey } else { rdb::Target::Common };
+    }
     save::lend(v, |x| rdb::dump(x, opt)).map_err(|e| e.to_string())
 }
 fn restore(c: &mut Ctx, a: Args) -> Res {

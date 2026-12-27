@@ -39,6 +39,10 @@ pub enum Target {
     /// Version 11: Redis 7.2 and later and every Valkey. A hash with field expiry is refused.
     #[default]
     Common,
+    /// Version 10: Redis 7.0.
+    Redis70,
+    /// Version 9: Redis 5.0 to 6.2 and KeyDB. Functions are left out, these servers have none.
+    Redis5,
     /// Version 12: Redis 7.4 and later.
     Redis,
     /// Version 80: Valkey 9 and later.
@@ -49,6 +53,8 @@ impl Target {
     pub fn version(self) -> u32 {
         match self {
             Target::Common => 11,
+            Target::Redis70 => 10,
+            Target::Redis5 => 9,
             Target::Redis => 12,
             Target::Valkey => 80,
         }
@@ -193,7 +199,22 @@ impl Encoder {
         put_str(self.lp.finish(), &mut self.lzf, out);
     }
 
+    /// Whether the reader knows a form that came with this version.
+    fn since(&self, version: u32) -> bool {
+        self.opt.target.version() >= version
+    }
+
     fn list(&mut self, n: usize, f: Items<'_>, out: &mut Vec<u8>) -> Result<u8, Error> {
+        if !self.since(10) {
+            put_len(n as u64, out);
+            let mut seen = 0;
+            f(&mut |s| {
+                seen += 1;
+                put_str(s, &mut self.lzf, out);
+            });
+            check(n, seen)?;
+            return Ok(1);
+        }
         let mut body = std::mem::take(&mut self.body);
         body.clear();
         self.lp.clear();
@@ -229,7 +250,7 @@ impl Encoder {
 
     fn set(&mut self, n: usize, f: Items<'_>, out: &mut Vec<u8>) -> Result<u8, Error> {
         if n <= INTSET_MAX {
-            let (mut ints, mut seen, mut small) = (Vec::with_capacity(n), 0, n <= SET_MAX);
+            let (mut ints, mut seen, mut small) = (Vec::with_capacity(n), 0, n <= SET_MAX && self.since(11));
             self.lp.clear();
             f(&mut |s| {
                 if ints.len() == seen {
@@ -279,7 +300,7 @@ impl Encoder {
 
     fn zset(&mut self, n: usize, f: Scored<'_>, out: &mut Vec<u8>) -> Result<u8, Error> {
         let (mut seen, mut nan) = (0, false);
-        if n <= ZSET_MAX {
+        if n <= ZSET_MAX && self.since(10) {
             // Servers trust the order of the packed form, so it is made sure here.
             let (mut small, mut sorted) = (true, true);
             let (mut last, mut prev) = (Vec::new(), f64::NEG_INFINITY);
@@ -325,7 +346,7 @@ impl Encoder {
     }
 
     fn hash(&mut self, n: usize, f: Fields<'_>, out: &mut Vec<u8>) -> Result<u8, Error> {
-        let (at, mut seen, mut small, mut first) = (out.len(), 0, n <= HASH_MAX, None::<u64>);
+        let (at, mut seen, mut small, mut first) = (out.len(), 0, n <= HASH_MAX && self.since(10), None::<u64>);
         if small {
             self.lp.clear();
             f(&mut |k, v, t| {
@@ -360,7 +381,9 @@ impl Encoder {
         }
         let first = first.unwrap_or(0);
         match self.opt.target {
-            Target::Common => return Err(Error::Invalid("field expiry needs Target::Redis or Target::Valkey")),
+            Target::Common | Target::Redis70 | Target::Redis5 => {
+                return Err(Error::Invalid("a hash has fields that expire, which files of this version cannot say"));
+            }
             Target::Valkey => put_len(n as u64, out),
             Target::Redis => out.extend_from_slice(&first.to_le_bytes()),
         }
@@ -452,15 +475,19 @@ impl Encoder {
             return Err(Error::Invalid("stream entries out of order, without fields or over 1 GB"));
         }
         put_len(s.len as u64, out);
-        for id in [s.last_id, s.first_id, s.max_deleted_id] {
-            put_id(id, out);
+        put_id(s.last_id, out);
+        if self.since(10) {
+            put_id(s.first_id, out);
+            put_id(s.max_deleted_id, out);
+            put_len(s.entries_added, out);
         }
-        put_len(s.entries_added, out);
         put_len(s.groups.len() as u64, out);
         for g in s.groups {
             put_str(&g.name, &mut self.lzf, out);
             put_id(g.last_id, out);
-            put_len(g.entries_read.unwrap_or(u64::MAX), out);
+            if self.since(10) {
+                put_len(g.entries_read.unwrap_or(u64::MAX), out);
+            }
             put_len(g.pending.len() as u64, out);
             let mut owned = vec![vec![]; g.consumers.len()];
             for p in &g.pending {
@@ -474,12 +501,18 @@ impl Encoder {
             for (c, ids) in g.consumers.iter().zip(&owned) {
                 put_str(&c.name, &mut self.lzf, out);
                 out.extend_from_slice(&c.seen_ms.to_le_bytes());
-                out.extend_from_slice(&c.active_ms.unwrap_or(u64::MAX).to_le_bytes());
+                if self.since(11) {
+                    out.extend_from_slice(&c.active_ms.unwrap_or(u64::MAX).to_le_bytes());
+                }
                 put_len(ids.len() as u64, out);
                 ids.iter().for_each(|id| out.extend_from_slice(id));
             }
         }
-        Ok(21)
+        Ok(match self.opt.target {
+            Target::Redis5 => 15,
+            Target::Redis70 => 19,
+            _ => 21,
+        })
     }
 
     fn end_node(&mut self, count: usize, master: StreamId, body: &mut Vec<u8>) {
@@ -529,6 +562,9 @@ impl Writer {
     }
 
     pub fn function(&mut self, code: &[u8]) {
+        if !self.enc.since(10) {
+            return;
+        }
         self.out.push(245);
         put_str(code, &mut self.enc.lzf, &mut self.out);
     }
@@ -565,7 +601,14 @@ impl Writer {
     ) -> Result<(), Error> {
         let (&t, body) = value.split_first().ok_or(EMPTY)?;
         let target = self.enc.opt.target;
-        if !(t <= 21 || (t == 22 && target == Target::Valkey) || (matches!(t, 24 | 25) && target == Target::Redis)) {
+        let known = match target {
+            Target::Redis5 => t <= 15,
+            Target::Redis70 => t <= 19,
+            Target::Common => t <= 21,
+            Target::Valkey => t <= 22,
+            Target::Redis => t <= 21 || matches!(t, 24 | 25),
+        };
+        if !known {
             return Err(Error::Invalid("value type is not part of the version of this file"));
         }
         self.prefix(expire_ms, access);
@@ -616,10 +659,10 @@ pub fn encode(v: ValueRef<'_>, opt: Options) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-/// A DUMP payload, version 11 unless a hash has field expiry.
+/// A DUMP payload, version 11 unless a hash has field expiry or the reader is older.
 pub fn dump(v: ValueRef<'_>, opt: Options) -> Result<Vec<u8>, Error> {
     let mut out = encode(v, opt)?;
-    let version = if out[0] > 21 { opt.target.version() } else { 11 };
+    let version = if out[0] > 21 { opt.target.version() } else { opt.target.version().min(11) };
     out.extend_from_slice(&(version as u16).to_le_bytes());
     let sum = crc64(0, &out);
     out.extend_from_slice(&sum.to_le_bytes());

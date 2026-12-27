@@ -170,8 +170,8 @@ fn tell(c: &mut Ctx, a: Args) -> Res {
                 side.eof |= is(v, "eof");
                 side.psync2 |= is(v, "psync2");
             }
-            // Which version the replica has. All get the same.
-            _ if is(what, "version") => {}
+            // Which version the replica has. Who says it reads the files of today.
+            _ if is(what, "version") => side.known = true,
             _ if is(what, "rdb-only") => match number()? {
                 n @ (0 | 1) => side.copy_only = n == 1,
                 _ => return Err("ERR value is out of range, value must between 0 and 1".into()),
@@ -187,7 +187,11 @@ fn tell(c: &mut Ctx, a: Args) -> Res {
                     side.no_functions = false;
                 }
             }
-            _ => return Err(format!("ERR Unrecognized REPLCONF option: {}", text::lossy(what)).into()),
+            _ => {
+                // Only KeyDB names itself in this way, and goes on after a refusal.
+                side.keydb |= is(what, "uuid");
+                return Err(format!("ERR Unrecognized REPLCONF option: {}", text::lossy(what)).into());
+            }
         }
     }
     c.out.ok();

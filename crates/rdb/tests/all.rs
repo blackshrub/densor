@@ -113,10 +113,34 @@ impl Sink for Got {
     }
 }
 
+/// What is left of a value in a file of an older version.
+fn aged(v: Value, target: Target) -> Value {
+    let Value::Stream(mut s) = v else { return norm(v) };
+    if target.version() < 11 {
+        s.groups.iter_mut().flat_map(|g| &mut g.consumers).for_each(|c| c.active_ms = Some(c.seen_ms));
+    }
+    if target.version() < 10 {
+        s.first_id = s.entries.first().map_or(StreamId::default(), |e| e.0);
+        s.max_deleted_id = StreamId::default();
+        s.entries_added = s.entries.len() as u64;
+        // A group that has read everything has read as many as there are.
+        let (last, first, all) = (s.last_id, s.first_id, s.entries_added);
+        for g in &mut s.groups {
+            g.entries_read = match () {
+                () if g.last_id == last => Some(all),
+                () if g.last_id < first => Some(0),
+                () if g.last_id == first => Some(1),
+                () => None,
+            };
+        }
+    }
+    norm(Value::Stream(s))
+}
+
 #[test]
 fn round_trips() {
     let mut r = Rng(42);
-    for target in [Target::Common, Target::Redis, Target::Valkey] {
+    for target in [Target::Redis5, Target::Redis70, Target::Common, Target::Redis, Target::Valkey] {
         for compress in [false, true] {
             let opt = Options { target, compress };
             let (mut w, mut part, mut want) = (Writer::new(opt), Writer::fragment(opt), vec![]);
@@ -126,9 +150,9 @@ fn round_trips() {
             w.function(b"code");
             let mut file = vec![];
             for i in 0..210 {
-                let v = r.value(i % 7, target != Target::Common);
+                let v = r.value(i % 7, matches!(target, Target::Redis | Target::Valkey));
                 let back = restore(&v.with_ref(|v| dump(v, opt)).unwrap()).unwrap();
-                assert_eq!(norm(back), norm(v.clone()), "{i}");
+                assert_eq!(norm(back), aged(v.clone(), target), "{i}");
                 let e = (i % 3 == 0).then_some(i as u64 + (1 << 40));
                 let a = [Access::Unknown, Access::Freq(9), Access::IdleSecs(500)][i % 3];
                 let k = format!("key{i}").into_bytes();
@@ -136,7 +160,7 @@ fn round_trips() {
                     0 => v.with_ref(|v| w.key(&k, v, e, a)).unwrap(),
                     _ => w.key_encoded(&k, &v.with_ref(|v| encode(v, opt)).unwrap(), e, a).unwrap(),
                 }
-                want.push((k, norm(v), e, a));
+                want.push((k, aged(v, target), e, a));
                 if i % 40 == 0 {
                     file.extend_from_slice(w.bytes());
                     w.clear();
@@ -153,7 +177,7 @@ fn round_trips() {
             for cap in [1, 7, 100, 4096, 1 << 20] {
                 let (mut got, mut input) = (Got::default(), BufReader::with_capacity(cap, Cursor::new(&file)));
                 assert_eq!(read(&mut input, &mut got, true).unwrap(), size);
-                assert_eq!(got.1, ["db300", "code"]);
+                assert_eq!(got.1, if target == Target::Redis5 { &["db300"][..] } else { &["db300", "code"] });
                 assert!(got.0 == want);
                 let mut rest = vec![];
                 std::io::Read::read_to_end(&mut input, &mut rest).unwrap();

@@ -280,9 +280,24 @@ fn stream(x: &rdb::Stream) -> Stream {
 
 // ---- writing
 
+/// Some hash has or had fields that expire. Files before those of Valkey 9 cannot say it.
+pub fn fields_expire() -> bool {
+    FIELD_EXPIRY.load(Relaxed)
+}
+/// In the form that this server and others of today read.
 pub fn options() -> Options {
     let target = if FIELD_EXPIRY.load(Relaxed) { Target::Valkey } else { Target::Common };
     Options { target, compress: srv().config.text("rdbcompression") != "no" }
+}
+/// For what leaves this server: in the older form that `rdb-save-version` asks for.
+pub fn leaving() -> Options {
+    let mut opt = options();
+    match srv().config.text("rdb-save-version").as_str() {
+        "9" => opt.target = Target::Redis5,
+        "10" => opt.target = Target::Redis70,
+        _ => {}
+    }
+    opt
 }
 /// What turns records into the bytes of a file. Every thread that helps has its own.
 pub trait Form {
@@ -340,9 +355,9 @@ pub fn write_snapshot(
     extra: &Head,
     libs: &[Vec<u8>],
     stop: &AtomicBool,
+    opt: Options,
     put: Put,
 ) -> Result<(), String> {
-    let opt = options();
     let mut w = Writer::new(opt);
     head(&mut w, extra, libs);
     for (n, keys, timed) in snap.sizes().into_iter().filter(|s| s.1 > 0) {
@@ -369,15 +384,15 @@ pub fn write_snapshot(
     flush(&mut w)
 }
 /// What comes before the data, and no data.
-pub fn write_head(extra: &Head, libs: &[Vec<u8>], put: Put) -> Result<(), String> {
-    let mut w = Writer::new(options());
+pub fn write_head(extra: &Head, libs: &[Vec<u8>], opt: Options, put: Put) -> Result<(), String> {
+    let mut w = Writer::new(opt);
     head(&mut w, extra, libs);
     w.end();
     put(w.bytes()).map_err(|e| text::os(&e))
 }
 /// A file without any data.
 pub fn write_empty(put: Put) -> Result<(), String> {
-    write_head(&vec![("aof-base", "1".into())], &[], put)
+    write_head(&vec![("aof-base", "1".into())], &[], options(), put)
 }
 /// Several threads turn a snapshot into bytes, and `take` gets them in pieces.
 pub fn each_part<F: Form>(
@@ -532,9 +547,10 @@ fn save(me: usize) -> Result<(), String> {
     let mut part = tmp.clone();
     part.set_extension("part");
     // Only a save that nobody stopped may take the place of the last one.
-    let r = replace(&tmp, &part, |put| write_snapshot(&snap, &extra, &libs, &sv.save.stop, put)).and_then(|()| {
+    let (stop, opt) = (&sv.save.stop, leaving());
+    let r = replace(&tmp, &part, |put| write_snapshot(&snap, &extra, &libs, stop, opt, put)).and_then(|()| {
         let _one = LAST_STEP.lock().unwrap();
-        let r = if sv.save.stop.load(SeqCst) { Err(STOPPED.into()) } else { rename(&tmp, &to) };
+        let r = if stop.load(SeqCst) { Err(STOPPED.into()) } else { rename(&tmp, &to) };
         if r.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -554,7 +570,7 @@ pub fn save_alone() -> Result<(), String> {
     sv.save.stop.store(true, SeqCst);
     let _one = LAST_STEP.lock().unwrap();
     replace(&to, &tmp, |put| {
-        let mut w = Writer::new(options());
+        let mut w = Writer::new(leaving());
         head(&mut w, &vec![], &script::libraries());
         let mut p = Packer::new(w);
         let mut r = Ok(());
