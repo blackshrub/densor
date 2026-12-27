@@ -4,7 +4,7 @@ use crate::command::Command;
 use crate::config;
 use crate::exec::{Args, Ctx, Fail, NO_KEY, NOT_INT, Nil, Res, SYNTAX, Thread, Why};
 use crate::notify::GENERIC;
-use crate::server::srv;
+use crate::server::{gate, srv};
 use crate::text;
 use densor_store::bytes::IntText;
 use densor_store::epoch::worked;
@@ -483,6 +483,7 @@ fn flush(c: &mut Ctx, a: Args, one: Option<usize>) -> Res {
         2 if is(a[1], "async") || is(a[1], "sync") => is(a[1], "sync"),
         _ => return Err(SYNTAX),
     };
+    crate::takeover::emptied(one);
     empty(c, one);
     // It counts as a change before the save, which starts to count anew.
     c.t.st.dirty.add(1);
@@ -518,6 +519,9 @@ pub fn empty_all(t: &mut Thread, one: Option<usize>) {
 fn swap(c: &mut Ctx, a: Args) -> Res {
     if config::CLUSTER.on() {
         return Err("ERR SWAPDB is not allowed in cluster mode".into());
+    }
+    if c.sv.has(gate::TAKEOVER) {
+        return Err("ERR SWAPDB is not allowed while data comes from another server".into());
     }
     let x = text::int(a[1]).ok_or("ERR invalid first DB index")?;
     let y = text::int(a[2]).ok_or("ERR invalid second DB index")?;

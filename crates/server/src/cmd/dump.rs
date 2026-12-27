@@ -115,7 +115,7 @@ fn restore(c: &mut Ctx, a: Args) -> Res {
     c.out.ok();
     Ok(())
 }
-fn read(b: &[u8]) -> Result<rdb::Value, rdb::Error> {
+pub fn read(b: &[u8]) -> Result<rdb::Value, rdb::Error> {
     if let [.., low, high, _, _, _, _, _, _, _, _] = *b {
         save::readable(u16::from_le_bytes([low, high]).into())?;
     }

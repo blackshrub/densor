@@ -13,8 +13,12 @@ use std::time::{Duration, Instant};
 mod check;
 #[path = "server/cluster.rs"]
 mod cluster;
+#[path = "server/http.rs"]
+mod http;
 #[path = "server/load.rs"]
 mod load;
+#[path = "server/takeover.rs"]
+mod takeover;
 #[path = "server/tls.rs"]
 mod tls;
 
@@ -896,6 +900,24 @@ fn a_long_request_delays_only_its_sender() {
         }
         assert!(n >= 10, "only {n} requests of another client got a reply during {words:?}");
     }
+}
+/// What serves others during a long request is made at that moment, and knows the time from the start.
+#[test]
+fn a_key_that_comes_during_a_long_request_keeps_its_end() {
+    let s = Server::start(&["--threads", "1"]);
+    let (mut first, mut slow, mut c) = (s.client(), s.client(), s.client());
+    [&mut slow, &mut c].iter_mut().for_each(|c| drop(c.ask(&["ping"])));
+    // Both are there when the thread looks again.
+    first.send(&["debug", "sleep", "0.05"]);
+    sleep(Duration::from_millis(20));
+    busy(&mut slow, 100);
+    c.send(&["set", "k", "v", "ex", "1000"]);
+    c.send(&["pttl", "k"]);
+    assert_eq!(c.answer().unwrap(), "OK");
+    let left: i64 = c.answer().unwrap().parse().unwrap();
+    assert!((990_000..=1_000_000).contains(&left), "{left} ms are left");
+    assert_eq!(slow.answer().unwrap(), "done");
+    assert_eq!(c.ask(&["exists", "k"]), "1");
 }
 /// Whoever has seen the reply to QUIT can count on it that nobody finds that client any more.
 #[test]

@@ -149,7 +149,7 @@ export const from: From[] = [
     short: 'Your cluster',
     state: 'next',
     steps: front('all primaries of the cluster'),
-    proof: 'This is what we build now. One Densor holds what several primaries hold, and answers clients in cluster mode, so that they stay as they are.',
+    proof: 'One Densor holds what several primaries hold. Clients in cluster mode work with it already: redis-py and ioredis counted while two servers changed their roles four times, and no answer was lost. The way over for the data is what we build now.',
   },
   {
     id: 'garnet',

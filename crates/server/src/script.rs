@@ -888,6 +888,9 @@ impl Run {
             let e = acl::denied(t.now, c, cmd, a, e, "lua");
             return Err(format!("ACL failure in script: {}", e.strip_prefix("NOPERM ").unwrap_or(&e)).into());
         }
+        if sv.has(gate::TAKEOVER) {
+            crate::takeover::inside(c.db, cmd, a)?;
+        }
         if self.read_only && cmd.has(flag::WRITE | flag::MAY_REPLICATE) {
             return Err("Write commands are not allowed from read-only scripts.".into());
         }

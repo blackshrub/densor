@@ -26,6 +26,8 @@ pub mod gate {
     pub const BUSY: u32 = 1 << 8;
     /// The data of a primary comes in, and clients see the old data until all of it is here.
     pub const ASIDE: u32 = 1 << 9;
+    /// Some keys may still be on the server that this one takes over from.
+    pub const TAKEOVER: u32 = 1 << 10;
 }
 
 /// A counter that one thread changes and all may read.
@@ -390,7 +392,12 @@ pub mod helper {
     pub const COPY: usize = 4;
     /// Hands keys over to other servers.
     pub const MOVE: usize = 5;
-    pub const ALL: usize = 6;
+    /// Fetches keys that clients wait for from an older server.
+    pub const FETCH: usize = 6;
+    /// Finds all others there. The threads from `BRING` on bring them.
+    pub const FILL: usize = 7;
+    pub const BRING: usize = 8;
+    pub const ALL: usize = 12;
 }
 impl Server {
     /// Makes the one server of this process.
