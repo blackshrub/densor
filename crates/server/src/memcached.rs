@@ -9,6 +9,8 @@ pub enum Parsed<'a> {
     Say { text: &'static str, end: usize, close: bool },
     /// `mc.get` for each key, then `END`.
     Get { keys: Vec<&'a [u8]>, cas: bool, end: usize },
+    /// A web browser was tricked into talking to us.
+    Web,
     /// A command of `cmd/memcached.rs`. `quiet`: the client does not wait for an answer.
     Run { words: Vec<&'a [u8]>, quiet: bool, end: usize },
 }
@@ -73,6 +75,7 @@ pub fn parse(b: &[u8], limit: usize) -> Parsed<'_> {
         [b"version", ..] => say("VERSION 1.6.41-densor\r\n"),
         [b"verbosity", _, ..] => refuse("OK\r\n", end, false),
         [b"quit", ..] => Parsed::Say { text: "", end, close: true },
+        [w, ..] if w.eq_ignore_ascii_case(b"post") || w.eq_ignore_ascii_case(b"host:") => Parsed::Web,
         _ => say("ERROR\r\n"),
     }
 }
@@ -146,6 +149,9 @@ mod tests {
             ("delete k 0 noreply\r\n", run(&["mc.delete", "k"], true, 20)),
             ("delete k 1\r\n", say(BAD, 12, false)),
             ("quit\r\n", say("", 6, true)),
+            ("GET / HTTP/1.1\r\n", say("ERROR\r\n", 16, false)),
+            ("Host: localhost:11211\r\n", Parsed::Web),
+            ("POST / HTTP/1.1\r\n", Parsed::Web),
             ("\r\n", say("ERROR\r\n", 2, false)),
         ] {
             assert_eq!(parse(b.as_bytes(), 100), want, "{b:?}");

@@ -1658,9 +1658,7 @@ impl Worker {
                         Some(w) => {
                             let a: Vec<&[u8]> = w.iter().map(|x| &x[..]).collect();
                             if a[0].eq_ignore_ascii_case(b"post") || a[0].eq_ignore_ascii_case(b"host:") {
-                                // A web browser was tricked into talking to us.
-                                crate::log::warn("Possible SECURITY ATTACK detected: a web request came in");
-                                c.flags |= state::CLOSING;
+                                web(c);
                                 break;
                             }
                             self.one(c, None, 0, &a);
@@ -1729,6 +1727,10 @@ impl Worker {
                         end_after_reply(c);
                     }
                     end
+                }
+                Parsed::Web => {
+                    web(c);
+                    break;
                 }
                 Parsed::Get { keys, cas, end } => {
                     let run = |k: &&[u8]| {
@@ -2277,6 +2279,11 @@ pub fn is_missing(e: &std::io::Error) -> bool {
 pub fn is_stranger(addr: &str) -> bool {
     let near = addr.starts_with("127.") || addr.starts_with("[::1]");
     config::PROTECTED.on() && !near && srv().acl.default_user().logs_in_alone()
+}
+/// A web browser was tricked into talking to us.
+fn web(c: &mut Client) {
+    crate::log::warn("Possible SECURITY ATTACK detected: a web request came in");
+    c.flags |= state::CLOSING;
 }
 /// Opens the sockets that `bind`, `port`, `tls-port` and `memcached-port` ask for, keeps those that are open and closes
 /// the others.
