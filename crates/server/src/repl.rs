@@ -673,8 +673,10 @@ pub fn sync(c: &mut Ctx, from: Option<(&[u8], &[u8])>) -> Res {
     if c.me.flags & state::REPLICA != 0 {
         return Ok(());
     }
-    if c.sv.failover.runs() {
-        return Err("NOMASTERLINK Can't SYNC while failing over".into());
+    // Who was here and lost the link may come back: this server may be waiting for exactly that one.
+    let roles_change = || Err("NOMASTERLINK Can't SYNC while failing over".into());
+    if c.sv.failover.goes() {
+        return roles_change();
     }
     if c.sv.has(gate::REPLICA) && !linked() {
         return Err("NOMASTERLINK Can't SYNC while not connected with my master".into());
@@ -702,6 +704,10 @@ pub fn sync(c: &mut Ctx, from: Option<(&[u8], &[u8])>) -> Res {
         if go_on(c, &r, id, at) {
             return Ok(());
         }
+    }
+    // Writes would wait for the whole copy.
+    if c.sv.failover.runs() {
+        return roles_change();
     }
     c.sv.repl.syncs[0].fetch_add(1, Relaxed);
     enlist(c, r);

@@ -210,10 +210,17 @@ fn follows(r: &Server, p: &Server) {
     });
 }
 /// Gives an order to one server, after which `first` leads and `second` follows it.
-fn change(at: &Server, order: &[&str], first: &Server, second: &Server) {
+fn order(at: &Server, order: &[&str], first: &Server, second: &Server) {
     assert_eq!(tcp(at).ask(order), "OK", "{order:?}");
     follows(second, first);
-    sleep(Duration::from_millis(100));
+}
+/// The same with two servers only.
+fn change(at: &Server, what: &[&str], first: &Server, second: &Server) {
+    order(at, what, first, second);
+    // The link stays. In a moment without it the old primary is in no list, and nobody could give it the role back.
+    let begun = first.info("sync_partial_ok");
+    sleep(Duration::from_millis(250));
+    assert_eq!(first.info("sync_partial_ok"), begun, "{what:?}");
 }
 /// Asks like a client of a cluster: it goes where a server sends it and stays there. Some give up after three times.
 fn go(c: &mut Client<TcpStream>, a: &[&str]) -> String {
@@ -323,11 +330,11 @@ fn other_replicas_follow_the_new_primary() {
     assert_eq!(tcp(&first).ask(&["CLUSTER", "REPLICATE", &own]), "OK");
     assert_eq!(tcp(&p).ask(&["CLUSTER", "REPLICATE", &own]), "ERR Can't replicate myself");
     assert_eq!(tcp(&p).ask(&["CLUSTER", "REPLICATE", "x"]), "ERR Unknown node x");
-    change(&p, &["CLUSTER", "REPLICATE", &other], &first, &p);
+    order(&p, &["CLUSTER", "REPLICATE", &other], &first, &p);
     follows(&second, &first);
     assert_eq!(go(&mut tcp(&second), &["SET", "foo", "1"]), "OK");
     until("both follow", || first.info("connected_slaves") == "2");
-    change(&second, &["CLUSTER", "FAILOVER"], &second, &first);
+    order(&second, &["CLUSTER", "FAILOVER"], &second, &first);
     follows(&p, &second);
     assert_eq!(go(&mut tcp(&p), &["INCR", "foo"]), "2");
 }

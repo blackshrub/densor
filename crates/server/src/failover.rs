@@ -20,7 +20,11 @@ struct Plan {
     /// When to stop waiting (0: never), and whether to go on with what the replica has then.
     until: u64,
     force: bool,
+    /// Since when no replica is here that could take over (0: one is).
+    gone: u64,
 }
+/// How long to wait for a replica that is not connected any more. Writes wait all that time.
+const GONE: u64 = 5000;
 #[derive(Default)]
 pub struct Failover {
     stage: AtomicU8,
@@ -70,7 +74,7 @@ impl Failover {
                 }
                 None => log::note("FAILOVER requested to any replica."),
             }
-            *p = Plan { to, until: if ms == 0 { 0 } else { c.now + ms }, force };
+            *p = Plan { to, until: if ms == 0 { 0 } else { c.now + ms }, force, gone: 0 };
             self.stage.store(STARTS, SeqCst);
         }
         // Nothing changes any more when this returns, so what the replicas need is certain.
@@ -91,12 +95,22 @@ impl Failover {
             if self.stage.load(SeqCst) != WAITS {
                 return;
             }
-            let (at, late) = (repl::needed(), p.until != 0 && p.until <= clock::now_ms());
-            let mut l = repl::replicas().into_iter().filter(|r| r.online && r.offset >= at);
-            let ready = match &p.to {
-                Some((host, port)) => l.find(|r| r.port == *port && r.ip.eq_ignore_ascii_case(host)),
-                None => l.next(),
+            let (now, at) = (clock::now_ms(), repl::needed());
+            let late = p.until != 0 && p.until <= now;
+            let mut l = repl::replicas();
+            l.retain(|r| r.online);
+            if let Some((host, port)) = &p.to {
+                l.retain(|r| r.port == *port && r.ip.eq_ignore_ascii_case(host));
+            }
+            p.gone = if !l.is_empty() {
+                0
+            } else if p.gone == 0 {
+                now
+            } else {
+                p.gone
             };
+            let gone = p.gone != 0 && now >= p.gone + GONE;
+            let ready = l.into_iter().find(|r| r.offset >= at);
             let to = match (ready, &p.to) {
                 (Some(r), _) => {
                     log::note(&format!("Failover target {}:{} is synced, failing over.", r.ip, r.port));
@@ -109,6 +123,11 @@ impl Failover {
                 _ if late => {
                     drop(p);
                     self.stop(t, "Replica never caught up before timeout");
+                    return;
+                }
+                _ if gone => {
+                    drop(p);
+                    self.stop(t, "The replica left and did not come back");
                     return;
                 }
                 _ => return,

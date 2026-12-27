@@ -212,8 +212,10 @@ fn tell(c: &mut Ctx, a: Args) -> Res {
                 if told.is_none() {
                     return Err("ERR Invalid address in REPLCONF densor-address".into());
                 }
-                (side.address, side.told) = (told, Address::own().line());
-                c.out.status(&format!("OK {}", side.told));
+                let own = Address::own();
+                c.out.status(&format!("OK {}", own.line()));
+                side.told = own.for_asker(told.as_ref()).line();
+                side.address = told;
                 return Ok(());
             }
             _ if is(what, "rdb-only") => match number()? {

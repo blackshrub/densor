@@ -94,6 +94,12 @@ impl Address {
     pub fn for_primary() -> String {
         Address { of: None, ..Address::own() }.line()
     }
+    /// What the server that asked has to hear again when it changes. That this one follows the asker is not part of it:
+    /// they change places right now.
+    pub fn for_asker(mut self, asker: Option<&Address>) -> Address {
+        self.of = self.of.filter(|of| asker.is_none_or(|a| a.run != of.2));
+        self
+    }
     pub fn line(&self) -> String {
         let mut l = format!("{} {} {}", self.run, self.plain, self.tls);
         for x in self.ips.iter().chain([&self.name]) {
