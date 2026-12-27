@@ -200,6 +200,52 @@ pub fn ask_role() -> Result<(), &'static str> {
     call();
     Ok(())
 }
+/// The group chose this leader. Copies from it from now on.
+pub fn copy_from(t: &mut Thread, host: &str, port: u16) {
+    {
+        let _alone = srv().store.epochs.stop_world(t.id);
+        leave_role(t);
+        go_to(Some((host.into(), port)), CONNECT, NONE);
+    }
+    changed_roles();
+    start();
+    call();
+}
+/// Follows nobody, and does not lead either. All other threads are stopped.
+pub fn rest(t: &mut Thread) {
+    leave_role(t);
+    go_to(None, NONE, NONE);
+}
+/// Follows nobody, because this server is about to lead. All other threads are stopped.
+pub fn leave() {
+    go_to(None, NONE, NONE);
+    srv().link.down.store(0, SeqCst);
+}
+fn leave_role(t: &mut Thread) {
+    if !srv().has(gate::REPLICA) {
+        goes_along();
+        t.feeding = false;
+    }
+}
+/// The stream comes from others now, and goes on where it is. All other threads are stopped.
+pub fn goes_along() {
+    let sv = srv();
+    repl::want(feed::COPY);
+    sv.feed.want(feed::RAW, true);
+    // The stream of a server that led until now starts with a choice of the database.
+    sv.link.db.store(0, SeqCst);
+    // In a group the leader decides whether our data belongs to its history.
+    sv.link.known.store(true, SeqCst);
+    sv.gate(gate::REPLICA, true);
+}
+/// The version of the link once it goes to another server.
+pub fn next_version() -> u64 {
+    srv().link.version.load(SeqCst) + 1
+}
+pub fn changed_roles() {
+    repl::adjust();
+    let _ = cron::oom_score();
+}
 fn part(t: &mut Thread, role: u8) {
     let sv = srv();
     if !sv.has(gate::REPLICA) {
@@ -244,8 +290,7 @@ fn go_to(to: Option<(String, u16)>, s: u8, role: u8) {
 }
 fn changed(setting: &str) {
     srv().config.find("replicaof").expect("a known setting").put(setting);
-    repl::adjust();
-    let _ = cron::oom_score();
+    changed_roles();
 }
 /// Clients that wait would wait for changes that others make now.
 pub fn unblock(t: &mut Thread) {
@@ -303,7 +348,7 @@ pub fn start() {
 /// The address of our side of the link that was opened last.
 static HERE: Mutex<String> = Mutex::new(String::new());
 /// What a replica tells its primary: its address, empty if the one of the link is right, and its port.
-fn announced() -> (String, u16) {
+pub fn announced() -> (String, u16) {
     let c = &srv().config;
     let cluster = crate::config::CLUSTER.on();
     let of_cluster = |n: &&&str| cluster || !n.starts_with("cluster-");
@@ -354,7 +399,10 @@ pub fn is_up() -> bool {
 /// The first fields of INFO about replication.
 pub fn info(f: &mut dyn FnMut(&str, String)) {
     let (sv, l, now) = (srv(), &srv().link, clock::now_ms());
-    let Some((host, port)) = l.to.lock().unwrap().clone() else { return f("role", "master".into()) };
+    let Some((host, port)) = l.to.lock().unwrap().clone() else {
+        // In a group a server can wait for the choice of a leader.
+        return f("role", if sv.has(gate::REPLICA) { "slave" } else { "master" }.into());
+    };
     let s = l.now();
     let known = s == UP || l.known.load(SeqCst);
     let at = if known { sv.feed.position() } else { 1 };
@@ -854,6 +902,10 @@ impl Wire {
         }
         encode(&mut all, &[b"REPLCONF", b"capa", b"eof", b"capa", b"psync2"]);
         encode(&mut all, &[b"REPLCONF", b"version", crate::cmd::info::VERSION.as_bytes()]);
+        let member = sv.group.on().then(|| sv.group.hello(self.version).ok_or(Stop::Changed)).transpose()?;
+        if let Some(m) = &member {
+            encode(&mut all, &[b"REPLCONF", b"densor-group", m.as_bytes()]);
+        }
         let mine = if config::CLUSTER.on() { Address::for_primary() } else { String::new() };
         if !mine.is_empty() {
             encode(&mut all, &[b"REPLCONF", b"densor-address", mine.as_bytes()]);
@@ -866,17 +918,26 @@ impl Wire {
             }
         }
         let mut l = String::new();
-        for what in ["listening-port", "ip-address", "capa", "version", "densor-address"] {
-            if what == "ip-address" && ip.is_empty() || what == "densor-address" && mine.is_empty() {
+        for what in ["listening-port", "ip-address", "capa", "version", "densor-group", "densor-address"] {
+            let said = match what {
+                "ip-address" => !ip.is_empty(),
+                "densor-group" => member.is_some(),
+                "densor-address" => !mine.is_empty(),
+                _ => true,
+            };
+            if !said {
                 continue;
             }
             l = self.line()?;
+            if what == "densor-group" && l.starts_with('-') {
+                return lost(format!("The leader of the group does not take this server: {l}"));
+            }
             if l.starts_with('-') {
                 log::note(&format!("(Non critical) Master does not understand REPLCONF {what}: {l}"));
             }
         }
         let Some(a) = l.strip_prefix("+OK ").and_then(|l| Address::read(l.as_bytes())) else { return Ok(()) };
-        if let Some((host, port)) = a.primary() {
+        if let Some((host, port)) = a.primary().filter(|_| member.is_none()) {
             return Err(Stop::Elsewhere(host, port));
         }
         self.mine = mine;
@@ -1101,6 +1162,9 @@ impl Wire {
             // From here on nobody can choose another primary.
             let _alone = sv.store.epochs.stop_world(me);
             self.look()?;
+            if sv.group.on() && !sv.group.loses(self.version) {
+                return lost("The leader of the group changed, so this copy is of no use.");
+            }
             let same = aside && past.as_ref().is_some_and(|p| p.id == sv.repl.names.lock().unwrap().id);
             sv.gate(if same { gate::ASIDE } else { gate::LOADING }, true);
             if !aside {
@@ -1116,12 +1180,15 @@ impl Wire {
             r.t.now = clock::now_ms();
             let _alone = sv.store.epochs.stop_world(me);
             crate::cmd::keys::empty_all(r.t, None);
+            if sv.group.on() {
+                sv.group.empty();
+            }
         }
         self.alive();
         log::note("MASTER <-> REPLICA sync: Loading DB in memory");
         let begun = clock::mono_ms();
         let done = self.load(r, aside, file.as_deref(), mark, size);
-        let (keys, db) = match done {
+        let (keys, db, terms) = match done {
             Ok(x) => x,
             Err(e) => {
                 let from = if file.is_some() { "disk" } else { "socket" };
@@ -1157,6 +1224,9 @@ impl Wire {
             }
             link.forget_own();
             repl::move_to(&past);
+            if sv.group.on() {
+                sv.group.moved(terms);
+            }
             link.db.store(db, SeqCst);
             link.known.store(!self.old, SeqCst);
             if file.is_some() {
@@ -1189,7 +1259,8 @@ impl Wire {
         repl::wake();
         Ok(())
     }
-    /// Reads the copy into the store. Returns the number of keys, and the database that the stream goes on with.
+    /// Reads the copy into the store. Returns the number of keys, the database that the stream goes on with, and the
+    /// leaders of a group that wrote it.
     fn load(
         &mut self,
         r: &mut Runner,
@@ -1197,7 +1268,7 @@ impl Wire {
         file: Option<&std::path::Path>,
         mark: Option<&str>,
         size: u64,
-    ) -> Result<(u64, usize), String> {
+    ) -> Result<(u64, usize, densor_group::Past), String> {
         let sv = srv();
         let mut l = save::Loader::new(r.t, true);
         l.aside = aside;
@@ -1219,6 +1290,7 @@ impl Wire {
         let db = l.aux.iter().find(|a| a.0 == b"repl-stream-db").and_then(|a| text::int(&a.1));
         let db = db.map_or(0, |n| n.clamp(0, sv.store.dbs() as i64 - 1) as usize);
         let keys = l.keys;
+        let terms = l.aux.iter().find_map(|(k, v)| crate::group::of_head(k, v)).unwrap_or_default();
         if file.is_none() {
             match mark {
                 None if end != size => return Err(format!("the copy has {end} bytes instead of {size}")),
@@ -1235,7 +1307,7 @@ impl Wire {
         if aside {
             script::load_libraries(&l.libraries, script::Policy::Flush)?;
         }
-        Ok((keys, db))
+        Ok((keys, db, terms))
     }
 
     // ---- the stream
@@ -1260,7 +1332,9 @@ impl Wire {
             }
             // A primary that holds its writes until we have everything, as FAILOVER does, hears it soon.
             let next = |told: u64, at: u64| told + if at == place(r) { 1000 } else { SOON };
-            if synced || now >= next(told, at) {
+            // The leader of a group answers its clients when it hears this.
+            let member = sv.group.on() && at != place(r) && self.owes_nothing(place(r));
+            if synced || member || now >= next(told, at) {
                 (told, at) = (now, place(r));
                 r.me.show();
                 r.me.info.last.store(now, Relaxed);
@@ -1318,6 +1392,17 @@ impl Wire {
             self.wait(events, end.saturating_sub(clock::now_ms()));
         }
     }
+    /// Whether a leader can hear now that everything before this place is here. If the disk has to have it first, the disk
+    /// is asked, and it calls this thread.
+    fn owes_nothing(&self, at: u64) -> bool {
+        let sv = srv();
+        if !sv.group.asks_disk() || sv.log.synced() >= at {
+            return true;
+        }
+        sv.link.owes.store(at.max(1), SeqCst);
+        sv.log.sync_soon(at);
+        false
+    }
     /// Tells how far we are.
     fn ack(&mut self, r: &Runner) -> Result<(), Stop> {
         let at = r.past.as_ref().map_or(0, |p| p.at);
@@ -1329,10 +1414,15 @@ impl Wire {
         }
         let sv = srv();
         let (a, disk) = (at.to_string(), sv.log.synced().min(at).to_string());
-        match sv.log.whole() {
-            true => self.ask(&[b"REPLCONF", b"ACK", a.as_bytes(), b"FACK", disk.as_bytes()]),
-            false => self.ask(&[b"REPLCONF", b"ACK", a.as_bytes()]),
+        let mut words = vec![&b"REPLCONF"[..], b"ACK", a.as_bytes()];
+        if sv.log.whole() {
+            words.extend([&b"FACK"[..], disk.as_bytes()]);
         }
+        let held = sv.group.on().then(|| sv.group.confirms(self.version)).flatten().map(|n| n.to_string());
+        if let Some(n) = &held {
+            words.extend([&b"HELD"[..], n.as_bytes()]);
+        }
+        self.ask(&words)
     }
     /// Runs commands that are there, in one turn. Returns how many bytes are missing for the next one, 0 when it may be
     /// there already.
@@ -1368,6 +1458,9 @@ impl Wire {
                     let word = |i: usize| places.get(i).map_or(&b""[..], |p| &self.b[p.0 as usize..p.1 as usize]);
                     if word(1).eq_ignore_ascii_case(b"getack") && word(0).eq_ignore_ascii_case(b"replconf") {
                         asked = Some((begun + (self.at - first) as u64, word(2) == b"!"));
+                    } else if let Some(term) = crate::group::term_of(&self.b, &places) {
+                        r.term(term, &self.b[start..self.at], &self.b[self.at..end]);
+                        start = end;
                     } else {
                         r.run_at(&self.b, &places);
                         if r.begins(&self.b[start..self.at]) {

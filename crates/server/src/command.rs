@@ -26,6 +26,8 @@ pub mod flag {
     pub const ALONE: u64 = 1 << 44;
     /// Goes through the database by itself, and so must not run while this thread holds locks.
     pub const WALKS: u64 = 1 << 45;
+    /// Everything that can tell a client about the data.
+    pub const LOOKS: u64 = WRITE | READONLY | MAY_REPLICATE | WALKS | EXEC | SCRIPT;
     pub const EXEC: u64 = 1 << 43;
     pub const SORT: u64 = 1 << 42;
     pub const SCRIPT: u64 = 1 << 41;

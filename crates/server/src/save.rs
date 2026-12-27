@@ -569,12 +569,11 @@ fn save(me: usize, threads: usize) -> Result<(), String> {
     sv.save.stop.store(false, SeqCst);
     let (to, tmp) = paths();
     let start = clock::ticks();
-    let moment = || (sv.sum(|s| &s.dirty), sv.feed.position(), script::libraries());
-    let Some((snap, (dirty, at, libs))) = sv.store.snapshot(me, moment) else {
+    let moment = || (sv.sum(|s| &s.dirty), script::libraries(), repl::file_head(sv.feed.position()));
+    let Some((snap, (dirty, libs, extra))) = sv.store.snapshot(me, moment) else {
         return Err("another snapshot is running".into());
     };
     latency::since("fork", start);
-    let extra = crate::repl::file_head(at);
     let mut part = tmp.clone();
     part.set_extension("part");
     // Only a save that nobody stopped may take the place of the last one.
@@ -869,6 +868,9 @@ impl rdb::Sink for Loader<'_> {
     }
     fn aux(&mut self, k: &[u8], v: &[u8]) -> Result<(), Error> {
         self.aux.push((k.to_vec(), v.to_vec()));
+        if self.begins {
+            crate::group::read_head(k, v);
+        }
         if self.begins && self.past.is_none() {
             self.past = repl::Past::of_head(&self.aux);
             if let Some(p) = &self.past {

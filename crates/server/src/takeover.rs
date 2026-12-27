@@ -98,7 +98,7 @@ pub fn start() -> Result<(), String> {
     sv.gate(gate::TAKEOVER, true);
     drop(memory::thread("fetch", fetch));
     drop(memory::thread("fill", fill));
-    (0..helper::ALL - helper::BRING).for_each(|n| drop(memory::thread("bring", move || carry(n))));
+    (0..helper::GROUP - helper::BRING).for_each(|n| drop(memory::thread("bring", move || carry(n))));
     Ok(())
 }
 /// State, number of keys that came, and what was last in the way.

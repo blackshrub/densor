@@ -89,6 +89,8 @@ event-loop	e	auto	auto,epoll,io_uring	I
 extended-redis-compatibility	b	no
 forkless-infrastructure-enabled	b	no		I
 forkless-policy	e	prefer-forkless	require-fork,prefer-forkless
+group	s			I
+group-patience	i	1000	50..60000	I
 hash-max-listpack-entries/hash-max-ziplist-entries	i	512	0..9223372036854775807
 hash-max-listpack-value/hash-max-ziplist-value	m	64	0..9223372036854775807
 hash-seed	s			I

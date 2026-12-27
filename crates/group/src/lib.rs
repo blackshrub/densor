@@ -292,6 +292,10 @@ impl Group {
             Say::Hello => {}
         }
     }
+    /// The others shall hear at once what is safe.
+    pub fn soon(&mut self, now: u64) {
+        self.next = self.next.min(now);
+    }
     /// The entry with the term of this leader ends here.
     pub fn begun(&mut self, at: u64) {
         self.first = Some(at);

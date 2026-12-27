@@ -18,6 +18,7 @@ mod exec;
 mod failover;
 mod feed;
 mod gate;
+mod group;
 mod homes;
 mod http;
 mod interest;
@@ -260,6 +261,9 @@ fn run(c: config::Config) {
     if let Err(e) = takeover::at_start() {
         end(format!("takeover: {e}"));
     }
+    if let Err(e) = group::at_start() {
+        end(e);
+    }
     cron::catch_signals();
     let most = cron::allow_files();
     if most < config::MAX_CLIENTS.get() {
@@ -354,6 +358,7 @@ fn run(c: config::Config) {
         if let Err(e) = takeover::start() {
             stop(&format!("takeover: {e}"));
         }
+        group::start();
         sv.gate(server::gate::LOADING, false);
         if sv.has(server::gate::REPLICA) {
             link::start();

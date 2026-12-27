@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 mod check;
 #[path = "server/cluster.rs"]
 mod cluster;
+#[path = "server/group.rs"]
+mod group;
 #[path = "server/http.rs"]
 mod http;
 #[path = "server/load.rs"]
@@ -33,12 +35,16 @@ struct Server {
 impl Server {
     /// Starts one with a folder and a port of its own on this machine.
     fn start(args: &[&str]) -> Server {
+        Server::at(None, args)
+    }
+    /// The same with a port that others have to know before.
+    fn at(port: Option<u16>, args: &[&str]) -> Server {
         static COUNT: AtomicUsize = AtomicUsize::new(0);
         loop {
             let (n, id) = (COUNT.fetch_add(1, SeqCst), std::process::id());
             let dir = std::env::temp_dir().join(format!("densor-test-{id}-{n}"));
             std::fs::create_dir_all(&dir).unwrap();
-            let port = 20000 + ((id as usize * 32 + n) % 12000) as u16;
+            let port = port.unwrap_or(20000 + ((id as usize * 32 + n) % 12000) as u16);
             let args = args.iter().map(|a| a.to_string()).chain(["--port".into(), port.to_string()]).collect();
             let mut s = Server { p: Server::run(&dir, &args), dir, port, args };
             // Another program may have this port.

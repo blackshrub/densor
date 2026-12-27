@@ -141,10 +141,13 @@ fn create(p: &Place, name: &str) -> Result<Out, String> {
         File::create(p.file(name)).map_err(|e| format!("Can't open the append-only file {name}: {}", text::os(&e)))?;
     Ok(Out { file: Arc::new(file), size: 0, db: None })
 }
-/// The name of the history, when others may ask for it.
-fn history() -> Option<String> {
+/// What the file says about the changes behind this place: the name of their history, when others may ask for it, and the
+/// leaders of a group that wrote it.
+fn history(at: u64) -> Option<(u64, String)> {
     let sv = srv();
-    sv.feed.wanted(feed::COPY | feed::RAW).then(|| sv.repl.names.lock().unwrap().id.clone())
+    let named = sv.feed.wanted(feed::COPY | feed::RAW);
+    let id = if named { repl::Past::line(&sv.repl.names.lock().unwrap().id, at) } else { String::new() };
+    Some((at, id + &sv.group.line())).filter(|n| !n.1.is_empty())
 }
 
 impl Log {
@@ -183,6 +186,7 @@ impl Log {
     /// Reads the settings again.
     pub fn adjust(&self) {
         let always = config::APPEND_SYNC.get() == config::ALWAYS;
+        srv().hides.store(always || srv().group.on(), SeqCst);
         if self.always.swap(always, SeqCst) != always {
             // Whoever writes right now still follows the old rule.
             drop(self.files.lock().unwrap());
@@ -196,8 +200,7 @@ impl Log {
     /// A worker has replies that wait for changes before `at`. Writes them now, unless another thread is at it: that one
     /// calls who waits when it is done.
     pub fn hurry(&self, worker: usize, at: u64) {
-        self.waits.0[worker / 64].fetch_or(1 << (worker % 64), SeqCst);
-        fence(SeqCst);
+        self.wait(worker);
         if self.strict() {
             self.asked.fetch_max(at, SeqCst);
             self.bell.ring();
@@ -219,13 +222,18 @@ impl Log {
         }
     }
     /// The history has another name from this place on. All other threads are stopped.
-    pub fn note(&self, at: u64, id: String) {
+    pub fn note(&self, at: u64) {
         if self.on() {
             let mut f = self.files.lock().unwrap();
             if f.out.is_some() {
-                f.notes.push_back((at, id));
+                f.notes.extend(history(at));
             }
         }
+    }
+    /// The worker wants to be called when more replies may go out. It has to look again after this.
+    pub fn wait(&self, worker: usize) {
+        self.waits.0[worker / 64].fetch_or(1 << (worker % 64), SeqCst);
+        fence(SeqCst);
     }
     /// Changes came from another server. `rest`: no more of them are here. What that server hears to be here shall
     /// survive the end of this process, so the file gets it first.
@@ -251,7 +259,7 @@ impl Log {
         self.count.load(Relaxed)
     }
     /// Lets workers look again whose replies wait.
-    fn call(&self) {
+    pub fn call(&self) {
         fence(SeqCst);
         for (i, w) in self.waits.0.iter().enumerate().filter(|w| w.1.load(Relaxed) != 0) {
             let mut w = w.swap(0, SeqCst);
@@ -333,8 +341,8 @@ impl Log {
         let Some(out) = f.out.as_mut().filter(|o| due > 0 || o.db.is_some()) else { return Ok(()) };
         let mut b = out.db.map_or(vec![], |db| feed::select(db as u32));
         // Notes about places that were never written tell nothing any more.
-        for (at, id) in f.notes.iter().take(due).filter(|n| n.0 == from) {
-            b.extend_from_slice(repl::Past::line(id, *at).as_bytes());
+        for (_, note) in f.notes.iter().take(due).filter(|n| n.0 == from) {
+            b.extend_from_slice(note.as_bytes());
         }
         out.file.write_all_at(&b, out.size)?;
         out.size += b.len() as u64;
@@ -528,7 +536,7 @@ impl Log {
                 && let Some(mut new) = new.take()
             {
                 new.db = sv.feed.wanted(feed::RAW).then(|| sv.link.db());
-                f.notes.extend(history().map(|id| (at, id)));
+                f.notes.extend(history(at));
                 if state == WAIT {
                     // The changes from here on are in the log. All others are in the base.
                     repl::want(feed::LOG);
@@ -805,6 +813,7 @@ impl Log {
             self.end(&mut f);
             l
         };
+        srv().group.log_is_off();
         t.feeding = !t.quiet && srv().feed.on();
         for x in files {
             if let Err(e) = x.sync_data() {
@@ -890,7 +899,7 @@ impl Log {
             (f.place, f.list) = (place, list);
             f.reader = sv.feed.reader(Some(at));
             f.out = Some(Out { file: Arc::new(file), size, db: None });
-            f.notes.extend(history().map(|id| (at, id)));
+            f.notes.extend(history(at));
             [&self.written.0, &self.synced, &self.safe.0].iter().for_each(|x| x.store(at, SeqCst));
             self.state.store(ON, SeqCst);
         }

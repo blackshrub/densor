@@ -52,8 +52,12 @@ pub const LIST: List = &[
 fn port(b: &[u8]) -> Res<u16> {
     text::int(b).and_then(|n| u16::try_from(n).ok()).ok_or("ERR Invalid master port".into())
 }
+pub const IN_GROUP: &str = "ERR This server belongs to a group, which decides itself who leads";
 /// FAILOVER: a replica becomes the primary, and this server follows it.
 fn failover(c: &mut Ctx, a: Args) -> Res {
+    if c.sv.group.on() {
+        return Err(IN_GROUP.into());
+    }
     if a.len() == 2 && is(a[1], "abort") {
         if !c.sv.failover.stop(c.t, "Failover manually aborted") {
             return Err("ERR No failover in progress.".into());
@@ -88,6 +92,9 @@ fn failover(c: &mut Ctx, a: Args) -> Res {
 /// reads no answers, so a refusal stands only in the log here, also when its user may not use FAILOVER. The client
 /// that asked the replica had its OK before.
 fn role(c: &mut Ctx, v: &[u8], r: &repl::Copy) -> Res {
+    if c.sv.group.on() {
+        return Err(IN_GROUP.into());
+    }
     let (cmd, a) = (c.sv.table.find(b"failover").expect("a known command"), [&b"failover"[..]]);
     acl::check(c.me, cmd, &a).map_err(|e| acl::why(&c.me.user, cmd, &a, e, true))?;
     let (ip, port) = r.place();
@@ -110,6 +117,9 @@ fn role(c: &mut Ctx, v: &[u8], r: &repl::Copy) -> Res {
 }
 /// The primary of this server asks it to take over.
 fn take_over(c: &mut Ctx, a: Args) -> Res {
+    if c.sv.group.on() {
+        return Err(IN_GROUP.into());
+    }
     log::note(&format!("Failover request received for replid {}.", text::lossy(a[1])));
     if !c.sv.has(gate::REPLICA) {
         return Err("ERR PSYNC FAILOVER can't be sent to a master.".into());
@@ -125,6 +135,9 @@ fn take_over(c: &mut Ctx, a: Args) -> Res {
 }
 /// REPLICAOF: copies from another server, or stops that.
 fn replicaof(c: &mut Ctx, a: Args) -> Res {
+    if c.sv.group.on() {
+        return Err(IN_GROUP.into());
+    }
     if c.sv.has(gate::TAKEOVER) {
         return Err("ERR REPLICAOF not allowed while data comes from another server.".into());
     }
@@ -166,9 +179,9 @@ fn tell(c: &mut Ctx, a: Args) -> Res {
         let (what, v) = (p[0], p[1]);
         let number = || text::int(v).ok_or(NOT_INT);
         if is(what, "ack") {
-            let more = a.get(3..5).filter(|m| is(m[0], "fack")).and_then(|m| text::int(m[1]));
+            let more = |name: &str| a[3..].chunks(2).find(|m| is(m[0], name)).and_then(|m| text::int(m[1]));
             if let Some(at) = text::int(v) {
-                repl::answered(c, at, more);
+                repl::answered(c, at, more("fack"), more("held"));
             }
             return Ok(());
         }
@@ -202,6 +215,7 @@ fn tell(c: &mut Ctx, a: Args) -> Res {
                 side.eof |= is(v, "eof");
                 side.psync2 |= is(v, "psync2");
             }
+            _ if is(what, "densor-group") => side.member = Some(c.sv.group.meets(v)?),
             // Which version the replica has. Who says it reads the files of today.
             _ if is(what, "version") => side.known = true,
             // Where clients find it, and in return where they find this server.

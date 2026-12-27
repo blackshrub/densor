@@ -135,7 +135,7 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     if gates & gate::MIN_REPLICAS != 0 && write && !obeyed && !crate::repl::enough_replicas() {
         return no(me, FEW);
     }
-    if gates & gate::REPLICA != 0 && write && !obeyed && config::REPLICA_READ_ONLY.on() {
+    if gates & gate::REPLICA != 0 && write && !obeyed && srv().read_only() {
         return no(me, READ_ONLY);
     }
     if me.gate.0 & Gate::PUBSUB != 0

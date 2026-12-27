@@ -205,6 +205,8 @@ struct Conns {
     held: Vec<(u64, u32, u32)>,
     /// The last change that one of them needs.
     needs: u64,
+    /// The era of the group in which they began to wait.
+    era: u64,
 }
 impl Conns {
     /// A client is not in its place while its requests run.
@@ -635,10 +637,17 @@ impl Worker {
             self.flush();
         }
         // A place behind the end of the stream is one of an earlier history.
-        let head = srv().feed.position();
-        srv().log.hurry(self.t.id, needs.min(head));
-        let safe = srv().log.safe();
-        let goes = |h: &(u64, u32, u32)| h.0 <= safe || h.0 > head;
+        let (sv, head) = (srv(), srv().feed.position());
+        sv.log.hurry(self.t.id, needs.min(head));
+        let group = sv.group.on();
+        if group {
+            sv.log.wait(self.t.id);
+            sv.group.look_at_own();
+        }
+        let (safe, era) = (sv.safe(), sv.group.era());
+        // In another era all of them hear that their changes may be lost.
+        let all = group && era != self.conns().era;
+        let goes = |h: &(u64, u32, u32)| all || h.0 <= safe || !group && h.0 > head;
         if !self.conns().held.iter().any(goes) {
             return;
         }
@@ -646,6 +655,7 @@ impl Worker {
             // Not before the turn has begun, see `ring::works`.
             let ready: Vec<_> = {
                 let mut l = w.conns();
+                l.era = era;
                 let r = l.held.extract_if(.., |h| goes(h)).collect();
                 if l.held.is_empty() {
                     l.needs = 0;
@@ -672,6 +682,9 @@ impl Worker {
     /// Up to where the output of a client may go. The rest waits for the log.
     fn may_go(&mut self, s: u32, c: &mut Client) -> usize {
         let (sv, end) = (srv(), c.out.b.len());
+        if sv.group.on() {
+            return self.may_go_in_group(s, c);
+        }
         let safe = sv.log.safe();
         if safe == u64::MAX || !c.authed || c.flags & state::REPLICA != 0 {
             return end;
@@ -683,15 +696,44 @@ impl Worker {
             let head = sv.feed.position();
             c.net.hold.no_later(head);
             c.sent = c.sent.min(head);
-            let mut l = self.conns();
-            l.needs = l.needs.max(place.min(head));
-            if !c.net.hold.listed {
-                c.net.hold.listed = true;
-                let age = l.slots[s as usize].age;
-                l.held.push((c.net.hold.waits_for(), s, age));
-            }
+            self.holds(s, c, place.min(head));
         }
         go
+    }
+    /// The same in a group, where changes count once more than half of the servers have them. A client learns nothing
+    /// before that, neither from its own changes nor from those of others.
+    #[cold]
+    fn may_go_in_group(&mut self, s: u32, c: &mut Client) -> usize {
+        let (sv, end) = (srv(), c.out.b.len());
+        if !c.authed || c.flags & state::REPLICA != 0 {
+            return end;
+        }
+        // A turn: the era cannot change now, and what is safe belongs to it.
+        let go = c.net.hold.look_in_group(end, || sv.feed.position(), sv.group.safe(), sv.group.era());
+        let Some(go) = go else {
+            // The result is unknown, and the end of the connection says so.
+            c.flags |= state::CLOSING;
+            c.net.closing = false;
+            return c.net.written;
+        };
+        if go < end {
+            let at = c.net.hold.waits_for();
+            self.holds(s, c, at);
+        }
+        go
+    }
+    /// Output of this client waits for the change at `place`.
+    fn holds(&mut self, s: u32, c: &mut Client, place: u64) {
+        let mut l = self.conns();
+        if l.held.is_empty() {
+            l.era = srv().group.era();
+        }
+        l.needs = l.needs.max(place);
+        if !c.net.hold.listed {
+            c.net.hold.listed = true;
+            let age = l.slots[s as usize].age;
+            l.held.push((c.net.hold.waits_for(), s, age));
+        }
     }
     /// Waits until something happens. Tells how many events there are.
     fn sleep(&mut self, most: u64) -> usize {
@@ -933,6 +975,7 @@ impl Worker {
                 self.client(id, |w, s, c| {
                     if c.waiter.is_some() {
                         w.wake(c);
+                        c.net.hold.touch(srv().group.era());
                         let from = c.out.at();
                         c.out.raw(&b);
                         c.sent = c.sent.max(sent);

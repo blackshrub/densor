@@ -152,6 +152,8 @@ pub struct Side {
     /// What it said about its address, and what it heard about ours. Empty: it did not ask.
     pub address: Option<Address>,
     pub told: String,
+    /// It belongs to the group that this server leads.
+    pub member: Option<crate::group::Guest>,
     pub copy: Option<Arc<Copy>>,
     /// The piece that is on its way, and how much of it is gone.
     piece: Option<Piece>,
@@ -200,6 +202,7 @@ pub struct Copy {
     reader: OnceLock<Arc<Reader>>,
     pub address: Mutex<Option<Address>>,
     told: String,
+    member: Option<crate::group::Guest>,
 }
 impl Side {
     /// Something came from it, if only an empty line while it loads.
@@ -244,6 +247,7 @@ impl Copy {
             reader: OnceLock::new(),
             address: Mutex::new(side.address.clone()),
             told: side.told.clone(),
+            member: side.member.clone(),
         }
     }
     fn state(&self) -> u8 {
@@ -348,8 +352,7 @@ pub fn want(who: u8) {
 fn note() {
     let sv = srv();
     if sv.feed.wanted(feed::COPY) {
-        let id = sv.repl.names.lock().unwrap().id.clone();
-        sv.log.note(sv.feed.position(), id);
+        sv.log.note(sv.feed.position());
     }
 }
 /// The time until the backlog goes away begins now, if no replica is there.
@@ -399,6 +402,10 @@ pub fn begin(t: &mut Thread, past: Option<&Past>) {
     } else {
         // What was told while the data was loaded is of no use to anybody.
         no_more(feed::COPY);
+        if sv.group.on() && sv.feed.position() == 0 && (0..sv.store.dbs()).any(|n| sv.store.db(n).len() > 0) {
+            // Whoever has nothing yet stands at the start of the stream. It has to see that this is another place.
+            sv.feed.restart(1);
+        }
     }
     if follows {
         link::resume(past);
@@ -741,7 +748,14 @@ fn enlist(c: &mut Ctx, r: Arc<Copy>) {
 fn go_on(c: &mut Ctx, r: &Arc<Copy>, id: &[u8], at: i64) -> bool {
     let sv = c.sv;
     let n = sv.repl.names.lock().unwrap().clone();
-    if !n.same(id, at) {
+    // A member of the group also says who wrote what it has.
+    let same = r.member.as_ref().and_then(|m| sv.group.same(m, (at - 1).max(0) as u64));
+    if same == Some(false) {
+        log::note(&format!("{} has changes that did not count. It gets all data again.", r.name()));
+        sv.repl.syncs[2].fetch_add(1, Relaxed);
+        return false;
+    }
+    if same.is_none() && !n.same(id, at) {
         if id == b"?" {
             log::note(&format!("Full resync requested by replica {}", r.name()));
             return false;
@@ -796,8 +810,12 @@ fn go_on(c: &mut Ctx, r: &Arc<Copy>, id: &[u8], at: i64) -> bool {
     true
 }
 /// A replica tells how far it is.
-pub fn answered(c: &mut Ctx, at: i64, disk: Option<i64>) {
+/// `held`: what a member of the group confirms, once it has the stream of this leader.
+pub fn answered(c: &mut Ctx, at: i64, disk: Option<i64>, held: Option<i64>) {
     let Some(r) = c.me.copy.as_ref().and_then(|x| x.copy.clone()) else { return };
+    if let (Some(m), Some(at)) = (&r.member, held) {
+        c.sv.group.held(m, at.max(0) as u64);
+    }
     r.ack.fetch_max(at.max(0) as u64, SeqCst);
     r.disk.fetch_max(disk.unwrap_or(0).max(0) as u64, SeqCst);
     r.heard.store(clock::now_ms(), Relaxed);
@@ -826,7 +844,9 @@ fn start(asked: bool) {
         let (delay, most) =
             (sv.config.num("repl-diskless-sync-delay"), sv.config.num("repl-diskless-sync-max-replicas"));
         let longest = same.iter().map(|r| now.saturating_sub(r.since)).max().unwrap_or(0);
-        if longest < delay as u64 * 1000 && !(most > 0 && same.len() as i64 >= most) {
+        // A member of the group is missed until it has everything.
+        let member = same.iter().any(|r| r.member.is_some());
+        if longest < delay as u64 * 1000 && !member && !(most > 0 && same.len() as i64 >= most) {
             if asked {
                 log::note("Delay next BGSAVE for diskless SYNC");
             }
@@ -886,10 +906,10 @@ fn copy(list: &[Arc<Copy>], direct: bool) -> Result<(), String> {
         for r in list.iter().filter(|r| !r.copy_only && r.there()) {
             let _ = r.reader.set(sv.feed.reader(Some(at)).expect("the place is the next one"));
         }
-        (new, at, n, script::libraries())
+        (new, at, n, script::libraries(), file_head(at))
     };
     let start = clock::ticks();
-    let (snap, (new, at, names, libs)) = sv.store.snapshot(me, begin).ok_or("another snapshot is running")?;
+    let (snap, (new, at, names, libs, head)) = sv.store.snapshot(me, begin).ok_or("another snapshot is running")?;
     crate::latency::since("fork", start);
     if new {
         let (a, b) = (&names.id, &names.old);
@@ -921,10 +941,10 @@ fn copy(list: &[Arc<Copy>], direct: bool) -> Result<(), String> {
         opt.target = older;
     }
     let write = |put: save::Put| match list[0].no_data {
-        true => save::write_head(&file_head(at), &libs, opt, put),
+        true => save::write_head(&head, &libs, opt, put),
         false => {
             let to = save::To::Stream(put);
-            save::write_snapshot(&snap, &file_head(at), &libs, &sv.repl.stop, opt, save::helpers(), to)
+            save::write_snapshot(&snap, &head, &libs, &sv.repl.stop, opt, save::helpers(), to)
         }
     };
     let r = if direct {
@@ -973,7 +993,7 @@ pub fn stop() {
         std::thread::sleep(std::time::Duration::from_micros(200));
     }
 }
-/// What a file says about the place of its data in the stream of changes.
+/// What a file says about the place of its data in the stream of changes. All other threads are stopped.
 pub fn file_head(at: u64) -> save::Head {
     let sv = srv();
     if !sv.feed.wanted(feed::COPY | feed::RAW) {
@@ -982,7 +1002,9 @@ pub fn file_head(at: u64) -> save::Head {
     let id = sv.repl.names.lock().unwrap().id.clone();
     // A replica that goes on from here gets a change of database with the first change, unless we follow others too.
     let db = if sv.feed.wanted(feed::RAW) { sv.link.db() } else { 0 };
-    vec![("repl-stream-db", db.to_string()), ("repl-id", id), ("repl-offset", at.to_string())]
+    let mut l = vec![("repl-stream-db", db.to_string()), ("repl-id", id), ("repl-offset", at.to_string())];
+    l.extend(sv.group.head());
+    l
 }
 /// A save in the background ended.
 pub fn saved(_: bool) {

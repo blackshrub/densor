@@ -261,8 +261,36 @@ pub struct Hold {
     /// So many news about keys came since the output was empty, and so many bytes it grew for them that no write has seen.
     pub news: u32,
     pub fresh: usize,
+    /// In a group: a request looked at data since the last write. What the output needs before it may go, 0 if nothing.
+    /// And the era of both: in another one the data may be other data.
+    touched: bool,
+    needs: u64,
+    era: u64,
 }
 impl Hold {
+    /// The client learns something about the data.
+    #[inline(always)]
+    pub fn touch(&mut self, era: u64) {
+        if !self.touched && self.needs == 0 {
+            self.era = era;
+        }
+        self.touched = true;
+    }
+    /// The same as `look` for a server in a group, whose stream ends at `head`. None: nobody knows any more whether the
+    /// changes count that the output tells about.
+    pub fn look_in_group(&mut self, end: usize, head: impl Fn() -> u64, safe: u64, era: u64) -> Option<usize> {
+        if (self.touched || self.needs != 0) && self.era != era {
+            return None;
+        }
+        if std::mem::take(&mut self.touched) {
+            self.needs = head();
+        }
+        let go = self.look(end, self.needs, safe);
+        if go == end {
+            self.needs = 0;
+        }
+        Some(go)
+    }
     /// The output ends at `end` now, and what is new in it waits for the change at `place`. The log has all changes
     /// before `safe`. Returns up to where the output may go.
     pub fn look(&mut self, end: usize, place: u64, safe: u64) -> usize {

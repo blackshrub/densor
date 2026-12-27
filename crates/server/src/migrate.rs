@@ -418,7 +418,7 @@ impl Source for Far<'_> {
         let (sv, s, free) = (srv(), &srv().store, self.held.is_empty());
         let l = if free { self.lock(keys) } else { vec![] };
         let (mut changed, mut gone) = (vec![], vec![&b"DEL"[..]]);
-        let follows = sv.has(gate::REPLICA) && config::REPLICA_READ_ONLY.on();
+        let follows = sv.read_only();
         for k in keys.iter().filter(|_| !follows) {
             if self.unmark(k) {
                 changed.push(*k);

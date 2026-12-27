@@ -339,6 +339,9 @@ pub struct Server {
     pub repl: repl::Repl,
     pub link: link::Link,
     pub failover: crate::failover::Failover,
+    pub group: crate::group::State,
+    /// Nobody sees a change before it is in the stream, because others wait for its place there.
+    pub hides: AtomicBool,
     /// Refused by the access rules: logins, commands, keys, channels.
     pub denied: [AtomicU64; 6],
     pub errors: Mutex<BTreeMap<String, u64>>,
@@ -397,7 +400,9 @@ pub mod helper {
     /// Finds all others there. The threads from `BRING` on bring them.
     pub const FILL: usize = 7;
     pub const BRING: usize = 8;
-    pub const ALL: usize = 12;
+    /// Decides with other servers who leads.
+    pub const GROUP: usize = 12;
+    pub const ALL: usize = 13;
 }
 impl Server {
     /// Makes the one server of this process.
@@ -442,6 +447,8 @@ impl Server {
             repl: Default::default(),
             link: Default::default(),
             failover: Default::default(),
+            group: crate::group::State::new(&config.text("group"), config.num("group-patience"))?,
+            hides: Default::default(),
             denied: Default::default(),
             errors: Default::default(),
             error_count: Default::default(),
@@ -480,6 +487,15 @@ impl Server {
         self.gate(gate::MEMORY, config::MAX_MEMORY.on());
         self.log.adjust();
         repl::adjust();
+    }
+    /// Replies to changes before this place may go out.
+    #[inline(always)]
+    pub fn safe(&self) -> u64 {
+        if self.group.on() { self.group.safe() } else { self.log.safe() }
+    }
+    /// Only the primary changes the data of this server.
+    pub fn read_only(&self) -> bool {
+        self.has(gate::REPLICA) && (config::REPLICA_READ_ONLY.on() || self.group.on())
     }
     /// Commands look at the reason only when there may be one.
     pub fn look_at_disk(&self) {
