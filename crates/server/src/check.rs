@@ -41,6 +41,8 @@ const BYTES_AT_ONCE: u64 = 1 << 20;
 const LARGE: u64 = 1 << 20;
 /// The second process gets no more than this.
 const ENOUGH: usize = 256 << 20;
+/// So many bytes of values show how well their kind packs.
+const MODEL: usize = 64 << 20;
 /// Below this many keys their memory says little.
 const FEW: usize = 1000;
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -338,6 +340,8 @@ struct Sample {
     /// Bytes that the moved keys take there, unless the server does not tell.
     there: u64,
     untold: bool,
+    /// Name, time to live and value of what moved, to put it in again.
+    again: Vec<(Vec<u8>, String, Vec<u8>)>,
     /// Bytes that went through the connection.
     came: usize,
     hidden: Option<&'static str>,
@@ -393,7 +397,7 @@ impl Sample {
             }
         }
         let put: Vec<_> = given.iter().map(|(x, v)| vec![&b"RESTORE"[..], x.0, x.2.as_bytes(), v]).collect();
-        for ((x, _), r) in given.iter().zip(s.c.all(&put)?) {
+        for ((x, v), r) in given.iter().zip(s.c.all(&put)?) {
             let here = self.kinds.get_mut(&x.1).unwrap();
             match r {
                 // A scan may give a name twice.
@@ -403,10 +407,35 @@ impl Sample {
                     here.moved += 1;
                     self.there += x.3.unwrap_or(0);
                     self.untold |= x.3.is_none();
+                    if self.came < MODEL {
+                        self.again.push((x.0.clone(), x.2.clone(), v.to_vec()));
+                    }
                 }
             }
         }
         Ok(())
+    }
+    /// Puts the sample in again under other names, until there are as many keys as the other server has, or enough to
+    /// learn from: a few values of a kind pack much less well than all of them will. Gives the number of keys.
+    fn repeat(&self, s: &mut Second, total: usize) -> Result<usize, String> {
+        let (mut n, mut bytes) = (self.moved(), self.came);
+        for round in 1.. {
+            for part in self.again.chunks(AT_ONCE) {
+                if n >= total || bytes >= MODEL {
+                    return Ok(n);
+                }
+                let name = |k: &[u8]| [k, format!("~{round}").as_bytes()].concat();
+                let names: Vec<Vec<u8>> = part.iter().map(|x| name(&x.0)).collect();
+                let put = names.iter().zip(part).map(|(k, x)| vec![&b"RESTORE"[..], k, x.1.as_bytes(), &x.2]);
+                s.c.all(&put.collect::<Vec<_>>())?;
+                n += part.len();
+                bytes += part.iter().map(|x| x.2.len()).sum::<usize>();
+            }
+            if self.again.is_empty() {
+                break;
+            }
+        }
+        Ok(n)
     }
     fn moved(&self) -> usize {
         self.kinds.values().map(|k| k.moved).sum()
@@ -617,7 +646,8 @@ fn look(w: &Wish) -> Result<(String, i32), String> {
     if n < FEW {
         p.say("Memory", &format!("too few keys for a number: {}", count(n)));
     } else {
-        let here = second.used(Duration::from_secs(2))?.saturating_sub(before) as f64 / n as f64;
+        let full = s.repeat(&mut second, total as usize)?;
+        let here = second.used(Duration::from_secs(2))?.saturating_sub(before) as f64 / full as f64;
         let all = fact("used_memory").parse::<f64>().ok().filter(|_| counted).map(|b| b / total as f64);
         let sample =
             format!("{} of your {} keys", count(n), if counted { count(total) } else { "unknown number of".into() });
@@ -625,7 +655,10 @@ fn look(w: &Wish) -> Result<(String, i32), String> {
             Some(there) => {
                 let each = format!("{there:.0} bytes a key there, {here:.0} here");
                 let (a, b) = (size(there * total as f64), size(here * total as f64));
-                p.say("Memory", &if counted { format!("{each}: {a} becomes {b}") } else { each });
+                p.say("Memory", &each);
+                if counted {
+                    p.say("", &format!("{a} there becomes {b}"));
+                }
             }
             None => p.say("Memory", &format!("{here:.0} bytes a key here, not visible there")),
         }
@@ -635,7 +668,8 @@ fn look(w: &Wish) -> Result<(String, i32), String> {
             Err(_) => String::new(),
         };
         let first = if product == "Kvrocks" { ", the first in its order" } else { "" };
-        p.say("", &format!("(estimated from {sample}{first}{how})"));
+        let often = if full > n { ", repeated with other names" } else { "" };
+        p.say("", &format!("(estimated from {sample}{first}{often}{how})"));
     }
 
     // ---- what else is there
