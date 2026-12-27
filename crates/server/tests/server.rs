@@ -131,25 +131,15 @@ fn until(what: &str, mut f: impl FnMut() -> bool) {
         sleep(Duration::from_millis(5));
     }
 }
-/// Many clients that count in keys of their own and in some that all share, while something else goes on. One of them
-/// reads the big key all the time, which takes so long that at any moment others wait for its lock.
-fn under_load<R>(s: &Server, f: impl FnOnce() -> R) -> R {
+/// Eight clients that do the same again and again, while something else goes on.
+fn meanwhile<R>(s: &Server, again: impl Fn(usize, &mut Client) + Sync, f: impl FnOnce() -> R) -> R {
     let stop = AtomicBool::new(false);
-    s.client().ask(&["eval", "for i = 1, 5000 do redis.call('zadd', 'big', 'nx', 0, i) end", "0"]);
     scope(|t| {
         for i in 0..8 {
-            let (mut c, stop) = (s.client(), &stop);
+            let (mut c, again, stop) = (s.client(), &again, &stop);
             t.spawn(move || {
-                let mine = format!("mine:{i}");
                 while !stop.load(Relaxed) {
-                    c.ask(&["incr", &mine]);
-                    if i == 0 {
-                        c.ask(&["zintercard", "2", "big", "big"]);
-                    } else {
-                        c.ask(&["zincrby", "big", "1", &mine]);
-                    }
-                    c.ask(&["rpush", "shared", &mine]);
-                    c.ask(&["ltrim", "shared", "-100", "-1"]);
+                    again(i, &mut c);
                 }
             });
         }
@@ -158,6 +148,23 @@ fn under_load<R>(s: &Server, f: impl FnOnce() -> R) -> R {
         stop.store(true, Relaxed);
         r.unwrap_or_else(|e| resume_unwind(e))
     })
+}
+/// Many clients that count in keys of their own and in some that all share, while something else goes on. One of them
+/// reads the big key all the time, which takes so long that at any moment others wait for its lock.
+fn under_load<R>(s: &Server, f: impl FnOnce() -> R) -> R {
+    s.client().ask(&["eval", "for i = 1, 5000 do redis.call('zadd', 'big', 'nx', 0, i) end", "0"]);
+    let again = |i: usize, c: &mut Client| {
+        let mine = format!("mine:{i}");
+        c.ask(&["incr", &mine]);
+        if i == 0 {
+            c.ask(&["zintercard", "2", "big", "big"]);
+        } else {
+            c.ask(&["zincrby", "big", "1", &mine]);
+        }
+        c.ask(&["rpush", "shared", &mine]);
+        c.ask(&["ltrim", "shared", "-100", "-1"]);
+    };
+    meanwhile(s, again, f)
 }
 
 /// Every change is in the first snapshot of the log or in the changes after it, also one that waited for a lock while
@@ -279,6 +286,86 @@ fn answered_writes_survive_a_kill() {
             let (told, there) = (told.load(SeqCst), c.ask(&["get", &key(i)]).parse::<usize>().unwrap());
             assert!(told > 0 && (told..=told + 1).contains(&there), "answered {told}, there are {there}");
         }
+    }
+}
+/// Keys of every type, small ones and large ones, some with an end far away.
+const EVERY_TYPE: &str = "
+for i = 1, 3500 do
+  local k, t, w = 'k:' .. i, i % 7, {}
+  for j = 1, i % 50 < 5 and 300 or i % 6 + 1 do w[j] = (i * 7919 + j * 104729) % 1000003 end
+  if t == 0 then redis.call('set', k, string.rep('v', i % 900) .. i) end
+  if t == 1 then redis.call('set', k, i) end
+  if t == 2 then redis.call('rpush', k, unpack(w)) end
+  if t == 3 then redis.call('sadd', k, unpack(w)) end
+  for j, x in ipairs(w) do
+    if t == 4 then redis.call('zadd', k, x + 0.5, 'm' .. x) end
+    if t == 5 then redis.call('hset', k, 'f' .. x, x) end
+    if t == 6 then redis.call('xadd', k, i .. '-' .. j, 'f', x) end
+  end
+  if i % 5 == 0 then redis.call('pexpireat', k, 4102444800000) end
+end
+for j = 1, 20000 do
+  redis.call('rpush', 'large:list', j)
+  redis.call('sadd', 'large:set', 'm' .. j)
+  redis.call('zadd', 'large:zset', j, 'm' .. j)
+  redis.call('hset', 'large:hash', 'f' .. j, j)
+end
+return 'OK'";
+/// The sum of the first numbers of all pairs, or a pair that is not one.
+const PAIRS: &str = "
+local sum = 0
+for n = 0, 999 do
+  local x, y = redis.call('get', 'x:' .. n), redis.call('get', 'y:' .. n)
+  if x ~= y then return 'pair ' .. n .. ' is ' .. tostring(x) .. ' and ' .. tostring(y) end
+  sum = sum + (x or 0)
+end
+return sum";
+/// Several threads write a file or a copy together. All keys are in it as they were at one moment, also while others write.
+#[test]
+fn many_threads_save_one_moment() {
+    // A save that somebody waits for has eight threads then, the others two.
+    let mut s = Server::start(&["--threads", "8", "--repl-diskless-sync-delay", "0"]);
+    let mut c = s.client();
+    c.ask(&["debug", "populate", "200000", "text", "40"]);
+    for db in ["0", "3", "9"] {
+        c.ask(&["select", db]);
+        assert_eq!(c.ask(&["eval", EVERY_TYPE, "0"]), "OK");
+    }
+    let still = c.ask(&["debug", "digest"]);
+    for how in ["save", "bgsave"] {
+        let told = AtomicUsize::new(0);
+        let raise = |i: usize, c: &mut Client| {
+            let n = (told.load(Relaxed) * 8 + i) % 1000;
+            for words in [&["select", "5"][..], &["multi"], &["incr", &format!("x:{n}")], &["incr", &format!("y:{n}")]]
+            {
+                c.ask(words);
+            }
+            assert_eq!(c.ask(&["exec"]).split(' ').count(), 2);
+            told.fetch_add(1, SeqCst);
+        };
+        let (least, most) = meanwhile(&s, raise, || {
+            until("there are pairs", || told.load(SeqCst) > 2000);
+            let least = told.load(SeqCst);
+            let answer = s.client().ask(&[how]);
+            assert!(["OK", "Background saving started"].contains(&&answer[..]), "{answer}");
+            until("the file is there", || s.info("rdb_bgsave_in_progress") == "0");
+            assert_eq!(s.info("rdb_last_bgsave_status"), "ok");
+            (least, told.load(SeqCst) + 8)
+        });
+        s.crash();
+        let mut c = s.client();
+        c.ask(&["select", "5"]);
+        let sum = c.ask(&["eval", PAIRS, "0"]);
+        assert!(sum.parse().is_ok_and(|n: usize| (least..=most).contains(&n)), "{how}: {sum}, not {least} to {most}");
+        c.ask(&["flushdb"]);
+        assert_eq!(c.ask(&["debug", "digest"]), still, "after {how}");
+    }
+    for direct in ["yes", "no"] {
+        assert_eq!(s.client().ask(&["config", "set", "repl-diskless-sync", direct]), "OK");
+        let r = Server::start(&[]);
+        assert_eq!(r.client().ask(&["replicaof", "127.0.0.1", &s.port.to_string()]), "OK");
+        under_load(&s, || until("the replica has a copy", || r.info("master_link_status") == "up"));
+        same(&s, &r);
     }
 }
 #[test]
