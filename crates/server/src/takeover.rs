@@ -23,6 +23,8 @@ const PAUSE: u64 = 1000;
 /// server makes all of them before it serves somebody else.
 const PART: usize = 500;
 const BYTES: usize = 1 << 20;
+/// Taken as the size of a key when the other server does not tell it.
+const UNKNOWN: usize = BYTES / 64;
 
 /// Number of the database, and key.
 type Name = (usize, Vec<u8>);
@@ -42,10 +44,13 @@ static ORDERS: LazyLock<Mutex<Orders>> = LazyLock::new(Default::default);
 static BELL: Condvar = Condvar::new();
 static STATE: Mutex<&str> = Mutex::new("connecting");
 static KEYS: AtomicU64 = AtomicU64::new(0);
+/// What was last in the way of the copy. Empty when all data is here.
+static TROUBLE: Mutex<String> = Mutex::new(String::new());
 /// What the background copy found and did not bring yet.
 #[derive(Default)]
 struct Rest {
-    keys: VecDeque<Name>,
+    /// Each with about its size there.
+    keys: VecDeque<(Name, usize)>,
     /// So many more are on their way.
     busy: usize,
     /// Why one of them did not come.
@@ -96,10 +101,18 @@ pub fn start() -> Result<(), String> {
     (0..helper::ALL - helper::BRING).for_each(|n| drop(memory::thread("bring", move || carry(n))));
     Ok(())
 }
-/// State and number of keys that came.
-pub fn info() -> Option<(&'static str, u64)> {
+/// State, number of keys that came, and what was last in the way.
+pub fn info() -> Option<(&'static str, u64, String)> {
     source().ok()??;
-    Some((*STATE.lock().unwrap(), KEYS.load(Relaxed)))
+    Some((*STATE.lock().unwrap(), KEYS.load(Relaxed), TROUBLE.lock().unwrap().clone()))
+}
+/// The log tells it once, not at every new try.
+fn trouble(what: &str, e: String) {
+    let mut last = TROUBLE.lock().unwrap();
+    if *last != e && srv().store.marks.on() {
+        log::warn(&format!("{what}: {e}"));
+        *last = e;
+    }
 }
 /// A client removes everything, or one database. Nothing of that comes back.
 pub fn emptied(one: Option<usize>) {
@@ -125,6 +138,7 @@ fn finish(state: &'static str) {
     sv.gate(gate::TAKEOVER, false);
     sv.store.marks.stop();
     drop(s);
+    TROUBLE.lock().unwrap().clear();
     *ORDERS.lock().unwrap() = Orders::default();
     BELL.notify_all();
     REST.lock().unwrap().keys.clear();
@@ -260,14 +274,14 @@ fn ask(w: &mut Wire, l: &[&[u8]]) -> Result<Answer, Error> {
     }
 }
 /// Asks for some keys and puts each into its place as it comes. `done` gets the key, what was wrong with it, and whether
-/// more is here already. Returns how many bytes the values had.
+/// more is here already.
 fn bring(
     t: &mut Thread,
     w: &mut Wire,
     l: &[Name],
     done: &mut dyn FnMut(&Name, Option<String>, bool),
-) -> Result<usize, Error> {
-    let (mut b, mut at, mut size, sent) = (vec![], w.db, 0, clock::now_ms());
+) -> Result<(), Error> {
+    let (mut b, mut at, sent) = (vec![], w.db, clock::now_ms());
     for (db, k) in l {
         if at != Some(*db as i64) {
             encode(&mut b, &[b"SELECT", db.to_string().as_bytes()]);
@@ -290,14 +304,21 @@ fn bring(
             (Answer::Error(e), _) | (_, Answer::Error(e)) => return Err(refused(e)),
             (_, Answer::Nil) => install(t, x, None),
             (Answer::Int(n), Answer::Bulk(v)) => {
-                size += v.len();
                 install(t, x, Some((v, if n < 0 { 0 } else { sent + n.max(1) as u64 })))
             }
             _ => return Err(ErrorKind::InvalidData.into()),
         };
         done(x, r.err().map(|e| format!("ERR The other server does not give this key: {e}")), w.more());
     }
-    Ok(size)
+    Ok(())
+}
+/// About how many bytes each of these keys has there. Nobody asks for many large ones at once then.
+fn sizes(w: &mut Wire, l: &[Name]) -> Result<Vec<usize>, Error> {
+    let mut b = vec![];
+    l.iter().for_each(|x| encode(&mut b, &[b"MEMORY", b"USAGE", &x.1]));
+    w.send(&b, wait())?;
+    let size = |a| if let Answer::Int(n) = a { n.max(1) as usize } else { UNKNOWN };
+    l.iter().map(|_| w.answer().map(size)).collect()
 }
 /// Puts a value into its place, or a mark, unless the key was settled meanwhile.
 fn install(t: &mut Thread, (db, key): &Name, got: Option<(Vec<u8>, u64)>) -> Result<(), String> {
@@ -342,11 +363,17 @@ fn answered(l: &mut Vec<(Name, Option<String>)>) {
     drop(o);
     wake.into_iter().for_each(|w| srv().mail[w].put(Mail::Resume));
 }
-/// The other server does not answer. Clients that waited for too long get an error.
+/// The other server does not answer. Clients that waited for too long get an error, and all of them when it refuses
+/// us, with a wrong password for example: waiting does not help then.
 fn late(e: &Error) {
-    let (now, most, mut wake) = (clock::mono_ms(), wait().as_millis() as u64, BTreeSet::new());
+    let (now, why, mut wake) = (clock::mono_ms(), e.to_string(), BTreeSet::new());
+    let passes = ["LOADING", "BUSY", "MASTERDOWN"].iter().any(|w| why.starts_with(w));
+    let (most, does) = match e.kind() {
+        ErrorKind::Other if !passes => (0, "refuses"),
+        _ => (wait().as_millis() as u64, "does not answer"),
+    };
     for x in ORDERS.lock().unwrap().all.values_mut().filter(|x| x.open && x.since + most <= now) {
-        x.error = Some(format!("ERR The server that this data comes from does not answer: {e}"));
+        x.error = Some(format!("ERR The server that this data comes from {does}: {why}"));
         wake.extend(x.workers.drain(..));
     }
     wake.into_iter().for_each(|w| srv().mail[w].put(Mail::Resume));
@@ -396,44 +423,47 @@ fn fetch() {
 fn carry(n: usize) {
     let sv = srv();
     let (mut t, mut wire) = (Thread::new(sv.workers + helper::BRING + n), None);
-    let (mut mean, mut told) = (BYTES / 64, String::new());
     while sv.store.marks.on() {
-        let l: Vec<Name> = {
+        let (l, sizes): (Vec<Name>, Vec<usize>) = {
             let r = REST.lock().unwrap();
             let (mut r, _) = MOVED.wait_timeout_while(r, Duration::from_secs(1), |r| r.keys.is_empty()).unwrap();
-            let n = r.keys.len().min((BYTES / mean).clamp(1, PART));
+            let mut size = 0;
+            let fits = |x: &&(Name, usize)| {
+                size += x.1;
+                size <= BYTES
+            };
+            // A larger one comes alone.
+            let n = r.keys.iter().take(PART).take_while(fits).count().max(1).min(r.keys.len());
             r.busy += n;
-            r.keys.drain(..n).collect()
+            r.keys.drain(..n).unzip()
         };
         if l.is_empty() {
             continue;
         }
         let (mut n, mut bad, fresh) = (0, None, wire.is_none());
         let r = wire.take().map_or_else(open, Ok).and_then(|mut w| {
-            let size = bring(&mut t, &mut w, &l, &mut |_, e, _| {
+            bring(&mut t, &mut w, &l, &mut |_, e, _| {
                 n += 1;
                 bad = e.or(bad.take());
             })?;
-            Ok((w, size))
+            Ok(w)
         });
         let mut rest = REST.lock().unwrap();
         rest.busy -= l.len();
         rest.bad = bad.or(rest.bad.take());
         let mut wrong = None;
         match r {
-            Ok((w, size)) => (wire, mean) = (Some(w), (mean * 3 + size / l.len()) / 4 + 1),
+            Ok(w) => wire = Some(w),
             Err(e) => {
-                l[n..].iter().rev().for_each(|k| rest.keys.push_front(k.clone()));
+                let left = l.into_iter().zip(sizes).skip(n);
+                left.rev().for_each(|x| rest.keys.push_front(x));
                 wrong = Some(e.to_string());
             }
         }
         drop(rest);
         MOVED.notify_all();
         if let Some(e) = wrong {
-            if e != told {
-                log::warn(&format!("The copy goes on with a new connection to the other server: {e}"));
-                told = e;
-            }
+            trouble("The copy goes on with a new connection to the other server", e);
             if fresh {
                 std::thread::sleep(Duration::from_secs(1));
             }
@@ -452,7 +482,7 @@ fn room(most: usize) -> std::sync::MutexGuard<'static, Rest> {
 /// Finds all others, and ends the mode when nothing is left.
 fn fill() {
     let sv = srv();
-    let (mut t, mut told) = (Thread::new(sv.workers + helper::FILL), String::new());
+    let mut t = Thread::new(sv.workers + helper::FILL);
     while sv.store.marks.on() {
         let r = all(&mut t);
         if !sv.store.marks.on() {
@@ -469,10 +499,7 @@ fn fill() {
                 e.to_string()
             }
         };
-        if e != told {
-            log::warn(&format!("Data of the other server is still missing, trying again: {e}"));
-            told = e;
-        }
+        trouble("Data of the other server is still missing, trying again", e);
         std::thread::sleep(Duration::from_secs(1));
     }
 }
@@ -496,13 +523,14 @@ fn all(t: &mut Thread) -> Result<Option<String>, Error> {
     {
         return Err(e);
     }
-    to("copying");
     for db in 0..s.dbs() {
         match ask(&mut w, &[b"SELECT", db.to_string().as_bytes()]) {
             // Some servers have only one.
             Err(e) if e.kind() == ErrorKind::Other && db > 0 => break,
             r => r?,
         };
+        // Not before: the first real answer shows that we may read there.
+        to("copying");
         w.db = Some(db as i64);
         let mut cursor = b"0".to_vec();
         loop {
@@ -517,7 +545,8 @@ fn all(t: &mut Thread) -> Result<Option<String>, Error> {
             let keys: Vec<Name> = keys.iter().filter_map(name).filter(|x| !settled(db, &x.1, false)).collect();
             s.epochs.leave(t.id);
             if !keys.is_empty() {
-                room(4 * PART).keys.extend(keys);
+                let sizes = sizes(&mut w, &keys)?;
+                room(4 * PART).keys.extend(keys.into_iter().zip(sizes));
                 MOVED.notify_all();
             }
             s.collect(&mut t.l, clock::now_ms());
