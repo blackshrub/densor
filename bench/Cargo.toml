@@ -1,0 +1,10 @@
+[package]
+name = "densor-bench"
+description = "Load and measurements for servers that speak the protocol of Redis or memcached"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+libc = "0.2"
