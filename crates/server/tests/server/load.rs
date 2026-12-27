@@ -2,7 +2,7 @@
 use super::*;
 
 /// Fills a database with keys of all types. Some of them end one day.
-const FILL: &str = r#"
+pub const FILL: &str = r#"
 redis.call('select', ARGV[1])
 for i = 1, tonumber(ARGV[2]) do
   local k, t = 'k' .. i, i % 10

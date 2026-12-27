@@ -209,6 +209,7 @@ syslog-facility	e	local0	user,local0,local1,local2,local3,local4,local5,local6,l
 syslog-ident	s	densor		I
 tcp-backlog	i	511	0..2147483647	I
 tcp-keepalive	i	300	0..2147483647
+takeover	s			I
 threads	i	0	0..1024	I
 timeout	i	0	0..2147483647
 tls-alt-cert-file	s

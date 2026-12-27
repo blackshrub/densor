@@ -19,6 +19,8 @@ mod http;
 mod load;
 #[path = "server/memcached.rs"]
 mod memcached;
+#[path = "server/takeover.rs"]
+mod takeover;
 #[path = "server/tls.rs"]
 mod tls;
 

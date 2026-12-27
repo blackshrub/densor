@@ -11,6 +11,7 @@ pub mod index;
 pub mod learn;
 pub mod list;
 pub mod map;
+pub mod marks;
 pub mod pack;
 pub mod record;
 pub mod seq;

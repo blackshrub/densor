@@ -40,6 +40,7 @@ mod ring;
 mod save;
 mod script;
 mod server;
+mod takeover;
 mod text;
 mod tls;
 mod tracking;
@@ -256,6 +257,9 @@ fn run(c: config::Config) {
     if let Err(e) = link::at_start() {
         end(format!("replicaof: {e}"));
     }
+    if let Err(e) = takeover::at_start() {
+        end(format!("takeover: {e}"));
+    }
     cron::catch_signals();
     let most = cron::allow_files();
     if most < config::MAX_CLIENTS.get() {
@@ -347,6 +351,9 @@ fn run(c: config::Config) {
     log::note("Server initialized");
     memory::thread("load", move || {
         load(sv);
+        if let Err(e) = takeover::start() {
+            stop(&format!("takeover: {e}"));
+        }
         sv.gate(server::gate::LOADING, false);
         if sv.has(server::gate::REPLICA) {
             link::start();

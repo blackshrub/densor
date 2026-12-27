@@ -180,6 +180,20 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
         me.flags |= state::PAUSED;
         return false;
     }
+    // A command that only waits in a transaction needs no keys yet.
+    if gates & gate::TAKEOVER != 0 && me.id != 0 && (me.multi.is_none() || cmd.has(flag::EXEC)) {
+        match crate::takeover::ready(t, me, cmd, a) {
+            Ok(true) => {}
+            Ok(false) => {
+                me.flags |= state::PAUSED;
+                return false;
+            }
+            Err(e) => {
+                reject(t, me, Some(cmd), &e);
+                return false;
+            }
+        }
+    }
     if me.multi.is_some()
         && !cmd.has(flag::EXEC)
         && !matches!(cmd.name.as_str(), "discard" | "multi" | "watch" | "quit" | "reset")

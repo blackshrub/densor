@@ -125,6 +125,9 @@ fn take_over(c: &mut Ctx, a: Args) -> Res {
 }
 /// REPLICAOF: copies from another server, or stops that.
 fn replicaof(c: &mut Ctx, a: Args) -> Res {
+    if c.sv.has(gate::TAKEOVER) {
+        return Err("ERR REPLICAOF not allowed while data comes from another server.".into());
+    }
     if c.sv.failover.runs() {
         return Err("ERR REPLICAOF not allowed while failing over.".into());
     }

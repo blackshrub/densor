@@ -1202,6 +1202,11 @@ pub fn info(f: &mut dyn FnMut(&str, String)) {
     for (i, Replica { ip, port, offset, state, lag, .. }) in list.iter().enumerate() {
         f(&format!("slave{i}"), format!("ip={ip},port={port},state={state},offset={offset},lag={lag}"));
     }
+    if let Some((state, keys, trouble)) = crate::takeover::info() {
+        f("takeover_state", state.into());
+        f("takeover_keys", keys.to_string());
+        f("takeover_last_error", trouble);
+    }
     f("master_failover_state", sv.failover.word().into());
     let n = sv.repl.names.lock().unwrap().clone();
     f("master_replid", n.id);
