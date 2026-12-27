@@ -16,7 +16,7 @@ from fontTools.ttLib import TTFont
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 # The tests of Valkey 7.2.17 that pass and fail, see docs/SCOREBOARD.md.
-PASS, FAIL = 3291, 72
+PASS, FAIL = 3310, 68
 # Records in the first picture, and the most that Redis allows for one process in its own cluster product:
 # https://redis.io/blog/redis-architecture-13-years-later/
 RECORDS, PROCESS = 500e6, 25e9

@@ -207,9 +207,12 @@ Garnet, Kvrocks, ElastiCache, MemoryDB, Redis Cloud, and clusters.
 
 ### A cluster
 
-One Densor process can hold what several primaries hold, and it knows no `CROSSSLOT` error. It cannot follow all primaries
-of a cluster at once yet. That comes together with the answers that clients in cluster mode expect, so that the
-application keeps its client.
+One Densor process can hold what several primaries hold, and it knows no `CROSSSLOT` error. Your application keeps its
+client: with `cluster-enabled yes` Densor and its replicas answer clients in cluster mode, and the primary has all slots.
+`CLUSTER FAILOVER` moves the role to a replica. Tried with redis-py 8.2.1 and ioredis 6.2.0, which counted while the roles
+changed four times. No answer was lost and none came out of order.
+
+What is missing is the way over: Densor cannot follow all primaries of a cluster at once yet. That is next.
 
 ### Garnet and Kvrocks
 

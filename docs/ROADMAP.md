@@ -6,7 +6,7 @@ Apache-2.0, without a licence key and without a limit on cores, memory, servers 
 **Next, in this order**
 
 1. A confirmed write that survives the loss of a server. Densor is not announced as ready for production before this works.
-2. Clients in cluster mode, and a replica that follows all primaries of a running cluster at once.
+2. A replica that follows all primaries of a running cluster at once. Clients in cluster mode work already.
 3. Scripts on all cores.
 4. The rest of the list below, starting with what most makers sell.
 
@@ -30,7 +30,7 @@ Read on 27 December 2026 on the pages of the makers. The names lead to the page 
 | Transactions over several records | [Aerospike][a] | **works**, over any keys |
 | All cores, all memory | [Dragonfly][d] above 100 vCPU, [Redis Software][rk] by shard, [Aerospike][al] above 8 servers | **works**, no limit |
 | Upgrade without an error | [Redis][ro], [Aerospike][a], [Hazelcast][h], [GridGain][g] | **works** with a replica; with one server: [10](#10-back-at-once-after-a-restart) |
-| A copy in another data centre | [Redis][rr], [Aerospike][a], [Hazelcast][h], [GridGain][g], [AWS][wg] | **works** over TLS; packed on the way: [3](#3-a-copy-in-another-data-centre) |
+| A copy in another data centre | [Aerospike][a], [Hazelcast][h], [GridGain][g], [AWS][wg] | **works** over TLS; packed on the way: [3](#3-a-copy-in-another-data-centre) |
 | A confirmed write survives the loss of a server | [Aerospike][a], [Hazelcast][h], [AWS MemoryDB][wm] | next, [1](#1-a-confirmed-write-survives-the-loss-of-a-server) |
 | Several data centres that all accept writes | [Redis][ro], [Aerospike][ax], [Hazelcast][h], [AWS MemoryDB][wr] | planned, [2](#2-several-data-centres-that-all-accept-writes) |
 | Backups to object storage on a schedule | [Redis][rb], [Hazelcast][h], [GridGain][g] | planned, [4](#4-any-moment-of-the-past) |
@@ -41,7 +41,7 @@ Read on 27 December 2026 on the pages of the makers. The names lead to the page 
 | More data than memory | [Redis][rc], [AWS][wt] | planned, [8](#8-more-data-than-memory) |
 | Changes to and from other systems | [Redis][rc], [Aerospike][a], [Hazelcast][h], [GridGain][g] | planned, [9](#9-every-change-as-a-stream) |
 | Back at once after a restart | [Aerospike][a], [Hazelcast][h] | planned, [10](#10-back-at-once-after-a-restart) |
-| Metrics and a screen for everything | [Redis][rm], [Hazelcast][h] above 3 servers, [GridGain][g] | planned, [11](#11-a-screen-inside-the-server) |
+| Metrics and a screen for everything | [Redis][rm], [Hazelcast][h] above 3 servers, [GridGain][g] | metrics **work**, the screen is planned: [11](#11-a-screen-inside-the-server) |
 | Operator for Kubernetes | [Redis][rq], [Aerospike][a], [Hazelcast][h], [GridGain][g] | planned, [12](#12-kubernetes) |
 | Many customers in one server, limits for each | [Redis][rc], [Aerospike][a], [GridGain][g] | rights **work**, limits planned: [13](#13-many-customers-in-one-server) |
 | Fixes between releases | [Aerospike][a], [Hazelcast][h] | one edition, so everybody gets a fix on the same day |
@@ -117,8 +117,11 @@ stay connected and nothing is read from disk.
 
 ### 11. A screen inside the server
 
-The server answers `/metrics` itself, for Prometheus and OpenTelemetry. The same program serves a console for the browser:
-what fills the memory by kind of key, which clients cost the most, what waited and why. No agent, no second server.
+Works: the server answers `/metrics` itself, for Prometheus and OpenTelemetry, and `/health` and `/ready` for Kubernetes and
+load balancers ([MONITORING.md](MONITORING.md)). The names are those of redis_exporter, so dashboards stay.
+
+Planned: a console for the browser out of the same program. What fills the memory by kind of key, which clients cost the most,
+what waited and why. No agent, no second server.
 
 ### 12. Kubernetes
 
@@ -170,7 +173,6 @@ here is welcome as an [issue](https://github.com/blackshrub/densor/issues).
 [rm]: https://redis.io/docs/latest/operate/rs/monitoring/metrics_stream_engine/
 [ro]: https://redis.io/docs/latest/operate/
 [rq]: https://redis.io/docs/latest/operate/kubernetes/
-[rr]: https://redis.io/docs/latest/operate/rs/databases/import-export/replica-of/
 [wg]: https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Redis-Global-Datastore.html
 [wm]: https://docs.aws.amazon.com/memorydb/latest/devguide/what-is-memorydb.html
 [wr]: https://docs.aws.amazon.com/memorydb/latest/devguide/multi-region.html

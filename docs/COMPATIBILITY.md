@@ -7,32 +7,39 @@ differ, Redis 7.2 decides. This page lists what is missing, what is different, a
 
 | | Result |
 |---|---|
-| Test suite of Valkey 7.2.17 with Densor in place of the server, 80 files, 27 December 2026 | 3,291 pass, 72 fail |
+| Test suite of Valkey 7.2.17 with Densor in place of the server, 80 files, 27 December 2026 | 3,310 pass, 68 fail |
 | Its file for encrypted connections, run with TLS | 6 pass, 3 fail |
 | Its tests for Sentinel, with five Densor servers and five Sentinels of Valkey | 221 of 221 pass |
+| Clients in cluster mode: redis-py 8.2.1, ioredis 6.2.0, `valkey-cli -c` and memtier_benchmark, with one server and a replica. The first two counted while `CLUSTER FAILOVER` changed the roles four times | every answer was the one before plus one |
 | Replication with Redis 5.0.14, 6.2.24, 7.0.15, 7.4.12 and 8.12.2, Valkey 8.1.13 and 9.2.2, Redict 7.3.6 and KeyDB 6.3.4: 1,504 keys of every type copied from them, changed, and copied back ([how](SWITCHING.md)) | no difference, key by key |
 | Dragonfly 2.2.1: its file read by Densor, then Dragonfly as a replica of Densor | no difference, key by key |
 | `dump.rdb` and `appendonlydir` of Redis 8.12.2 and Valkey 9.2.2, read by Densor, and the other way | the same `DEBUG DIGEST` |
 
-Two parts of the suite are not in the number. The tests for the cluster (`unit/cluster`) need the cluster, which Densor does not
-have yet, and `unit/violations` needs far more memory than the other tests. Some tests do random things, so the number of checks
-differs a little from run to run.
+Two parts of the suite are not in the number. The tests for the cluster (`unit/cluster`) need several servers that divide
+the slots, which Densor does not have, and `unit/violations` needs far more memory than the other tests. Some tests do random
+things, so the number of checks differs a little from run to run.
 
 `INFO` says `redis_version:7.2.4` for clients that look at the version, `server_name:densor`, and the real version in
 `densor_version`.
 
 ## Missing
 
-57 of the 425 commands and subcommands of Valkey 9.2.2:
+21 of the 425 commands and subcommands of Valkey 9.2.2:
 
-- **Cluster:** `CLUSTER` with its 36 subcommands, `ASKING`, `READONLY`, `READWRITE`, `CLUSTERSCAN`
 - **The path hash type of Valkey 9.2:** `PHSET`, `PHGET`, `PHMSET`, `PHMGET`, `PHGETALL`, `PHDEL`, `PHSCAN`, `PHPREFIXES`,
   `PHPATHCOUNT`, `PHPATHDEL`, `PHPATHEXISTS`, `PHPATHSCAN`
-- **Others:** `HOTKEYS` with 3 subcommands, `CLIENT IMPORT-SOURCE`, `CONFIG INFO`
+- **Others:** `HOTKEYS` with 3 subcommands, `CLUSTERSCAN`, `CLUSTER SLOT-STATS`, `CLUSTER FLUSHSLOT`, `CLIENT IMPORT-SOURCE`,
+  `CONFIG INFO`
 
 Also missing are modules, the debugger for scripts (`SCRIPT DEBUG`), the setting `lua-enable-insecure-api`, and `DEBUG MALLCTL`.
 
 ## Different
+
+**Cluster mode.** With `cluster-enabled yes` one server has all 16,384 slots, and its replicas send writers there with
+`MOVED`. Commands, transactions and scripts may use keys of several slots, so there is no `CROSSSLOT` error. `CLUSTER FAILOVER`,
+`CLUSTER REPLICATE`, `FAILOVER` and `REPLICAOF` change the roles. Subcommands that divide slots between servers, such as
+`ADDSLOTS`, `SETSLOT` and `MEET`, answer with an error. There is no `nodes.conf`: `CONFIG REWRITE` on both servers keeps the
+roles for the next start. When a primary dies, nobody votes: `CLUSTER FAILOVER FORCE` at a replica makes it the primary.
 
 **Order between connections.** Several threads run commands at the same time. A connection gets its replies in order, as
 always. Between two connections there is an order only when one of them has its reply before the other one sends.
@@ -56,6 +63,9 @@ replies go out, so a killed process loses no answered write. A power cut can sti
 in an older form. Functions and hash fields that expire do not exist in the older forms. When they would be lost, the copy
 stays in the form of today.
 
+**Monitoring.** `http-port` opens a port that answers `/metrics`, `/health` and `/ready` over HTTP, and `http-tls` encrypts it.
+Others do not have these settings. [MONITORING.md](MONITORING.md) says more.
+
 **Replication.** `redis.set_repl` cannot send a change only to the log or only to the replicas, because both read the same
 stream. What a client writes on a replica with `replica-read-only no` does not go into that replica's log.
 
@@ -78,8 +88,7 @@ Names as in the suite, with what the test expected to see.
 
 | File | Test | What it wanted |
 |---|---|---|
-| `unit/scripting` | CLUSTER RESET can not be invoke from within a script (4 times) | the message "command is not allowed", `CLUSTER` is unknown here |
-| | Test selective replication of certain Redis commands from Lua (4 times) | changes that go only to the replicas |
+| `unit/scripting` | Test selective replication of certain Redis commands from Lua (4 times) | changes that go only to the replicas |
 | | Dynamic reset of lua engine with insecure API config change (3 forms) | `getfenv` in scripts |
 | | The debugger for scripts is not available, and the end of the file after it (2 lines) | `SCRIPT DEBUG` |
 | `unit/type/set` | SRANDMEMBER with a dict containing long chain | a hash table in the middle of being rebuilt |
@@ -87,16 +96,17 @@ Names as in the suite, with what the test expected to see.
 | `integration/replication` | diskless fast replicas drop during rdb pipe, diskless timeout replicas drop during rdb pipe, diskless replication child being killed is collected, diskless replication read pipe cleanup | log lines and a child process of the original |
 | | replica can handle EINTR if use diskless load | the software watchdog |
 | | diskless loading short read | passes on most runs |
+| | BLMOVE (right, right) replication, when blocking against empty list, and the same with a list that exists | a counter that the replica raises a moment after the change. Passes on most runs |
 | `integration/corrupt-dump` | valid zipped hash header, dup records; hash empty zipmap; string length overflows the allocation size; LZF string length overflows the allocation size | other words in the log. The damaged data is refused |
 | | Can't start src/valkey-server | a start with a damaged file, which Densor refuses |
 | `integration/shutdown` | Shutting down master waits for replica then aborted | an order between three connections. Passes on most runs |
 | `integration/rdb` | Test child sending info | a child process that reports |
 | `integration/logging` | Server is able to generate a stack trace on selected systems | the name of a C function |
 | `integration/valkey-cli` | Test command-line hinting, latest server | the options of 7.2 for `ZRANGE`. `XX` came with Valkey 9.2 |
-| `unit/acl` | ACL requires explicit permission for scripting for EVAL_RO, EVALSHA_RO and FCALL_RO | the command `READONLY` |
-| | ACL load and save; ACL load and save with restricted channels | connections that `ACL LOAD` closes. Densor keeps them, see "Access rules" |
+| `unit/acl` | ACL load and save; ACL load and save with restricted channels | connections that `ACL LOAD` closes. Densor keeps them, see "Access rules" |
 | `unit/bitops` | BITCOUNT syntax error #1 | an error for `BITCOUNT key start`, which Valkey 9.2 allows |
-| `unit/client-eviction` | avoid client eviction when client is freed by output buffer limit | a client that is gone before the next command runs |
+| `unit/client-eviction` | client evicted due to tracking redirection | a client that is gone before the next command runs. Passes on most runs |
+| | avoid client eviction when client is freed by output buffer limit | a client that is gone before the next command runs |
 | | BLMPOP + maxmemory-clients: eviction during ready-key reexec does not free the executing client | a client that is closed for its memory. None was |
 | `unit/dump` | RESTORE can set LRU; RESTORE can set LFU | see "Eviction" |
 | `unit/geo` | GEOSEARCH BYRADIUS and BYBOX one must exist | the text of 7.2, ours names `BYPOLYGON` too, as 9.2 does |
@@ -104,7 +114,6 @@ Names as in the suite, with what the test expected to see.
 | `unit/introspection` | CLIENT LIST; CLIENT INFO | the fields of 7.2. The field `watch` came later |
 | | CONFIG sanity | changes to a setting that is fixed at the start here |
 | `unit/introspection-2` | Operations in no-touch mode do not alter the last access time of a key | an exact access time |
-| | COMMAND LIST FILTERBY PATTERN | the command `CLUSTER HELP` |
 | `unit/latency-monitor` | LATENCY of expire events are correctly collected | the event `expire-cycle`, which did not come up |
 | `unit/lazyfree` | UNLINK can reclaim memory in background; FLUSHDB ASYNC can reclaim memory in background | more memory for the test data than Densor needs |
 | `unit/maxmemory` | slave buffer are counted correctly; replica buffer don't induce eviction | memory that stays the same. Here it went down in the meantime |
@@ -113,6 +122,7 @@ Names as in the suite, with what the test expected to see.
 | `unit/oom-score-adj` | CONFIG SET oom-score-adj works as expected; CONFIG SET oom score restored on disable | a child process with a value of its own, and the setting that the first test leaves behind |
 | `unit/other` | Don't rehash if redis has child process | the hash tables of the original |
 | | Process title set as expected | a title for the process, not built yet |
+| `unit/pause` | CLIENT UNBLOCK is not allow to unblock client blocked by CLIENT PAUSE | a client that is blocked before `CLIENT UNBLOCK` comes. Passes on most runs |
 | `unit/querybuf` | query buffer resized correctly; the same when not idle; the same with fat argv | the input buffer of the original |
 | `unit/replybufsize` | verify reply buffer limits | the reply buffer of the original |
 | `unit/shutdown` | Temp rdb will be deleted if we use bg_unlink when shutdown; Temp rdb will be deleted in signal handle | a file with the name of a child process |
