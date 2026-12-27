@@ -485,6 +485,8 @@ enum Never {}
 const READ: usize = 1 << 20;
 /// Commands that run before others may stop all threads.
 const TURN: usize = 256;
+/// Milliseconds until a primary hears how far we are, when something came. Otherwise it hears it once a second.
+const SOON: u64 = 50;
 /// So much may wait here while clients are paused.
 const WAITS: usize = 256 << 20;
 /// The connection to a primary.
@@ -1130,8 +1132,10 @@ impl Wire {
     fn stream(&mut self, r: &mut Runner) -> Result<Never, Stop> {
         let sv = srv();
         let link = &sv.link;
+        let place = |r: &Runner| r.past.as_ref().map_or(0, |p| p.at);
         self.ack(r)?;
-        let mut next = clock::now_ms() + 1000;
+        // When we told how far we are, and what we told.
+        let (mut told, mut at) = (clock::now_ms(), place(r));
         loop {
             let need = self.run(r)?;
             let (now, owes) = (clock::now_ms(), link.owes.load(SeqCst));
@@ -1139,16 +1143,19 @@ impl Wire {
             if synced {
                 link.owes.store(0, SeqCst);
             }
-            if synced || now >= next {
+            // A primary that holds its writes until we have everything, as FAILOVER does, hears it soon.
+            let next = |told: u64, at: u64| told + if at == place(r) { 1000 } else { SOON };
+            if synced || now >= next(told, at) {
+                (told, at) = (now, place(r));
                 r.me.show();
                 r.me.info.last.store(now, Relaxed);
                 self.ack(r)?;
-                next = now + 1000;
             }
             if need == 0 {
                 self.look()?;
                 continue;
             }
+            let next = told + if at == place(r) { 1000 } else { SOON };
             self.more(need, next)?;
             let at = r.past.as_ref().map_or(0, |p| p.at) + (self.b.len() - self.at) as u64;
             link.read.store(at, Relaxed);

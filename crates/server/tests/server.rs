@@ -388,6 +388,21 @@ fn a_replica_goes_on_after_cuts() {
     same(&s, &r);
     assert_eq!((&s.info("sync_full")[..], &s.info("sync_partial_ok")[..]), ("1", "10"));
 }
+/// A primary that moves its writes to a replica holds them until it hears that the replica has everything.
+#[test]
+fn a_replica_says_soon_that_it_has_everything() {
+    let (s, r) = (Server::start(&["--repl-diskless-sync-delay", "0"]), Server::start(&[]));
+    assert_eq!(r.client().ask(&["replicaof", "127.0.0.1", &s.port.to_string()]), "OK");
+    let heard = || s.info("slave0").contains(&format!("offset={},", s.info("master_repl_offset")));
+    until("the replica has a copy", || r.info("master_link_status") == "up" && heard());
+    let (mut c, start) = (s.client(), Instant::now());
+    for i in 0..10 {
+        assert_eq!(c.ask(&["set", "k", &i.to_string()]), "OK");
+        until("the primary has heard of it", heard);
+    }
+    // A replica that tells it once a second would need ten.
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+}
 #[test]
 fn a_planned_failover_loses_nothing() {
     let (s, r) = (Server::start(&["--repl-diskless-sync-delay", "0"]), Server::start(&[]));
