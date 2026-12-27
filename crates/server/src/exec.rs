@@ -77,9 +77,12 @@ pub struct Thread {
     pub l: Local,
     /// Wall clock in milliseconds, refreshed for each command. It stands still in scripts and transactions.
     pub now: u64,
-    /// The same in microseconds.
-    pub now_us: u64,
+    /// The same in ticks.
+    pub at: u64,
+    /// Wall clock in microseconds and ticks at one moment of the last millisecond.
     mark: (u64, u64),
+    /// So many ticks after the mark `now` is over.
+    until: u64,
     pub st: &'static Stats,
     pub fx: Effects,
     /// Changes go to the log or to replicas.
@@ -119,6 +122,10 @@ pub struct Thread {
     pub settle: bool,
     /// Commands run so far.
     pub ran: u64,
+    /// When the last command of a row ended, in ticks: the next one starts then. 0 outside of a row.
+    pub last: u64,
+    /// The hash of the first key of the command that runs: address and length of the key, hash.
+    pub known: (usize, usize, u64),
     /// This one only answers clients while another on the same thread is in the middle of something. It takes no
     /// locks, and runs only what is allowed while a script is slow.
     pub aside: bool,
@@ -136,7 +143,8 @@ impl Thread {
             id,
             l: sv.store.local(id),
             now: clock::now_ms(),
-            now_us: clock::now_us(),
+            at: 0,
+            until: 0,
             mark: (clock::now_ms(), clock::ticks()),
             st: &sv.stats[id],
             fx: Effects::default(),
@@ -162,14 +170,19 @@ impl Thread {
             over: vec![],
             settle: false,
             ran: 0,
+            last: 0,
+            known: (0, 0, 0),
             aside: false,
         }
     }
-    /// Start of a turn: reads the clock.
+    /// Start of a turn: reads the clock, unless that was less than a millisecond ago.
     pub fn sync_clock(&mut self) {
-        self.mark = (clock::now_us(), clock::ticks());
-        (self.now, self.now_us) = (self.mark.0 / 1000, self.mark.0);
-        self.l.now = self.now;
+        let ticks = clock::ticks();
+        if ticks.wrapping_sub(self.mark.1) as f64 * srv().us_per_tick >= 1000.0 {
+            self.mark = (clock::now_us(), ticks);
+            self.until = 0;
+        }
+        self.tick(ticks);
         self.look_at_feed();
     }
     /// Somebody may want changes since the last look. The answer holds as long as this thread does not wait for others.
@@ -179,9 +192,31 @@ impl Thread {
     }
     #[inline(always)]
     fn tick(&mut self, ticks: u64) {
-        self.now_us = self.mark.0 + (ticks.wrapping_sub(self.mark.1) as f64 * srv().us_per_tick) as u64;
-        self.now = self.now_us / 1000;
+        self.at = ticks;
+        if ticks.saturating_sub(self.mark.1) >= self.until {
+            self.next_ms();
+        }
+    }
+    fn next_ms(&mut self) {
+        self.now = self.now_us() / 1000;
         self.l.now = self.now;
+        self.until = (((self.now + 1) * 1000 - self.mark.0) as f64 / srv().us_per_tick) as u64;
+    }
+    fn us(&self, ticks: u64) -> u64 {
+        self.mark.0 + (ticks.saturating_sub(self.mark.1) as f64 * srv().us_per_tick) as u64
+    }
+    /// The time of `now` in microseconds.
+    pub fn now_us(&self) -> u64 {
+        self.us(self.at)
+    }
+    /// This very moment, also in the middle of a script.
+    pub fn moment(&self) -> u64 {
+        self.us(clock::ticks())
+    }
+    #[inline(always)]
+    fn key<'k>(&self, s: &Store, b: &'k [u8]) -> Key<'k> {
+        let (at, len, h) = self.known;
+        if (b.as_ptr() as usize, b.len()) == (at, len) { Key { b, h } } else { s.key(b) }
     }
     /// The memory is over its limit.
     pub fn full(&self) -> bool {
@@ -191,10 +226,6 @@ impl Thread {
     #[inline(always)]
     pub fn alone(&self) -> bool {
         self.world.is_some()
-    }
-    /// This very moment, also in the middle of a script.
-    pub fn moment(&self) -> u64 {
-        self.mark.0 + (clock::ticks().wrapping_sub(self.mark.1) as f64 * srv().us_per_tick) as u64
     }
 }
 
@@ -259,7 +290,7 @@ pub struct Ctx<'a> {
     pub dirty: u64,
     /// The handler said what goes to the log.
     custom: bool,
-    pub block: Option<Block>,
+    pub block: Option<Box<Block>>,
 }
 
 macro_rules! looks {
@@ -278,13 +309,13 @@ macro_rules! looks {
 impl Ctx<'_> {
     #[inline(always)]
     pub fn key<'k>(&self, b: &'k [u8]) -> Key<'k> {
-        self.s.key(b)
+        self.t.key(self.s, b)
     }
     /// Reads any value.
     #[inline]
     pub fn look<R>(&mut self, key: &[u8], f: impl FnOnce(&mut Out, Option<View>) -> R) -> R {
+        let k = self.key(key);
         let (out, mut hit) = (&mut self.out, false);
-        let k = self.s.key(key);
         let r = self.db.read(self.s, &k, self.at, self.held, |v| {
             hit = v.is_some();
             f(out, v.map(|v| v.0))
@@ -448,7 +479,8 @@ impl Ctx<'_> {
         Ok(if v == 0.0 { 0 } else { self.now + v.ceil() as u64 })
     }
     pub fn wait_for(&mut self, keys: &[&[u8]], until: u64, nil: Nil, why: Why) {
-        self.block = Some(Block { keys: keys.iter().map(|k| k.to_vec()).collect(), until, nil, why, args: None });
+        let keys = keys.iter().map(|k| k.to_vec()).collect();
+        self.block = Some(Box::new(Block { keys, until, nil, why, args: None }));
     }
     /// For commands that run alone: takes the lock of a key before they change it, as the store expects.
     pub fn own<R>(&mut self, key: &[u8], f: impl FnOnce(&mut Self) -> R) -> R {
@@ -787,9 +819,19 @@ fn claim(t: &mut Thread, me: &Client, cmd: &'static Command, a: Args) {
 
 /// Runs a command that passed all checks. False when it failed.
 pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> bool {
+    const ODD: u32 = state::PRIMARY | state::NO_TOUCH | state::TRACKING;
+    if cmd.has(flag::ONE) && me.flags & ODD == 0 && a.len() > 1 && t.depth == 0 && !t.aside && !t.alone() {
+        run::<true>(t, me, cmd, a)
+    } else {
+        run::<false>(t, me, cmd, a)
+    }
+}
+/// `ONE`: a command with one key, by itself, for a client without anything special.
+#[inline(always)]
+fn run<const ONE: bool>(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> bool {
     let sv = srv();
-    let start = clock::ticks();
-    let nested = t.depth > 0;
+    let nested = !ONE && t.depth > 0;
+    let start = if nested || t.last == 0 { clock::ticks() } else { t.last };
     // Time stands still inside a script and EXEC.
     if !nested {
         t.tick(start);
@@ -801,14 +843,24 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     }
     // Inside a script or EXEC the locks are there already, or are not needed any more.
     let inside = nested && !t.alone();
-    let several = cmd.has(flag::EXEC | flag::SCRIPT);
-    let need = match if inside { Need::Nothing } else { plan(t, me, cmd, a) } {
-        // The commands in a transaction or script take their own locks then.
-        n if t.alone() && (several || n == Need::World) => Need::Nothing,
-        n => n,
+    let several = !ONE && cmd.has(flag::EXEC | flag::SCRIPT);
+    let need = if ONE {
+        t.locks.clear();
+        if cmd.has(flag::WRITE) {
+            t.locks.push((me.db as u32, sv.store.db(me.db).seg_of(t.key(&sv.store, a[1]).h) as u32));
+            Need::Writer
+        } else {
+            Need::Nothing
+        }
+    } else {
+        match if inside { Need::Nothing } else { plan(t, me, cmd, a) } {
+            // The commands in a transaction or script take their own locks then.
+            n if t.alone() && (several || n == Need::World) => Need::Nothing,
+            n => n,
+        }
     };
-    let hide = several || t.locks.len() > 1;
-    let token = cmd.has(flag::SCRIPT) && matches!(need, Need::Shared | Need::Writer);
+    let hide = !ONE && (several || t.locks.len() > 1);
+    let token = !ONE && cmd.has(flag::SCRIPT) && matches!(need, Need::Shared | Need::Writer);
     if token && !sv.take_token(t.id, me.flags & state::PRIMARY != 0) {
         reject(t, me, Some(cmd), crate::gate::busy());
         return false;
@@ -826,7 +878,7 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
         t.look_at_feed();
     }
     let db = sv.store.db(me.db);
-    let at = if me.flags & state::PRIMARY != 0 { 0 } else { t.now };
+    let at = if !ONE && me.flags & state::PRIMARY != 0 { 0 } else { t.now };
     let held = inside || matches!(need, Need::Shared | Need::Writer);
     if held && at != 0 && cmd.has(flag::WRITE) && db.timed_ever() && !sv.has(gate::PAUSED | gate::LOADING) {
         purge_all(t, cmd, a, db, at);
@@ -835,9 +887,9 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     let out = std::mem::replace(&mut me.out, Out { v3, ..Out::default() });
     let mark = out.at();
     let now = t.now;
-    let quiet = me.flags & state::NO_TOUCH != 0 && cmd.has(flag::READONLY) && cmd.name != "touch";
+    let quiet = !ONE && me.flags & state::NO_TOUCH != 0 && cmd.has(flag::READONLY) && cmd.name != "touch";
     let reads = if quiet { reads(t, cmd, a, db, held) } else { vec![] };
-    if me.flags & state::TRACKING != 0 && cmd.has(flag::READONLY) {
+    if !ONE && me.flags & state::TRACKING != 0 && cmd.has(flag::READONLY) {
         crate::tracking::reads(t, me, cmd, a);
     }
     let mut c = Ctx { t, me, cmd, out, sv, s: &sv.store, db, now, at, held, dirty: 0, custom: false, block: None };
@@ -867,8 +919,8 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
             me.sent = at;
         }
     }
-    let waits = block.map(|b| crate::interest::wait(t, me, cmd, a, b));
-    if !nested && t.world.take().is_some() {
+    let waits = block.map(|b| crate::interest::wait(t, me, cmd, a, *b));
+    if !ONE && !nested && t.world.take().is_some() {
         t.locks.clear();
     } else if matches!(need, Need::Shared | Need::Writer) && !t.locks.is_empty() {
         sv.store.unlock_all(&t.locks, need == Need::Writer, hide);
@@ -882,7 +934,11 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     if !nested && std::mem::take(&mut t.settle) {
         sv.store.epochs.settle(t.id);
     }
-    let took = clock::ticks().wrapping_sub(start);
+    let end = clock::ticks();
+    if !nested && t.last != 0 {
+        t.last = end;
+    }
+    let took = end.wrapping_sub(start);
     let st = &t.st.per()[cmd.id];
     // A command that waits counts when it is served, with the time it took so far.
     if let Some(w) = &waits {
@@ -1024,6 +1080,10 @@ pub fn request(t: &mut Thread, me: &mut Client, cmd: Option<&'static Command>, a
     if gated(me, sv) || t.aside || cmd.has(flag::PROTECTED) {
         if !crate::gate::pass(t, me, cmd, a) {
             return;
+        }
+        if t.last != 0 {
+            // That may have taken a while.
+            t.last = clock::ticks();
         }
     } else if !cmd.arity_ok(a.len()) {
         return reject(t, me, Some(cmd), &wrong_arity(cmd));

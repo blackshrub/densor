@@ -70,8 +70,8 @@ fn main() {
                             prefetch(db.seg(k.h) as *const _ as *const u8);
                             k
                         });
-                        keys.iter().for_each(|k| db.seg(k.h).prefetch_bucket(k.h));
-                        keys.iter().for_each(|k| db.seg(k.h).prefetch_record(&s.arena, k.h));
+                        let buckets = keys.each_ref().map(|k| db.seg(k.h).prefetch_bucket(k.h));
+                        keys.iter().zip(buckets).for_each(|(k, b)| b.prefetch_record(&s.arena, k.h));
                         for k in &keys {
                             if end.is_some() || r.below(100) < sets {
                                 val.chunks_mut(8).for_each(|c| c.copy_from_slice(&r.next().to_le_bytes()[..c.len()]));

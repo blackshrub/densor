@@ -37,6 +37,7 @@ impl Server {
         Command::new(env!("CARGO_BIN_EXE_densor-server"))
             .args(["--unixsocket", "socket", "--save", "", "--threads", "4", "--enable-debug-command", "yes"])
             .args(args)
+            .args(std::env::var("DENSOR_ARGS").unwrap_or_default().split_whitespace())
             .current_dir(dir)
             .stdout(Stdio::from(log))
             .spawn()

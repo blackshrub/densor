@@ -20,7 +20,7 @@ pub const LIST: List = &[
         Ok(())
     }),
     ("time", |c, _| {
-        let us = c.t.now_us;
+        let us = c.t.now_us();
         c.out.texts(&[(us / 1_000_000).to_string(), (us % 1_000_000).to_string()]);
         Ok(())
     }),
@@ -368,7 +368,8 @@ fn about_server(p: &mut Page) {
     p.put("os", os);
     p.put("arch_bits", 64);
     p.put("monotonic_clock", format_args!("processor @ {:.0} ticks/us", clock::rate()));
-    p.put("multiplexing_api", "epoll");
+    let rings = crate::ring::WORKERS.load(Relaxed) > 0;
+    p.put("multiplexing_api", if rings { "io_uring" } else { "epoll" });
     p.put("atomicvar_api", "rust");
     p.put("gcc_version", "0.0.0");
     p.put("process_id", std::process::id());

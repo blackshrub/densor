@@ -615,7 +615,7 @@ pub fn sync(c: &mut Ctx, from: Option<(&[u8], &[u8])>) -> Res {
     if c.sv.has(gate::REPLICA) && !linked() {
         return Err("NOMASTERLINK Can't SYNC while not connected with my master".into());
     }
-    if c.out.b.len() > c.me.net.written {
+    if c.out.b.len() > c.me.net.written || c.me.net.flies != 0 {
         return Err("ERR SYNC and PSYNC are invalid with pending output".into());
     }
     let side = c.me.copy.take().unwrap_or_default();

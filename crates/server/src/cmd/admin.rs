@@ -126,7 +126,7 @@ pub const LIST: List = &[
             return Err(crate::gate::busy().into());
         }
         log::warn("User requested shutdown...");
-        c.block = Some(Block { keys: vec![], until: 0, nil: Nil::Bulk, why: Why::End, args: None });
+        c.block = Some(Box::new(Block { keys: vec![], until: 0, nil: Nil::Bulk, why: Why::End, args: None }));
         cron::end(e);
         Ok(())
     }),

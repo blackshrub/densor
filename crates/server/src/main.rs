@@ -29,6 +29,7 @@ mod repl;
 mod replay;
 mod resp;
 mod rewrite;
+mod ring;
 mod save;
 mod script;
 mod server;

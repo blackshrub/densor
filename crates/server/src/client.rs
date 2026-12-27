@@ -217,14 +217,25 @@ pub struct Net {
     pub head: usize,
     /// Bytes of `out` that are on their way already.
     pub written: usize,
+    /// The connection takes no more for now.
     pub polls_write: bool,
     pub queued: bool,
+    /// Output that the system has in its hands: bytes, their room, and the number of the call that hands them over.
+    pub flies: usize,
+    pub fly_room: usize,
+    pub flew: u64,
     /// Close as soon as the reply is out.
     pub closing: bool,
     /// Since when the output is above the soft limit.
     pub soft_since: u64,
     pub hold: Hold,
     pub tls: Option<Box<crate::tls::Session>>,
+}
+impl Net {
+    /// Bytes that wait because the client does not take them, when there is output up to `end`.
+    pub fn waits(&self, end: usize) -> usize {
+        end - self.written + if self.polls_write { self.flies } else { 0 }
+    }
 }
 /// Output that waits until the log has the changes it tells about.
 #[derive(Default)]
@@ -399,7 +410,9 @@ impl Client {
     }
     /// The same for its output, which a command that runs has in its hands.
     pub fn show_output(&self) {
-        self.info.out_room.store(self.out.b.capacity() as u64, Relaxed);
-        self.info.waiting.store((self.out.b.len() - self.net.written) as u64, Relaxed);
+        // What the connection takes at once is gone before anybody can count it.
+        let flies = if self.net.polls_write { self.net.fly_room } else { 0 };
+        self.info.out_room.store((self.out.b.capacity() + flies) as u64, Relaxed);
+        self.info.waiting.store(self.net.waits(self.out.b.len()) as u64, Relaxed);
     }
 }

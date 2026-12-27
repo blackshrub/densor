@@ -975,7 +975,7 @@ impl Host for Run {
             // The clock that TIME shows goes on from here. Keys still expire as of the start of the script.
             // SAFETY: the thread that runs the script is the one that is here.
             let t = unsafe { &mut *self.t };
-            t.now_us = t.moment();
+            t.at = clock::ticks();
         }
         if self.known.as_ref().is_some_and(|k| k.state.load(SeqCst) == KILLED) {
             let e = format!("Script killed by user with {} KILL.", if self.eval { "SCRIPT" } else { "FUNCTION" });

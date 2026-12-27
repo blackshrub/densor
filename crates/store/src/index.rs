@@ -37,6 +37,48 @@ impl Bucket {
     fn vacant(&self) -> Option<&AtomicU64> {
         self.slot.iter().find(|s| s.load(Relaxed) == 0)
     }
+    /// Asks the processor to fetch the record of a key.
+    #[inline(always)]
+    pub fn prefetch_record(&self, a: &Arena, h: u64) {
+        if let Some(s) = self.with(h & TAG).next() {
+            let p = a.at((s.load(Relaxed) >> 24) as usize * 2);
+            prefetch(p);
+            prefetch(p.wrapping_add(64));
+        }
+    }
+    /// The entries that carry these bits of a hash. They may change at any time: look at each again.
+    #[inline(always)]
+    fn with(&self, want: u64) -> impl Iterator<Item = &AtomicU64> {
+        let mut m = self.matches(want);
+        std::iter::from_fn(move || {
+            let s = self.slot.get(m.trailing_zeros() as usize)?;
+            m &= m - 1;
+            Some(s)
+        })
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn matches(&self, want: u64) -> u32 {
+        use std::arch::x86_64::*;
+        // SAFETY: a bucket is four aligned vectors. Volatile reads stay where they are.
+        unsafe {
+            let [a, b, c, d] = [0, 1, 2, 3].map(|i| (self as *const Bucket as *const __m128).add(i).read_volatile());
+            let (bits, want) = (_mm_set1_epi32((TAG | ALT) as i32), _mm_set1_epi32(want as i32));
+            let same = |a, b| {
+                let low = _mm_castps_si128(_mm_shuffle_ps::<0b10_00_10_00>(a, b));
+                _mm_cmpeq_epi32(_mm_and_si128(low, bits), want)
+            };
+            let all = _mm_packs_epi32(same(a, b), same(c, d));
+            // The first of the eight is `ver`.
+            _mm_movemask_epi8(_mm_packs_epi16(all, all)) as u32 >> 1 & 0x7F
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
+    fn matches(&self, want: u64) -> u32 {
+        let same = |s: &AtomicU64| (s.load(Relaxed) & (TAG | ALT) == want) as u32;
+        self.slot.iter().rev().fold(0, |m, s| m << 1 | same(s))
+    }
 }
 
 /// Table sizes go up in the steps of the memory allocator: 1 to 8, then four for each doubling.
@@ -321,25 +363,15 @@ impl Segment {
         Table::from(self.table.load(Acquire))
     }
     #[inline(always)]
-    pub fn prefetch_bucket(&self, h: u64) {
+    pub fn prefetch_bucket(&self, h: u64) -> &'static Bucket {
         let t = self.table();
-        prefetch(t.bucket(t.first(h & TAG)) as *const _ as *const u8);
-    }
-    #[inline(always)]
-    pub fn prefetch_record(&self, a: &Arena, h: u64) {
-        let (t, tag) = (self.table(), h & TAG);
-        for s in &t.bucket(t.first(tag)).slot {
-            let v = s.load(Relaxed);
-            if v & (TAG | ALT) == tag && v != 0 {
-                let p = a.at((v >> 24) as usize * 2);
-                prefetch(p);
-                return prefetch(p.wrapping_add(64));
-            }
-        }
+        let b = t.bucket(t.first(h & TAG));
+        prefetch(b as *const _ as *const u8);
+        b
     }
     #[inline(always)]
     fn probe<'a>(a: &Arena, b: &'a Bucket, want: u64, key: &[u8]) -> Option<(&'a AtomicU64, Rec)> {
-        for s in &b.slot {
+        for s in b.with(want) {
             let v = s.load(Acquire);
             if v & (TAG | ALT) == want && v != 0 {
                 // SAFETY: an entry names a complete record, and blocks are reused only after every reader has moved on.

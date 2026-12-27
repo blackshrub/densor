@@ -31,6 +31,10 @@ pub mod flag {
     pub const GEO: u64 = 1 << 39;
     /// Reads each key by itself, so that one key alone needs no lock.
     pub const SINGLE: u64 = 1 << 38;
+    /// Takes about as long for any key.
+    pub const QUICK: u64 = 1 << 37;
+    /// Has one key, its first argument, never waits, and lets others go on.
+    pub const ONE: u64 = 1 << 36;
     /// Not shown by COMMAND INFO.
     pub const HIDDEN: u64 = NO_MANDATORY_KEYS | PROTECTED | u64::MAX << 32;
 }
@@ -268,20 +272,41 @@ fn geo_keys(a: Args, out: &mut Vec<Place>) {
 
 pub struct Table {
     pub all: Vec<Command>,
-    slots: Vec<u16>,
+    slots: Vec<Slot>,
+}
+/// A name in the table.
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    word: u64,
+    len: u32,
+    /// Number of the command, from 1 on. 0: nothing here.
+    i: u16,
+    /// No other name has the same word and length.
+    exact: bool,
+}
+/// The name as a number, the same for small and capital letters. Up to eight letters are all in it.
+#[inline(always)]
+fn word(n: &[u8]) -> u64 {
+    let four = |i: usize| u32::from_le_bytes(n[i..i + 4].try_into().unwrap()) as u64;
+    let w = match n.len() {
+        0 => 0,
+        l @ 1..=3 => n[0] as u64 | (n[l / 2] as u64) << 8 | (n[l - 1] as u64) << 16,
+        l @ 4..=8 => four(0) | four(l - 4) << 32,
+        l => {
+            let mut x = 0;
+            for i in (0..l - 4).step_by(4).chain([l - 4]) {
+                x = (x ^ (four(i) | 0x2020_2020)).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+            }
+            return x;
+        }
+    };
+    w | 0x2020_2020_2020_2020
 }
 #[inline(always)]
-fn code(n: &[u8]) -> usize {
-    let mut x = n.len() as u64;
-    for c in n.chunks(8) {
-        let mut w = [0u8; 8];
-        w[..c.len()].copy_from_slice(c);
-        x = (x ^ (u64::from_le_bytes(w) | 0x2020_2020_2020_2020)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        x ^= x >> 29;
-    }
-    x as usize
+fn place(word: u64, len: usize) -> usize {
+    ((word ^ len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize
 }
-const SLOTS: usize = 4096;
+const SLOTS: usize = 1024;
 impl Table {
     /// `renamed`: old and new names, in the order of the settings file. An empty new name hides the command.
     pub fn new(handlers: &HashMap<&'static str, Handler>, renamed: &[(String, String)]) -> Result<Table, String> {
@@ -310,6 +335,9 @@ impl Table {
                 name,
                 line: l,
             };
+            if c.has(flag::FAST) || d.get("o").text() == "O(1)" {
+                c.flags |= flag::QUICK;
+            }
             let odd = !d.get("m").is_null() && !matches!(c.name.as_str(), "set" | "bitfield" | "exec");
             if let [s] = &c.specs[..]
                 && let (Begin::At(i), Find::Range(last, step, 0 | 1)) = (&s.begin, s.find)
@@ -320,6 +348,9 @@ impl Table {
             } else if !c.specs.is_empty() {
                 c.flags |= flag::MOVABLE;
             }
+            if c.span == (1, 1, 1) && !c.has(flag::ALONE | flag::BLOCKING | flag::EXEC | flag::SCRIPT) {
+                c.flags |= flag::ONE;
+            }
             all.push(c);
         }
         for i in 0..all.len() {
@@ -329,7 +360,7 @@ impl Table {
                 all[p].subs.push(i);
             }
         }
-        let mut t = Table { all, slots: vec![0; SLOTS] };
+        let mut t = Table { all, slots: vec![Slot::default(); SLOTS] };
         let mut hidden = vec![false; t.all.len()];
         for (old, new) in renamed {
             let find = |t: &Table, n: &str| {
@@ -354,23 +385,28 @@ impl Table {
         Ok(t)
     }
     fn link(&mut self, name: &str, i: usize) {
-        let mut h = code(name.as_bytes());
-        while self.slots[h % SLOTS] != 0 {
+        let (word, len) = (word(name.as_bytes()), name.len());
+        let mut h = place(word, len);
+        while self.slots[h % SLOTS].i != 0 {
             h += 1;
         }
-        self.slots[h % SLOTS] = i as u16 + 1;
+        let exact = len <= 8 && name.bytes().all(|c| c.is_ascii_lowercase());
+        self.slots[h % SLOTS] = Slot { word, len: len as u32, i: i as u16 + 1, exact };
     }
     #[inline(always)]
     pub fn find(&self, name: &[u8]) -> Option<&Command> {
-        let mut h = code(name);
+        let w = word(name);
+        let mut h = place(w, name.len());
         loop {
-            let i = self.slots[h % SLOTS];
-            if i == 0 {
+            let s = &self.slots[h % SLOTS];
+            if s.i == 0 {
                 return None;
             }
-            let c = &self.all[i as usize - 1];
-            if c.name.as_bytes().eq_ignore_ascii_case(name) {
-                return Some(c);
+            if s.word == w && s.len as usize == name.len() {
+                let c = &self.all[s.i as usize - 1];
+                if s.exact || c.name.as_bytes().eq_ignore_ascii_case(name) {
+                    return Some(c);
+                }
             }
             h += 1;
         }
@@ -439,5 +475,32 @@ fn spec(k: &Json) -> Spec {
         read: has("ACCESS"),
         write: has("INSERT") || has("DELETE") || has("UPDATE"),
         flags,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn names() {
+        let t = Table::new(&crate::cmd::handlers(), &[]).unwrap();
+        for c in t.all.iter().filter(|c| c.parent.is_none()) {
+            for n in [c.name.to_lowercase(), c.name.to_uppercase()] {
+                assert_eq!(t.find(n.as_bytes()).map(|f| f.id), Some(c.id), "{n}");
+                // Another byte somewhere, one more, one less: nothing, or a command of that very name.
+                let mut others = vec![n.as_bytes()[1..].to_vec(), format!("{n}x").into(), format!("{n} ").into()];
+                for (i, b) in n.bytes().enumerate() {
+                    for x in [b ^ 1, b ^ 0x40, b ^ 0x80, b'0', b' ', 0] {
+                        let mut m = n.clone().into_bytes();
+                        m[i] = x;
+                        others.push(m);
+                    }
+                }
+                for m in others {
+                    assert!(t.find(&m).is_none_or(|f| f.name.as_bytes().eq_ignore_ascii_case(&m)), "{n} {m:?}");
+                }
+            }
+        }
+        assert!(t.find(b"").is_none());
     }
 }

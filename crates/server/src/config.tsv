@@ -85,6 +85,7 @@ enable-debug-assert	b	no		IH
 enable-debug-command	e	no	no,yes,local	I
 enable-module-command	e	no	no,yes,local	I
 enable-protected-configs	e	no	no,yes,local	I
+event-loop	e	auto	auto,epoll,io_uring	I
 extended-redis-compatibility	b	no
 forkless-infrastructure-enabled	b	no		I
 forkless-policy	e	prefer-forkless	require-fork,prefer-forkless

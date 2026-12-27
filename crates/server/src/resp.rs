@@ -2,6 +2,30 @@
 use crate::text;
 use densor_store::bytes::{IntText, Item};
 
+/// Writes a type byte, a number and the end of the line.
+#[inline]
+pub fn head(o: &mut Vec<u8>, c: u8, n: i64) {
+    if !(0..10_000).contains(&n) {
+        o.push(c);
+        o.extend_from_slice(&IntText::new(n));
+        return o.extend_from_slice(b"\r\n");
+    }
+    // The four digits at once, one in each byte, the first one lowest.
+    let n = n as u32;
+    let pairs = n / 100 | (n % 100) << 16;
+    let tens = pairs * 103 >> 10 & 0x000F_000F;
+    let digits = tens | (pairs - tens * 10) << 8;
+    // Bits of the zeros in front.
+    let skip = (digits | 1 << 24).trailing_zeros() & !7;
+    let digits = ((digits | 0x3030_3030) >> skip) as u64;
+    let line = c as u64 | digits << 8 | (u16::from_le_bytes(*b"\r\n") as u64) << (40 - skip);
+    o.reserve(8);
+    // SAFETY: the room is there.
+    unsafe {
+        (o.as_mut_ptr().add(o.len()) as *mut u64).write_unaligned(line.to_le());
+        o.set_len(o.len() + 7 - skip as usize / 8);
+    }
+}
 /// A reply that is being written.
 #[derive(Default)]
 pub struct Out {
@@ -14,12 +38,7 @@ impl Out {
     }
     #[inline]
     fn head(&mut self, c: u8, n: i64) {
-        if (0..10).contains(&n) {
-            return self.b.extend_from_slice(&[c, b'0' + n as u8, b'\r', b'\n']);
-        }
-        self.b.push(c);
-        self.b.extend_from_slice(&IntText::new(n));
-        self.b.extend_from_slice(b"\r\n");
+        head(&mut self.b, c, n)
     }
     pub fn raw(&mut self, b: &[u8]) {
         self.b.extend_from_slice(b)
@@ -195,8 +214,73 @@ fn number(b: &[u8], mut i: usize) -> Option<Result<(i64, usize), Option<&'static
 }
 /// Finds one request at `at` and adds its arguments, as places in `b`, to `args`. Without a whole request, `args` may
 /// hold a part of one.
-#[inline]
 pub fn parse(b: &[u8], at: usize, args: &mut Vec<(u32, u32)>, lim: &Limits) -> Parsed {
+    request(b, at, args, lim, |from, to| (from as u32, to as u32))
+}
+/// The same, with `arg` to make an argument from its place.
+#[inline(always)]
+pub fn request<T: Copy>(
+    b: &[u8],
+    at: usize,
+    args: &mut Vec<T>,
+    lim: &Limits,
+    arg: impl Fn(usize, usize) -> T,
+) -> Parsed {
+    match if lim.trusted { usual(b, at, args, lim.bulk, &arg) } else { None } {
+        Some(end) => Parsed::Done(end),
+        None => any(b, at, args, lim, arg),
+    }
+}
+/// The number in a line of a type byte and one digit.
+#[inline(always)]
+fn digit(b: &[u8], i: usize, c: u8) -> Option<usize> {
+    let w = u32::from_le_bytes(b.get(i..i + 4)?.try_into().unwrap()) ^ u32::from_le_bytes([c, b'0', b'\r', b'\n']);
+    (w & 0xFF == 0 && w >> 8 <= 9).then_some((w >> 8) as usize)
+}
+/// The short way for a whole request with less than ten arguments, each below 100,000 bytes. None: `any` finds out.
+#[inline(always)]
+fn usual<T: Copy>(
+    b: &[u8],
+    at: usize,
+    args: &mut Vec<T>,
+    most: usize,
+    arg: &impl Fn(usize, usize) -> T,
+) -> Option<usize> {
+    let n = digit(b, at, b'*')?;
+    let mut i = at + 4;
+    args.reserve(n);
+    let known = args.len();
+    for k in 0..n {
+        let (len, from) = match digit(b, i, b'$') {
+            Some(n) => (n, i + 4),
+            None => {
+                let w = u64::from_le_bytes(b.get(i..i + 8)?.try_into().unwrap());
+                let digit = |k: usize| ((w >> (8 * k)) as u8).wrapping_sub(b'0') as usize;
+                let (mut n, mut k) = (digit(1), 2);
+                while k < 6 && digit(k) < 10 {
+                    n = n * 10 + digit(k);
+                    k += 1;
+                }
+                if w as u8 != b'$' || digit(1) > 9 || (w >> (8 * k)) as u16 != u16::from_le_bytes(*b"\r\n") {
+                    return None;
+                }
+                (n, i + k + 2)
+            }
+        };
+        let to = from + len;
+        if b.get(to..to + 2)? != b"\r\n" || len > most {
+            return None;
+        }
+        // SAFETY: the room is there.
+        unsafe { args.as_mut_ptr().add(known + k).write(arg(from, to)) };
+        i = to + 2;
+    }
+    // SAFETY: all of them are written.
+    unsafe { args.set_len(known + n) };
+    Some(i)
+}
+#[inline(never)]
+fn any<T>(b: &[u8], at: usize, args: &mut Vec<T>, lim: &Limits, arg: impl Fn(usize, usize) -> T) -> Parsed {
     let bad = |s: &str| Parsed::Bad(format!("Protocol error: {s}"));
     let left = b.len() - at;
     if left == 0 {
@@ -208,7 +292,7 @@ pub fn parse(b: &[u8], at: usize, args: &mut Vec<(u32, u32)>, lim: &Limits) -> P
         return match end {
             Some(n) if n <= lim.line => {
                 let end = if n > 0 && b[at + n - 1] == b'\r' { at + n - 1 } else { at + n };
-                args.push((at as u32, end as u32));
+                args.push(arg(at, end));
                 Parsed::Line(end, at + n + 1)
             }
             None if left <= lim.line => Parsed::More(left + 1),
@@ -250,7 +334,7 @@ pub fn parse(b: &[u8], at: usize, args: &mut Vec<(u32, u32)>, lim: &Limits) -> P
         if b[j + len..j + len + 2] != *b"\r\n" {
             return bad(NO_CRLF);
         }
-        args.push((j as u32, (j + len) as u32));
+        args.push(arg(j, j + len));
         i = j + len + 2;
     }
     Parsed::Done(i)
@@ -280,5 +364,57 @@ mod tests {
         assert_eq!(parse(b"\0a\nPING\r\n", 0, &mut a, &lim), Parsed::More(10));
         assert_eq!(parse(b"*0\r\n", 0, &mut a, &lim), Parsed::Done(4));
         assert_eq!(parse(b"*-1\r\n", 0, &mut a, &lim), Parsed::Done(5));
+    }
+    /// The short way must give what the long one gives, or leave it to that one.
+    #[test]
+    fn both_ways() {
+        let lim = Limits { bulk: 20_000, line: 100, trusted: true };
+        let mut r = 1u64;
+        let mut below = |n: usize| {
+            r = r.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+            (r >> 33) as usize % n
+        };
+        let mut short = 0;
+        for _ in 0..200_000 {
+            let mut b = vec![b'x'; below(3)];
+            let at = b.len();
+            let n = below(12);
+            head(&mut b, b'*', n as i64);
+            for _ in 0..n {
+                let len = [below(12), below(120), below(1200), 19_990 + below(20)]
+                    [below(40).min(3 + below(20)) % 4 * (below(9) == 0) as usize];
+                head(&mut b, b'$', len as i64);
+                b.resize(b.len() + len, b'v');
+                b.extend_from_slice(b"\r\n");
+            }
+            match below(4) {
+                0 => b.truncate(at + below(b.len() - at + 1)),
+                1 => {
+                    let i = at + below((b.len() - at).min(40));
+                    b[i] = b"\r\n$*0123456789-+ x\0"[below(19)];
+                }
+                2 => b.extend_from_slice(&b"*1\r\n$4\r\nPING\r\n"[..below(15)]),
+                _ => {}
+            }
+            let place = |from: usize, to: usize| (from, to);
+            let (mut one, mut two) = (vec![(7, 7)], vec![(7, 7)]);
+            if let Some(end) = usual(&b, at, &mut one, lim.bulk, &place) {
+                short += 1;
+                assert_eq!(any(&b, at, &mut two, &lim, place), Parsed::Done(end), "{:?}", text::quoted(&b));
+                assert_eq!(one, two);
+            } else {
+                assert_eq!(one, [(7, 7)]);
+            }
+        }
+        assert!(short > 80_000, "{short}");
+    }
+    #[test]
+    fn lines() {
+        let around = |n: i64| n - 3..n + 3;
+        for n in (0..12_000).chain(around(100_000)).chain(around(0)).chain([i64::MIN, i64::MAX]) {
+            let mut b = b"ab".to_vec();
+            head(&mut b, b':', n);
+            assert_eq!(b, format!("ab:{n}\r\n").as_bytes());
+        }
     }
 }

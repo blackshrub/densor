@@ -574,7 +574,7 @@ pub fn tell(c: &mut Client, x: &Target, news: &News) -> bool {
         c.out.int(*id as i64);
         return true;
     }
-    let late = from - c.net.written > LATE.0 && c.net.hold.news > LATE.1;
+    let late = c.net.waits(from) > LATE.0 && c.net.hold.news > LATE.1;
     if late && c.net.hold.void == from {
         // It heard that everything has changed, and nothing came after that.
         return false;

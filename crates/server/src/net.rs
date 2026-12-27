@@ -1,13 +1,14 @@
 //! Connections. Every worker thread waits for its own clients, reads what they send, runs it, and writes the replies.
 //! A client stays with its thread. Other threads reach it through the mailbox of that thread.
 use crate::client::{Client, Info, Net, state};
-use crate::command::Command;
+use crate::command::{Command, flag};
 use crate::exec::{Nil, Thread, request};
-use crate::resp::{Limits, Out, Parsed, parse};
+use crate::resp::{self, Limits, Out, Parsed};
+use crate::ring::{self, Event, Ring, Wait};
 use crate::server::{gate, helper, srv};
 use crate::{clock, config, feed, memory, repl, text};
 use densor_store::db::give_back;
-use densor_store::index::{Segment, prefetch};
+use densor_store::index::{Bucket, prefetch};
 use densor_store::tidy::Help;
 use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeSet, HashMap};
@@ -130,14 +131,50 @@ const HELD: usize = 32;
 const READ: usize = 128 << 10;
 /// The buffer has this size until a read fills it, and again after a quiet time.
 const READ_FIRST: usize = 4 << 10;
+/// Output from this size on is copied to the connection at once, so that its memory is free again.
+const DIRECT: usize = 16 << 10;
+/// Reply buffers start with this size.
+const PAGE: usize = 512;
+/// Microseconds that a reply may wait for others with which it is handed over.
+const PATIENCE: f64 = 25.0;
 
+/// One of the requests that a client sent at once.
+#[derive(Clone, Copy)]
+struct Request {
+    /// Its words among those of all.
+    from: u32,
+    to: u32,
+    /// Where it ends in the data.
+    end: usize,
+    cmd: Option<&'static Command>,
+    /// Of its first key, or 0.
+    hash: u64,
+    bucket: Option<&'static Bucket>,
+}
+#[derive(Default)]
 struct Slot {
     c: Option<Box<Client>>,
     age: u32,
+    /// For io_uring: what the client sends is reported.
+    hears: bool,
+    /// It got bytes before there was no buffer left for it.
+    fed: bool,
+    /// It goes to another worker as soon as nothing is on its way any more.
+    leaves: bool,
+    /// What was reported while the client was not in its place.
+    late: Option<Box<Late>>,
+}
+#[derive(Default)]
+struct Late {
+    b: Vec<u8>,
+    /// Nothing follows.
+    over: bool,
+    sent: Option<(u32, i32)>,
 }
 /// The clients of a thread.
 #[derive(Default)]
 struct Conns {
+    ring: Option<Ring>,
     slots: Vec<Slot>,
     free: Vec<u32>,
     ids: HashMap<u64, u32>,
@@ -161,19 +198,46 @@ impl Conns {
         let x = &self.slots[s as usize];
         x.age == age && x.c.is_some()
     }
+    fn put_back(&mut self, s: u32, c: Box<Client>) {
+        let x = &mut self.slots[s as usize];
+        x.c = Some(c);
+        if x.late.is_some() {
+            let age = x.age;
+            self.ring().again(s, age);
+        }
+    }
+    /// The client in this place is gone.
+    fn vacate(&mut self, id: u64, s: u32) {
+        self.ids.remove(&id);
+        let age = self.slots[s as usize].age.wrapping_add(1) & ring::AGES;
+        self.slots[s as usize] = Slot { age, ..Default::default() };
+        self.free.push(s);
+    }
+    /// Only for workers that have one.
+    fn ring(&mut self) -> &mut Ring {
+        self.ring.as_mut().unwrap()
+    }
 }
 pub struct Worker {
     pub t: Thread,
+    /// It uses io_uring, otherwise epoll.
+    rings: bool,
     poll: i32,
+    events: Vec<libc::epoll_event>,
     conns: Rc<RefCell<Conns>>,
     buf: Vec<u8>,
-    places: Vec<(u32, u32)>,
     args: Vec<&'static [u8]>,
-    batch: Vec<(u32, u32, u32)>,
-    hot: Vec<(&'static Segment, u64)>,
+    batch: Vec<Request>,
     /// Room for replies. It goes from client to client: one that has nothing left to send keeps none.
-    page: Vec<u8>,
+    pages: Vec<Vec<u8>>,
+    /// Bytes in them, and the fewest pages that were left since the last look.
+    kept: usize,
+    spare: usize,
     checked: u64,
+    turns: u64,
+    /// When the turn began, in ticks, and how many of them a reply may wait.
+    began: u64,
+    patience: u64,
     /// When a read last filled `buf`.
     filled: u64,
     /// This one serves the replicas.
@@ -193,17 +257,18 @@ thread_local! {
     /// A second worker for the same clients, for the time that a script or a long wait keeps the first one.
     static SECOND: RefCell<Option<Box<Worker>>> = const { RefCell::new(None) };
 }
-/// Serves the other clients of this thread while a script runs for longer than it should.
+/// Hands over the replies that are ready. Serves the other clients of this thread while a script runs for longer than
+/// it should.
 pub fn serve_others() {
-    if !srv().has(gate::BUSY | gate::LOADING) {
-        return;
-    }
     SECOND.with(|w| {
         // It is taken already when one of its clients has to wait itself.
         if let Ok(mut w) = w.try_borrow_mut()
             && let Some(w) = w.as_mut()
         {
-            w.round(0);
+            w.flush();
+            if srv().has(gate::BUSY | gate::LOADING) {
+                w.round(0);
+            }
         }
     })
 }
@@ -217,25 +282,38 @@ const IN: u32 = (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
 const OUT: u32 = libc::EPOLLOUT as u32;
 
 impl Worker {
+    /// For the thread that calls this.
     pub fn new(id: usize) -> Worker {
-        // SAFETY: makes a new descriptor.
-        let poll = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-        assert!(poll >= 0, "epoll_create1 failed");
-        ctl(poll, libc::EPOLL_CTL_ADD, srv().mail[id].bell, libc::EPOLLIN as u32, BELL);
-        Worker::with(id, poll, Default::default())
+        let bell = srv().mail[id].bell;
+        // Copies of all data go from file to socket, for which epoll is as good.
+        let ring = if id < srv().workers { ring::open(bell) } else { None };
+        let mut poll = -1;
+        if ring.is_none() {
+            // SAFETY: makes a new descriptor.
+            poll = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+            assert!(poll >= 0, "epoll_create1 failed");
+            ctl(poll, libc::EPOLL_CTL_ADD, bell, libc::EPOLLIN as u32, BELL);
+        }
+        Worker::with(id, ring.is_some(), poll, Rc::new(RefCell::new(Conns { ring, ..Default::default() })))
     }
-    fn with(id: usize, poll: i32, conns: Rc<RefCell<Conns>>) -> Worker {
+    fn with(id: usize, rings: bool, poll: i32, conns: Rc<RefCell<Conns>>) -> Worker {
+        let events = if rings { 0 } else { EVENTS };
         Worker {
             t: Thread::new(id),
+            rings,
             poll,
+            events: vec![libc::epoll_event { events: 0, u64: 0 }; events],
             conns,
             buf: vec![],
-            places: vec![],
             args: vec![],
             batch: vec![],
-            hot: vec![],
-            page: vec![],
+            pages: vec![],
+            kept: 0,
+            spare: 0,
             checked: 0,
+            turns: 0,
+            began: 0,
+            patience: (clock::rate() * PATIENCE) as u64,
             filled: 0,
             copies: id == srv().workers + helper::COPY,
             more: false,
@@ -247,11 +325,10 @@ impl Worker {
         }
     }
     pub fn run(&mut self) {
-        let mut second = Box::new(Worker::with(self.t.id, self.poll, self.conns.clone()));
+        let mut second = Box::new(Worker::with(self.t.id, self.rings, self.poll, self.conns.clone()));
         second.t.aside = true;
         SECOND.set(Some(second));
         densor_store::epoch::meanwhile(serve_others);
-        self.buf = vec![0; READ_FIRST];
         while !self.stop {
             self.round(1000);
         }
@@ -261,29 +338,45 @@ impl Worker {
     }
     /// Waits for something to do, at most this many milliseconds, and does it.
     fn round(&mut self, most: u64) {
-        let mut events = [libc::epoll_event { events: 0, u64: 0 }; EVENTS];
-        let n = self.sleep(&mut events, most);
+        let (n, turns) = (self.sleep(most), self.turns);
         if srv().mail[self.t.id].full.load(SeqCst) {
             self.turn(|w| w.read_mail());
         }
-        for e in &events[..n] {
-            let (what, data) = (e.events, e.u64);
-            if data == BELL {
-                let mut b = 0u64;
-                // SAFETY: reads 8 bytes from a descriptor of ours.
-                unsafe { libc::read(srv().mail[self.t.id].bell, &mut b as *mut u64 as *mut _, 8) };
-                continue;
-            }
-            let (slot, age) = (data as u32, (data >> 32) as u32);
-            if self.conns().fits(slot, age) {
-                self.turn(|w| w.ready(slot, what));
+        let calls = if self.rings { self.conns().ring().calls } else { 0 };
+        for i in 0..n {
+            if self.rings {
+                // The second worker may have been here meanwhile.
+                let Some(e) = self.conns().ring().next() else { break };
+                self.event(e);
+            } else {
+                let (what, data) = (self.events[i].events, self.events[i].u64);
+                if data == BELL {
+                    let mut b = 0u64;
+                    // SAFETY: reads 8 bytes from a descriptor of ours.
+                    unsafe { libc::read(srv().mail[self.t.id].bell, &mut b as *mut u64 as *mut _, 8) };
+                    continue;
+                }
+                let (slot, age) = (data as u32, (data >> 32) as u32);
+                if self.conns().fits(slot, age) {
+                    self.turn(|w| w.ready(slot, what));
+                }
             }
             if self.conns().held.len() >= HELD {
                 self.release();
             }
         }
+        if self.rings {
+            let mut l = self.conns();
+            let r = l.ring();
+            r.seen = r.seen.max(calls);
+            drop(l);
+            if self.t.aside {
+                // Nobody knows when this one gets here again.
+                self.flush();
+            }
+        }
         // Without any turn the clock of the thread stands still.
-        let now = if n == 0 { clock::now_ms() } else { self.t.now };
+        let now = if turns == self.turns { clock::now_ms() } else { self.t.now };
         if !self.conns().ends.is_empty() || now >= self.checked + 1000 {
             self.turn(|w| w.clock());
         }
@@ -318,6 +411,10 @@ impl Worker {
     /// others are.
     fn release(&mut self) {
         let needs = self.conns().needs;
+        if srv().log.strict() {
+            // The disk takes its time.
+            self.flush();
+        }
         // A place behind the end of the stream is one of an earlier history.
         let head = srv().feed.position();
         srv().log.hurry(self.t.id, needs.min(head));
@@ -371,17 +468,36 @@ impl Worker {
         }
         go
     }
-    fn sleep(&mut self, events: &mut [libc::epoll_event], most: u64) -> usize {
+    /// Waits until something happens. Tells how many events there are.
+    fn sleep(&mut self, most: u64) -> usize {
         let mb = &srv().mail[self.t.id];
-        let most = self.conns().ends.first().map_or(most, |e| e.0.saturating_sub(clock::now_ms()).min(most)) as i32;
+        let most = self.conns().ends.first().map_or(most, |e| e.0.saturating_sub(clock::now_ms()).min(most));
         mb.sleeps.store(true, SeqCst);
         let news = || self.more || repl::is_hungry() && srv().feed.done() != self.passed;
         let news = mb.full.load(SeqCst) || self.cleans || (self.copies && news());
         let most = if news { 0 } else { most };
-        // SAFETY: the buffer has room for this many events.
-        let n = unsafe { libc::epoll_wait(self.poll, events.as_mut_ptr(), events.len() as i32, most) };
+        let n = if self.rings {
+            let mut l = self.conns();
+            let r = l.ring();
+            r.enter(if most == 0 || r.len() > 0 { Wait::Look } else { Wait::For(most) });
+            r.len()
+        } else {
+            let e = &mut self.events;
+            // SAFETY: the buffer has room for this many events.
+            unsafe { libc::epoll_wait(self.poll, e.as_mut_ptr(), e.len() as i32, most as i32) }.max(0) as usize
+        };
         mb.sleeps.store(false, SeqCst);
-        n.max(0) as usize
+        n
+    }
+    /// Hands over the replies that wait for the next call into the system.
+    fn flush(&mut self) {
+        if self.rings {
+            let mut l = self.conns();
+            let r = l.ring();
+            if r.queued > 0 {
+                r.enter(Wait::No);
+            }
+        }
     }
     /// Clears dead records away when the background thread alone is too slow for that: the more of them there are, the
     /// more of its time a worker gives. When it has nothing else to do, it packs values as well.
@@ -404,6 +520,9 @@ impl Worker {
         let least = if s.tidy.hurries(now) { 300 } else { 50 };
         let share = if must { press.max(least) as u64 } else { 0 };
         self.debt = if idle { 1 } else { self.debt + (worked * share / 1000) as i64 };
+        if self.debt > 0 {
+            self.flush();
+        }
         while self.debt > 0 {
             let start = clock::ticks();
             let what = if idle { Help::ALL } else { Help::CLEAN };
@@ -415,6 +534,8 @@ impl Worker {
     /// One turn: memory that `f` finds stays valid until the end, and nobody stops the world meanwhile.
     fn turn(&mut self, f: impl FnOnce(&mut Worker)) {
         let (sv, start, ran) = (srv(), clock::ticks(), self.t.ran);
+        self.turns += 1;
+        self.began = start;
         if !self.t.aside {
             sv.store.epochs.enter(self.t.id);
         }
@@ -437,7 +558,15 @@ impl Worker {
         if std::mem::take(&mut self.t.pushed) {
             repl::wake();
         }
-        let (st, took) = (self.t.st, clock::ticks().wrapping_sub(start));
+        let (st, now) = (self.t.st, clock::ticks());
+        let took = now.wrapping_sub(start);
+        if self.rings {
+            let mut l = self.conns();
+            let r = l.ring();
+            if r.since != 0 && now.wrapping_sub(r.since) > self.patience {
+                r.enter(Wait::No);
+            }
+        }
         self.worked += took;
         st.turns.add(1);
         st.busy.add(took);
@@ -561,6 +690,7 @@ impl Worker {
             l.ids.get(&id).copied().and_then(|s| l.take(s).map(|c| (s, c)))
         };
         let Some((s, mut c)) = found else { return false };
+        self.look_at_flight(&mut c);
         f(self, s, &mut c);
         self.keep(s, c);
         true
@@ -576,7 +706,8 @@ impl Worker {
         }
     }
     fn keep_or_close(&mut self, s: u32, mut c: Box<Client>) {
-        if c.flags & state::CLOSING != 0 && !(c.net.closing && c.out.b.len() > c.net.written) {
+        let more = c.out.b.len() > c.net.written || c.net.flies != 0;
+        if c.flags & state::CLOSING != 0 && !(c.net.closing && more) {
             return self.close(s, c);
         }
         c.show();
@@ -588,15 +719,27 @@ impl Worker {
         if c.flags & state::REPLICA != 0 && !self.copies {
             return self.hand_over(s, c);
         }
-        self.conns().slots[s as usize].c = Some(c);
+        self.conns().put_back(s, c);
     }
     /// A client became a replica: from now on the worker of the replicas serves it.
     fn hand_over(&mut self, s: u32, mut c: Box<Client>) {
         let (sv, to) = (srv(), srv().workers + helper::COPY);
-        ctl(self.poll, libc::EPOLL_CTL_DEL, c.net.fd, 0, 0);
         let mut l = self.conns();
-        l.ids.remove(&c.id);
-        l.free.push(s);
+        if self.rings {
+            let x = &mut l.slots[s as usize];
+            if x.hears || x.late.is_some() || c.net.flies != 0 {
+                // What the system still does for it comes first. The last report brings it here again.
+                let (age, stop) = (x.age, x.hears && !x.leaves);
+                x.leaves = true;
+                if stop {
+                    l.ring().deaf(s, age);
+                }
+                return l.put_back(s, c);
+            }
+        } else {
+            ctl(self.poll, libc::EPOLL_CTL_DEL, c.net.fd, 0, 0);
+        }
+        l.vacate(c.id, s);
         drop(l);
         (c.net.polls_write, c.net.queued) = (false, false);
         c.net.hold = Default::default();
@@ -615,12 +758,12 @@ impl Worker {
         if srv().config.on("repl-disable-tcp-nodelay") {
             option(c.net.fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 0);
         }
-        self.write(s, &mut c);
+        self.go_on(s, &mut c);
         self.keep(s, c);
     }
     /// Notes that a client has something to write.
     pub fn say(&mut self, s: u32, c: &mut Client) {
-        if !c.net.queued && !c.net.polls_write {
+        if !c.net.queued && !c.net.polls_write && c.net.flies == 0 {
             c.net.queued = true;
             self.conns().talk.push(s);
         }
@@ -654,12 +797,17 @@ impl Worker {
         let mut l = self.conns();
         let s = l.free.pop().unwrap_or(l.slots.len() as u32);
         if s as usize == l.slots.len() {
-            l.slots.push(Slot { c: None, age: 0 });
+            l.slots.push(Slot::default());
         }
-        let slot = &mut l.slots[s as usize];
-        slot.age = slot.age.wrapping_add(1) & 0x7FFF_FFFF;
-        ctl(self.poll, libc::EPOLL_CTL_ADD, c.net.fd, IN, (slot.age as u64) << 32 | s as u64);
         l.ids.insert(c.id, s);
+        let (x, fd) = (&mut l.slots[s as usize], c.net.fd);
+        (x.hears, x.leaves) = (self.rings, false);
+        let age = x.age;
+        if self.rings {
+            l.ring().listen(fd, s, age);
+        } else {
+            ctl(self.poll, libc::EPOLL_CTL_ADD, fd, IN, (age as u64) << 32 | s as u64);
+        }
         s
     }
     fn close(&mut self, s: u32, mut c: Box<Client>) {
@@ -686,9 +834,21 @@ impl Worker {
         sv.clients[self.t.id].lock().unwrap().remove(&c.id);
         sv.client_count.fetch_sub(1, SeqCst);
         *c.info.given_back.lock().unwrap() = true;
-        // SAFETY: the descriptor belongs to this client.
+        // What is queued for this descriptor must not meet the next connection, which may get the same number.
+        self.flush();
+        let mut l = self.conns();
+        if self.rings {
+            // Ends what the system still does for this client.
+            // SAFETY: the descriptor belongs to this client.
+            unsafe { libc::shutdown(c.net.fd, libc::SHUT_RDWR) };
+            if let Some((flight, _)) = l.slots[s as usize].late.take().and_then(|x| x.sent) {
+                l.ring().land(flight);
+            }
+        }
+        // SAFETY: as above.
         unsafe { libc::close(c.net.fd) };
-        self.conns().free.push(s);
+        l.vacate(c.id, s);
+        drop(l);
         let i = c.info.clone();
         drop(c);
         crate::evict::has_left(&i);
@@ -702,10 +862,180 @@ impl Worker {
         let waits = what & !OUT != 0 && self.read(s, &mut c);
         self.keep(s, c);
         if waits {
-            self.read_mail();
-            self.client(id, |w, s, c| w.go_on(s, c));
+            self.after_mail(id);
         }
     }
+    /// A client goes on when the mail is read.
+    fn after_mail(&mut self, id: u64) {
+        self.read_mail();
+        self.client(id, |w, s, c| w.go_on(s, c));
+    }
+
+    // ---- reports of io_uring
+
+    fn event(&mut self, e: Event) {
+        match e {
+            Event::Bell => {}
+            Event::Heard { slot, age, n, b, more } => self.heard(slot, age, n, b, more),
+            Event::Sent { flight, n } => self.landed(flight, n),
+            Event::Late { slot, age } => self.late(slot, age),
+        }
+    }
+    /// Bytes from a client, or an end.
+    fn heard(&mut self, s: u32, age: u32, n: i32, b: Vec<u8>, more: bool) {
+        let over = !more && n <= 0 && !matches!(-n, libc::ENOBUFS | libc::ECANCELED);
+        {
+            let mut l = self.conns();
+            let l = &mut *l;
+            let (x, r) = (&mut l.slots[s as usize], l.ring.as_mut().unwrap());
+            if x.age != age {
+                // It is gone.
+                return r.give(b);
+            }
+            x.hears = more;
+            if x.c.is_none() {
+                // One of its requests runs right now.
+                let y = x.late.get_or_insert_default();
+                y.over |= over;
+                let before = y.b.len();
+                y.b.extend_from_slice(&b);
+                if more && before <= READ && y.b.len() > READ {
+                    r.deaf(s, age);
+                }
+                return r.give(b);
+            }
+            x.fed |= n > 0;
+        }
+        if !b.is_empty() {
+            self.turn(|w| w.arrives(s, &b));
+        }
+        self.conns().ring().give(b);
+        if !more {
+            self.ended(s, age, over, n == -libc::ENOBUFS);
+        }
+    }
+    /// Nothing more is reported for this client until it is asked for. `none_left`: because there was no buffer.
+    fn ended(&mut self, s: u32, age: u32, over: bool, none_left: bool) {
+        {
+            let mut l = self.conns();
+            let l = &mut *l;
+            let (x, r) = (&mut l.slots[s as usize], l.ring.as_mut().unwrap());
+            let Some(c) = x.c.as_mut().filter(|_| x.age == age) else { return };
+            if over {
+                c.flags |= state::CLOSING;
+                c.net.closing = false;
+            } else if !x.leaves {
+                x.hears = true;
+                let fed = std::mem::take(&mut x.fed);
+                return if none_left { r.listen_again(c.net.fd, s, age, fed) } else { r.listen(c.net.fd, s, age) };
+            }
+        }
+        self.turn(|w| w.look(s, false));
+    }
+    /// Work for a client whose state changed.
+    fn look(&mut self, s: u32, writes: bool) {
+        let c = self.conns().take(s);
+        if let Some(mut c) = c {
+            if writes && (c.flags & state::CLOSING == 0 || c.net.closing) {
+                self.write(s, &mut c);
+            }
+            self.keep(s, c);
+        }
+    }
+    fn arrives(&mut self, s: u32, b: &[u8]) {
+        let (c, leaves) = {
+            let mut l = self.conns();
+            (l.take(s), l.slots[s as usize].leaves)
+        };
+        let Some(mut c) = c else { return };
+        if leaves {
+            // Its next worker reads this.
+            c.net.rest.extend_from_slice(b);
+            return self.keep(s, c);
+        }
+        let id = c.id;
+        let waits = self.arrived(s, &mut c, b.len(), Some(b));
+        self.keep(s, c);
+        if waits {
+            self.after_mail(id);
+        }
+    }
+    /// The system took `n` bytes of a flight, or could not.
+    fn landed(&mut self, i: u32, n: i32) {
+        let st = self.t.st;
+        let (b, s, work) = {
+            let mut l = self.conns();
+            let l = &mut *l;
+            let r = l.ring.as_mut().unwrap();
+            let f = r.flight(i);
+            let (s, age) = (f.slot, f.age);
+            let x = &mut l.slots[s as usize];
+            if x.age == age && x.c.is_none() {
+                x.late.get_or_insert_default().sent = Some((i, n));
+                return;
+            }
+            let mut c = x.c.as_mut().filter(|_| x.age == age);
+            if n > 0 {
+                f.at += n as usize;
+                st.writes.add(1);
+                st.net_out.add(n as u64);
+                if let Some(c) = &mut c {
+                    c.info.net_out.add(n as u64);
+                    c.net.flies -= n as usize;
+                    if c.net.flies > 0 {
+                        c.show_output();
+                        return r.go_on(i);
+                    }
+                }
+            }
+            let b = r.land(i);
+            let mut work = None;
+            if let Some(c) = c {
+                if n <= 0 {
+                    c.flags |= state::CLOSING;
+                    c.net.closing = false;
+                }
+                (c.net.flies, c.net.fly_room) = (0, 0);
+                let full = std::mem::take(&mut c.net.polls_write);
+                if full || !c.out.b.is_empty() || c.flags & state::CLOSING != 0 || x.leaves {
+                    work = Some(!x.leaves);
+                } else {
+                    c.net.soft_since = 0;
+                    c.show_output();
+                }
+            }
+            (b, s, work)
+        };
+        self.keep_page(b);
+        if let Some(writes) = work {
+            self.turn(|w| w.look(s, writes));
+        }
+    }
+    /// What came for a client while it was not in its place.
+    fn late(&mut self, s: u32, age: u32) {
+        let x = {
+            let mut l = self.conns();
+            let x = &mut l.slots[s as usize];
+            if x.age == age && x.c.is_some() { x.late.take() } else { None }
+        };
+        let Some(x) = x else { return };
+        if let Some((flight, n)) = x.sent {
+            self.landed(flight, n);
+        }
+        if !x.b.is_empty() && self.conns().fits(s, age) {
+            self.turn(|w| w.arrives(s, &x.b));
+        }
+        let ended = {
+            let l = self.conns();
+            l.fits(s, age) && !l.slots[s as usize].hears
+        };
+        if ended {
+            self.ended(s, age, x.over, false);
+        }
+    }
+
+    // ---- reading
+
     /// Makes the shared buffer larger after a read of `n` bytes that filled it.
     fn fit(&mut self, n: usize) {
         if n == self.buf.len() {
@@ -732,12 +1062,13 @@ impl Worker {
             self.buf = vec![0; READ_FIRST];
         }
         let direct = c.net.need > rest + self.buf.len();
+        let mut buf = std::mem::take(&mut self.buf);
         let (p, room) = if direct {
             c.net.rest.reserve(c.net.need - rest);
             let v = c.net.rest.spare_capacity_mut();
             (v.as_mut_ptr() as *mut u8, v.len())
         } else {
-            (self.buf.as_mut_ptr(), self.buf.len())
+            (buf.as_mut_ptr(), buf.len())
         };
         let n = match &mut c.net.tls {
             // SAFETY: the buffer has `room` bytes.
@@ -745,27 +1076,35 @@ impl Worker {
             // SAFETY: as above.
             Some(t) => t.read(c.net.fd, unsafe { std::slice::from_raw_parts_mut(p, room) }),
         };
-        if n <= 0 {
-            let e = std::io::Error::last_os_error().raw_os_error();
-            if n == 0 || !matches!(e, Some(libc::EAGAIN | libc::EINTR)) {
-                c.flags |= state::CLOSING;
-                c.net.closing = false;
+        let e = std::io::Error::last_os_error().raw_os_error();
+        let mut waits = false;
+        if n > 0 {
+            let n = n as usize;
+            if direct {
+                // SAFETY: the system filled this many bytes.
+                unsafe { c.net.rest.set_len(rest + n) };
             }
-            return false;
+            waits = self.arrived(s, c, n, if direct { None } else { Some(&buf[..n]) });
+        } else if n == 0 || !matches!(e, Some(libc::EAGAIN | libc::EINTR)) {
+            c.flags |= state::CLOSING;
+            c.net.closing = false;
         }
-        let n = n as usize;
+        self.buf = buf;
+        if !direct {
+            self.fit(n.max(0) as usize);
+        }
+        waits
+    }
+    /// The client sent `n` bytes: `data`, or they are in their place already. Returns what `read` does.
+    fn arrived(&mut self, s: u32, c: &mut Client, n: usize, data: Option<&[u8]>) -> bool {
         self.t.st.net_in.add(n as u64);
         self.t.st.reads.add(1);
         c.info.net_in.add(n as u64);
         c.info.last.store(self.t.now, Relaxed);
-        if direct {
-            // SAFETY: the system filled this many bytes.
-            unsafe { c.net.rest.set_len(rest + n) };
-        }
         if let Some(x) = &c.copy {
             x.heard();
         }
-        let full = c.net.rest.len() + if direct { 0 } else { n };
+        let full = c.net.rest.len() + data.map_or(0, |d| d.len());
         if full > config::QUERY_LIMIT.size() {
             crate::log::warn(&format!("Closing client that reached max query buffer length: {}", c.info.addr));
             c.flags |= state::CLOSING;
@@ -780,27 +1119,32 @@ impl Worker {
             }
         }
         let mail = !self.t.aside && srv().mail[self.t.id].full.load(SeqCst);
-        if rest == 0 && !direct && c.flags & state::STOPPED == 0 && !mail {
+        match data {
             // The usual case: whole requests, nothing to copy.
-            let buf = std::mem::take(&mut self.buf);
-            c.net.fresh = n;
-            let done = self.requests(c, &buf[..n]);
-            c.net.fresh = 0;
-            c.net.rest.extend_from_slice(&buf[done..n]);
-            self.buf = buf;
-            self.fit(n);
-        } else {
-            if !direct {
-                c.net.rest.extend_from_slice(&self.buf[..n]);
-                self.fit(n);
+            Some(d) if c.net.rest.is_empty() && c.flags & state::STOPPED == 0 && !mail => {
+                c.net.fresh = n;
+                let done = self.requests(c, d);
+                c.net.fresh = 0;
+                self.save(c, &d[done..]);
             }
-            if mail {
-                return true;
+            _ => {
+                self.save(c, data.unwrap_or(&[]));
+                if mail {
+                    return true;
+                }
+                self.rest(c);
             }
-            self.rest(c);
         }
         self.write(s, c);
         false
+    }
+    /// Keeps bytes of a request that is not complete, or cannot run yet.
+    fn save(&mut self, c: &mut Client, b: &[u8]) {
+        let r = &mut c.net.rest;
+        if c.net.need > r.len() + b.len() && c.net.need > r.capacity() {
+            r.reserve_exact(c.net.need - r.len());
+        }
+        r.extend_from_slice(b);
     }
     /// Runs what was read before and could not run yet.
     fn rest(&mut self, c: &mut Client) {
@@ -827,11 +1171,13 @@ impl Worker {
 
     /// Runs the requests in `data` and returns how many bytes are done with.
     fn requests(&mut self, c: &mut Client, data: &[u8]) -> usize {
+        // SAFETY: the words are dropped below, before `data` goes away.
+        let data: &'static [u8] = unsafe { std::mem::transmute(data) };
         let mut at = 0;
         if c.out.b.capacity() == 0 {
-            c.out.b = std::mem::take(&mut self.page);
+            c.out.b = self.page();
         }
-        let mut places = std::mem::take(&mut self.places);
+        let mut args = std::mem::take(&mut self.args);
         let mut batch = std::mem::take(&mut self.batch);
         (c.net.need, c.net.head) = (0, 0);
         while at < data.len() && c.flags & state::STOPPED == 0 {
@@ -839,16 +1185,16 @@ impl Worker {
                 c.flags |= state::CLOSING;
                 break;
             }
-            places.clear();
+            args.clear();
             batch.clear();
             let lim = Limits { bulk: config::MAX_BULK.size(), line: 64 << 10, trusted: c.authed };
             let most = if c.authed { BATCH } else { 1 };
-            let (mut next, mut odd) = (at, None);
+            let (first, mut next, mut odd) = (at, at, None);
             while batch.len() < most && next < data.len() {
-                let from = places.len() as u32;
-                match parse(data, next, &mut places, &lim) {
+                let from = args.len() as u32;
+                match resp::request(data, next, &mut args, &lim, |a, b| &data[a..b]) {
                     Parsed::Done(end) => {
-                        batch.push((from, places.len() as u32, end as u32));
+                        batch.push(Request { from, to: args.len() as u32, end, cmd: None, hash: 0, bucket: None });
                         next = end;
                     }
                     p => {
@@ -857,46 +1203,42 @@ impl Worker {
                     }
                 }
             }
-            let n = batch.len();
-            let cmds = self.look_ahead(c, data, &places, &batch);
-            for (i, &(from, to, end)) in batch.iter().enumerate() {
-                at = end as usize;
-                if from == to {
+            self.look_ahead(c, &args, &mut batch);
+            self.t.last = clock::ticks();
+            for (i, r) in batch.iter().enumerate() {
+                at = r.end;
+                if r.from == r.to {
                     continue;
                 }
-                let mut args = std::mem::take(&mut self.args);
-                args.extend(places[from as usize..to as usize].iter().map(|&(a, b)| {
-                    // SAFETY: the slices are dropped below, before `data` goes away.
-                    unsafe { std::mem::transmute::<&[u8], &'static [u8]>(&data[a as usize..b as usize]) }
-                }));
-                self.one(c, cmds[i], &args);
-                args.clear();
-                self.args = args;
+                if !r.cmd.is_some_and(|c| c.has(flag::QUICK)) {
+                    // Others need not wait for it.
+                    self.flush();
+                    self.t.last = clock::ticks();
+                }
+                self.one(c, r.cmd, r.hash, &args[r.from as usize..r.to as usize]);
                 if c.flags & state::STOPPED != 0 {
                     if c.flags & state::PAUSED != 0 {
                         // It was not run. It comes again when the pause is over.
-                        at = if i == 0 {
-                            at - (end as usize - start(data, &places, from))
-                        } else {
-                            batch[i - 1].2 as usize
-                        };
+                        at = if i == 0 { first } else { batch[i - 1].end };
                         self.put_aside(c);
                     }
                     break;
                 }
             }
+            self.t.last = 0;
             if c.flags & state::STOPPED != 0 || at != next {
                 break;
             }
             match odd {
-                None if n > 0 => {}
+                None if !batch.is_empty() => {}
                 None => break,
                 Some(Parsed::More(need)) => {
                     c.net.need = need;
                     if need > 32 << 10 {
                         let line = |i: usize| i + data[i..].iter().position(|b| *b == b'\n').map_or(0, |n| n + 1);
-                        let known = places.get(batch.last().map_or(0, |b| b.1 as usize)..).and_then(|p| p.last());
-                        c.net.head = line(known.map_or_else(|| line(at), |p| p.1 as usize + 2)) - at;
+                        let known = args.get(batch.last().map_or(0, |b| b.to as usize)..).and_then(|p| p.last());
+                        let after = |w: &&[u8]| w.as_ptr() as usize - data.as_ptr() as usize + w.len() + 2;
+                        c.net.head = line(known.map_or_else(|| line(at), after)) - at;
                     }
                     break;
                 }
@@ -919,7 +1261,7 @@ impl Worker {
                                 c.flags |= state::CLOSING;
                                 break;
                             }
-                            self.one(c, None, &a);
+                            self.one(c, None, 0, &a);
                             if c.flags & state::PAUSED != 0 {
                                 self.put_aside(c);
                                 break;
@@ -938,11 +1280,16 @@ impl Worker {
                 Some(Parsed::Done(_)) => unreachable!(),
             }
         }
-        // A command of very many words leaves long lists behind.
-        places.clear();
-        give_back(&mut places);
-        give_back(&mut self.args);
-        self.places = places;
+        if c.out.b.is_empty() {
+            let b = std::mem::take(&mut c.out.b);
+            self.keep_page(b);
+        }
+        // Nothing may point into the data any more.
+        self.t.known = (0, 0, 0);
+        args.clear();
+        // A command of very many words leaves a long list behind.
+        give_back(&mut args);
+        self.args = args;
         self.batch = batch;
         at
     }
@@ -956,46 +1303,37 @@ impl Worker {
         c.net.closing = true;
     }
     /// Finds the commands of a batch, and asks the processor to fetch what they will need.
-    fn look_ahead(
-        &mut self,
-        c: &Client,
-        data: &[u8],
-        places: &[(u32, u32)],
-        batch: &[(u32, u32, u32)],
-    ) -> [Option<&'static Command>; BATCH] {
+    fn look_ahead(&mut self, c: &Client, args: &[&[u8]], batch: &mut [Request]) {
         let sv = srv();
-        let mut cmds = [None; BATCH];
-        if batch.len() < 2 {
-            return cmds;
-        }
         let db = sv.store.db(c.db);
-        let mut hot = std::mem::take(&mut self.hot);
-        for (i, &(from, to, _)) in batch.iter().enumerate() {
-            if from == to {
-                continue;
-            }
-            let arg = |i: u32| &data[places[i as usize].0 as usize..places[i as usize].1 as usize];
-            let cmd = sv.table.find(arg(from));
-            cmds[i] = cmd;
-            if to - from > 1 && cmd.is_some_and(|c| c.span.0 == 1) {
-                let h = sv.store.key(arg(from + 1)).h;
-                let seg = db.seg(h);
-                prefetch(seg as *const _ as *const u8);
-                // SAFETY: the list is emptied before the turn ends.
-                hot.push((unsafe { std::mem::transmute::<&Segment, &'static Segment>(seg) }, h));
+        for r in batch.iter_mut().filter(|r| r.from != r.to) {
+            r.cmd = sv.table.find(args[r.from as usize]);
+            if r.to - r.from > 1 && r.cmd.is_some_and(|c| c.span.0 == 1) {
+                r.hash = sv.store.key(args[r.from as usize + 1]).h;
+                prefetch(db.seg(r.hash) as *const _ as *const u8);
             }
         }
-        hot.iter().for_each(|(s, h)| s.prefetch_bucket(*h));
-        hot.iter().for_each(|(s, h)| s.prefetch_record(&sv.store.arena, *h));
-        hot.clear();
-        self.hot = hot;
-        cmds
+        if batch.len() > 1 {
+            for r in batch.iter_mut().filter(|r| r.hash != 0) {
+                r.bucket = Some(db.seg(r.hash).prefetch_bucket(r.hash));
+            }
+            for r in batch.iter() {
+                r.bucket.inspect(|b| b.prefetch_record(&sv.store.arena, r.hash));
+            }
+        }
     }
-    fn one(&mut self, c: &mut Client, cmd: Option<&'static Command>, a: &[&[u8]]) {
+    /// `hash`: of the first key, or 0.
+    fn one(&mut self, c: &mut Client, cmd: Option<&'static Command>, hash: u64, a: &[&[u8]]) {
+        const ODD: u32 =
+            state::REPLICA | state::REPLY_OFF | state::REPLY_SKIP | state::REPLY_SKIP_NEXT | state::CACHING;
         let from = c.out.at();
         c.flags &= !state::REPLIED;
+        self.t.known = if hash != 0 { (a[1].as_ptr() as usize, a[1].len(), hash) } else { (0, 0, 0) };
         request(&mut self.t, c, cmd, a);
-        self.after(c, from);
+        c.info.commands.add(1);
+        if c.flags & ODD != 0 {
+            self.after(c, from);
+        }
         if let Some(w) = &c.waiter
             && w.until != 0
         {
@@ -1004,7 +1342,6 @@ impl Worker {
     }
     /// CLIENT REPLY OFF and SKIP: takes back the reply that was just written.
     fn after(&mut self, c: &mut Client, from: usize) {
-        c.info.commands.add(1);
         if c.flags & state::REPLICA != 0 && c.flags & state::MONITOR == 0 && c.out.b.len() > from {
             let name = c.cmd.checked_sub(1).map_or("<unknown>", |n| srv().table.all[n as usize].real());
             if !name.ends_with("sync") {
@@ -1053,6 +1390,11 @@ impl Worker {
         } else if c.out.b.len() == c.net.written {
             return;
         }
+        if c.net.flies != 0 {
+            // The rest follows when that is over.
+            self.look_at_flight(c);
+            return self.limit(c);
+        }
         if c.out.b.len() - c.net.written > 64 << 10 {
             // Whoever is over the limit gets nothing of it.
             self.limit(c);
@@ -1064,6 +1406,12 @@ impl Worker {
             return self.limit(c);
         }
         let go = self.may_go(s, c).max(c.net.written);
+        if self.rings && go < DIRECT {
+            if go > 0 {
+                self.fly(s, c, go);
+            }
+            return self.limit(c);
+        }
         while c.net.written < go || c.net.tls.as_ref().is_some_and(|t| t.waits_to_write()) {
             let from = c.net.written;
             let Some(n) = send(&mut c.net, &c.out.b[from..go]) else {
@@ -1097,12 +1445,15 @@ impl Worker {
             c.net.hold.drop_front(usize::MAX);
             c.net.written = 0;
             c.net.soft_since = 0;
-            let mut b = std::mem::take(&mut c.out.b);
-            if self.page.capacity() < b.capacity() && b.capacity() <= most_kept() {
-                b.clear();
-                self.page = b;
+            let b = std::mem::take(&mut c.out.b);
+            self.keep_page(b);
+        } else if self.rings {
+            if left {
+                self.fly(s, c, go);
+                c.net.polls_write = true;
             }
-        } else if c.net.written > 1 << 20 {
+            return self.limit(c);
+        } else if c.net.written > (1 << 20).max(c.out.b.len() / 2) {
             c.net.hold.drop_front(c.net.written);
             c.out.b.drain(..c.net.written);
             c.net.written = 0;
@@ -1114,9 +1465,57 @@ impl Worker {
         }
         self.limit(c);
     }
+    /// Finds out that the system could not pass on at once what it has: the connection is full.
+    fn look_at_flight(&mut self, c: &mut Client) {
+        if c.net.flies != 0 && !c.net.polls_write && c.net.flew <= self.conns().ring().seen {
+            c.net.polls_write = true;
+            crate::tracking::sent(&mut c.net.hold);
+        }
+    }
+    /// The next call into the system hands over the output of a client up to byte `go`.
+    fn fly(&mut self, s: u32, c: &mut Client, go: usize) {
+        let (at, all) = (std::mem::take(&mut c.net.written), go == c.out.b.len());
+        let b = if all || go - at > c.out.b.len() - go {
+            let rest = if all { vec![] } else { c.out.b.split_off(go) };
+            std::mem::replace(&mut c.out.b, rest)
+        } else {
+            let mut b = self.page();
+            // The bytes that went already are left out below as well.
+            b.extend_from_slice(&c.out.b[..go]);
+            c.out.b.drain(..go);
+            b
+        };
+        c.net.hold.drop_front(if all { usize::MAX } else { go });
+        crate::tracking::sent(&mut c.net.hold);
+        (c.net.flies, c.net.fly_room) = (go - at, b.capacity());
+        let began = self.began;
+        let mut l = self.conns();
+        let age = l.slots[s as usize].age;
+        let r = l.ring();
+        if r.since == 0 {
+            r.since = began;
+        }
+        c.net.flew = r.calls + 1;
+        r.send(c.net.fd, s, age, b, at);
+    }
+    /// Room for a reply.
+    fn page(&mut self) -> Vec<u8> {
+        let Some(b) = self.pages.pop() else { return Vec::with_capacity(PAGE) };
+        self.kept -= b.capacity();
+        self.spare = self.spare.min(self.pages.len());
+        b
+    }
+    fn keep_page(&mut self, mut b: Vec<u8>) {
+        let (n, most) = (b.capacity(), most_kept());
+        if n > 0 && n <= most && self.kept + n <= 4 * most {
+            b.clear();
+            self.pages.push(b);
+            self.kept += n;
+        }
+    }
     /// Ends clients that do not read what they asked for.
     fn limit(&mut self, c: &mut Client) {
-        let waiting = c.out.b.len() - c.net.written;
+        let waiting = c.net.waits(c.out.b.len());
         // Who never logged in has no business with much memory.
         if !c.known && (waiting > 1024 || waiting > 0 && crate::cmd::debug::FULL_BUFFERS.load(Relaxed)) {
             crate::log::warn(&format!("Client {} did not log in and does not read its replies: closed.", c.info.addr));
@@ -1180,8 +1579,13 @@ impl Worker {
         if self.buf.len() > READ_FIRST && (now > self.filled + 10_000 || self.most() == READ_FIRST) {
             self.buf = vec![0; READ_FIRST];
         }
-        if self.page.capacity() > most_kept() {
-            self.page = vec![];
+        // What was not needed for a second is given back.
+        self.kept -= self.pages.drain(..self.spare).map(|b| b.capacity()).sum::<usize>();
+        self.spare = self.pages.len();
+        if self.rings {
+            let mut l = self.conns();
+            let n = l.ids.len();
+            l.ring().adjust(now, n);
         }
         let limit = config::TIMEOUT.get().max(0) as u64 * 1000;
         for id in self.clients() {
@@ -1245,12 +1649,6 @@ pub fn send_file(net: &mut Net, f: &File, at: u64, end: u64, most: u64) -> Optio
         }
     }
 }
-/// Where the request that starts with argument `from` begins.
-fn start(data: &[u8], places: &[(u32, u32)], from: u32) -> usize {
-    let first = places[from as usize].0 as usize;
-    data[..first].iter().rposition(|b| *b == b'*').unwrap_or(0)
-}
-
 type OutputLimits = [[u64; 3]; 3];
 static OUTPUT: std::sync::RwLock<OutputLimits> = std::sync::RwLock::new([[0; 3]; 3]);
 

@@ -272,11 +272,9 @@ fn get(c: &mut Ctx, a: Args) -> Res {
     }
     reply_get(c, a[1])
 }
-#[inline(always)]
+#[inline]
 fn bulk_head(o: &mut Vec<u8>, n: usize) {
-    o.push(b'$');
-    o.extend_from_slice(&IntText::new(n as i64));
-    o.extend_from_slice(b"\r\n");
+    crate::resp::head(o, b'$', n as i64);
 }
 fn reply_get(c: &mut Ctx, key: &[u8]) -> Res {
     c.text(key, |o, v| match v {
