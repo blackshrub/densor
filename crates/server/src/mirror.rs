@@ -635,14 +635,23 @@ fn short(s: &str) -> u64 {
 /// leader, and then it goes on from the last word.
 pub fn word() -> Option<String> {
     let w = WORD.lock().unwrap();
-    (!srv().has(gate::AWAY)).then(|| w.map_or("0".into(), |w| w.text()))
+    // Without one: up to which place there was none.
+    let none = || format!("{NONE}{}", srv().feed.position());
+    (!srv().has(gate::AWAY)).then(|| w.map_or_else(none, |w| w.text()))
 }
+const NONE: &str = "none-";
 /// The leader of this time told it.
 pub fn hears(b: &[u8]) {
     static WARNED: AtomicU64 = AtomicU64::new(0);
     let w = Word::read(b);
-    // One from before the data went back or came home says nothing about now.
-    *WORD.lock().unwrap() = w.filter(|w| w.at >= TURNED.load(SeqCst));
+    let none = b.strip_prefix(NONE.as_bytes()).and_then(text::int).map_or(u64::MAX, |n| n as u64);
+    let mut had = WORD.lock().unwrap();
+    // It may have begun a copy since then: that was in the stream.
+    if w.is_some() || had.is_some_and(|w| w.at <= none) {
+        // One from before the data went back or came home says nothing about now.
+        *had = w.filter(|w| w.at >= TURNED.load(SeqCst));
+    }
+    drop(had);
     if let Some(w) = w {
         let own = srv().config.text("mirror");
         if w.to != short(&own) && WARNED.swap(w.to, SeqCst) != w.to {
@@ -651,6 +660,23 @@ pub fn hears(b: &[u8]) {
                 "The leader of the group has another setting 'mirror' than this server ({own}). When this server leads, \
                  nobody keeps the servers of that setting up to date."
             ));
+        }
+    }
+}
+/// The leader says in the stream that a copy begins, before anything goes there. So whoever leads next knows that what is
+/// there came from here, also when no sign of life has told it yet.
+pub fn copies(b: &[u8], places: &[(u32, u32)], at: u64) {
+    let &[(from, to), (start, end)] = places else { return };
+    let to = b[from as usize..to as usize]
+        .eq_ignore_ascii_case(b"ping")
+        .then(|| b[start as usize..end as usize].strip_prefix(COPIES))
+        .flatten()
+        .and_then(|t| u64::from_str_radix(std::str::from_utf8(t).ok()?, 16).ok());
+    if let Some(to) = to {
+        let mut w = WORD.lock().unwrap();
+        // A word about the same servers says more. The reader finds this place behind it.
+        if w.is_none_or(|w| w.to != to) {
+            *w = Some(Word { to, there: 0, at, db: None });
         }
     }
 }
@@ -733,7 +759,7 @@ struct Form {
 /// A write that changes nothing.
 const PROOF: Form = Form { name: "proof", args: 0, careful: false };
 /// The stream of a group says with this that a copy of all data begins.
-const COPIES: &[u8] = b"densor-mirror-copies";
+const COPIES: &[u8] = b"densor-mirror-copies-";
 impl Sent {
     fn changed(mut self) -> Vec<Name> {
         self.names.truncate(self.writes);
@@ -2023,7 +2049,9 @@ impl<'a> Mirror<'a> {
                     }
                 }
             }
-            "ping" if again && a.get(1) == Some(&COPIES) => self.all_again("nobody knows how far the last copy came"),
+            "ping" if again && a.get(1).is_some_and(|w| w.starts_with(COPIES)) => {
+                self.all_again("nobody knows how far the last copy came")
+            }
             _ if cmd.subs.is_empty() => self.pass(cmd, a, raw, now),
             _ => {
                 if let Some(cmd) = a.get(1).and_then(|n| srv().table.sub(cmd, n)) {
@@ -2254,8 +2282,9 @@ impl<'a> Mirror<'a> {
         };
         if srv().group.on() && self.nodes.iter().any(ready) {
             // The next leader has to know of this copy when anything of it can be there: what it holds is newer than this.
+            self.tell();
             let mut b = vec![];
-            encode(&mut b, &[b"PING", COPIES]);
+            encode(&mut b, &[b"PING", &[COPIES, format!("{:x}", self.names.0).as_bytes()].concat()]);
             if repl::say(self.t.id, &b).is_none() {
                 return false;
             }
@@ -2369,13 +2398,17 @@ impl<'a> Mirror<'a> {
             self.mark = self.odd.is_empty().then_some((self.at, self.db)).filter(|m| self.have != Some(*m));
             self.nodes.iter_mut().for_each(|x| x.step = Step::Turn(x.turns + 2));
         }
+        self.tell();
+    }
+    /// The word for the others.
+    fn tell(&self) {
         let new = self.owned.then(|| {
             let (at, db) = self.have.map_or((self.at, None), |(at, db)| (at, Some(db)));
             Word { to: self.names.0, there: self.names.1.unwrap_or(0), at, db: db.filter(|_| self.names.1.is_some()) }
         });
         let mut w = WORD.lock().unwrap();
         // The next leader tells it otherwise.
-        if self.may_still() && !sv.has(gate::REPLICA | gate::AWAY) {
+        if self.may_still() && !srv().has(gate::REPLICA | gate::AWAY) {
             *w = new;
         }
     }

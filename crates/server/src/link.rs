@@ -1533,8 +1533,10 @@ impl Wire {
                         crate::mirror::begins(term);
                         start = end;
                     } else {
-                        if let Some(n) = crate::mirror::note_of(&self.b, &places) {
-                            crate::mirror::turns(n, begun + (end - first) as u64);
+                        let at = begun + (end - first) as u64;
+                        match crate::mirror::note_of(&self.b, &places) {
+                            Some(n) => crate::mirror::turns(n, at),
+                            None => crate::mirror::copies(&self.b, &places, at),
                         }
                         r.run_at(&self.b, &places);
                         if r.begins(&self.b[start..self.at]) {

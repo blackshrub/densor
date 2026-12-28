@@ -235,6 +235,26 @@ fn a_copy_that_was_cut_off_begins_again() {
     equal(&g.0[l], &there);
     assert!(copies(&g) > 1, "no copy was cut off");
 }
+/// Some keys are there, and no sign of life has told the others yet that these came from here.
+#[test]
+fn a_leader_ends_right_after_its_copy_began() {
+    let there = Server::start(&["--threads", "2"]);
+    let mut g = Three::start(&["--threads", "2", "--group-patience", "1500"]);
+    let mut l = g.leader(|_| true);
+    g.0[l].client().ask(&["eval", load::FILL, "0", "0", "30000"]);
+    whole(&g);
+    for s in &mut g.0 {
+        s.args.extend(["--mirror".into(), place(&there)]);
+    }
+    for i in (1..3).map(|i| (l + i) % 3).chain([l]) {
+        assert_eq!(g.0[i].client().ask(&["config", "set", "mirror", &place(&there)]), "OK");
+    }
+    let mut c = there.client();
+    until("the first keys are there", || c.ask(&["dbsize"]) != "0");
+    l = next(&mut g, l);
+    whole(&g);
+    equal(&g.0[l], &there);
+}
 /// A cluster gets everything from a group, while the leaders end and while slots move there.
 #[test]
 fn a_cluster_gets_every_change_of_a_group() {
