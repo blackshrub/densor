@@ -18,6 +18,7 @@ const [up, down] = ['M118 91H172V54H232', 'M118 125H172V162H232']
   <path class="runs" d={step.app === 'old' ? up : down} />
   {step.flow && step.flow !== 'both' && <path class="data" d={step.flow === 'in' ? 'M316 84V132' : 'M316 132V84'} />}
   {step.flow === 'both' && <><path class="data" d="M302 84V132" /><path class="data" d="M330 132V84" /></>}
+  {step.flow && <path class="tip" d={{ in: 'M304 118h24l-12 15z', out: 'M304 99h24l-12-15z', both: 'M290 118h24l-12 15zM318 99h24l-12-15z' }[step.flow]} />}
   <rect class="app" x="2" y="69" width="116" height="78" />
   <text class="on-app" x="60" y="104">Your</text>
   <text class="on-app" x="60" y="123">application</text>
@@ -66,6 +67,9 @@ const [up, down] = ['M118 91H172V54H232', 'M118 125H172V162H232']
     stroke-width: 7;
     stroke-dasharray: 7 17;
     animation: run 1s linear infinite;
+  }
+  .tip {
+    fill: #6b7884;
   }
   .data {
     stroke: #6b7884;

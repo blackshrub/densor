@@ -32,6 +32,17 @@ const address = new URL(Astro.url.pathname, Astro.site)
     <meta property="og:image:height" content="640" />
     <meta property="og:image:alt" content="Memory for 500 million JSON events: Redis, Valkey and Dragonfly in many pieces, Densor in one that is a quarter of the size." />
     <meta name="twitter:card" content="summary_large_image" />
+    <script is:inline>
+      // The name that was chosen on one page moves to its place on the next one.
+      for (const when of ['pageswap', 'pagereveal'])
+        addEventListener(when, (e) => {
+          const url = when === 'pageswap' ? e.activation?.entry.url : location.href
+          const name = e.viewTransition && url && document.querySelector(`[data-name="${CSS.escape(new URL(url).hash.slice(1))}"]`)
+          if (!name) return
+          name.style.viewTransitionName = 'chosen'
+          e.viewTransition.finished.then(() => (name.style.viewTransitionName = ''))
+        })
+    </script>
     <noscript><style is:inline>.needs-js{display:none!important}</style></noscript>
   </head>
   <body><slot /></body>

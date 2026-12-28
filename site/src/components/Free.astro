@@ -21,7 +21,9 @@ const parts = [
         </tr>
         {list.map((p) => (
           <tr class={p.state}>
-            <th scope="row">{p.what}</th>
+            <th scope="row">
+              {p.name} <span class="small soft">{p.what}</span>
+            </th>
             <td class="who">
               {p.who.map(([name, link, more], i) => (
                 <Fragment>
@@ -69,6 +71,11 @@ const parts = [
     font-weight: 620;
     line-height: 1.25;
     letter-spacing: -0.006em;
+  }
+  tbody th .small {
+    display: block;
+    font-weight: 440;
+    letter-spacing: 0;
   }
   .who {
     color: var(--soft);

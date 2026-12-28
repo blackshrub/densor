@@ -1,0 +1,33 @@
+---
+import Foot from '../components/Foot.astro'
+import Head from '../components/Head.astro'
+import Scoreboard from '../components/Scoreboard.astro'
+import Base from '../layouts/Base.astro'
+import { day, groups, machine } from '../lib/numbers'
+
+const all = groups.flatMap((g) => g.lines)
+const count = (s: string) => all.filter((l) => l.state === s).length
+---
+
+<Base title="Densor: scoreboard" description="Every measured line of Densor against Redis, Valkey, Dragonfly, KeyDB, Garnet, Redict, Kvrocks, Memcached and Pogocache, with the ones that others win.">
+  <Head />
+  <main id="main" class="wide">
+    <h1>{count('ahead')}&nbsp;ahead, {count('tie')}&nbsp;level, {count('behind')}&nbsp;behind</h1>
+    <p class="lead">Under 5% apart counts as level. Measured on {day} on a rented machine: {machine.processor}, {machine.system}. "16 at once" are 16 requests under way on each connection. <a href="https://github.com/blackshrub/densor/tree/main/bench">Repeat it yourself</a></p>
+    <Scoreboard />
+  </main>
+  <Foot />
+</Base>
+
+<script>
+  import '../scripts/page'
+</script>
+
+<style>
+  main {
+    padding-block: clamp(36px, 5vw, 80px);
+  }
+  h1 {
+    font-size: clamp(2.2rem, 4.8vw, 4.6rem);
+  }
+</style>

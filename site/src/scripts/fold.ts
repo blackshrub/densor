@@ -1,7 +1,6 @@
 import { pieces, rest, type Piece } from '../lib/record'
-import type { Weights } from '../lib/weight-forms'
+import type { Shown, Weights } from '../lib/weight-forms'
 import type { Weighed } from './packer.worker'
-import { lines, measured, show } from './pieces'
 
 const root = document.getElementById('fold')!
 const one = <T extends Element>(q: string) => root.querySelector<T>(q)!
@@ -75,6 +74,8 @@ const status = one<HTMLElement>('#own [role=status]')
 const MOST = 5 << 20
 /** What a measured event takes when the packer of this page packs it: the rest of the measured memory is for the key. */
 const PACKED = Number(root.dataset.mean)
+const MEASURED = Number(root.dataset.densor)
+const lines = JSON.parse(root.dataset.lines!) as Record<Shown, { fixed: number; slope: number }>
 let worker: Worker | undefined
 const packer = () => (worker ??= new Worker(new URL('./packer.worker.ts', import.meta.url), { type: 'module' }))
 text.addEventListener('focus', () => packer().postMessage({ id: 0 }), { once: true })
@@ -136,13 +137,18 @@ own.addEventListener('submit', async (e) => {
   const weights = Object.fromEntries(
     Object.entries(lines).map(([s, l]) => [s, l.fixed + l.slope * mean]),
   ) as Weights
-  weights.densor = packed / n + (measured.weights.densor - PACKED)
-  show({ id: 'own', name: 'Your own records', guess: true, weights, about: `of your own records, ${Math.round(mean).toLocaleString('en')} bytes of text on average` })
+  weights.densor = packed / n + (MEASURED - PACKED)
+  let kept = true
+  try {
+    const about = `of your own records, ${Math.round(mean).toLocaleString('en')} bytes of text on average`
+    sessionStorage.setItem('densor-own', JSON.stringify({ id: 'own', name: 'Your own records', guess: true, weights, about }))
+  } catch {
+    kept = false
+  }
   put(sample, `your ${n.toLocaleString('en')} records`)
   const say = (x: number) => Math.round(x).toLocaleString('en')
   status.replaceChildren(
     `${n.toLocaleString('en')} records, ${say(mean)} bytes of text on average. With the key, one takes about ${say(weights.valkey)} bytes in Valkey, ${say(weights.redis)} in Redis and ${say(weights.densor)} in Densor. `,
-    Object.assign(document.createElement('a'), { href: '#pieces', textContent: 'See them in the chart' }),
-    '.',
+    ...(kept ? [Object.assign(document.createElement('a'), { href: '/#pieces', textContent: 'See what that is for millions of them' })] : []),
   )
 })

@@ -1,0 +1,103 @@
+---
+// Five bad minutes for every setup: a block for each, with a bite where answered writes were gone.
+import { names, show } from '../lib/numbers'
+import { days } from '../lib/features'
+import Strip from './Strip.astro'
+const share = (v: number) => (v === 0 ? '0' : `${v < 0.1 ? (v * 100).toFixed(1) : Math.round(v * 100)}%`)
+---
+
+<table>
+  <thead class="small soft">
+    <tr><th scope="col">Five bad minutes, a block for each</th><th scope="col"><span class="hide">Setup</span></th><th scope="col">Answered writes lost</th><th scope="col">Longest silence</th></tr>
+  </thead>
+  <tbody>
+    {
+      days.map((d) => (
+        <tr class:list={{ ours: d.server === 'densor' }}>
+          <td class="strips"><Strip shapes={d.shapes} /></td>
+          <th scope="row">{names[d.server]} <span class="soft">{d.setup}</span></th>
+          <td class="num">{share(d.gone)}</td>
+          <td class="num">{show(d.silence / 1000, 's')} s</td>
+        </tr>
+      ))
+    }
+  </tbody>
+</table>
+<p class="small soft">Three servers each. In every minute about eleven times one of them is killed, stops or loses its network while clients write. <a href="https://github.com/blackshrub/densor/tree/main/bench/results/2026-12-28">Raw data and script</a>.</p>
+
+<style>
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-block: 26px 12px;
+  }
+  th,
+  td {
+    padding: 9px 0 9px 20px;
+    text-align: left;
+    font-weight: 440;
+    border-top: 1px solid var(--line);
+  }
+  thead th {
+    border: 0;
+    vertical-align: bottom;
+  }
+  tr > :first-child {
+    padding-left: 0;
+  }
+  .strips {
+    width: 42%;
+  }
+  tbody th {
+    font-weight: 660;
+  }
+  tbody th span {
+    display: block;
+    font-weight: 440;
+    font-size: 0.86rem;
+  }
+  td.num,
+  thead th:nth-child(n + 3) {
+    text-align: right;
+    white-space: nowrap;
+  }
+  td.num {
+    font-weight: 600;
+  }
+  .ours td.num {
+    font-size: 1.5rem;
+    font-weight: 760;
+    font-stretch: 92%;
+  }
+  @media (max-width: 699px) {
+    thead th:nth-child(n + 3) {
+      white-space: normal;
+    }
+    tbody tr {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 4.4rem 5rem;
+      border-top: 1px solid var(--line);
+      padding-block: 10px;
+    }
+    thead tr {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 4.4rem 5rem;
+    }
+    thead th:nth-child(2) {
+      display: none;
+    }
+    th,
+    td {
+      border: 0;
+      padding-block: 3px;
+      padding-left: 8px;
+    }
+    .strips {
+      width: auto;
+      grid-column: 1 / -1;
+    }
+    tbody th {
+      padding-left: 0;
+    }
+  }
+</style>

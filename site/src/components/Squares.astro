@@ -1,0 +1,43 @@
+---
+// Every measured line as one square, in the order ahead, level, behind.
+import { groups, names, show } from '../lib/numbers'
+const order = ['ahead', 'tie', 'behind'] as const
+const all = groups.flatMap((g) => g.lines.map((l) => ({ ...l, group: g.title, unit: g.unit })))
+const count = (s: string) => all.filter((l) => l.state === s).length
+const plain = (s: string) => s.replaceAll('`', '')
+---
+
+<ul class="squares" role="img" aria-label={`${count('ahead')} squares are full, ${count('tie')} grey and ${count('behind')} open.`}>
+  {
+    order.flatMap((s) =>
+      all
+        .filter((l) => l.state === s)
+        .map((l) => <li class={s} title={`${plain(l.group)}, ${plain(l.what)}: Densor ${show(l.values.densor, l.unit)}, ${names[l.best]} ${show(l.values[l.best], l.unit)}`} />),
+    )
+  }
+</ul>
+
+<style>
+  .squares {
+    display: grid;
+    grid-template-columns: repeat(31, minmax(0, 1fr));
+    gap: clamp(3px, 0.5vw, 8px);
+    margin-top: clamp(22px, 2.6vw, 40px);
+  }
+  li {
+    aspect-ratio: 1;
+    background: var(--ink);
+  }
+  .tie {
+    background: var(--them);
+  }
+  .behind {
+    background: none;
+    box-shadow: inset 0 0 0 2px var(--soft);
+  }
+  @media (max-width: 599px) {
+    .squares {
+      grid-template-columns: repeat(16, minmax(0, 1fr));
+    }
+  }
+</style>

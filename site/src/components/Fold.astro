@@ -1,12 +1,13 @@
 ---
 import { pieces, rest } from '../lib/record'
 import records from '../data/records.json'
+import { cases, lines } from '../lib/weight'
 
 const { cut, packed, mean } = records.events
 const back = (cut.join('').length - packed).toLocaleString('en')
 ---
 
-<div id="fold" data-records={JSON.stringify(records)} data-mean={mean}>
+<div id="fold" data-records={JSON.stringify(records)} data-mean={mean} data-lines={JSON.stringify(lines)} data-densor={cases[0]!.weights.densor}>
   <figure class="fold" data-state="whole">
     <div class="sheet">
       <div class="record whole">{pieces(cut).map((p) => <span class={p.own ? 'own' : 'shared'}>{p.text}</span>)}</div>

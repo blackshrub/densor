@@ -27,6 +27,9 @@
   --ink: #0e151c;
   --soft: #4a5560;
   --line: #c3cbd3;
+  /* In drawings: what belongs to the others, and what lies behind it. */
+  --them: #a9b4be;
+  --faint: #d3dae0;
   --back: #ff6a13;
   --hover: #dfe5ea;
   --press: #2a3540;
@@ -42,6 +45,8 @@
   --ink: #f4f7f9;
   --soft: #a3b0bc;
   --line: #33414e;
+  --them: #4d5a66;
+  --faint: #1f2932;
   --hover: #1b252e;
   --press: #cfd8df;
   --code: #1b252e;
@@ -59,8 +64,11 @@ html {
   color: var(--ink);
   font: 440 17px/1.5 Archivo, Before, sans-serif;
   -webkit-text-size-adjust: 100%;
-  scroll-behavior: smooth;
   scroll-padding-top: 24px;
+}
+/* Smooth on the page itself. A page that opens at a place is there at once. */
+html:focus-within {
+  scroll-behavior: smooth;
 }
 body {
   margin: 0;
@@ -263,8 +271,18 @@ section {
 .copy:hover {
   background: #33414e;
 }
+/* From one page to the next, the chosen name moves to its place there: see Base.astro. */
+@media (prefers-reduced-motion: no-preference) {
+  @view-transition {
+    navigation: auto;
+  }
+  ::view-transition-group(*) {
+    animation-duration: 320ms;
+    animation-timing-function: cubic-bezier(0.3, 0, 0.1, 1);
+  }
+}
 @media (prefers-reduced-motion: reduce) {
-  html {
+  html:focus-within {
     scroll-behavior: auto;
   }
   *,

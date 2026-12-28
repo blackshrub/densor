@@ -1,6 +1,5 @@
 ---
 import { line, names, show, type Server } from '../lib/numbers'
-import Terminal from './Terminal.astro'
 
 const { values } = line('Requests per second, values of 100 bytes', '16 at once, all read one key')
 const list = (Object.entries(values) as [Server, number][]).sort((a, b) => b[1] - a[1])
@@ -33,15 +32,6 @@ const strokes = (v: number, unit: number, width: number) => {
     <span class="on-wide">{flat.toLocaleString('en')}</span><span class="on-slim">{tall.toLocaleString('en')}</span> of them.
   </figcaption>
 </figure>
-
-<div class="slot">
-  <div>
-    <h3>Two keys in one command</h3>
-    <p>In a cluster they have to lie in the same piece. So applications carry hash tags in their keys and take commands apart by themselves. Without pieces there is nothing to take care of.</p>
-  </div>
-  <Terminal label="Valkey 9.2.2 as a cluster" text={`Valkey 9.2.2, cluster\n$ valkey-cli -c mset stock:17 4 cart:9 17\nCROSSSLOT Keys in request don't hash to the same slot`} />
-  <Terminal label="Densor" text={`Densor\n$ valkey-cli mset stock:17 4 cart:9 17\nOK`} />
-</div>
 
 <style>
   .lanes {
@@ -87,21 +77,6 @@ const strokes = (v: number, unit: number, width: number) => {
     margin-top: 14px;
     max-width: 84ch;
   }
-  .slot {
-    display: grid;
-    grid-template-columns: minmax(0, 5fr) minmax(0, 4fr) minmax(0, 4fr);
-    gap: 20px clamp(16px, 2.4vw, 36px);
-    align-items: start;
-    margin-top: clamp(44px, 6vw, 84px);
-  }
-  .slot p {
-    margin-top: 8px;
-    max-width: 48ch;
-  }
-  .slot :global(pre) {
-    white-space: pre-wrap;
-    min-height: 122px;
-  }
   /* The lines run in from the left, all at the same pace. */
   .lanes[data-enter='wait'] .lane {
     clip-path: inset(0 100% 0 0);
@@ -109,14 +84,6 @@ const strokes = (v: number, unit: number, width: number) => {
   .lane {
     transition: clip-path 1.1s cubic-bezier(0.2, 0.6, 0.2, 1);
     clip-path: inset(0 0 0 0);
-  }
-  @media (max-width: 899px) {
-    .slot {
-      grid-template-columns: minmax(0, 1fr);
-    }
-    .slot :global(pre) {
-      min-height: 0;
-    }
   }
   @media (max-width: 759px) {
     .wide-lane,

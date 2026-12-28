@@ -1,148 +1,53 @@
 ---
-import Fold from '../components/Fold.astro'
-import Free from '../components/Free.astro'
-import Lasts from '../components/Lasts.astro'
-import Missing from '../components/Missing.astro'
+import Board from '../components/Board.astro'
+import Foot from '../components/Foot.astro'
+import Head from '../components/Head.astro'
 import Pieces from '../components/Pieces.astro'
-import Same from '../components/Same.astro'
-import Scoreboard from '../components/Scoreboard.astro'
+import Squares from '../components/Squares.astro'
 import Switch from '../components/Switch.astro'
 import Terminal from '../components/Terminal.astro'
-import Waits from '../components/Waits.astro'
-import Word from '../components/Word.astro'
-import Words from '../components/Words.astro'
 import Base from '../layouts/Base.astro'
-import { day, groups, line, machine, versions } from '../lib/numbers'
+import { groups } from '../lib/numbers'
 
 const all = groups.flatMap((g) => g.lines)
 const count = (s: string) => all.filter((l) => l.state === s).length
-// Runs of versions before the change that lets a thread go on in the middle of a long request do not belong here.
-const waits = line('Longest wait of other clients, milliseconds', '`KEYS` over 5 million keys').values.densor! < 25
 const repo = 'https://github.com/blackshrub/densor'
-const get = `cargo install --locked --git ${repo} densor-server`
-/** From astro.config.mjs: the code that this page was built from. */
-declare const __CODE__: [string, string]
-const [commit, date] = __CODE__
 ---
 
-<Base title="Densor: put your cluster back into one server" description="An open source in-memory data store for the applications you already run on Redis or Valkey. Every core works on every key, records that look alike share what they have in common, and switching costs one address.">
-  <a class="skip" href="#switch">Skip to the way over</a>
-  <header class="dark">
-    <div class="wide">
-      <a href="/" class="mark" aria-label="Densor"><Word text="densor" width={138} height={23} /></a>
-      <nav aria-label="On this page">
-        <a href="#switch">Switching</a>
-        <a href="#same-key">Why</a>
-        <a href="#scoreboard">Scoreboard</a>
-        <a href={`${repo}/tree/main/docs`}>Docs</a>
-        <a href="#start">Install</a>
-        <a href={repo}>GitHub</a>
-      </nav>
-    </div>
-  </header>
-  <main>
+<Base title="Densor: put your cluster back into one server" description="An open source in-memory data store for what runs on Redis, Valkey or Memcached today. Shardless, with learned compression, zero-loss failover and a migration that one command reverses.">
+  <Head />
+  <main id="main">
     <section class="hero dark">
       <div class="wide top">
         <h1>Put your cluster back into one server.</h1>
         <div>
-          <p>Densor is an in-memory data store that speaks the protocol of Redis, so your client library stays. Redis, Valkey and Dragonfly cut your data into pieces, because each piece belongs to one thread. Densor leaves it whole: every core works on every key, and records that look alike share what they have in common.</p>
+          <p>An open source in-memory store for what runs on Redis, Valkey or Memcached today. Your client library stays.</p>
           <p class="act"><a class="solid" href="#switch">See how to switch</a></p>
-          <p class="small soft">It passes 3,310 of 3,378 tests from the suite of Valkey 7.2. What it has to learn <a href="#missing">before version 1.0</a> stands on this page.</p>
         </div>
       </div>
       <Pieces />
     </section>
 
+    <section id="features" class="light">
+      <div class="wide">
+        <h2>What you get</h2>
+        <Board />
+      </div>
+    </section>
+
     <section id="switch">
       <div class="wide">
-        <div class="intro">
-          <h2>Switching costs one address</h2>
-          <p class="lead">Your client library, your commands, your settings file and your data stay. Densor runs beside the server you have, one command moves the writes, and the same command moves them back.</p>
-        </div>
+        <h2>Reversible Migration</h2>
+        <p class="lead">One command moves you over. The same one moves you back.</p>
         <Switch />
       </div>
     </section>
 
-    <section id="same-key">
+    <section id="numbers" class="light">
       <div class="wide">
-        <div class="intro">
-          <h2>When everybody wants the same key</h2>
-          <p class="lead">A sale starts, and every request asks for the same product. In a store of pieces that key belongs to one thread. More cores, more shards or more servers change nothing, because none of them may touch it. In Densor any core answers for any key.</p>
-        </div>
-        <Same />
-      </div>
-    </section>
-
-    {waits && (
-      <section id="long-requests">
-        <div class="wide">
-        <div class="intro">
-          <h2>When one request takes long</h2>
-          <p class="lead">A thread that owns its keys has nobody to stand in for it. While it works on one long command, everybody else with a key in that piece waits. In Densor the thread looks after its other clients in the middle of the long command.</p>
-        </div>
-          <Waits />
-        </div>
-      </section>
-    )}
-
-    <section id="records" class="light">
-      <div class="wide">
-        <div class="intro">
-          <h2>When most of your memory says the same thing</h2>
-          <p class="lead">This is one record out of a million. The names of the fields, the addresses, the way a date is written: nearly all the others have them too. Densor finds out by itself, while it runs, and keeps those parts once. There is no setting to look for, and the application gets back every byte it stored.</p>
-        </div>
-        <Fold />
-      </div>
-    </section>
-
-    <section id="others">
-      <div class="wide">
-        <div class="intro">
-          <h2>Why the others keep their pieces</h2>
-          <p class="lead">The pieces were a good idea. A thread that shares nothing never waits for a lock. Cluster clients, modules, tools and price lists have been built on that for fifteen years, and taking it back means building the store again.</p>
-        </div>
-        <Words />
-        <p class="lead fair">Garnet, Memcached and Pogocache do not give keys to threads either. They are in every comparison on this page, and they win some of the rows.</p>
-      </div>
-    </section>
-
-    <section id="free" class="dark">
-      <div class="wide">
-        <div class="intro">
-          <h2>One edition, nothing held back</h2>
-          <p class="lead">Densor has no licence key and no limit on cores, memory, servers or data centres. What other makers keep for their paid editions belongs in the one that everybody gets.</p>
-        </div>
-        <Free />
-      </div>
-    </section>
-
-    <section id="lasts">
-      <div class="wide beside">
-        <div class="stays">
-          <h2>Built to last</h2>
-          <p class="lead">A data store stays for ten or twenty years. Much of this will happen in that time.</p>
-        </div>
-        <Lasts />
-      </div>
-    </section>
-
-    <section id="missing" class="light">
-      <div class="wide">
-        <h2>What is missing</h2>
-        <Missing />
-      </div>
-    </section>
-
-    <section id="scoreboard">
-      <div class="wide">
-        <div class="intro">
-          <h2>{count('ahead')}&nbsp;ahead, {count('tie')}&nbsp;level, {count('behind')}&nbsp;behind</h2>
-          <div>
-            <p class="lead">Every line that was measured, with the ones that others win. A difference under 5% counts as level, and so do two thousandths of a millisecond. "16 at once" is a pipeline of 16 requests on each connection. All servers had 8 threads on 8 cores of the same rented machine, an {machine.processor}, and the load came from other cores of it. Measured on {day}.</p>
-            <p class="lead"><a href={`${repo}/tree/main/bench`}>The scripts</a> fetch every server, run every line again and write this table.</p>
-          </div>
-        </div>
-        <Scoreboard />
+        <h2>{count('ahead')}&nbsp;ahead, {count('tie')}&nbsp;level, {count('behind')}&nbsp;behind</h2>
+        <Squares />
+        <p class="lead">Densor against nine other servers, on a rented machine. <a href="/scoreboard/">See every line</a></p>
       </div>
     </section>
 
@@ -150,23 +55,23 @@ const [commit, date] = __CODE__
       <div class="wide start">
         <div>
           <h2>Get Densor</h2>
-          <p class="lead">You need Linux on x86-64, a current <a href="https://rustup.rs">Rust toolchain</a>, a C compiler and CMake. Then use the client you already have.</p>
-          <p class="links"><a class="solid" href={repo}>Read the code</a> <a href={`${repo}/issues`}>Tell us what broke</a></p>
+          <Terminal label="Build and start Densor" text={`$ cargo install --locked --git ${repo} densor-server\n$ densor-server --port 6380`} />
+          <p class="small soft">Linux on x86-64, with <a href="https://rustup.rs">Rust</a>, a C compiler and CMake. Then use the client you have.</p>
         </div>
-        <div class="two">
-          <h3>Build and start</h3>
-          <Terminal label="Build and start Densor" text={`$ ${get}\n$ densor-server --port 6380`} />
-          <h3>In a second window</h3>
-          <Terminal label="Write and read a first value" text={`$ valkey-cli -p 6380 set greeting hello\nOK\n$ valkey-cli -p 6380 get greeting\n"hello"`} />
+        <div>
+          <h3>Still missing before 1.0</h3>
+          <ul>
+            <li>An audit by somebody else</li>
+            <li>Data divided between machines</li>
+            <li>21 of the 425 commands of Valkey 9.2</li>
+            <li>Ready packages and images</li>
+          </ul>
+          <p><a href={`${repo}/blob/main/docs/ROADMAP.md`}>Roadmap</a></p>
         </div>
       </div>
     </section>
   </main>
-  <footer class="wide small soft">
-    <p>Densor {versions.densor}, code of {date}, <a href={`${repo}/commit/${commit}`}>{commit}</a>. <a href={`${repo}/tree/main/docs`}>Documentation</a>, <a href={`${repo}/issues`}>questions and faults</a>.</p>
-    <p>Densor is open source under the <a href={`${repo}/blob/main/LICENSE`}>Apache License 2.0</a>. Report security problems <a href={`${repo}/security/advisories/new`}>in private</a>.</p>
-    <p>Redis is a registered trademark of Redis Ltd. Valkey is a trademark of LF Projects, LLC. Dragonfly, KeyDB, Garnet, Redict, Kvrocks, Memcached and Pogocache are names of their owners. They stand here only to say what was compared. Densor belongs to none of them.</p>
-  </footer>
+  <Foot />
 </Base>
 
 <script>
@@ -174,47 +79,8 @@ const [commit, date] = __CODE__
 </script>
 
 <style>
-  .skip {
-    position: absolute;
-    left: -999px;
-    top: 0;
-    z-index: 9;
-    background: var(--ink);
-    color: var(--field);
-    padding: 12px 18px;
-  }
-  .skip:focus {
-    left: 0;
-  }
-  header > div {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 24px;
-    min-height: 68px;
-  }
-  .mark {
-    display: block;
-    line-height: 0;
-    padding-block: 12px;
-  }
-  nav {
-    display: flex;
-    gap: clamp(14px, 2.2vw, 32px);
-    font-weight: 560;
-    font-size: 0.98rem;
-  }
-  nav a {
-    text-decoration: none;
-    padding-block: 10px;
-    white-space: nowrap;
-  }
-  nav a:hover {
-    text-decoration: underline;
-    text-decoration-thickness: 2px;
-  }
   .hero {
-    padding-block: clamp(20px, 2.8vw, 48px) clamp(48px, 6vw, 96px);
+    padding-block: clamp(20px, 2.8vw, 48px) clamp(44px, 5vw, 84px);
   }
   .top {
     display: grid;
@@ -224,94 +90,34 @@ const [commit, date] = __CODE__
     margin-bottom: clamp(26px, 3vw, 48px);
   }
   .act {
-    margin-block: 16px 12px;
-  }
-  .intro {
-    display: grid;
-    grid-template-columns: minmax(0, 7.6fr) minmax(0, 4.4fr);
-    gap: 18px clamp(24px, 4vw, 72px);
-    align-items: end;
-  }
-  .intro h2 {
-    max-width: 17ch;
-  }
-  .intro .lead {
-    margin-top: 0;
-  }
-  .intro .lead + .lead {
-    margin-top: 10px;
-  }
-  .beside {
-    display: grid;
-    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
-    gap: 32px clamp(24px, 5vw, 88px);
-  }
-  .stays {
-    position: sticky;
-    top: 48px;
-    align-self: start;
+    margin-top: 18px;
   }
   h1 {
     font-size: clamp(2.8rem, 6.1vw, 6.4rem);
   }
-  #scoreboard h2 {
-    max-width: none;
-  }
   .light {
     background: var(--field);
   }
-  .light :global(.sheet) {
-    background: var(--ground);
-  }
-  .fair {
-    max-width: 62ch;
-  }
   .start {
     display: grid;
-    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
-    gap: 28px clamp(24px, 5vw, 80px);
-    align-items: start;
+    grid-template-columns: minmax(0, 7fr) minmax(0, 4fr);
+    gap: 40px clamp(28px, 6vw, 110px);
+    align-items: end;
   }
-  .links {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 12px 24px;
-    margin-top: 24px;
+  .start :global(.with-copy) {
+    margin-block: 26px 12px;
   }
-  footer {
-    display: grid;
-    gap: 10px;
-    padding-block: 32px 56px;
-    max-width: 1560px;
+  .start ul {
+    margin-block: 14px;
   }
-  footer p {
-    max-width: 96ch;
+  .start li {
+    padding-block: 9px;
+    border-top: 1px solid var(--line);
   }
   @media (max-width: 959px) {
     .top,
-    .intro,
-    .beside,
     .start {
       grid-template-columns: minmax(0, 1fr);
     }
-    .stays {
-      position: static;
-    }
-  }
-  @media (max-width: 599px) {
-    nav a:nth-child(-n + 4) {
-      display: none;
-    }
-    header > div {
-      min-height: 60px;
-    }
-  }
-  .two {
-    display: grid;
-    gap: 10px;
-  }
-  .two h3 + :global(.with-copy) + h3 {
-    margin-top: 16px;
   }
 </style>

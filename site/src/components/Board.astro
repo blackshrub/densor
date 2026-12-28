@@ -1,0 +1,181 @@
+---
+// Every name with the same two strips: above what the others do, below what Densor does.
+import { features, more } from '../lib/features'
+import Strip from './Strip.astro'
+---
+
+<ul class="board">
+  {
+    features.map((f) => (
+      <li data-enter id={`tile-${f.id}`}>
+        <a href={f.id === 'reversible-migration' ? '#switch' : `/features/#${f.id}`}>
+          <h3 data-name={f.id}>{f.name}</h3>
+          <Strip shapes={f.above} />
+          <p class="them">
+            <span>{f.them[0]}</span> <b class="num">{f.them[1]}</b>
+          </p>
+          <Strip shapes={f.below} />
+          <p class="us">
+            <span>{f.them[0] === 'There' ? 'Back' : 'Densor'}</span> <b class="num">{f.ours}</b>
+          </p>
+          <p class="what">{f.what}</p>
+        </a>
+      </li>
+    ))
+  }
+</ul>
+<ul class="more">
+  {
+    more.map((m) => (
+      <li>
+        <a href={`/features/#${m.id}`}>
+          <b data-name={m.id}>{m.name}</b> <span>{m.what}</span>
+        </a>
+      </li>
+    ))
+  }
+</ul>
+
+<style>
+  .board,
+  .more {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: clamp(28px, 3.2vw, 52px) clamp(14px, 2.6vw, 40px);
+  }
+  .board {
+    margin-top: clamp(26px, 3.2vw, 48px);
+  }
+  a {
+    display: block;
+    text-decoration: none;
+  }
+  a:hover h3,
+  a:hover > b {
+    text-decoration: underline;
+    text-decoration-thickness: 2px;
+    text-underline-offset: 0.16em;
+  }
+  h3 {
+    margin-bottom: 12px;
+    font-size: clamp(1.06rem, 0.62rem + 1.5vw, 1.72rem);
+    font-weight: 720;
+    font-stretch: 88%;
+    line-height: 1.1;
+    letter-spacing: -0.014em;
+    white-space: nowrap;
+  }
+  p {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0 10px;
+    line-height: 1.3;
+  }
+  .them {
+    margin: 4px 0 10px;
+    font-size: 0.94rem;
+    color: var(--soft);
+  }
+  .them b {
+    font-weight: 600;
+  }
+  .us {
+    align-items: baseline;
+    margin-top: 2px;
+  }
+  .us span {
+    font-size: 0.94rem;
+    font-weight: 640;
+  }
+  .us b {
+    font-size: clamp(1.18rem, 0.8rem + 1.2vw, 1.72rem);
+    font-weight: 760;
+    font-stretch: 92%;
+    letter-spacing: -0.02em;
+  }
+  .what {
+    display: block;
+    margin-top: 2px;
+    text-wrap: balance;
+    font-size: 0.94rem;
+    color: var(--soft);
+  }
+  .more {
+    row-gap: clamp(16px, 1.8vw, 26px);
+    margin-top: clamp(36px, 4.4vw, 68px);
+    padding-top: clamp(20px, 2.2vw, 32px);
+    border-top: 2px solid var(--ink);
+  }
+  .more b {
+    display: block;
+    font-size: 1.1rem;
+    font-weight: 700;
+    font-stretch: 92%;
+  }
+  .more span {
+    display: block;
+    color: var(--soft);
+    font-size: 0.94rem;
+    line-height: 1.3;
+    text-wrap: balance;
+  }
+  /* What the others do stands there from the start. Densor's strip runs in, and its record folds together. */
+  li :global(.strip:nth-of-type(2)) {
+    clip-path: inset(-6px -2px -6px -2px);
+    transition: clip-path 900ms cubic-bezier(0.3, 0, 0.1, 1) var(--late, 0ms);
+  }
+  li[data-enter='wait'] :global(.strip:nth-of-type(2)) {
+    clip-path: inset(-6px 100% -6px -2px);
+  }
+  li:nth-child(4n + 2) {
+    --late: 90ms;
+  }
+  li:nth-child(4n + 3) {
+    --late: 180ms;
+  }
+  li:nth-child(4n) {
+    --late: 270ms;
+  }
+  #tile-learned-compression :global(.strip:nth-of-type(2)) {
+    clip-path: none;
+  }
+  #tile-learned-compression :global(.moved) {
+    transition: transform 1100ms cubic-bezier(0.5, 0, 0.1, 1) 350ms;
+  }
+  #tile-learned-compression :global(.back) {
+    transform-box: fill-box;
+    transform-origin: 100% 50%;
+    transition: transform 1100ms cubic-bezier(0.5, 0, 0.1, 1) 350ms;
+  }
+  #tile-learned-compression[data-enter='wait'] :global(.moved) {
+    transform: translateX(var(--m));
+  }
+  #tile-learned-compression[data-enter='wait'] :global(.back) {
+    transform: scaleX(0);
+  }
+  @media (max-width: 1099px) {
+    .board,
+    .more {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+  @media (max-width: 599px) {
+    .board {
+      gap: 26px 16px;
+    }
+    .them,
+    .us span,
+    .what,
+    .more span {
+      font-size: 0.82rem;
+    }
+    h3 {
+      margin-bottom: 9px;
+    }
+    .more b {
+      font-size: 0.98rem;
+    }
+  }
+</style>

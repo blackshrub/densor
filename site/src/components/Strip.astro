@@ -1,0 +1,63 @@
+---
+// One strip of a tile: a drawing whose colours come from the page around it.
+import { draw, type Shape } from '../lib/features'
+interface Props {
+  shapes: Shape[]
+}
+---
+
+<svg class="strip" viewBox="0 0 300 44" aria-hidden="true" set:html={draw(Astro.props.shapes)} />
+
+<style is:global>
+  .strip {
+    display: block;
+    width: 100%;
+    height: auto;
+    overflow: visible;
+    font-family: 'Chivo Mono', ui-monospace, monospace;
+    font-weight: 600;
+  }
+  .strip .them {
+    fill: var(--them);
+  }
+  .strip .deep {
+    fill: var(--soft);
+  }
+  .strip .faint {
+    fill: var(--faint);
+  }
+  .strip .ours {
+    fill: var(--ink);
+  }
+  .strip .on-them,
+  .strip .on-deep,
+  .strip .on-ours {
+    fill: var(--under, var(--ground));
+  }
+  .strip .back {
+    fill: var(--back);
+  }
+  .strip :is(.line-them, .line-ours, .hole, .plan, .lock, .tick) {
+    fill: none;
+    stroke-width: 1.2;
+  }
+  .strip .line-them {
+    stroke: var(--them);
+  }
+  .strip .line-ours {
+    stroke: var(--ink);
+  }
+  .strip .hole {
+    stroke: var(--soft);
+    stroke-width: 1;
+  }
+  .strip .plan {
+    stroke: var(--soft);
+    stroke-width: 1.5;
+    stroke-dasharray: 3 3;
+  }
+  .strip :is(.lock, .tick) {
+    stroke: var(--under, var(--ground));
+    stroke-width: 2.4;
+  }
+</style>

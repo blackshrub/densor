@@ -1,0 +1,187 @@
+---
+// One place for everything that has a name. The front page shows a picture and a number, here stands one sentence and,
+// where it helps, the longer picture. Nothing else.
+import Days from '../components/Days.astro'
+import Fold from '../components/Fold.astro'
+import Foot from '../components/Foot.astro'
+import Free from '../components/Free.astro'
+import Head from '../components/Head.astro'
+import Same from '../components/Same.astro'
+import Strip from '../components/Strip.astro'
+import Waits from '../components/Waits.astro'
+import Words from '../components/Words.astro'
+import Base from '../layouts/Base.astro'
+import { features, more } from '../lib/features'
+
+const say: Record<string, string> = {
+  shardless: 'All cores work on all keys, up to 1,024 threads in one server. No slots, no hash tags, and a transaction may touch any key.',
+  'learned-compression': 'Densor learns from your own records what they have in common and keeps that once. Commands and answers stay the same.',
+  'hot-key-proof': 'One key that everybody wants is answered by all cores. Nobody has to find it, split it or copy it.',
+  'stall-free': 'A slow command keeps one core busy. The others go on answering.',
+  'zero-loss-failover': 'Three servers form a group. An answer goes out when two of them have the write, so it is still there when one dies.',
+  'quantum-safe-tls': 'Keys are agreed with X25519 and ML-KEM together, and certificates can be signed with ML-DSA. Both can be changed while the server runs.',
+  'no-paywall': 'One edition under Apache-2.0. What others keep for paying customers belongs in it.',
+}
+---
+
+<Base title="Densor: features" description="What Shardless, Learned Compression, Zero-Loss Failover and the other names stand for: one sentence and one picture each.">
+  <Head />
+  <main id="main">
+    <div class="wide">
+      <h1>Features</h1>
+      <nav aria-label="Features">
+        {features.map((f) => <a href={f.id === 'reversible-migration' ? '/#switch' : `#${f.id}`}>{f.name}</a>)}
+        {more.map((m) => <a href={`#${m.id}`} class="soft">{m.name}</a>)}
+      </nav>
+    </div>
+    {
+      features
+        .filter((f) => f.id !== 'reversible-migration')
+        .map((f, i) => (
+          <section id={f.id} class:list={{ light: i % 2 === 0 }}>
+            <div class="wide">
+              <div class="top">
+                <h2 data-name={f.id}>{f.name}</h2>
+                <p class="lead">{say[f.id]}</p>
+              </div>
+              {['shardless', 'quantum-safe-tls'].includes(f.id) && (
+                <div class="pair">
+                  <div>
+                    <Strip shapes={f.above} />
+                    <p><span class="soft">{f.them[0]}</span> <b class="num soft">{f.them[1]}</b></p>
+                  </div>
+                  <div>
+                    <Strip shapes={f.below} />
+                    <p><span>Densor</span> <b class="num">{f.ours}</b></p>
+                  </div>
+                  <p class="small soft">{f.what}</p>
+                </div>
+              )}
+              {f.id === 'shardless' && (
+                <details>
+                  <summary>What the others say about it</summary>
+                  <Words />
+                </details>
+              )}
+              {f.id === 'learned-compression' && <Fold />}
+              {f.id === 'hot-key-proof' && <Same />}
+              {f.id === 'stall-free' && <Waits />}
+              {f.id === 'zero-loss-failover' && <Days />}
+              {f.id === 'no-paywall' && <Free />}
+            </div>
+          </section>
+        ))
+    }
+    <section id="more">
+      <div class="wide">
+        <h2>And also</h2>
+        <dl>
+          {
+            more.map((m) => (
+              <div id={m.id}>
+                <dt data-name={m.id}>{m.name}</dt>
+                <dd>
+                  {m.text} <a href={m.link}>{m.link.endsWith('LICENSE') ? 'Licence' : 'Details'}</a>
+                </dd>
+              </div>
+            ))
+          }
+        </dl>
+      </div>
+    </section>
+  </main>
+  <Foot />
+</Base>
+
+<script>
+  import '../scripts/page'
+</script>
+
+<style>
+  main > .wide {
+    padding-block: clamp(36px, 5vw, 80px) clamp(30px, 4vw, 60px);
+  }
+  h1 {
+    font-size: clamp(2.6rem, 5.4vw, 5.4rem);
+  }
+  nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 24px;
+    margin-top: 22px;
+    font-weight: 600;
+  }
+  nav .soft {
+    font-weight: 460;
+  }
+  section {
+    padding-block: clamp(44px, 5vw, 84px);
+    scroll-margin-top: 0;
+  }
+  .light {
+    background: var(--field);
+  }
+  .top {
+    display: grid;
+    grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+    gap: 10px clamp(24px, 5vw, 90px);
+    align-items: end;
+  }
+  .top .lead {
+    margin-top: 0;
+  }
+  .pair {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 24px clamp(24px, 5vw, 90px);
+    margin-top: clamp(26px, 3.4vw, 54px);
+  }
+  .pair > p {
+    margin-top: -14px;
+  }
+  .pair div p {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    margin-top: 6px;
+    font-weight: 600;
+  }
+  .pair b {
+    font-size: clamp(1.4rem, 1rem + 1.4vw, 2.2rem);
+    font-stretch: 92%;
+    font-weight: 740;
+  }
+  details {
+    margin-top: 30px;
+  }
+  summary {
+    cursor: pointer;
+    font-weight: 600;
+    padding-block: 10px;
+  }
+  dl {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
+    gap: 0 clamp(28px, 5vw, 90px);
+    margin-top: 28px;
+  }
+  dl > div {
+    padding-block: 18px;
+    border-top: 2px solid var(--ink);
+  }
+  dt {
+    font-size: 1.24rem;
+    font-weight: 720;
+    font-stretch: 92%;
+  }
+  dd {
+    margin: 4px 0 0;
+    max-width: 56ch;
+  }
+  @media (max-width: 899px) {
+    .top,
+    .pair {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>

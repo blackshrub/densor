@@ -1,6 +1,6 @@
 import { form, MOST, pieces, room, type Shown, type Weights } from '../lib/weight-forms'
 
-export interface Case {
+interface Case {
   id: string
   name: string
   about: string
@@ -12,8 +12,6 @@ const root = document.getElementById('pieces')!
 const all = <T extends Element>(q: string) => [...root.querySelectorAll<T>(q)]
 const one = <T extends Element>(q: string) => root.querySelector<T>(q)!
 const cases = JSON.parse(root.dataset.cases!) as Case[]
-export const lines = JSON.parse(root.dataset.lines!) as Record<Shown, { fixed: number; slope: number }>
-export const measured = cases[0]!
 const calm = matchMedia('(prefers-reduced-motion: reduce)')
 
 const rows = all<HTMLElement>('.rows li').map((li) => ({
@@ -31,7 +29,7 @@ const number = (i: HTMLInputElement) => Math.max(0, parseFloat(i.value.replace('
 
 /** What is drawn at this moment: bytes for a record in each server, their number, and the memory of the one that is compared. */
 type Look = Weights & { records: number; today: number }
-let chosen = measured
+let chosen = cases[0]!
 let today = (todays.find((r) => r.checked) ?? todays[0]!).value as Shown
 const aim = (): Look => ({ ...chosen.weights, records: number(count) * 1e6, today: chosen.weights[today] })
 let now = aim()
@@ -100,7 +98,7 @@ function go() {
   frame = requestAnimationFrame(step)
 }
 /** Shows another kind of records. */
-export function show(to: Case) {
+function show(to: Case) {
   chosen = to
   if (!cases.some((c) => c.id === to.id)) cases.push(to)
   else cases[cases.findIndex((c) => c.id === to.id)] = to
@@ -111,11 +109,17 @@ export function show(to: Case) {
   go()
 }
 for (const b of all<HTMLElement>('[data-case]')) b.addEventListener('click', () => show(cases.find((c) => c.id === b.dataset.case)!))
-one<HTMLAnchorElement>('.own').addEventListener('click', (e) => {
-  e.preventDefault()
-  document.getElementById('own')!.scrollIntoView({ behavior: calm.matches ? 'auto' : 'smooth', block: 'center' })
-  document.getElementById('text')!.focus({ preventScroll: true })
-})
+// What somebody weighed on the page of the features, in this tab: only the sizes, never the records.
+try {
+  const own = JSON.parse(sessionStorage.getItem('densor-own') ?? 'null') as Case | null
+  if (own) {
+    cases.push(own)
+    one<HTMLElement>('[data-case=own]').hidden = false
+    if (location.hash === '#pieces') show(own)
+  }
+} catch {
+  // A browser that keeps nothing.
+}
 one('form').addEventListener('submit', (e) => e.preventDefault())
 for (const i of [count, price]) i.addEventListener('input', go)
 // What somebody runs today is asked twice on the page, here and where it says how to move. Both show the same answer.

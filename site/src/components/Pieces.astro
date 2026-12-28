@@ -2,7 +2,7 @@
 // The memory that the same records need: one block for each piece, with the threads that may work on it. The visitor says
 // which server runs today, and what comes back is counted against that one.
 import { names } from '../lib/numbers'
-import { cases, COUNT, form, lines, MOST, PRICE, pieces, room, SHOWN, THREADS } from '../lib/weight'
+import { cases, COUNT, form, MOST, PRICE, pieces, room, SHOWN, THREADS } from '../lib/weight'
 
 const first = cases[0]!
 const most = Math.max(...Object.values(first.weights))
@@ -12,7 +12,7 @@ const [today] = SHOWN
 const freed = bytes(today) - bytes('densor')
 ---
 
-<div id="pieces" class="wide" data-cases={JSON.stringify(cases)} data-lines={JSON.stringify(lines)}>
+<div id="pieces" class="wide" data-cases={JSON.stringify(cases)}>
   <form>
     <div class="ask">
       <p class="many">
@@ -63,14 +63,17 @@ const freed = bytes(today) - bytes('densor')
       <p>
         At $<label><span class="hide">Price of one GiB for a month in dollars</span><input id="price" type="text" inputmode="decimal" value={PRICE.toFixed(2)} autocomplete="off" /></label> for a GiB each month, <span data-out="verdict" aria-live="polite"><b class="kept num">${Math.round((freed * PRICE) / 2 ** 30).toLocaleString('en')}</b> stays with you every month when you leave {names[today]}, and as much again for each replica.</span>
       </p>
-      <p class="needs-js"><a class="own" href="#own">Weigh your own records</a></p>
+      <p class="needs-js"><a href="/features/#own">Weigh your own records</a></p>
     </div>
   </form>
-  <div class="small soft about">
-    <p><span data-out="about">Memory for {COUNT} million {first.about}. Measured with one million and multiplied. Bytes for each record: {each}.</span></p>
-    <p><span class="sign" aria-hidden="true"></span>One square is one thread. In the grey blocks it is the only one that may touch the keys. Redis and Valkey are drawn as processes of 25 GB, which is <a href="https://redis.io/blog/redis-architecture-13-years-later/">the most that Redis Ltd. allows on its own platform</a>.</p>
-    <p>${PRICE.toFixed(2)} is what <a href="https://aws.amazon.com/elasticache/pricing/">Amazon ElastiCache for Valkey</a> costs on a cache.r7g.large node in Northern Virginia: $0.1752 an hour for 13.07 GiB, price list of 24 December 2026. Put in what you pay.</p>
-  </div>
+  <details class="small soft">
+    <summary>How this is counted</summary>
+    <div class="about">
+      <p><span data-out="about">Memory for {COUNT} million {first.about}. Measured with one million and multiplied. Bytes for each record: {each}.</span></p>
+      <p><span class="sign" aria-hidden="true"></span>One square is one thread. In the grey blocks it is the only one that may touch the keys. Redis and Valkey are drawn as processes of 25 GB, which is <a href="https://redis.io/blog/redis-architecture-13-years-later/">the most that Redis Ltd. allows on its own platform</a>.</p>
+      <p>${PRICE.toFixed(2)} is what <a href="https://aws.amazon.com/elasticache/pricing/">Amazon ElastiCache for Valkey</a> costs on a cache.r7g.large node in Northern Virginia: $0.1752 an hour for 13.07 GiB, price list of 24 December 2026. Put in what you pay.</p>
+    </div>
+  </details>
 </div>
 
 <script>
@@ -281,6 +284,14 @@ const freed = bytes(today) - bytes('densor')
       opacity: 0;
     }
   }
+  details {
+    margin-top: clamp(18px, 2vw, 30px);
+  }
+  summary {
+    width: fit-content;
+    padding-block: 6px;
+    cursor: pointer;
+  }
   .about {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -307,11 +318,6 @@ const freed = bytes(today) - bytes('densor')
     justify-content: space-between;
     gap: 14px clamp(24px, 5vw, 88px);
     align-items: end;
-  }
-  .own {
-    display: inline-block;
-    padding-block: 10px;
-    font-weight: 600;
   }
   .bill > p:first-child {
     font-size: clamp(1.3rem, 2.3vw, 2.1rem);
