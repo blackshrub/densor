@@ -274,6 +274,11 @@ def role(c):
     return c.info("replication")
 
 
+def product(about):
+    names = {"kvrocks": "Kvrocks", "garnet": "Garnet", "dragonfly": "Dragonfly", "valkey": "Valkey", "redis": "Redis or KeyDB"}
+    return next(f"{name} {about[key + '_version']}" for key, name in names.items() if key + "_version" in about)
+
+
 def follows(c, primary):
     r = role(c)
     return r["role"] == "slave" and r["master_link_status"] == "up" and role(primary)["role"] == "master"
@@ -481,6 +486,7 @@ def by_asking(old, new, folder, processes):
     a = Client(port)
     about = a.info("server")
     garnet = "garnet_version" in about
+    print(f"{product(about)} lets nobody follow it, to Densor and back")
     fill(able(a))
     changes(a, 3000)
     list(pipe(a, [("SET", f"many:{i}", f"08{i}") for i in range(KEYS // 10)]))
@@ -546,15 +552,12 @@ def main(old, new, last=None, mode=None):
             good = by_mirror(old, new, folder, processes)
             return 0 if good else 1
         if mode == "--takeover":
-            print(f"A server that nobody can follow, to Densor and back ({old.split()[0]})")
             good = by_asking(old, new, folder, processes)
             return 0 if good else 1
         dragonfly = "dragonfly" in old
         a = Client(own(old, folder, processes))
         fill(a)
-        about = a.info("server")
-        name = next((f"{n} {about[k]}" for k, n in (("dragonfly_version", "Dragonfly"), ("valkey_version", "Valkey"), ("redis_version", "Redis or KeyDB")) if k in about))
-        print(f"{name} to Densor and {'on' if last else 'back'} ({(last or old).split()[0]})")
+        print(f"{product(a.info('server'))} to Densor and {'on' if last else 'back'} ({(last or old).split()[0]})")
         if dragonfly:
             process, good = by_file(a, new, folder)
             processes.append(process)

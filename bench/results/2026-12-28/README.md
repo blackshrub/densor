@@ -9,6 +9,7 @@ Redis and Valkey and back. [facts.txt](facts.txt) describes the machine.
 | `big.tsv` | 100 million JSON events: fill, memory, save, start, and every value read again | `bench/big.sh` |
 | `switch-redis.txt`, `switch-valkey.txt` | to Densor and back while eight clients write | `bench/switch.py` |
 | `mirror-group.txt` | a group of three keeps ten servers up to date while its leaders end, on another machine | `bench/switch_group.py` |
+| `takeover.txt` | Kvrocks, Garnet, Dragonfly and KeyDB give their place to Densor and get the data back, on another machine | `bench/switch.py --takeover` |
 | `check.txt` | `densor-server --check` on a Valkey with a million events | |
 
 `bench/score.py bench/results/2026-12-28` prints the table for the days.

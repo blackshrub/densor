@@ -15,7 +15,6 @@ limit on cores, memory, servers or data centres.
 | **[Live Console](#live-console)** | a screen inside the server | metrics work, the screen is planned |
 | **[Kubernetes Operator](#kubernetes-operator)** | size, upgrades, certificates | planned |
 | **[Tenant Limits](#tenant-limits)** | memory, requests and time for each customer | rights work, limits are planned |
-| **Garnet and Kvrocks** | the way over from both while they run | **next** |
 | **Scripts on all cores** | one script no longer waits for another | **next** |
 
 What works has its page: [FEATURES.md](FEATURES.md). How to come over: [SWITCHING.md](SWITCHING.md).

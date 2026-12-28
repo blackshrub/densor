@@ -61,6 +61,32 @@ export const from: From[] = [
     apart: 'Data of its JSON, search and Bloom filter commands.',
   },
   {
+    id: 'kvrocks',
+    name: 'Kvrocks',
+    state: 'live',
+    steps: [
+      { title: 'Densor takes its place', note: 'From now on writes wait at Kvrocks.', run: 'densor-server --port 6379 --dir /data --takeover-pause-writes yes --takeover 10.0.0.5:6666 --mirror 10.0.0.5:6666', app: 'old', flow: 'in' },
+      { title: 'You change one address', note: 'In your application. The data follows, and a key comes when somebody asks for it.', run: ready, app: 'new', flow: 'in' },
+      { title: 'The way back', note: 'Kvrocks gets every change. This gives it the data again.', run: 'redis-cli -h 10.0.0.6 failover to 10.0.0.5 6666 timeout 5000', app: 'old', flow: 'out' },
+    ],
+    tried: '791,522 writes on the way over and back, 0 lost, with Kvrocks 2.17. 22,858 keys compared, 0 different.',
+    notice: 'Writes wait from step 1 until your application has the new address.',
+    apart: 'HyperLogLogs, whose contents Kvrocks shows nobody, and data of its JSON and Bloom filter commands.',
+  },
+  {
+    id: 'garnet',
+    name: 'Garnet',
+    state: 'live',
+    steps: [
+      { title: 'You change one address', note: 'Stop what writes to Garnet, and start Densor.', run: 'densor-server --port 6379 --dir /data --takeover 10.0.0.5:6379 --mirror 10.0.0.5:6379', app: 'new', flow: 'in' },
+      { title: 'The data follows', note: 'A key comes when somebody asks for it, the rest in the background.', run: ready, app: 'new', flow: 'in' },
+      { title: 'The way back', note: 'Garnet gets every change. This gives it the data again.', run: 'redis-cli -h 10.0.0.6 failover to 10.0.0.5 6379 timeout 5000', app: 'old', flow: 'out' },
+    ],
+    tried: '770,394 writes on the way over and back, 0 lost, with Garnet 2.2. 22,333 keys compared, 0 different.',
+    notice: 'Writes stop while you change the address.',
+    apart: 'Positions need the names of their keys, see the guide. Sorted sets whose members end by themselves stay there.',
+  },
+  {
     id: 'cluster',
     name: 'A cluster',
     short: 'Your cluster',
@@ -104,9 +130,9 @@ export const from: From[] = [
     id: 'others',
     name: 'Another one',
     short: 'Your server',
-    state: 'next',
+    state: 'planned',
     steps: front('The old server stays'),
-    tried: 'Garnet and Kvrocks come next. Hazelcast, Ignite and Aerospike have protocols of their own, so their data will come as a file and some code changes.',
+    tried: 'Hazelcast, Ignite and Aerospike have protocols of their own, so their data will come as a file and some code changes.',
   },
 ]
 export const states: Record<State, string> = { live: '', file: 'with a file', next: 'next', planned: 'planned' }

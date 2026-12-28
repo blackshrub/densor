@@ -56,7 +56,7 @@ const docs = '/docs'
 /** Smaller things with a name: what it is in a few words, and one sentence for those who ask. */
 export const more = [
   { id: 'forkless-snapshots', name: 'Forkless Snapshots', what: '10M keys on disk in 1.1 s', text: 'Redis needs 12.5 seconds and a second process for it. After a start the keys answer in 1.2 seconds, there in 4.7.', link: `${docs}/scoreboard/` },
-  { id: 'warm-takeover', name: 'Warm Takeover', what: 'no cold cache on moving day', text: 'Densor takes the address of Dragonfly or of a whole Memcached pool, and fetches a key when somebody asks for it.', link: `${docs}/switching/` },
+  { id: 'warm-takeover', name: 'Warm Takeover', what: 'no cold cache on moving day', text: 'Densor takes the address of Dragonfly, Kvrocks, Garnet or a whole Memcached pool, and fetches a key when somebody asks for it.', link: `${docs}/switching/` },
   { id: 'mirror-back', name: 'Mirror Back', what: 'the way back stays open', text: 'After a move your old servers get every change. One command gives them the data again, for a whole cluster too.', link: `${docs}/switching/` },
   { id: 'preflight-check', name: 'Preflight Check', what: 'says what will not fit', text: 'It reads from your server for some seconds, changes nothing, and names commands, data and settings that would not work here.', link: `${docs}/switching/` },
   { id: 'memory-guard', name: 'Memory Guard', what: 'a full machine kills no server', text: 'When memory runs out, values are packed before more is written. Then writes are refused or old keys go.', link: `${docs}/design/` },

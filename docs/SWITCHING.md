@@ -22,10 +22,11 @@ The list of commands and the differences are in [COMPATIBILITY.md](COMPATIBILITY
 | [Redict 7.3](#redis-valkey-redict-keydb) | works, while it runs | writes, for a moment | works, while it runs |
 | [KeyDB 6.3](#redis-valkey-redict-keydb) | works, while it runs | writes, for a moment | works, while it runs |
 | [Dragonfly 2.2](#dragonfly) | works, while it runs | nobody | works, while it runs |
+| [Kvrocks 2.17](#garnet-and-kvrocks) | works, while it runs | writes, until your application has the new address | works, while it runs |
+| [Garnet 2.2](#garnet-and-kvrocks) | works, while it runs | writes, while you change the address | works, while it runs |
 | [A cluster of Redis or Valkey](#a-cluster) | works, while it runs | writes, until your application has the new address | works, while it runs |
 | [Memcached 1.5.6 to 1.6, one server or a pool](#memcached) | works, while it runs | nobody | works, with a file |
 | [Amazon ElastiCache, Redis Cloud](#managed-services) | with an exported `.rdb` file | writes, while it is exported and read | with a file |
-| [Garnet, Kvrocks](#garnet-and-kvrocks) | next | | |
 | [Hazelcast, Ignite, Aerospike, ScyllaDB](#products-with-a-protocol-of-their-own) | planned, and the application changes | | |
 
 ## Preflight Check
@@ -61,7 +62,7 @@ Next: densor-server --port 6380 --replicaof 10.0.0.5 6379
 - The command ends with 0 when nothing is missing, with 1 when something is, and with 2 when the server did not let it see
   everything.
 
-It was tried with Redis 8.12, Valkey 9.2 and Dragonfly 2.2.
+It was tried with Redis 8.12, Valkey 9.2, Dragonfly 2.2, Garnet 2.2 and Kvrocks 2.17.
 
 ## Try it without a decision
 
@@ -201,6 +202,46 @@ To return later, give Dragonfly `replicaof no one` and change the address back.
 Tried with exactly these commands and Dragonfly 2.2.1: 2,001,503 keys, compared one by one, no difference. With much data the
 writes wait as long as it takes to write, copy and load the file. Do it once without the pause, and you know how long that is.
 
+## Garnet and Kvrocks
+
+Neither lets anybody follow it. Densor [takes its place](#warm-takeover), reads each key by the commands of its type, and sends
+every change back from then on:
+
+```sh
+# Kvrocks. Its writes wait from here on, until your programs have the new address.
+densor-server --port 6379 --dir /data --takeover 10.0.0.5:6666 --mirror 10.0.0.5:6666 --takeover-pause-writes yes
+
+# Garnet cannot keep writes waiting. Stop what writes there, start Densor, and give your programs the new address.
+densor-server --port 6379 --dir /data --takeover 10.0.0.5:6379 --mirror 10.0.0.5:6379
+```
+
+The way back is `redis-cli -h 10.0.0.6 failover to 10.0.0.5 6666 timeout 5000`, as [for a cluster](#mirror-back).
+
+**Kvrocks**
+
+- It has one database for all numbers of `SELECT`, and its data goes to database 0. With `--single-database yes` all numbers lead
+  there too, so a program that uses `SELECT 3` goes on.
+- HyperLogLogs, JSON documents, Bloom filters and time series stay behind. Kvrocks gives nobody the contents of a HyperLogLog,
+  and Densor has no such modules. The move is `done` when these keys are deleted there.
+
+**Garnet**
+
+- Positions (`GEOADD`) are sorted sets, but Garnet computes their scores in another way. Name the keys and Densor converts them:
+  `--garnet-geo-keys 'stores:* riders'`. Until you do, sorted sets that look like positions do not come, and the log says so. If
+  none of them is one, give a name that does not exist.
+- HyperLogLogs come and count on in Garnet's way. In a Redis they would count their old elements again.
+- Sorted sets with members that end by themselves (`ZPEXPIRE`) stay behind.
+
+[Preflight Check](#preflight-check) names all of this for your data before you start.
+
+Tried on 28 December 2026 with both, alone and as clusters of two. [In the last run](../bench/results/2026-12-28/takeover.txt)
+eight clients wrote all the time, every key was asked for while the data came, and then the data went back: no acknowledged
+write lost, no key different. Repeat it with an empty server of yours:
+
+```sh
+bench/switch.py --takeover 127.0.0.1:6666 "densor-server"
+```
+
 ## A cluster
 
 One Densor takes the place of all primaries. The cluster is 10.0.0.5, 10.0.0.7 and 10.0.0.8 here, and Densor runs on 10.0.0.6.
@@ -339,7 +380,8 @@ none, only programs on its own machine are answered.
 
 1. Start Densor like this with an empty folder, and give all programs that write its address at the same moment. What somebody
    still writes to the old server after a key was fetched does not come over. With `--takeover-pause-writes yes` such writes
-   wait at the old server for as long as Densor runs with this mode, so a program that you forgot shows itself.
+   wait at the old server for as long as Densor runs with this mode, so a program that you forgot shows itself. If the old
+   server is the [mirror](#mirror-back) too, they wait until the move is done. Then who still waits is disconnected.
 2. Your application works from the first second. A command that needs a key which is not here yet waits until Densor has
    fetched it. All others come in the background.
 3. `takeover_state:done` says that everything is here. The old server is not needed any more. Start Densor without `--takeover`
@@ -355,6 +397,8 @@ While the data comes:
 
 - `KEYS`, `SCAN` and `DBSIZE` show what has arrived. `SWAPDB`, `REPLICAOF`, `SORT` with patterns and scripts that use keys
   they did not name are refused.
+- A key that cannot come is counted in `takeover_keys_refused`, and `takeover_last_error` names one with the reason. Who asks
+  for it hears the same. The state stays `copying` until such keys are deleted at the old server.
 - If the old server does not answer, commands for keys that are here go on. The others get an error after `repl-timeout`, and
   Densor tries again. `takeover_last_error` in `INFO replication` has the reason.
 - If `maxmemory` is reached and the policy may evict every key, the rest stays at the old server and the state is `full`. With
@@ -368,7 +412,7 @@ Redis and for the one of Memcached. ElastiCache, MemoryDB and Redis Cloud were n
 ## Mirror Back
 
 After the move Densor sends every change to the servers you came from. So they are ready when you want them again, and nothing
-that was written meanwhile is missing there. It is for servers that cannot follow another one, such as those of a cluster. A
+that was written meanwhile is missing there. It is for servers that cannot follow another one: a cluster, Garnet, Kvrocks. A
 single Redis, Valkey, Redict, KeyDB or Dragonfly [follows Densor](#redis-valkey-redict-keydb) without it.
 
 ```sh
@@ -385,8 +429,8 @@ redis-cli -h 10.0.0.6 info replication | grep mirror
 | `refused` | they have keys that did not come from here, so Densor touches nothing. `mirror-overwrite yes` lets it |
 | `handed-back` | they have the data again, and this server gives no answers from it |
 
-**Going back** is `failover to HOST PORT timeout 5000`, with one address of the mirror. Writes wait until everything is there and
-each old server has taken a write that changes nothing. One that is gone, became a replica or has a full disk gets nothing back.
+**Going back** is `failover to HOST PORT timeout 5000`, with one address of the mirror. Writes go on until little is missing
+there. Then they wait until everything is there and each old server has taken a write that changes nothing. One that is gone, became a replica or has a full disk gets nothing back.
 Then Densor sends the clients of a cluster to the old servers with `MOVED`, tells all others `READONLY` until they have the old
 address, and stays that way when it is restarted. If all this takes longer than these 5,000 milliseconds, Densor goes on and
 nothing has changed. `failover abort` does the same at once.
@@ -420,16 +464,10 @@ bench/switch.py --mirror "redis-server" "densor-server"        # or HOST:PORT of
 bench/switch_group.py "redis-server" "densor-server"
 ```
 
-Garnet keeps three kinds of data in ways of its own: streams, HyperLogLogs and positions (`GEOADD`). These do not go back to it
-yet, all others do.
+Garnet knows no streams, and of HyperLogLogs it gets back only those that count in its way. For positions it needs
+[`garnet-geo-keys`](#garnet-and-kvrocks).
 
 ## What comes next
-
-### Garnet and Kvrocks
-
-Both refuse `PSYNC` and write files of their own. Kvrocks gives its values with `DUMP`, but the whole way was not tried yet.
-Garnet does not, so Densor has to read them type by type. That is next. The way back works already, with [Mirror
-Back](#mirror-back).
 
 ### Products with a protocol of their own
 

@@ -87,6 +87,7 @@ done twice or out of order shows. Then it compares every key of both.
     bench/switch.py "redis-server" "target/release/densor-server" "valkey-server"    # and on to a third one
     bench/switch.py --cluster "valkey-server" "target/release/densor-server"         # a cluster of three, there and back
     bench/switch.py --mirror "keydb-server" "target/release/densor-server"           # one that gets every change of Densor
+    bench/switch.py --takeover 127.0.0.1:6666 "target/release/densor-server"         # one that nobody can follow: Kvrocks, Garnet
 
 `switch_group.py` lets a group of three Densor servers keep another server up to date. Its leader is killed four times, stopped
 once and changed by command once while clients write. Then every key is compared, and the data goes back.

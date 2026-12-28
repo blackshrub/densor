@@ -242,7 +242,16 @@ Of a cluster Densor reads the map of slots from any server, asks all primaries f
 there is another pass until a whole one saw no move. `takeover-pause-writes` sends `CLIENT PAUSE 30000 WRITE` to every primary
 and repeats it every two seconds. Nothing is read before the writes wait, and without Densor the pause ends by itself.
 
-Values of Redis-like servers come as `DUMP`, those of Memcached with `mg` or `get`. For a pool every server is asked for every
+Values of Redis-like servers come as `DUMP`. Garnet gives only strings that way, and Kvrocks turns a text such as `01` into 1. So
+the keys of both are read type by type: `WATCH`, the value with its ends and groups, `EXEC`. If the key changed meanwhile,
+`EXEC` tells, and it is read again. Garnet places the elements of a HyperLogLog by another hash. One that comes from there has
+a mark and goes on counting its way. Garnet's map of positions reaches from pole to pole and ours, like that of Redis, to 85
+degrees, so their scores are computed again.
+
+When the old server gets every change from then on, the pause there has to end. Connections that still wait there are closed
+first, because Kvrocks runs a waiting write even when its client has gone.
+
+Values of Memcached come with `mg` or `get`. For a pool every server is asked for every
 key, and of several copies the one that was used last wins. Which server a client library would ask does not matter then.
 
 ## Every change goes back as well (`mirror`)
@@ -258,6 +267,8 @@ value already are left out.
 
 A copy begins with the names of the keys there: what is not here goes away. Then every key here follows. Servers of a cluster
 tell their names twice, because a key that moved from one to another meanwhile may have been in no list.
+
+On the way back, writes go on until less than 256 KB are missing there, or half of the time is over. Only then do they wait.
 
 Data of others stays. Densor writes only to servers that were empty, that its data came from, or that `mirror-overwrite` allows.
 After a restart it knows them again by their run and by how much was written there.

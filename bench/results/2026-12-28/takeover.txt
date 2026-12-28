@@ -1,0 +1,17 @@
+bench/switch.py --takeover 127.0.0.1:PORT densor-server, with the four servers at the same time
+
+Kvrocks 2.17.0 lets nobody follow it, to Densor and back
+over  16,425 writes acknowledged by the old server and 745,047 by Densor, lost 0, twice or out of order 0. 22,850 keys compared from the moment when Densor had 0 of them, different 0. Longest wait 50 ms
+back   30,050 acknowledged writes, lost 0, twice or out of order 0. 22,858 keys compared, different 0. Longest wait 15 ms, errors: READONLY
+
+Garnet 2.2.15 lets nobody follow it, to Densor and back
+over  15,918 writes acknowledged by the old server and 727,744 by Densor, lost 0, twice or out of order 0. 22,325 keys compared from the moment when Densor had 0 of them, different 0. Longest wait 154 ms
+back   26,732 acknowledged writes, lost 0, twice or out of order 0. 22,333 keys compared, different 0. Longest wait 351 ms, errors: READONLY
+
+Dragonfly df-v2.2.1 lets nobody follow it, to Densor and back
+over  12,174 writes acknowledged by the old server and 742,079 by Densor, lost 0, twice or out of order 0. 22,851 keys compared from the moment when Densor had 0 of them, different 0. Longest wait 55 ms
+back   27,232 acknowledged writes, lost 0, twice or out of order 0. 22,859 keys compared, different 0. Longest wait 382 ms, errors: READONLY
+
+Redis or KeyDB 6.3.4 lets nobody follow it, to Densor and back
+over  14,903 writes acknowledged by the old server and 745,132 by Densor, lost 0, twice or out of order 0. 22,851 keys compared from the moment when Densor had 0 of them, different 0. Longest wait 50 ms
+back   27,202 acknowledged writes, lost 0, twice or out of order 0. 22,859 keys compared, different 0. Longest wait 39 ms, errors: READONLY
