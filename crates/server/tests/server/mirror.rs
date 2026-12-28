@@ -752,6 +752,22 @@ fn an_old_state_gives_nothing_back() {
     is_back(&s);
     at_once(&mut c, &["replicaof", "no", "one"], &b);
 }
+/// What happens here before the server there was found again is not forgotten.
+#[test]
+fn a_restart_can_begin_with_an_emptied_database() {
+    for what in [&["flushall"][..], &["flushdb"], &["swapdb", "0", "3"]] {
+        let there = Server::start(&["--threads", "2"]);
+        let mut s = Server::start(&["--threads", "2", "--mirror", &place(&there)]);
+        s.client().ask(&["eval", EVERY_TYPE, "0"]);
+        equal(&s, &there);
+        again(&mut s, true, || signal(&there, "-STOP"));
+        assert_eq!(s.client().ask(what), "OK");
+        s.client().ask(&["set", "new", "1"]);
+        signal(&there, "-CONT");
+        equal(&s, &there);
+        assert!(log(&s).contains("is as this server left it"), "{}", log(&s));
+    }
+}
 /// After an end in order only new changes go there, unless somebody else wrote something. After a crash nobody knows what
 /// is right, so nothing goes there until somebody says it.
 #[test]

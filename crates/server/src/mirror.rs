@@ -1137,6 +1137,9 @@ impl<'a> Mirror<'a> {
         }
     }
     fn all_again(&mut self, why: &str) {
+        if self.complete && self.nodes.is_empty() {
+            log::note(&format!("{} needs all data: {why}", self.to));
+        }
         self.nodes.iter_mut().for_each(|x| x.again(why));
         self.odd.clear();
         (self.waits, self.complete) = (0, false);
@@ -1577,6 +1580,10 @@ impl<'a> Mirror<'a> {
     }
     /// Everything went away, or one database.
     fn flushed(&mut self, db: Option<usize>, name: &'static str, args: usize, raw: &[u8]) {
+        if self.complete && self.nodes.is_empty() {
+            // Nobody is there yet who could hear of it.
+            return self.all_again("a database was emptied");
+        }
         let hit = |k: &Name| db.is_none_or(|d| d == k.0);
         // These were read after it.
         let again = self.fresh.iter().filter(|(k, at)| hit(k) && **at > self.at).map(|x| x.0.clone());
