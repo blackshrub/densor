@@ -252,6 +252,10 @@ fn other_forms() {
     assert_eq!(ok(&[&[14, 1], &zl[..]].concat(), 9), Value::List(list(&["a", "1", "300", "b"])));
     assert_eq!(ok(&[&[13], &zl[..]].concat(), 9), hash(&[("a", "1", None), ("300", "b", None)]));
     assert!(restore(&payload(&[&[12], &zl[..]].concat(), 9)).is_err());
+    // What KeyDB 6.3.4 answers to DUMP: a field of its own behind the value.
+    let keydb = b"\x00\x05hello\xfa\x0bmvcc-tstamp\x1418446744073709551615\x09\x00Ld\xe0\x8d\x93I\x1c!";
+    assert_eq!(restore(keydb).unwrap(), Value::Str(b"hello".to_vec()));
+    assert!(restore(&payload(b"\x00\x05hello\xfa\x0bmvcc-tstamp", 9)).is_err());
     assert_eq!(
         ok(
             b"\x09\x0b\x02\x01a\x01\0b\x01c\x01\x01dx\xff"

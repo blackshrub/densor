@@ -457,6 +457,11 @@ pub fn restore(payload: &[u8]) -> Result<Value, Error> {
     let mut m = Mem { b: body, pos: 0 };
     let t = byte(&mut m)?;
     let v = p.value(t, &mut m)?;
+    // KeyDB has fields of its own behind the value, such as the time of the last change.
+    while body.get(m.pos) == Some(&250) {
+        m.pos += 1;
+        (p.string(&mut m)?, p.string(&mut m)?);
+    }
     if m.pos == body.len() { Ok(v) } else { Err(Error::Corrupt("Bytes after the value")) }
 }
 

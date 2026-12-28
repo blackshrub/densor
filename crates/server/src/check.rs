@@ -4,7 +4,7 @@
 //!
 //! The answer names commands, types, settings and libraries. It never holds a key, a value, a password or code.
 use crate::command::Table;
-use crate::config::Config;
+use crate::config::{Config, is_missed};
 use crate::text::{self, lossy};
 use crate::{cmd, resp, tls};
 use std::collections::BTreeMap;
@@ -721,13 +721,26 @@ fn look(w: &Wish) -> Result<(String, i32), String> {
     }
 
     let r = c.ask("CONFIG GET *")?;
-    let l = r.pairs();
-    let odd = |x: &&(String, &Reply)| known.find(&x.0).is_none() && !x.1.text().is_empty();
-    let l: Vec<_> = l.iter().filter(odd).map(|x| x.0.clone()).collect();
+    let (mut idle, mut missed) = (vec![], vec![]);
+    for (name, value) in r.pairs() {
+        match is_missed(&name, &value.text()) {
+            Some(true) => missed.push(name),
+            None if known.find(&name).is_none() && !value.text().is_empty() => idle.push(name),
+            _ => {}
+        }
+    }
     match r.refusal() {
         Some(e) => p.say("Settings", &format!("not visible: {e}")),
-        None if l.is_empty() => p.say("Settings", "all of them are known here"),
-        None => p.say("Settings", &format!("{} without effect here: {}", l.len(), some_of(&l, 10))),
+        None if idle.is_empty() && missed.is_empty() => p.say("Settings", "all of them are known here"),
+        None if idle.is_empty() => {}
+        None => p.say("Settings", &format!("{} without effect here: {}", idle.len(), some_of(&idle, 10))),
+    }
+    if !missed.is_empty() {
+        missing = true;
+        p.say(
+            if idle.is_empty() { "Settings" } else { "" },
+            &format!("in use there and not here: {}", some_of(&missed, 10)),
+        );
     }
     let mode = [fact("redis_mode"), fact("server_mode")];
     if mode.contains(&"cluster") && table.full(b"cluster|nodes").is_none() {

@@ -294,10 +294,10 @@ impl Config {
             self.extra.write().unwrap().push(words.to_vec());
             return Ok(());
         }
-        if NEEDED.contains(&&name[..]) {
-            let off = words[1..].iter().all(|w| matches!(&w.to_ascii_lowercase()[..], "" | "no" | "0"));
-            let no = "Densor does not have this. Remove the line if you can do without it";
-            return if off { Ok(()) } else { Err(no.into()) };
+        match is_missed(&name, &words[1..].join(" ")) {
+            Some(true) => return Err("Densor does not have this. Remove the line if you can do without it".into()),
+            Some(false) => return Ok(()),
+            None => {}
         }
         let x = self.find(&name).ok_or("Bad directive or wrong number of arguments")?;
         let value = words[1..].join(" ");
@@ -353,6 +353,11 @@ const NEEDED: [&str; 10] = [
     "tls-expected-peer-name",
     "tls-rotation",
 ];
+/// Whether somebody counts on one of these. None: it is another setting.
+pub fn is_missed(name: &str, value: &str) -> Option<bool> {
+    let off = value.split(' ').all(|w| matches!(&w.to_ascii_lowercase()[..], "" | "no" | "0"));
+    NEEDED.contains(&name).then_some(!off)
+}
 /// Rules that only some settings have.
 fn rules(name: &str, old: &str, v: String) -> Result<String, String> {
     let w: Vec<&str> = v.split_whitespace().collect();

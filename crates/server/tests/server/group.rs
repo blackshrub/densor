@@ -367,7 +367,7 @@ fn a_page_tells_who_leads() {
     };
     let g = Three((0..3).map(start).collect());
     let l = g.leader(|_| true);
-    until("all know it", || (0..3).all(|i| i == l || g.0[i].info("master_link_status") == "up"));
+    until("all know it", || g.0.iter().all(|s| group(s, "whole") == "1"));
     for i in 0..3 {
         let page = |path| {
             let (code, _, body) = crate::http::get(&http[i], path, "");
