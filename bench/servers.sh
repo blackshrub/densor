@@ -69,7 +69,7 @@ start() {
     garnet)     $x/garnet-server --port $p --memory ${GARNET_MEMORY:-16g} --index ${GARNET_INDEX:-1g} --minthreads $THREADS \
                   --maxthreads $THREADS --miniothreads $THREADS --maxiothreads $THREADS "$@" ;;
     memcached)  $x/memcached -p $p -U 0 -t $THREADS -m 16384 -c 8192 -u "$(id -un)" "$@" ;;
-    pogocache)  $x/pogocache -h 127.0.0.1 -p $p --threads $THREADS "$@" ;;
+    pogocache)  $x/pogocache -h 127.0.0.1 -p $p --threads $THREADS --maxconns 8192 "$@" ;;
     kvrocks)    $x/kvrocks --port $p --bind 127.0.0.1 --workers $THREADS "$@" ;;
     *)          echo "no such server: $n"; exit 1 ;;
   esac > "$DIR/log" 2>&1 &

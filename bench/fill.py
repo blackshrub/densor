@@ -99,7 +99,8 @@ elif case == "idle":
         for _ in range(5_000):
             s = socket.create_connection(("127.0.0.1", port), 30)
             s.sendall(b"version\r\n" if memcached else b"PING\r\n")
-            s.recv(100)
+            if not s.recv(100):
+                sys.exit(f"{server} refused a connection")
             open_ones.append(s)
         s.settimeout(None)
         while os.path.exists(f"/proc/{pid}") and s.recv(1):
@@ -111,6 +112,8 @@ elif case == "idle":
         with open("/proc/net/tcp") as f:
             if sum(1 for l in f if l.split()[1].endswith(":%04X" % port) and l.split()[3] == "01") >= 5_000:
                 break
+    else:
+        sys.exit(f"{server} does not keep 5,000 connections")
     done, size = 5_000, 0
 elif not memcached:
     if case == "hash":
