@@ -14,6 +14,8 @@ differ, Redis 7.2 decides. This page lists what is missing, what is different, a
 | Replication with Redis 5.0.14, 6.2.24, 7.0.15, 7.4.12 and 8.12.2, Valkey 8.1.13 and 9.2.2, Redict 7.3.6 and KeyDB 6.3.4: 1,504 keys of every type copied from them, changed, and copied back ([how](SWITCHING.md)) | no difference, key by key |
 | Dragonfly 2.2.1: its file read by Densor, then Dragonfly as a replica of Densor | no difference, key by key |
 | `dump.rdb` and `appendonlydir` of Redis 8.12.2 and Valkey 9.2.2, read by Densor, and the other way | the same `DEBUG DIGEST` |
+| The settings files that Valkey 7.2 and 9.2, Redis 8.12, Redict 7.3 and KeyDB 6.3 ship | Densor starts with each of them |
+| Random requests to Memcached 1.6.47 and to Densor: text, meta and binary, eight runs with 20,612 to 42,982 requests each ([below](#memcached)) | no difference, byte by byte |
 
 Two parts of the suite are not in the number. The tests for the cluster (`unit/cluster`) need several servers that divide
 the slots, which Densor does not have, and `unit/violations` needs far more memory than the other tests. Some tests do random
@@ -84,11 +86,51 @@ stream. What a client writes on a replica with `replica-read-only no` does not g
 none of them protects a connection today. `tls-dh-params-file`, `tls-session-cache-timeout` and
 `max-new-tls-connections-per-cycle` are accepted and change nothing.
 
-**Settings without an effect so far:** `server-cpulist`, `bio-cpulist`, `aof-rewrite-cpulist`, `bgsave-cpulist`,
-`availability-zone`.
+**Settings.** Densor knows every name of Redis 8.12, Valkey 9.2, Redict 7.3 and KeyDB 6.3. In a file or on the command line,
+names that mean nothing here are accepted, and the log tells which ones they were. `server-cpulist`, `bio-cpulist`,
+`aof-rewrite-cpulist`, `bgsave-cpulist` and `availability-zone` have no effect so far. The start ends with an error when a line
+switches something on that you may count on and that Densor does not have: `active-replica`, `multi-master`,
+`storage-provider`, `db-s3-object`, `preload-file`, `rdma-port`, `rdma-bind`, `tls-allowlist`, `tls-rotation`,
+`tls-expected-peer-name` and `loadmodule`.
 
 **Processes.** Snapshots and rewrites run in threads. There is no child process that a tool could look for, no second set of
 memory pages, and `oom-score-adj` sets the value of the one process.
+
+## Memcached
+
+`memcached-port` opens a port for clients of Memcached. It speaks the text commands, the meta commands and the binary
+protocol of version 1.6, also mixed on one connection. `memcached-tls yes` encrypts it. The keys are those of the normal port:
+an item without flags is a plain string there, one with flags has a head of 8 bytes in front of its value.
+
+| Client library | Version | Protocol |
+|---|---|---|
+| pymemcache | 4.0.0, single, pooled and with several servers | text |
+| pylibmc with libmemcached | 1.8.0, 1.1.4 | text, binary |
+| python-memcached | 1.62 | text |
+| aiomcache | 0.8.2 | text |
+| memcached (Node.js) | 2.2.2 | text |
+| memjs | 1.3.2 | binary |
+| Dalli | 4.3.13 and 3.2.8 | meta, binary |
+
+Each of them did the same work with Memcached 1.6.47 and with Densor, and saw the same answers. Dalli, pylibmc and memjs also
+logged in with a password.
+
+[`bench/memcached.py`](../bench/memcached.py) sends random requests to both servers and compares the replies byte by byte. It
+leaves out what follows here:
+
+- The number for `cas` is made from the content, so it needs no memory, and it is the same after a restart and on a replica.
+  An item that gets its old content back has its old number again.
+- `proto-max-bulk-len` limits the size of a value, 512 MB as it comes. Memcached has a limit of 1 MB. Above it Densor closes
+  the connection, and Memcached reads on.
+- `flush_all` with a delay is refused. Without one it also removes what was stored in the same second, which Memcached keeps.
+- Whether an item was asked for and when (`h`, `l`, `la`) is an estimate.
+- A number that gets shorter through `decr` leaves no blanks behind. When `incr` or `ma` make a number longer, its marks and
+  its new end stay. Memcached forgets both then.
+- `t` of an item that is over is 0. Memcached says 4,294,967,295 or a number near it.
+- `mg` names the marks in the order `Z`, `X`, `W`, and Memcached as `W`, `X`, `Z`.
+- `stats` has the general numbers, and `stats items`, `slabs`, `sizes` and `conns` are empty. `lru_crawler metadump all` and
+  `hash` list the keys. Other words of `lru_crawler`, `slabs`, `watch`, `shutdown` and `cache_memlimit` answer `ERROR`.
+- A wrong password in the text protocol gets an error, and the connection stays open.
 
 ## The tests that fail
 

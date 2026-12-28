@@ -22,11 +22,11 @@ records that look alike share what they have in common. One process then holds w
 
 ## Switching costs one address
 
-Your client library, your commands and your data stay. Start Densor beside the server you have. It copies everything while
-that server runs, and follows every change:
+Your client library, your commands, your settings file and your data stay. Start Densor beside the server you have. It copies
+everything while that server runs, and follows every change:
 
 ```sh
-densor-server --port 6380 --replicaof 10.0.0.5 6379
+densor-server valkey.conf --port 6380 --replicaof 10.0.0.5 6379
 ```
 
 Look at it as long as you like, nothing depends on it yet. Then one command to your old server moves the writes:
@@ -67,13 +67,23 @@ densor-server --check 10.0.0.5:6379
 | Redis 6.2 to 8.12, Valkey 8.1 and 9.2, Redict 7.3, KeyDB 6.3 | **while it runs, one command** | **the same command** |
 | Redis 5.0 and 6.0 | while it runs, four commands | the same four |
 | Dragonfly 2.2 | **while it runs: the address first, the data follows** | while it runs |
+| Memcached 1.5 and 1.6, one server or a pool | **while it runs: the address first, the data follows** | with its own tool |
 | ElastiCache, Redis Cloud | with an exported `.rdb` file | with a file |
 | A cluster, Garnet, Kvrocks | next: the address first, the data follows | next |
-| Memcached | planned: its own protocol | planned |
 | Hazelcast, Ignite, Aerospike, ScyllaDB | planned, and the application changes | |
 
 [SWITCHING.md](docs/SWITCHING.md) has the steps for each of them, and what does not come over. Densor is new, so keep the way
 back open until you trust it: your old server can follow Densor.
+
+**From Memcached** you move without a cold cache. Densor speaks its protocols, takes the place of a whole pool, and fetches a
+key from the old servers when somebody asks for it before it is here:
+
+```sh
+densor-server --memcached-port 11211 --protected-mode no --maxmemory 16gb --maxmemory-policy allkeys-lru \
+  --takeover memcached://10.0.0.5:11211,10.0.0.8:11211
+```
+
+Seven client libraries, from pymemcache to Dalli, got the same answers from Memcached 1.6.47 and from Densor.
 
 The Sentinels you have can watch Densor too. A [group of three](#an-ok-that-outlives-the-server) needs none.
 

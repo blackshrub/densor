@@ -207,7 +207,9 @@ Less is better.
 | The tests of Valkey 7.2.17, without those for the cluster and for C modules: 3,310 pass, 68 fail. Most of the failures look at the inside of the original: its child process for saving, its buffers, its encodings | each one with its reason in [COMPATIBILITY.md](COMPATIBILITY.md) |
 | The tests of Sentinel that come with Valkey 7.2.17, with real Sentinels and Densor servers | all 221 pass |
 | 404 of the 425 commands and subcommands of Valkey 9.2.2 | twelve of the missing ones belong to its path hash type |
-| Replication with Valkey 9.2.2 and Redis 8.12.2 in both directions | same `DEBUG DIGEST` on both sides, script still to be published |
+| Moving to Densor and back while eight clients write, with Redis 5.0 to 8.12, Valkey 8.1 and 9.2, Redict and KeyDB | no answered write lost or done twice, every key the same: `bench/switch.py` |
+| Random requests to Memcached 1.6.47 and to Densor, over its text, meta and binary protocol | the same answers: `bench/memcached.py` |
+| Two servers of Memcached give their place to one Densor while four clients work, 500,000 keys | no wrong answer, no differing key: `bench/switch-memcached.py` |
 
 ## Open
 

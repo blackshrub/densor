@@ -85,6 +85,17 @@ done twice or out of order shows. Then it compares every key of both.
 
     bench/switch.py "valkey-server" "target/release/densor-server"
 
+`switch-memcached.py` does it with a pool of Memcached servers: Densor takes their place, fetches a key when somebody asks
+for it and brings all others in the background. Every answer is compared with what the old servers had, and so is every key at
+the end, with its flags and its end.
+
+    bench/switch-memcached.py "memcached -u nobody" "target/release/densor-server" --servers 2 --keys 500000
+
+`memcached.py` sends the same random requests to Memcached and to Densor and stops at the first answer that is not the same. It
+speaks the text, the meta and the binary protocol, also with damaged requests.
+
+    bench/memcached.py "memcached -u nobody" "target/release/densor-server" --seconds 60 --seed 1
+
 ## Other questions
 
 | Script | Question |

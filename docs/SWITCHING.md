@@ -1,9 +1,9 @@
 # Switching to Densor
 
-Your client library, your commands and your data stay. The address in your configuration changes.
+Your client library, your commands, your settings file and your data stay. The address in your configuration changes.
 
-Everything called "works" on this page was tried on 27 December 2026 with the real program of the other side: all types of
-data, copied while it ran, and every key compared, on the way over and on the way back. You can repeat it with the server
+Everything called "works" on this page was tried on 27 and 28 December 2026 with the real program of the other side: all types
+of data, copied while it ran, and every key compared, on the way over and on the way back. You can repeat it with the server
 you have:
 
 ```sh
@@ -22,10 +22,10 @@ The list of commands and the differences are in [COMPATIBILITY.md](COMPATIBILITY
 | [Redict 7.3](#redis-valkey-redict-keydb) | works, while it runs | writes, for a moment | works, while it runs |
 | [KeyDB 6.3](#redis-valkey-redict-keydb) | works, while it runs | writes, for a moment | works, while it runs |
 | [Dragonfly 2.2](#dragonfly) | works, while it runs | nobody | works, while it runs |
+| [Memcached 1.5.6 to 1.6, one server or a pool](#memcached) | works, while it runs | nobody | works, with a file |
 | [Amazon ElastiCache, Redis Cloud](#managed-services) | with an exported `.rdb` file | writes, while it is exported and read | with a file |
 | [A cluster of Redis or Valkey](#a-cluster) | next | | |
 | [Garnet, Kvrocks](#garnet-and-kvrocks) | next | | |
-| [Memcached](#memcached) | planned | | |
 | [Hazelcast, Ignite, Aerospike, ScyllaDB](#products-with-a-protocol-of-their-own) | planned, and the application changes | | |
 
 ## Look before you decide
@@ -45,8 +45,8 @@ Data       string 79%, hash 15%, list 1%, set 1%, zset 1%,
            stream under 1%, all of the 20,001 tried can move
 Memory     …
 Functions  1 library, it loads
-Settings   3 without effect here: rdma-completion-vector,
-           rdma-port, rdma-rx-size
+Settings   2 without effect here: rdma-completion-vector,
+           rdma-rx-size
 
 Next: densor-server --port 6380 --replicaof 10.0.0.5 6379
 ```
@@ -80,13 +80,16 @@ valkey-cli -p 6380 commandlog get 10 slow            # requests that take long, 
 Point the reads of one application at port 6380. If you do not like what you see, stop the process. Your server has not
 changed.
 
+As long as no password is set, Densor answers only programs on its own machine. For others give it the password of your server
+with `--requirepass`, or its [settings file](#redis-valkey-redict-keydb).
+
 ## Redis, Valkey, Redict, KeyDB
 
 Densor runs on 10.0.0.6 here, and the server you have on 10.0.0.5.
 
 ```sh
-# 1. Densor copies and follows. Add --masterauth, --masteruser or --tls-replication if your server asks for them.
-densor-server --port 6380 --replicaof 10.0.0.5 6379
+# 1. Densor starts with a copy of your settings file, copies the data and follows.
+densor-server valkey.conf --port 6380 --replicaof 10.0.0.5 6379
 valkey-cli -h 10.0.0.6 -p 6380 info replication | grep link      # wait for master_link_status:up
 
 # 2. The old server hands over the writes and follows Densor from now on.
@@ -94,6 +97,22 @@ valkey-cli -h 10.0.0.5 -p 6379 failover to 10.0.0.6 6380 timeout 5000
 
 # 3. Change the address in your application.
 ```
+
+**The settings file stays.** Densor starts with the files that come with Valkey 7.2 and 9.2, Redis 8.12, Redict 7.3 and
+KeyDB 6.3, and its log names the lines that have no effect here. Take out `loadmodule` lines, because Densor loads no modules.
+A line for something you may count on and Densor does not have, such as `active-replica yes` of KeyDB, ends the start and says
+so. If Densor runs on the same machine as your server, start it without the file, or change `dir`, `logfile`, `pidfile` and
+`unixsocket` first: two servers must not share them.
+
+**With a password** each side has to know the one of the other. Your settings file brings `requirepass` along. Two lines more
+before step 2, and both directions work:
+
+```sh
+valkey-cli -h 10.0.0.6 -p 6380 config set masterauth PASSWORD    # or --masterauth at the start, and --masteruser
+valkey-cli -h 10.0.0.5 -p 6379 config set masterauth PASSWORD
+```
+
+`--tls-replication yes` encrypts the connection between the two.
 
 `FAILOVER` belongs to every one of these servers since Redis 6.2. The old server holds all writes, waits until Densor has
 everything, and gives it the role. Then it answers writes with `READONLY`, so an application that still has the old address
@@ -178,6 +197,69 @@ To return later, give Dragonfly `replicaof no one` and change the address back.
 Tried with exactly these commands and Dragonfly 2.2.1: 2,001,503 keys, compared one by one, no difference. With much data the
 writes wait as long as it takes to write, copy and load the file. Do it once without the pause, and you know how long that is.
 
+## Memcached
+
+Densor has a port that speaks the protocols of Memcached: text, the meta commands and binary. Your client library stays. One
+Densor takes the place of a whole pool, and the cache does not start cold: what is not here yet comes from the old servers.
+
+The pool you have is 10.0.0.5 and 10.0.0.8 here, and Densor runs on 10.0.0.6.
+
+```sh
+# 1. Densor names every server of the pool. A cache needs a limit, and drops what nobody uses.
+densor-server --memcached-port 11211 --protected-mode no \
+  --maxmemory 16gb --maxmemory-policy allkeys-lru \
+  --takeover memcached://10.0.0.5:11211,10.0.0.8:11211
+
+# 2. Give your application 10.0.0.6:11211 in place of its list of servers.
+
+# 3. Everything is here when this says done. Switch the old servers off and end the mode.
+redis-cli -h 10.0.0.6 info replication | grep takeover_state
+redis-cli -h 10.0.0.6 config set takeover ""
+```
+
+A key that a client wants and that is not here yet is fetched at once, and all others come in the background. Densor asks every
+server of the pool for every key, so it does not matter how your client library divides them. Flags and the end of each key
+come along.
+
+Memcached asks nobody for a password, so `--protected-mode no` is what you have today: use it only in a closed network. With
+`--requirepass` clients log in by SASL (binary protocol) or by the `set` that Memcached knows from its option `-Y`. If your old
+servers were started with `-Y`, add `--primaryuser` and `--primaryauth`. `--memcached-tls yes` encrypts the port.
+
+Tried on 28 December 2026 with two servers of Memcached 1.6.47, 500,000 keys and four clients at work. Twice, and none of the
+50,568 answers was wrong. At the end every key was compared: value, flags and end were the same. With 200,000 keys the same
+came out for 1.6.9, 1.5.22, 1.5.16, 1.5.12 and 1.5.10.
+[`bench/switch-memcached.py`](../bench/switch-memcached.py) repeats it with your version. Seven client libraries got the same
+answers from both servers: [the list](COMPATIBILITY.md#memcached).
+
+Know before you start:
+
+- Change the address in all applications at the same moment. What somebody still writes to an old server after a key was fetched
+  does not come over.
+- Did the list of your servers change lately? Then older copies of some keys may still lie at another server. Of two copies the
+  one that was used last counts. When the newer one has ended before Densor reads it, the older one comes over. Memcached has
+  the same risk each time its list of servers changes.
+- A server of the pool that does not answer within a second counts as empty, and Densor asks it again later. The state stays
+  `copying` until that server is back or you end the mode.
+- What does not fit into `maxmemory` stays where it is, and the state is `full`. Densor packs before it stops, so this comes
+  later than you may expect.
+- Memcached 1.5.6 leaves some keys out of its list: 31 to 33 of 200,000 in our trial. A cache fills them again. Older versions
+  do not have the list in this form, and Densor refuses them.
+- With 1.5 a key that two servers hold with different values is left behind, because nothing tells which one is newer. With
+  1.6.9 and older, keys with blanks stay behind. Only the binary protocol can write such keys.
+- Servers that want a login by SASL cannot be read.
+
+**The way back** uses the tool that comes with Memcached, because Densor lists its keys for it. Empty the old servers first:
+they still hold what they had when you left.
+
+```sh
+(echo flush_all; echo quit) | nc 10.0.0.5 11211                  # the same for 10.0.0.8
+memcached-tool 10.0.0.6:11211 dump > cache.txt
+(cat cache.txt; echo quit) | nc 10.0.0.5 11211 > /dev/null       # the same for 10.0.0.8
+```
+
+Each server gets everything, and your client library looks for each key at one of them. Tried with 20,001 keys and one server,
+and with a pool of two and pymemcache: the same answers and the same ends.
+
 ## Managed services
 
 They keep the commands a replica needs to themselves: ElastiCache
@@ -208,6 +290,9 @@ densor-server --port 6379 --dir /data --takeover 10.0.0.5:6379     # --primaryus
 redis-cli -h 10.0.0.6 info replication | grep takeover             # connecting, copying, done
 ```
 
+Give it the password that your programs use as well, with `--requirepass` or a copy of your settings file. As long as there is
+none, only programs on its own machine are answered.
+
 1. Start Densor like this with an empty folder, and give all programs that write its address at the same moment. What somebody
    still writes to the old server after a key was fetched does not come over.
 2. Your application works from the first second. A command that needs a key which is not here yet waits until Densor has
@@ -219,16 +304,21 @@ Tried on 27 December 2026 with Dragonfly 2.2.1, Valkey 9.2.2 and Redis 8.12.2, f
 all 12,000 answers were those of a server that had the data from the start, 1,682 to 6,233 of them given while the data still
 came, and at the end 211,946 keys were compared without a difference.
 
+[Memcached](#memcached) works the same way, with one address or a whole pool.
+
 While the data comes:
 
 - `KEYS`, `SCAN` and `DBSIZE` show what has arrived. `SWAPDB`, `REPLICAOF`, `SORT` with patterns and scripts that use keys
   they did not name are refused.
 - If the old server does not answer, commands for keys that are here go on. The others get an error after `repl-timeout`, and
   Densor tries again. `takeover_last_error` in `INFO replication` has the reason.
+- If `maxmemory` is reached and the policy may evict every key, the rest stays at the old server and the state is `full`. With
+  `noeviction` the copy waits, says so in `takeover_last_error`, and goes on when you raise the limit.
 - The old server keeps what it had when you moved. To return, let it follow Densor after `done`
   (`replicaof 10.0.0.6 6379` at Valkey, Redis or Dragonfly), and change the address back.
 
-It was not tried with ElastiCache, MemoryDB or Redis Cloud yet, and not over TLS.
+`--tls-replication yes` encrypts the way to the old server. Tried with Densor on both sides and a login, for the protocol of
+Redis and for the one of Memcached. ElastiCache, MemoryDB and Redis Cloud were not tried yet.
 
 ## What comes next
 
@@ -245,11 +335,6 @@ What is missing is the way over: Densor cannot follow or take over all primaries
 
 Both refuse `PSYNC` and write files of their own. Kvrocks gives its values with `DUMP`, but the whole way was not tried yet.
 Garnet does not, so Densor has to read them type by type. That is next.
-
-### Memcached
-
-The text protocol of Memcached on a port of its own, so that the application changes nothing, and `lru_crawler metadump` to
-bring over what is in the cache.
 
 ### Products with a protocol of their own
 

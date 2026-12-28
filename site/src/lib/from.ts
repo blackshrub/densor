@@ -19,7 +19,7 @@ export interface From {
   /** What stays behind. */
   apart?: string
 }
-export const day = '27 December 2026'
+export const day = '27 and 28 December 2026'
 
 const live = (id: string, name: string, versions: string, answered: string, apart: string, more = ''): From => ({
   id,
@@ -28,8 +28,8 @@ const live = (id: string, name: string, versions: string, answered: string, apar
   steps: [
     {
       title: 'Densor copies and follows',
-      text: `It takes everything while ${name} runs, then every change. Nothing depends on Densor yet, so look at it as long as you like.`,
-      run: 'densor-server --port 6380 --replicaof 10.0.0.5 6379',
+      text: `It starts with your settings file, copies everything while ${name} runs, then follows every change. Nothing depends on Densor yet, so look at it as long as you like.`,
+      run: `densor-server ${id}.conf --port 6380 --replicaof 10.0.0.5 6379`,
       app: 'old',
       flow: 'in',
     },
@@ -93,7 +93,7 @@ export const from: From[] = [
     steps: [
       {
         title: 'You change one address',
-        text: 'Densor stands in the place of Dragonfly. A key that is not here yet is fetched at the moment a command needs it. All programs that write change their address together.',
+        text: 'Densor stands in the place of Dragonfly. A key that is not here yet is fetched at the moment a command needs it. All programs that write change their address together. If your server has a password, name it with --primaryauth and --requirepass.',
         run: 'densor-server --port 6379 --dir /data --takeover 10.0.0.5:6379',
         app: 'new',
         flow: 'in',
@@ -115,6 +115,37 @@ export const from: From[] = [
     ],
     proof: 'Tried with Dragonfly 2.2.1 and four clients at work. All 12,000 answers were those of a server that had the data from the start, 6,233 of them given while the data still came. At the end 211,946 keys were compared without a difference. The guide also has a way with a file, tried with 2,001,503 keys.',
     apart: 'What the JSON, search and Bloom filter commands of Dragonfly have stored. Densor does not have these commands.',
+  },
+  {
+    id: 'memcached',
+    name: 'Memcached',
+    short: 'Your pool',
+    state: 'live',
+    steps: [
+      {
+        title: 'One address, and no cold cache',
+        text: 'Densor speaks the protocols of Memcached, so your client library stays. A key that is not here yet is fetched from the old servers at the moment somebody asks for it. Like Memcached, this command asks nobody for a password: use it in a closed network.',
+        run: 'densor-server --memcached-port 11211 --protected-mode no --maxmemory 16gb --maxmemory-policy allkeys-lru --takeover memcached://10.0.0.5:11211,10.0.0.8:11211',
+        app: 'new',
+        flow: 'in',
+      },
+      {
+        title: 'The data follows',
+        text: 'All other keys come in the background, each with its flags and its end. When this says "done", the old servers are not needed any more.',
+        run: 'redis-cli -h 10.0.0.6 info replication | grep takeover_state',
+        app: 'new',
+        flow: 'in',
+      },
+      {
+        title: 'The way back',
+        text: 'The tool that comes with Memcached copies everything out of Densor again. Send that file to the old servers and give your application its old list.',
+        run: 'memcached-tool 10.0.0.6:11211 dump > cache.txt',
+        app: 'new',
+        flow: 'out',
+      },
+    ],
+    proof: 'Tried twice with two servers of Memcached 1.6.47, 500,000 keys and four clients at work. None of the 50,568 answers was wrong, and at the end value, flags and end of every key were the same. It works from version 1.5.10 on. Seven client libraries, from pymemcache to Dalli, got the same answers from Memcached and from Densor.',
+    apart: 'What somebody still writes to an old server after its key was fetched, so change the address everywhere at the same moment. Servers that want a login by SASL cannot be read.',
   },
   {
     id: 'cloud',
@@ -159,17 +190,6 @@ export const from: From[] = [
     state: 'next',
     steps: front('the old server'),
     proof: 'This works with Valkey, Redis and Dragonfly already. Garnet does not hand out its values in one piece, so Densor has to read them type by type: that is what we build now. Kvrocks was not tried yet.',
-  },
-  {
-    id: 'memcached',
-    name: 'Memcached',
-    state: 'planned',
-    steps: [
-      { title: 'You change one address', text: 'Densor speaks the text protocol of Memcached on a port of its own. The client library stays.', app: 'new', flow: 'in' },
-      { title: 'The cache fills', text: 'Densor asks the old server for the list of its keys and brings over what is in there.', app: 'new', flow: 'in' },
-      { title: 'Memcached goes', text: 'Its memory is free. Records that look alike take less room than before.', app: 'new' },
-    ],
-    proof: 'Planned. Nothing of it is built yet.',
   },
   {
     id: 'grids',

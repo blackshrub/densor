@@ -281,8 +281,9 @@ def main():
         place = lambda key: zlib.crc32(key) % a.servers
 
         records = [record(r, i) for i in range(a.keys)]
-        moved = {i for i in range(a.keys) if a.servers > 1 and r.random() < 0.01 and records[i][3] != 0}
-        # Before their servers changed, some keys were elsewhere, and are still there.
+        # Before their servers changed, some keys were elsewhere, and are still there. Their newer copies live long enough to be
+        # seen: when the newer one has ended before, the older one counts, and nobody can tell.
+        moved = {i for i in range(a.keys) if a.servers > 1 and r.random() < 0.01 and records[i][3] > 15}
         store = [[] for _ in ports]
         for i in moved:
             key, flags, value, live = records[i]

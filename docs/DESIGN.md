@@ -206,6 +206,27 @@ What differs from Valkey: TLS 1.0 and 1.1, ciphers without forward secrecy and c
 refused. `tls-dh-params-file`, `tls-session-cache-timeout` and `max-new-tls-connections-per-cycle` are accepted and have
 no effect.
 
+## Taking the place of a running server (`takeover`, `memcached_pool`)
+
+Densor answers from the first second and fetches what is not here yet. A small table remembers which keys were here once, so a
+key that a client deleted, or whose time is over, is never fetched again. A command looks for its keys, then at that table.
+When one is missing the command is put aside like one that waits for `BLPOP`, a thread asks the old server, and the command
+runs again. Threads in the background list the old server and bring the rest. They wait while memory is short, and packing
+goes first.
+
+Values of Redis-like servers come as `DUMP`, those of Memcached with `mg` or `get`. For a pool every server is asked for every
+key, and of several copies the one that was used last wins. Which server a client library would ask does not matter then.
+
+## Clients of Memcached (`memcached`, `memcached_binary`)
+
+The port has a parser of its own, and then the same path as everything else: rights, limits, the feed, replicas and the log.
+Each request becomes a command such as `mc.get`. A binary request is turned into the words of a text command, and the reply
+back into frames, so there is one set of rules for both. An item with flags has them in a small head in front of its value.
+
+Memcached keeps eight bytes per item for `cas`. Here the number is a checksum of the content, so it costs no memory. It only
+has to change when the content does. An item that `md I` marked as out of date, or a place that `N` made for a value to come,
+gets a number of its own, so that an answer from before cannot replace a newer one.
+
 ## Record of who did what (`audit`)
 
 One line of JSON for each login, refusal and administrative command, and for each use of the keys that `audit-keys`
