@@ -94,3 +94,18 @@ fn what_is_missing_or_refused_is_told() {
     // Nobody is there any more.
     assert_eq!(check(&to, &[]).1, 2);
 }
+#[test]
+fn a_server_of_a_cluster_gets_the_way_of_a_cluster() {
+    let s = Server::start(&["--cluster-enabled", "yes"]);
+    let mut c = s.client();
+    c.ask(&["set", "k", "v"]);
+    c.ask(&["config", "set", "requirepass", "secretword"]);
+    let at = format!("127.0.0.1:{}", s.port);
+    let (t, code) = check(&at, &[]);
+    assert!(t.contains("one Densor takes the data of all"), "{t}");
+    assert!(
+        t.contains(&format!("--cluster-enabled yes --takeover {at} --masterauth PASSWORD --takeover-pause-writes yes")),
+        "{t}"
+    );
+    assert_eq!(code, 0, "{t}");
+}

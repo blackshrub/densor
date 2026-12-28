@@ -396,7 +396,7 @@ fn about_server(p: &mut Page) {
     p.put("monotonic_clock", format_args!("processor @ {:.0} ticks/us", clock::rate()));
     let rings = crate::ring::WORKERS.load(Relaxed) > 0;
     p.put("multiplexing_api", if rings { "io_uring" } else { "epoll" });
-    p.put("atomicvar_api", "rust");
+    p.put("atomicvar_api", "builtin");
     p.put("gcc_version", "0.0.0");
     p.put("process_id", std::process::id());
     p.put("process_supervised", "no");

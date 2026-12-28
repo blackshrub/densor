@@ -61,6 +61,20 @@ export const from: From[] = [
     apart: 'Data of its JSON, search and Bloom filter commands.',
   },
   {
+    id: 'cluster',
+    name: 'A cluster',
+    short: 'Your cluster',
+    state: 'live',
+    steps: [
+      { title: 'One Densor for all primaries', note: 'From now on writes wait at the cluster.', run: 'densor-server --port 6379 --dir /data --cluster-enabled yes --takeover 10.0.0.5:6379 --takeover-pause-writes yes', app: 'old', flow: 'in' },
+      { title: 'You change one address', note: 'In your application. The data follows, and a key comes when somebody asks for it.', run: ready, app: 'new', flow: 'in' },
+      { title: 'The way back', note: 'With your application stopped.', run: 'valkey-cli --cluster import 10.0.0.5:6379 --cluster-from 10.0.0.6:6379 --cluster-copy --cluster-replace', app: 'old', flow: 'out' },
+    ],
+    tried: '132,456 writes during the move, 0 lost, with clusters of Valkey 9.2 and Redis 8.12, a primary killed in each. 403,632 keys compared, 0 different.',
+    notice: 'Writes wait from step 1 until your application has the new address.',
+    apart: 'Data of modules, such as JSON documents and vectors.',
+  },
+  {
     id: 'memcached',
     name: 'Memcached',
     short: 'Your pool',
@@ -86,7 +100,6 @@ export const from: From[] = [
     tried: 'Files of Redis, Valkey, KeyDB and Dragonfly load without a difference. None of these services was tried yet.',
     apart: 'What was written after the export, and data of modules.',
   },
-  { id: 'cluster', name: 'A cluster', short: 'Your cluster', state: 'next', steps: front('Your cluster stays'), tried: 'Cluster clients work with one Densor already. Moving the data is what we build now.' },
   {
     id: 'others',
     name: 'Another one',

@@ -742,13 +742,9 @@ fn look(w: &Wish) -> Result<(String, i32), String> {
             &format!("in use there and not here: {}", some_of(&missed, 10)),
         );
     }
-    let mode = [fact("redis_mode"), fact("server_mode")];
-    if mode.contains(&"cluster") && table.full(b"cluster|nodes").is_none() {
-        missing = true;
-        p.say(
-            "Cluster",
-            "this is one node of a cluster, and Densor has none yet. Check each node: one Densor may hold all",
-        );
+    let cluster = [fact("redis_mode"), fact("server_mode")].contains(&"cluster");
+    if cluster {
+        p.say("Cluster", "this is one of its servers. Check each primary, because one Densor takes the data of all");
     }
     if matches!(fact("role"), "slave" | "replica") {
         p.say("Note", "this is a replica. What applications ask is counted on its primary: check that one too");
@@ -763,7 +759,15 @@ fn look(w: &Wish) -> Result<(String, i32), String> {
         _ => {
             let user = if w.user.is_empty() { "" } else { " --masteruser NAME" };
             let pass = if w.pass.is_empty() { "" } else { " --masterauth PASSWORD" };
-            format!("densor-server --port 6380 --replicaof {} {}{user}{pass}", w.host, w.port)
+            if cluster {
+                let more = "--takeover-pause-writes yes";
+                format!(
+                    "densor-server --port 6380 --cluster-enabled yes --takeover {}:{}{user}{pass} {more}",
+                    w.host, w.port
+                )
+            } else {
+                format!("densor-server --port 6380 --replicaof {} {}{user}{pass}", w.host, w.port)
+            }
         }
     };
     let code = if missing { 1 } else { 2 * blind as i32 };

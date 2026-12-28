@@ -1,5 +1,9 @@
 //! Data that comes from another server while clients work here already.
 use super::*;
+use densor_store::db::slot;
+use std::collections::BTreeMap;
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
 
 /// Many small keys in the first database keep the copy busy, so what clients do in others has to be fetched for them.
 const SMALL: &str = "for i = 1, tonumber(ARGV[1]) do redis.call('set', 'n' .. i, i) end";
@@ -31,7 +35,7 @@ fn like_the_old(old: &Server, new: &Server, l: &[&[&str]]) {
 }
 /// Four clients give the same random commands to both servers and compare each answer, while something else goes on.
 /// Returns how many commands there were before all data had come.
-fn compare<R>(new: &Server, whole: &Server, steps: usize, f: impl FnOnce() -> R) -> usize {
+fn compare<R>(new: &Server, whole: &Server, db: &str, steps: usize, f: impl FnOnce() -> R) -> usize {
     let early = AtomicUsize::new(0);
     let work = |n: u64| {
         let (mut a, mut b, mut seed) = (new.client(), whole.client(), n + 1);
@@ -41,8 +45,8 @@ fn compare<R>(new: &Server, whole: &Server, steps: usize, f: impl FnOnce() -> R)
             seed ^= seed << 17;
             seed % m
         };
-        a.ask(&["select", "3"]);
-        b.ask(&["select", "3"]);
+        a.ask(&["select", db]);
+        b.ask(&["select", db]);
         for i in 0..steps {
             // Every client has keys of its own. Some do not exist anywhere.
             let mut key = || format!("k{}", below(5500) * 4 + n);
@@ -96,7 +100,7 @@ fn clients_work_while_the_data_comes() {
         }
     }
     let new = takes(&old, &[]);
-    let early = compare(&new, &whole, 6000, || ());
+    let early = compare(&new, &whole, "3", 6000, || ());
     ended(&new);
     assert_eq!(digest(&new), digest(&whole));
     eprintln!("{} commands before the end, {} keys came", early, new.info("takeover_keys"));
@@ -105,7 +109,7 @@ fn clients_work_while_the_data_comes() {
 /// The other server takes connections and never answers.
 #[test]
 fn commands_go_on_without_the_other_server() {
-    let old = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let old = TcpListener::bind("127.0.0.1:0").unwrap();
     let from = old.local_addr().unwrap().to_string();
     let new = Server::start(&["--threads", "2", "--repl-timeout", "1", "--takeover", &from]);
     let mut c = new.client();
@@ -132,7 +136,7 @@ fn a_cut_loses_nothing() {
     }
     let new = takes(&old, &[]);
     let mut cuts = 0;
-    let early = compare(&new, &whole, 1500, || {
+    let early = compare(&new, &whole, "3", 1500, || {
         for _ in 0..8 {
             sleep(Duration::from_millis(40));
             cuts += old.client().ask(&["client", "kill", "type", "normal"]).parse::<usize>().unwrap();
@@ -302,9 +306,9 @@ fn who_waits_for_a_list_gets_it() {
 /// at once, also not when only small ones came until then. This one gives nothing, it only adds up what is asked for.
 #[test]
 fn large_values_after_small_ones_come_in_small_parts() {
-    let old = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let old = TcpListener::bind("127.0.0.1:0").unwrap();
     let from = old.local_addr().unwrap().to_string();
-    let most = std::sync::Arc::new(AtomicUsize::new(0));
+    let most = Arc::new(AtomicUsize::new(0));
     let list = |next: &str, kind: &str, n: usize| {
         let names = (0..n).map(|i| format!("{kind}{i}")).map(|k| format!("${}\r\n{k}\r\n", k.len()));
         format!("*2\r\n$1\r\n{next}\r\n*{n}\r\n{}", names.collect::<String>())
@@ -379,4 +383,284 @@ fn a_smaller_server_takes_what_fits() {
     assert_eq!(c.ask(&["config", "set", "maxmemory", "100mb"]), "OK");
     ended(&new);
     assert_eq!(digest(&new), digest(&old));
+}
+
+/// What the doors of a cluster know: which of them has each slot, and where some are on their way to.
+struct Doors {
+    slots: Mutex<(Vec<usize>, BTreeMap<u16, usize>)>,
+    ports: Vec<u16>,
+    /// The sockets of the servers behind them. Two doors may lead to the same one, as to a primary and its replica.
+    behind: Vec<PathBuf>,
+    gone: Vec<AtomicBool>,
+    /// Nobody gets more than the first part of their lists.
+    hold: AtomicBool,
+}
+impl Doors {
+    fn place(&self, n: usize) -> String {
+        format!("127.0.0.1:{}", self.ports[n])
+    }
+    /// First and last slot of each part, and the door.
+    fn parts(&self) -> Vec<(usize, usize, usize)> {
+        let (l, mut parts) = (&self.slots.lock().unwrap().0, vec![]);
+        for (i, n) in l.iter().enumerate() {
+            match parts.last_mut() {
+                Some((_, last, m)) if m == n => *last = i,
+                _ => parts.push((i, i, *n)),
+            }
+        }
+        parts
+    }
+    /// The answer to one command, as a server of a cluster gives it.
+    fn answer(&self, me: usize, asking: bool, w: &[&str], back: &mut Client) -> Option<Vec<u8>> {
+        let bulk = |s: &str| format!("${}\r\n{s}\r\n", s.len());
+        // Nothing moves while this looks for a key and then for its value.
+        let slots = if matches!(w[0], "PTTL" | "DUMP" | "MEMORY") { Some(self.slots.lock().unwrap()) } else { None };
+        if let Some((has, goes)) = slots.as_deref() {
+            let key = w[w.len() - 1];
+            let (slot, exists) = (slot(key.as_bytes()), back.ask(&["exists", key]) == "1");
+            let (first, next) = (has[slot as usize], goes.get(&slot).copied());
+            match (first == me, next) {
+                (true, Some(n)) if !exists => return Some(format!("-ASK {slot} {}\r\n", self.place(n)).into()),
+                (true, _) => {}
+                (false, Some(n)) if n == me && asking => {}
+                _ => return Some(format!("-MOVED {slot} {}\r\n", self.place(first)).into()),
+            }
+        }
+        let text = match w {
+            ["ASKING"] | ["SELECT", "0"] => "+OK\r\n".into(),
+            ["SELECT", _] => "-ERR SELECT is not allowed in cluster mode\r\n".into(),
+            ["CLUSTER", "SLOTS"] => {
+                let one = |(from, to, n): &(usize, usize, usize)| {
+                    let host = if *n == me { "$-1\r\n".into() } else { bulk("127.0.0.1") };
+                    format!("*3\r\n:{from}\r\n:{to}\r\n*3\r\n{host}:{}\r\n{}", self.ports[*n], bulk(&n.to_string()))
+                };
+                let l = self.parts();
+                format!("*{}\r\n{}", l.len(), l.iter().map(one).collect::<String>())
+            }
+            ["CLUSTER", "NODES"] => {
+                let slots = self.slots.lock().unwrap();
+                let l = slots.1.iter().filter_map(|(slot, to)| match () {
+                    _ if slots.0[*slot as usize] == me => Some(format!(" [{slot}->-{to}]")),
+                    _ if *to == me => Some(format!(" [{slot}-<-{}]", slots.0[*slot as usize])),
+                    _ => None,
+                });
+                let (l, p) = (l.collect::<String>(), self.ports[me]);
+                bulk(&format!("{me} 127.0.0.1:{p}@1 myself,master - 0 0 1 connected 0-1{l}\n"))
+            }
+            _ => {
+                while w[0] == "SCAN" && w[1] != "0" && self.hold.load(SeqCst) {
+                    if self.gone[me].load(SeqCst) {
+                        return None;
+                    }
+                    sleep(Duration::from_millis(1));
+                }
+                let mut o = vec![];
+                return (back.send(w) && raw(&mut back.0, &mut o).is_some()).then_some(o);
+            }
+        };
+        Some(text.into())
+    }
+    fn serve(&self, me: usize, c: TcpStream) {
+        let (mut c, mut out, mut asking) = (Client(BufReader::with_capacity(1 << 20, c)), vec![], false);
+        let mut back = Client(BufReader::new(UnixStream::connect(&self.behind[me]).unwrap()));
+        while let Some(l) = c.answer().filter(|_| !self.gone[me].load(SeqCst)) {
+            let w: Vec<&str> = l.split(' ').collect();
+            let Some(b) = self.answer(me, asking, &w, &mut back) else { return };
+            asking = w == ["ASKING"];
+            out.extend(b);
+            if c.0.buffer().is_empty() && c.0.get_mut().write_all(&std::mem::take(&mut out)).is_err() {
+                return;
+            }
+        }
+    }
+}
+/// Passes on one answer as it is.
+fn raw(r: &mut impl BufRead, o: &mut Vec<u8>) -> Option<()> {
+    let from = o.len();
+    r.read_until(b'\n', o).ok().filter(|n| *n > 0)?;
+    let n = String::from_utf8_lossy(&o[from + 1..]).trim_end().parse::<i64>().unwrap_or(-1);
+    match o[from] {
+        b'$' if n >= 0 => {
+            let at = o.len();
+            o.resize(at + n as usize + 2, 0);
+            r.read_exact(&mut o[at..]).ok()
+        }
+        b'*' => (0..n).try_for_each(|_| raw(r, o)),
+        _ => Some(()),
+    }
+}
+/// Three servers with a part of the slots each. The last door leads to the first server too, and has no slots yet.
+fn cluster() -> (Vec<Server>, Arc<Doors>) {
+    let servers: Vec<Server> = (0..3).map(|_| Server::start(&["--threads", "2", "--cluster-enabled", "yes"])).collect();
+    let l: Vec<TcpListener> = (0..4).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+    // The last one has few, so its list is read long before those of the others.
+    let has: Vec<usize> = (0..1 << 14).map(|slot| slot / 8000).collect();
+    scope(|s| {
+        for (n, server) in servers.iter().enumerate() {
+            let has = &has;
+            s.spawn(move || {
+                let mut c = server.client();
+                c.ask(&["eval", load::FILL, "0", "0", KEYS]);
+                let all = c.ask(&["keys", "*"]);
+                let others: Vec<&str> = all.split(' ').filter(|k| has[slot(k.as_bytes()) as usize] != n).collect();
+                others.chunks(1000).for_each(|l| drop(c.ask(&[&["del"], l].concat())));
+            });
+        }
+    });
+    let doors = Arc::new(Doors {
+        slots: Mutex::new((has, BTreeMap::new())),
+        ports: l.iter().map(|x| x.local_addr().unwrap().port()).collect(),
+        behind: [0, 1, 2, 0].map(|n: usize| servers[n].dir.join("socket")).to_vec(),
+        gone: (0..4).map(|_| AtomicBool::new(false)).collect(),
+        hold: AtomicBool::new(true),
+    });
+    for (n, l) in l.into_iter().enumerate() {
+        let doors = doors.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let doors = doors.clone();
+                std::thread::spawn(move || doors.serve(n, c.unwrap()));
+            }
+        });
+    }
+    (servers, doors)
+}
+const KEYS: &str = "24000";
+/// Clients work at one server while the data of a whole cluster comes there, and something happens to the cluster.
+fn one_from_many(f: impl FnOnce(&[Server], &Doors, &Server)) {
+    let ((servers, doors), whole) = (cluster(), Server::start(&["--threads", "2"]));
+    whole.client().ask(&["eval", load::FILL, "0", "0", KEYS]);
+    // Nobody is at the first address, and one that answers is enough.
+    let nobody = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let from = format!("{nobody},{}", doors.place(1));
+    let new = Server::start(&["--threads", "2", "--cluster-enabled", "yes", "--takeover", &from]);
+    let early = compare(&new, &whole, "0", 4000, || {
+        until("the lists begin", || new.info("takeover_keys").parse::<usize>().unwrap() > 1000);
+        f(&servers, &doors, &new);
+        doors.hold.store(false, SeqCst);
+    });
+    ended(&new);
+    assert_eq!(digest(&new), digest(&whole), "{}", std::fs::read_to_string(new.dir.join("log")).unwrap());
+    assert!(early > 0, "all data was there before the first command");
+}
+/// Many slots go from the first server of the cluster to the last one. Some arrive at once, others are on their way for a
+/// while: then a part of their keys is here and a part there.
+#[test]
+fn a_cluster_comes_as_one_server() {
+    one_from_many(|servers, doors, new| {
+        let mut c = new.client();
+        assert_eq!((c.ask(&["select", "1"]), c.ask(&["get", "k1"])), ("OK".into(), "(nil)".into()));
+        assert_eq!(c.ask(&["select", "0"]), "OK");
+        let (mut from, to) = (servers[0].client(), servers[2].port.to_string());
+        let mut go = |slot: u16, most: usize| {
+            doors.slots.lock().unwrap().1.insert(slot, 2);
+            let l = from.ask(&["cluster", "getkeysinslot", &slot.to_string(), "1000"]);
+            let l: Vec<String> = l.split(' ').filter(|k| !k.is_empty()).take(most).map(str::to_string).collect();
+            for k in &l {
+                let _still = doors.slots.lock().unwrap();
+                assert_eq!(from.ask(&["migrate", "127.0.0.1", &to, k, "0", "5000"]), "OK");
+            }
+            l
+        };
+        let arrived = |slot: u16| {
+            let mut x = doors.slots.lock().unwrap();
+            (x.0[slot as usize], _) = (2, x.1.remove(&slot));
+        };
+        let gone: Vec<String> = (0..8000).step_by(4).flat_map(|slot| go(slot, 1)).collect();
+        for slot in (0..8000).step_by(8) {
+            go(slot, 1000);
+            arrived(slot);
+        }
+        // The rest stays on its way until these keys were found at the other server.
+        let alone = |k: &str| k[1..].parse::<u32>().unwrap() >= 22100;
+        let l: Vec<&String> = gone.iter().filter(|k| slot(k.as_bytes()) % 8 == 4 && alone(k)).collect();
+        assert!(l.len() > 20, "{}", l.len());
+        for k in l {
+            assert_eq!(c.ask(&["exists", k]), "1", "{k}");
+        }
+        for slot in (4..8000).step_by(8) {
+            go(slot, 1000);
+            arrived(slot);
+        }
+    });
+}
+/// One server of the cluster is lost, and after a while its replica takes its place.
+#[test]
+fn a_cluster_loses_a_server_meanwhile() {
+    one_from_many(|_, doors, new| {
+        doors.gone[0].store(true, SeqCst);
+        // Those of the others come all the time. No other client asks for these.
+        let mut c = new.client();
+        for k in (22100..24000).map(|i| format!("k{i}")).filter(|k| slot(k.as_bytes()) >= 8000) {
+            assert_eq!(c.ask(&["exists", &k]), "1", "{k}");
+        }
+        doors.slots.lock().unwrap().0.iter_mut().filter(|n| **n == 0).for_each(|n| *n = 3);
+    });
+}
+/// A program that still writes to the old server waits, and what it wrote before is here.
+#[test]
+fn late_writes_wait_there() {
+    let old = Server::start(&["--threads", "2"]);
+    old.client().ask(&["eval", load::FILL, "0", "0", "50000"]);
+    let (count, stop) = (AtomicU64::new(0), AtomicBool::new(false));
+    scope(|s| {
+        let writer = s.spawn(|| {
+            let mut c = old.client();
+            while !stop.load(SeqCst) && c.ask(&["incr", "count"]) != "" {
+                count.fetch_add(1, SeqCst);
+            }
+        });
+        until("it writes", || count.load(SeqCst) > 1000);
+        let new = takes(&old, &["--takeover-pause-writes", "yes"]);
+        let mut c = new.client();
+        let here = c.ask(&["get", "count"]);
+        assert_eq!(here, count.load(SeqCst).to_string());
+        ended(&new);
+        // Also when the pause ends, it is not over.
+        assert_eq!(old.client().ask(&["client", "unpause"]), "OK");
+        sleep(Duration::from_millis(2500));
+        let then = count.load(SeqCst);
+        sleep(Duration::from_millis(300));
+        assert_eq!((count.load(SeqCst), old.client().ask(&["get", "count"])), (then, then.to_string()));
+        assert_eq!(
+            (c.ask(&["get", "count"]), c.ask(&["incr", "count"])),
+            (here.clone(), (here.parse::<u64>().unwrap() + 1).to_string())
+        );
+        drop(new);
+        stop.store(true, SeqCst);
+        old.client().ask(&["client", "unpause"]);
+        writer.join().unwrap();
+    });
+    let new =
+        Server::start(&["--takeover", "memcached://127.0.0.1:1", "--takeover-pause-writes", "yes", "--port", "0"]);
+    until("it says that this is not possible", || {
+        std::fs::read_to_string(new.dir.join("log"))
+            .unwrap()
+            .contains("Memcached has no command for takeover-pause-writes")
+    });
+}
+/// When the old server does not let its writes wait, nothing is read from it.
+#[test]
+fn without_the_pause_no_key_comes() {
+    let old = Server::start(&["--threads", "1"]);
+    let mut c = old.client();
+    c.ask(&["set", "k", "v"]);
+    assert_eq!(c.ask(&["acl", "setuser", "reader", "on", ">pw", "~*", "&*", "+@all", "-client|pause"]), "OK");
+    let new = takes(&old, &["--takeover-pause-writes", "yes", "--masteruser", "reader", "--masterauth", "pw"]);
+    let mut c = new.client();
+    for _ in 0..40 {
+        let e = c.ask(&["get", "k"]);
+        assert!(e.contains("its writes do not wait there"), "{e}");
+        sleep(Duration::from_millis(10));
+    }
+    assert_ne!(new.info("takeover_state"), "done");
+}
+/// Two servers that have nothing to do with each other.
+#[test]
+fn several_servers_have_to_be_a_cluster() {
+    let old = [0, 1].map(|_| Server::start(&["--threads", "1"]));
+    let from = old.iter().map(|s| format!("127.0.0.1:{}", s.port)).collect::<Vec<_>>().join(",");
+    let new = Server::start(&["--threads", "2", "--takeover", &from]);
+    until("it says so", || new.info("takeover_last_error").contains("belongs to no cluster"));
+    assert!(new.client().ask(&["get", "k"]).contains("belongs to no cluster"));
 }

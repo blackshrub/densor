@@ -235,6 +235,11 @@ When one is missing the command is put aside like one that waits for `BLPOP`, a 
 runs again. Threads in the background list the old server and bring the rest. They wait while memory is short, and packing
 goes first.
 
+Of a cluster Densor reads the map of slots from any server, asks all primaries for their keys at the same time and follows
+`MOVED` and `ASK`. After each pass it looks at the map again. When slots have moved, a key may have slipped past the listing, so
+there is another pass until a whole one saw no move. `takeover-pause-writes` sends `CLIENT PAUSE 30000 WRITE` to every primary
+and repeats it every two seconds. Nothing is read before the writes wait, and without Densor the pause ends by itself.
+
 Values of Redis-like servers come as `DUMP`, those of Memcached with `mg` or `get`. For a pool every server is asked for every
 key, and of several copies the one that was used last wins. Which server a client library would ask does not matter then.
 

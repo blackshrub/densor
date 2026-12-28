@@ -22,9 +22,9 @@ The list of commands and the differences are in [COMPATIBILITY.md](COMPATIBILITY
 | [Redict 7.3](#redis-valkey-redict-keydb) | works, while it runs | writes, for a moment | works, while it runs |
 | [KeyDB 6.3](#redis-valkey-redict-keydb) | works, while it runs | writes, for a moment | works, while it runs |
 | [Dragonfly 2.2](#dragonfly) | works, while it runs | nobody | works, while it runs |
+| [A cluster of Redis or Valkey](#a-cluster) | works, while it runs | writes, until your application has the new address | works, with the application stopped |
 | [Memcached 1.5.6 to 1.6, one server or a pool](#memcached) | works, while it runs | nobody | works, with a file |
 | [Amazon ElastiCache, Redis Cloud](#managed-services) | with an exported `.rdb` file | writes, while it is exported and read | with a file |
-| [A cluster of Redis or Valkey](#a-cluster) | next | | |
 | [Garnet, Kvrocks](#garnet-and-kvrocks) | next | | |
 | [Hazelcast, Ignite, Aerospike, ScyllaDB](#products-with-a-protocol-of-their-own) | planned, and the application changes | | |
 
@@ -200,6 +200,52 @@ To return later, give Dragonfly `replicaof no one` and change the address back.
 Tried with exactly these commands and Dragonfly 2.2.1: 2,001,503 keys, compared one by one, no difference. With much data the
 writes wait as long as it takes to write, copy and load the file. Do it once without the pause, and you know how long that is.
 
+## A cluster
+
+One Densor takes the place of all primaries. The cluster is 10.0.0.5, 10.0.0.7 and 10.0.0.8 here, and Densor runs on 10.0.0.6.
+
+```sh
+# 1. Densor names one or two servers of the cluster and finds the others. From now on writes wait there, and reads go on.
+densor-server --port 6379 --dir /data --cluster-enabled yes \
+  --takeover 10.0.0.5:6379,10.0.0.7:6379 --takeover-pause-writes yes
+
+# 2. Give your application 10.0.0.6:6379 in place of its list of servers. It works at once.
+
+# 3. Everything is here when this says done.
+redis-cli -h 10.0.0.6 info replication | grep takeover_state
+```
+
+Your client stays in cluster mode, and Densor tells it that one server has all slots. Commands and scripts may use keys of
+several slots from then on. How the data comes is described [below](#warm-takeover). Slots may move meanwhile and a primary may
+fail: Densor asks the server that has the key now. A replica that becomes the primary takes writes for up to two seconds before
+it is told to wait as well, one more reason to be quick with step 2.
+
+Do step 2 soon after step 1. Clients of the old cluster see their writes wait, and most give up after some seconds. If you stop
+Densor before step 2, the old cluster takes writes again within 30 seconds, and nothing has changed there.
+
+**The way back.** Stop your application and start Densor without the options of cluster mode, because the tool wants a source
+that is no cluster. The first command empties the old cluster, so that nothing returns that was deleted meanwhile:
+
+```sh
+densor-server --port 6379 --dir /data                                                   # on 10.0.0.6
+valkey-cli --cluster call 10.0.0.5:6379 flushall --cluster-only-primaries
+valkey-cli --cluster import 10.0.0.5:6379 --cluster-from 10.0.0.6:6379 --cluster-copy --cluster-replace
+```
+
+The tool copies one key after the other, which takes hours for many millions. That the old cluster gets every change while you
+try Densor is [next on the roadmap](ROADMAP.md).
+
+Tried on 28 December 2026 with Valkey 9.2.2 and Redis 8.12.2, three primaries with a replica each, eight clients that write all
+the time and a primary that is killed on the way:
+
+| | Acknowledged writes | Lost | Keys compared, there and back | Different | All data there after | Longest wait of a write |
+|---|---|---|---|---|---|---|
+| Valkey 9.2.2 | 73,203 | 0 | 201,816 and 201,824 | 0 | 5.0 s | 3.3 s |
+| Redis 8.12.2 | 59,253 | 0 | 201,816 and 201,824 | 0 | 4.9 s | 4.0 s |
+
+The same with a million keys while 2,500 slots moved to another server: no difference. You can repeat the move with
+`bench/switch.py --cluster "valkey-server" "densor-server"`.
+
 ## Memcached
 
 Densor has a port that speaks the protocols of Memcached: text, the meta commands and binary. Your client library stays. One
@@ -297,7 +343,8 @@ Give it the password that your programs use as well, with `--requirepass` or a c
 none, only programs on its own machine are answered.
 
 1. Start Densor like this with an empty folder, and give all programs that write its address at the same moment. What somebody
-   still writes to the old server after a key was fetched does not come over.
+   still writes to the old server after a key was fetched does not come over. With `--takeover-pause-writes yes` such writes
+   wait at the old server for as long as Densor runs with this mode, so a program that you forgot shows itself.
 2. Your application works from the first second. A command that needs a key which is not here yet waits until Densor has
    fetched it. All others come in the background.
 3. `takeover_state:done` says that everything is here. The old server is not needed any more. Start Densor without `--takeover`
@@ -324,15 +371,6 @@ While the data comes:
 Redis and for the one of Memcached. ElastiCache, MemoryDB and Redis Cloud were not tried yet.
 
 ## What comes next
-
-### A cluster
-
-One Densor process can hold what several primaries hold, and it knows no `CROSSSLOT` error. Your application keeps its
-client: with `cluster-enabled yes` Densor and its replicas answer clients in cluster mode, and the primary has all slots.
-`CLUSTER FAILOVER` moves the role to a replica. Tried with redis-py 8.2.1 and ioredis 6.2.0, which counted while the roles
-changed four times. No answer was lost and none came out of order.
-
-What is missing is the way over: Densor cannot follow or take over all primaries of a cluster at once yet. That is next.
 
 ### Garnet and Kvrocks
 

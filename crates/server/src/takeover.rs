@@ -1,4 +1,4 @@
-//! Takes over the data of another server that lets nobody follow it, or of Memcached servers. Clients come here at once: a key that is not here yet
+//! Takes over the data of another server that lets nobody follow it, of a cluster, or of Memcached servers. Clients come here at once: a key that is not here yet
 //! is fetched when a command needs it, and all others come in the background. A key is settled when it is here, expired
 //! or not, or when a mark says that there is nothing to fetch: it does not exist there, or it was here and left.
 use crate::client::Client;
@@ -10,6 +10,7 @@ use crate::net::Mail;
 use crate::resp::encode;
 use crate::server::{gate, helper, srv};
 use crate::{clock, cmd, evict, log, memory, save, text};
+use densor_store::db::slot;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{Error, ErrorKind};
 use std::sync::atomic::{AtomicU64, Ordering::*};
@@ -71,16 +72,36 @@ struct Rest {
 static REST: LazyLock<Mutex<Rest>> = LazyLock::new(Default::default);
 static MOVED: Condvar = Condvar::new();
 
+type Address = (String, u16);
 struct Source {
-    /// Memcached servers.
+    /// Memcached servers. Otherwise more than one are parts of the same cluster.
     pool: bool,
-    all: Vec<(String, u16)>,
+    all: Vec<Address>,
 }
 /// The connections of one thread.
 enum Link {
     One(Wire),
+    Cluster(Parts),
     Pool(Pool),
 }
+/// The servers of a cluster and the slots of each, as one of them tells it.
+struct Parts {
+    /// First and last slot, and the place of their primary in `all`.
+    slots: Vec<(u16, u16, usize)>,
+    all: Vec<Address>,
+    wires: Vec<Option<Wire>>,
+    /// They have no other database than 0.
+    one: bool,
+    /// One of them did not answer, or a slot is somewhere else: ask again who has which.
+    old: bool,
+}
+/// The servers of the cluster, the one that answered last first. Any of them can tell the way to the others.
+static KNOWN: Mutex<Vec<Address>> = Mutex::new(vec![]);
+const PAUSE_WRITES: &str = "takeover-pause-writes";
+/// Whether the writes there wait, or why not.
+static HELD: Mutex<Result<(), String>> = Mutex::new(Err(String::new()));
+/// Gets the place of a key in the list, what was wrong with it, and whether more is here already.
+type Done<'a> = &'a mut dyn FnMut(usize, Option<String>, bool);
 fn source() -> Result<Option<Source>, String> {
     let v = srv().config.text("takeover");
     if v.is_empty() {
@@ -95,8 +116,11 @@ fn source() -> Result<Option<Source>, String> {
     };
     let all: Option<Vec<_>> = pool.unwrap_or(&v).trim_end_matches('/').split(',').map(one).collect();
     match (pool.is_some(), all) {
-        (pool, Some(all)) if pool || all.len() == 1 => Ok(Some(Source { pool, all })),
-        _ => Err("it has the form HOST:PORT or memcached://HOST:PORT,HOST:PORT".into()),
+        (pool, Some(all)) => Ok(Some(Source { pool, all })),
+        _ => {
+            Err("it has the form HOST:PORT, HOST:PORT,HOST:PORT for a cluster or memcached://HOST:PORT,HOST:PORT"
+                .into())
+        }
     }
 }
 pub fn at_start() -> Result<(), String> {
@@ -107,7 +131,9 @@ pub fn at_start() -> Result<(), String> {
         Some(_) if !follows.is_empty() && !follows.eq_ignore_ascii_case("no one") => {
             Err("it cannot be used together with replicaof".into())
         }
-        Some(_) if c.on("cluster-enabled") => Err("it cannot be used together with cluster-enabled".into()),
+        Some(s) if s.pool && c.on(PAUSE_WRITES) => {
+            Err(format!("Memcached has no command for {PAUSE_WRITES}, so stop what writes there first"))
+        }
         Some(_) => Ok(()),
     }
 }
@@ -126,6 +152,7 @@ pub fn start() -> Result<(), String> {
     log::note(&format!("The data of {} moves here", sv.config.text("takeover")));
     sv.store.marks.start();
     sv.gate(gate::TAKEOVER, true);
+    drop(memory::thread("hold", hold));
     drop(memory::thread("fetch", fetch));
     drop(memory::thread("fill", fill));
     (0..helper::GROUP - helper::BRING).for_each(|n| drop(memory::thread("bring", move || carry(n))));
@@ -285,11 +312,60 @@ fn wait() -> Duration {
 fn refused(e: String) -> Error {
     Error::other(e)
 }
-fn open() -> Result<Link, Error> {
-    let s = source().ok().flatten().ok_or(ErrorKind::InvalidInput)?;
-    if s.pool { Ok(Link::Pool(Pool::new(s.all))) } else { open_one(&s.all[0]).map(Link::One) }
+/// Keeps the writes of the old servers waiting as long as this one runs with the setting: what they took after a key was
+/// read would be lost. Each pause is short and made longer all the time, so without this server it ends by itself.
+fn hold() {
+    while let Ok(Some(s)) = source() {
+        let mut next = Duration::from_millis(100);
+        if srv().config.on(PAUSE_WRITES) {
+            let pause = |x: &Address| ask(&mut open_one(x)?, &[b"CLIENT", b"PAUSE", b"30000", b"WRITE"]);
+            let all = reach(&s.all).map(|(_, p)| p.map_or(s.all, |p| p.all));
+            // One that does not answer is no reason to leave the others alone.
+            let r = all.and_then(|l| l.iter().map(|x| pause(x).map(drop)).fold(Ok(()), |a, b| a.and(b)));
+            let r = r.map_err(|e| format!("its writes do not wait there: {e}"));
+            let mut held = HELD.lock().unwrap();
+            match r {
+                Err(e) if held.is_ok() => trouble("The other server may take writes again", e),
+                r => *held = r,
+            }
+            if held.is_ok() {
+                next = Duration::from_secs(2);
+            }
+        }
+        std::thread::sleep(next);
+    }
 }
-fn open_one((host, port): &(String, u16)) -> Result<Wire, Error> {
+/// Nothing is read before the writes there wait, if they shall.
+fn held() -> Result<(), Error> {
+    let on = srv().config.on(PAUSE_WRITES);
+    if on { HELD.lock().unwrap().clone().map_err(|e| Error::new(ErrorKind::TimedOut, e)) } else { Ok(()) }
+}
+fn open() -> Result<Link, Error> {
+    held()?;
+    let s = source().ok().flatten().ok_or(ErrorKind::InvalidInput)?;
+    if s.pool {
+        return Ok(Link::Pool(Pool::new(s.all)));
+    }
+    reach(&s.all).map(|(w, p)| p.map_or(Link::One(w), Link::Cluster))
+}
+/// The first server that answers, and its cluster when it belongs to one.
+fn reach(all: &[Address]) -> Result<(Wire, Option<Parts>), Error> {
+    let (known, mut why) = (KNOWN.lock().unwrap().clone(), None);
+    for from in known.iter().chain(all) {
+        match open_one(from).and_then(|mut w| Parts::of(&mut w, from).map(|p| (w, p))) {
+            Ok((_, None)) if all.len() > 1 => {
+                return Err(refused(format!(
+                    "{}:{} belongs to no cluster, so it has to be named alone",
+                    from.0, from.1
+                )));
+            }
+            Ok(x) => return Ok(x),
+            Err(e) => why = why.or(Some(e)),
+        }
+    }
+    Err(why.unwrap_or(ErrorKind::InvalidInput.into()))
+}
+fn open_one((host, port): &Address) -> Result<Wire, Error> {
     let c = &srv().config;
     let mut w = Wire::to(host, *port, wait().min(Duration::from_secs(5)), c.on("tls-replication"))?;
     let (user, password) = (c.text("primaryuser"), c.text("primaryauth"));
@@ -309,17 +385,22 @@ fn ask(w: &mut Wire, l: &[&[u8]]) -> Result<Answer, Error> {
         x => Ok(x),
     }
 }
-/// Asks for some keys and puts each into its place as it comes. `done` gets the key, what was wrong with it, and whether
-/// more is here already.
-fn bring(
-    t: &mut Thread,
-    w: &mut Link,
-    l: &[Name],
-    ends: &[Option<u64>],
-    done: &mut dyn FnMut(&Name, Option<String>, bool),
-) -> Result<(), Error> {
-    let w = match w {
-        Link::One(w) => w,
+/// Asks for some keys and puts each into its place as it comes.
+fn bring(t: &mut Thread, w: &mut Link, l: &[Name], ends: &[Option<u64>], done: Done) -> Result<(), Error> {
+    match w {
+        Link::One(w) => {
+            let all: Vec<usize> = (0..l.len()).collect();
+            let sent = request(w, l, &all, false)?;
+            match receive(t, w, l, &all, (sent, false), done)?.pop() {
+                Some((_, e)) => Err(refused(e)),
+                None => Ok(()),
+            }
+        }
+        Link::Cluster(p) => {
+            let r = p.bring(t, l, done);
+            p.old |= r.is_err();
+            r
+        }
         Link::Pool(p) => {
             // These servers have one database.
             let keys: Vec<&[u8]> = l.iter().map(|x| if x.0 == 0 { &x.1[..] } else { b"" }).collect();
@@ -338,29 +419,59 @@ fn bring(
                 if let Some(end) = listed {
                     has_end(t, x, end);
                 }
-                done(x, r.err(), true);
+                done(i, r.err(), true);
             }
-            return Ok(());
+            Ok(())
         }
-    };
+    }
+}
+/// Asks one server for the keys at these places of the list. `asking`: they are on their way to it, and it answers only
+/// to those who know that. Returns when that was.
+fn request(w: &mut Wire, l: &[Name], which: &[usize], asking: bool) -> Result<u64, Error> {
     let (mut b, mut at, sent) = (vec![], w.db, clock::now_ms());
-    for (db, k) in l {
+    for (db, k) in which.iter().map(|i| &l[*i]) {
         if at != Some(*db as i64) {
             encode(&mut b, &[b"SELECT", db.to_string().as_bytes()]);
             at = Some(*db as i64);
         }
-        encode(&mut b, &[b"PTTL", k]);
-        encode(&mut b, &[b"DUMP", k]);
+        for command in [&b"PTTL"[..], b"DUMP"] {
+            if asking {
+                encode(&mut b, &[b"ASKING"]);
+            }
+            encode(&mut b, &[command, k]);
+        }
     }
-    w.send(&b, wait())?;
-    for x in l {
+    w.send(&b, wait()).map(|()| sent)
+}
+/// Puts what it answers into its place. Returns the keys that went to another server meanwhile, with what it said.
+fn receive(
+    t: &mut Thread,
+    w: &mut Wire,
+    l: &[Name],
+    which: &[usize],
+    (sent, asking): (u64, bool),
+    done: Done,
+) -> Result<Vec<(usize, String)>, Error> {
+    let mut gone = vec![];
+    for i in which {
+        let x = &l[*i];
         if w.db != Some(x.0 as i64) {
             if let Answer::Error(e) = w.answer()? {
                 return Err(refused(e));
             }
             w.db = Some(x.0 as i64);
         }
-        let r = match (w.answer()?, w.answer()?) {
+        let mut next = || {
+            if asking {
+                w.answer()?;
+            }
+            w.answer()
+        };
+        let r = match (next()?, next()?) {
+            (Answer::Error(e), _) | (_, Answer::Error(e)) if e.starts_with("ASK ") || e.starts_with("MOVED ") => {
+                gone.push((*i, e));
+                continue;
+            }
             // Others mean that the whole server cannot answer now.
             (Answer::Error(e), _) | (_, Answer::Error(e)) if e.starts_with("ERR") || e.starts_with("NOPERM") => Err(e),
             (Answer::Error(e), _) | (_, Answer::Error(e)) => return Err(refused(e)),
@@ -370,9 +481,165 @@ fn bring(
             }
             _ => return Err(ErrorKind::InvalidData.into()),
         };
-        done(x, r.err().map(|e| format!("ERR The other server does not give this key: {e}")), w.more());
+        done(*i, r.err().map(|e| format!("ERR The other server does not give this key: {e}")), w.more());
     }
-    Ok(())
+    Ok(gone)
+}
+impl Parts {
+    /// None: this server belongs to no cluster.
+    fn of(w: &mut Wire, from: &Address) -> Result<Option<Parts>, Error> {
+        let l = match ask(w, &[b"CLUSTER", b"SLOTS"]) {
+            Ok(Answer::List(l)) => l,
+            Ok(_) => return Err(ErrorKind::InvalidData.into()),
+            // It has no such command, or no cluster.
+            Err(e) if e.kind() == ErrorKind::Other && e.to_string().starts_with("ERR") => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        // A server that does not know its own address leaves it out.
+        let address = |x: &Answer| {
+            let Answer::List(x) = x else { return None };
+            let Some(Answer::Int(port)) = x.get(1) else { return None };
+            let host = match &x[0] {
+                Answer::Bulk(h) if !h.is_empty() && h != b"?" => text::lossy(h),
+                _ => from.0.clone(),
+            };
+            Some((host, u16::try_from(*port).ok()?))
+        };
+        let (mut p, mut others) = (Parts { slots: vec![], all: vec![], wires: vec![], one: true, old: false }, vec![]);
+        for x in &l {
+            let Answer::List(x) = x else { return Err(ErrorKind::InvalidData.into()) };
+            let [Answer::Int(first), Answer::Int(last), primary, replicas @ ..] = &x[..] else {
+                return Err(ErrorKind::InvalidData.into());
+            };
+            let a = address(primary).ok_or(ErrorKind::InvalidData)?;
+            let at = p.all.iter().position(|x| *x == a).unwrap_or(p.all.len());
+            if at == p.all.len() {
+                p.all.push(a);
+            }
+            p.slots.push((*first as u16, *last as u16, at));
+            others.extend(replicas.iter().filter_map(address));
+        }
+        p.slots.sort_unstable();
+        p.wires.resize_with(p.all.len(), || None);
+        p.one = match ask(w, &[b"SELECT", b"1"]) {
+            Err(e) if e.kind() == ErrorKind::Other => true,
+            r => ask(w, &[b"SELECT", b"0"]).and(r).map(|_| false)?,
+        };
+        let mut known = vec![from.clone()];
+        for x in p.all.iter().cloned().chain(others) {
+            if !known.contains(&x) {
+                known.push(x);
+            }
+        }
+        *KNOWN.lock().unwrap() = known;
+        Ok(Some(p))
+    }
+    /// Asks again who has which slot. Connections that work stay.
+    fn renew(&mut self) -> Result<(), Error> {
+        let mut now = reach(&self.all)?.1.ok_or(ErrorKind::InvalidData)?;
+        for (a, w) in self.all.iter().zip(&mut self.wires) {
+            if let Some(n) = now.all.iter().position(|x| x == a) {
+                now.wires[n] = w.take();
+            }
+        }
+        *self = now;
+        Ok(())
+    }
+    fn wire(&mut self, n: usize) -> Result<&mut Wire, Error> {
+        if self.wires[n].is_none() {
+            let (host, port) = &self.all[n];
+            let mut w = open_one(&self.all[n]).map_err(|e| Error::new(e.kind(), format!("{host}:{port}: {e}")))?;
+            w.db = Some(0);
+            self.wires[n] = Some(w);
+        }
+        Ok(self.wires[n].as_mut().unwrap())
+    }
+    /// Who has a key.
+    fn place(&self, key: &[u8]) -> Option<usize> {
+        let slot = slot(key);
+        let x = self.slots[..self.slots.partition_point(|x| x.0 <= slot)].last()?;
+        (slot <= x.1).then_some(x.2)
+    }
+    /// One of the servers brings the keys at these places of the list. It gets a new connection when that failed.
+    #[allow(clippy::too_many_arguments)]
+    fn part(
+        &mut self,
+        t: &mut Thread,
+        n: usize,
+        l: &[Name],
+        which: &[usize],
+        sent: Result<u64, Error>,
+        asking: bool,
+        done: Done,
+    ) -> Result<Vec<(usize, String)>, Error> {
+        let r = sent.and_then(|sent| receive(t, self.wire(n)?, l, which, (sent, asking), done));
+        if r.is_err() {
+            self.wires[n] = None;
+        }
+        r
+    }
+    fn bring(&mut self, t: &mut Thread, l: &[Name], done: Done) -> Result<(), Error> {
+        if self.old {
+            self.renew()?;
+        }
+        let (mut each, mut bad, mut gone) = (vec![vec![]; self.all.len()], None, vec![]);
+        for (i, x) in l.iter().enumerate() {
+            match self.place(&x.1) {
+                _ if x.0 > 0 && self.one => done(i, install(t, x, None).err(), true),
+                Some(n) => each[n].push(i),
+                None => bad = Some(refused("CLUSTERDOWN The slot of a key has no server".into())),
+            }
+        }
+        // They look for their keys at the same time. One that does not answer comes last and holds up only its own.
+        let asked = (0..each.len()).filter(|n| !each[*n].is_empty());
+        let (open, others): (Vec<usize>, Vec<usize>) = asked.partition(|n| self.wires[*n].is_some());
+        let sent: Vec<_> = open.iter().map(|n| self.wire(*n).and_then(|w| request(w, l, &each[*n], false))).collect();
+        let first = open.into_iter().zip(sent.into_iter().map(Some));
+        for (n, sent) in first.chain(others.into_iter().map(|n| (n, None))) {
+            let sent = sent.unwrap_or_else(|| self.wire(n).and_then(|w| request(w, l, &each[n], false)));
+            match self.part(t, n, l, &each[n], sent, false, done) {
+                Ok(x) => gone.extend(x),
+                Err(e) => bad = Some(e),
+            }
+        }
+        // MOVED SLOT HOST:PORT for good, ASK SLOT HOST:PORT for this key.
+        for (i, e) in gone {
+            let mut words = e.split_ascii_whitespace();
+            let asking = words.next() == Some("ASK");
+            let Some((host, Ok(port))) = words.nth(1).and_then(|x| x.rsplit_once(':')).map(|x| (x.0, x.1.parse()))
+            else {
+                return Err(refused(e));
+            };
+            self.old |= !asking;
+            let n = self.all.iter().position(|x| x.0 == host && x.1 == port).unwrap_or(self.all.len());
+            if n == self.all.len() {
+                self.all.push((host.to_string(), port));
+                self.wires.push(None);
+            }
+            let sent = self.wire(n).and_then(|w| request(w, l, &[i], asking));
+            if let Some((_, e)) = self.part(t, n, l, &[i], sent, asking, done)?.pop() {
+                return Err(refused(e));
+            }
+        }
+        bad.map_or(Ok(()), Err)
+    }
+    /// Whether slots went from one server to another since this was read, or one is on its way. Its keys may have been in
+    /// the list of neither of them.
+    fn moved(&self) -> Result<bool, Error> {
+        let map = |p: &Parts| p.slots.iter().map(|x| (x.0, x.1, p.all[x.2].clone())).collect::<Vec<_>>();
+        for from in &self.all {
+            let mut w = open_one(from)?;
+            let Answer::Bulk(b) = ask(&mut w, &[b"CLUSTER", b"NODES"])? else {
+                return Err(ErrorKind::InvalidData.into());
+            };
+            let (nodes, now) = (text::lossy(&b), Parts::of(&mut w, from)?);
+            let open = |l: &str| l.contains("myself") && (l.contains("->-") || l.contains("-<-"));
+            if nodes.lines().any(open) || now.is_none_or(|p| map(&p) != map(self)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 /// About how many bytes each of these keys has there. Nobody asks for many large ones at once then.
 fn sizes(w: &mut Wire, l: &[Name]) -> Result<Vec<usize>, Error> {
@@ -442,13 +709,17 @@ fn answered(l: &mut Vec<(Name, Option<String>)>) {
     drop(o);
     wake.into_iter().for_each(|w| srv().mail[w].put(Mail::Resume));
 }
+/// It says so for a while and may answer again later.
+fn passes(why: &str) -> bool {
+    let words = ["LOADING", "BUSY", "MASTERDOWN", "MOVED", "ASK", "TRYAGAIN", "CLUSTERDOWN"];
+    words.iter().any(|w| why.starts_with(w))
+}
 /// The other server does not answer. Clients that waited for too long get an error, and all of them when it refuses
 /// us, with a wrong password for example: waiting does not help then.
 fn late(e: &Error) {
     let (now, why, mut wake) = (clock::mono_ms(), e.to_string(), BTreeSet::new());
-    let passes = ["LOADING", "BUSY", "MASTERDOWN"].iter().any(|w| why.starts_with(w));
     let (most, does) = match e.kind() {
-        ErrorKind::Other if !passes => (0, "refuses"),
+        ErrorKind::Other if !passes(&why) => (0, "refuses"),
         _ => (wait().as_millis() as u64, "does not answer"),
     };
     for x in ORDERS.lock().unwrap().all.values_mut().filter(|x| x.open && x.since + most <= now) {
@@ -456,6 +727,20 @@ fn late(e: &Error) {
         wake.extend(x.workers.drain(..));
     }
     wake.into_iter().for_each(|w| srv().mail[w].put(Mail::Resume));
+}
+/// Does something with the connection of this thread, or with a new one. After an error it is of no use any more, except
+/// that to a cluster: most of its servers may be well.
+fn with(wire: &mut Option<Link>, f: impl FnOnce(&mut Link) -> Result<(), Error>) -> Result<(), Error> {
+    let mut w = wire.take().map_or_else(open, Ok)?;
+    let r = f(&mut w);
+    if r.is_ok() || matches!(w, Link::Cluster(_)) {
+        *wire = Some(w);
+    }
+    r
+}
+/// Whether it did not work the last time, so that nobody tries it again and again without a pause.
+fn is_fresh(wire: &Option<Link>) -> bool {
+    wire.as_ref().is_none_or(|w| matches!(w, Link::Cluster(p) if p.old))
 }
 /// Brings what clients wait for.
 fn fetch() {
@@ -471,28 +756,25 @@ fn fetch() {
         if l.is_empty() {
             continue;
         }
-        let (mut n, mut ended, fresh) = (0, vec![], wire.is_none());
-        let r = wire.take().map_or_else(open, Ok).and_then(|mut w| {
-            bring(&mut t, &mut w, &l, &[], &mut |k, e, more| {
-                n += 1;
-                ended.push((k.clone(), e));
+        let (mut open_yet, mut ended, fresh) = (vec![true; l.len()], vec![], is_fresh(&wire));
+        let r = with(&mut wire, |w| {
+            bring(&mut t, w, &l, &[], &mut |i, e, more| {
+                open_yet[i] = false;
+                ended.push((l[i].clone(), e));
                 if !more {
                     answered(&mut ended);
                 }
-            })?;
-            Ok(w)
+            })
         });
         answered(&mut ended);
-        match r {
-            Ok(w) => wire = Some(w),
-            Err(e) => {
-                let mut o = ORDERS.lock().unwrap();
-                l[n..].iter().rev().for_each(|k| o.next.push_front(k.clone()));
-                drop(o);
-                late(&e);
-                if fresh {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
+        if let Err(e) = r {
+            // Behind the others: these may be the keys of a server that is gone, and another one has theirs.
+            let mut o = ORDERS.lock().unwrap();
+            l.into_iter().zip(open_yet).filter(|x| x.1).for_each(|(k, _)| o.next.push_back(k));
+            drop(o);
+            late(&e);
+            if fresh {
+                std::thread::sleep(Duration::from_millis(if wire.is_some() { 10 } else { 100 }));
             }
         }
         sv.store.collect(&mut t.l, clock::now_ms());
@@ -527,30 +809,24 @@ fn carry(n: usize) {
         if l.is_empty() {
             continue;
         }
-        let (mut n, mut bad, fresh) = (0, None, wire.is_none());
-        let r = wire.take().map_or_else(open, Ok).and_then(|mut w| {
-            bring(&mut t, &mut w, &l, &ends, &mut |_, e, _| {
-                n += 1;
+        let (mut open_yet, mut bad, fresh) = (vec![true; l.len()], None, is_fresh(&wire));
+        let r = with(&mut wire, |w| {
+            bring(&mut t, w, &l, &ends, &mut |i, e, _| {
+                open_yet[i] = false;
                 bad = e.or(bad.take());
-            })?;
-            Ok(w)
+            })
         });
+        let none = open_yet.iter().all(|x| *x);
         let mut rest = REST.lock().unwrap();
         rest.busy -= l.len();
         rest.bad = bad.or(rest.bad.take());
-        let mut wrong = None;
-        match r {
-            Ok(w) => wire = Some(w),
-            Err(e) => {
-                found.into_iter().skip(n).rev().for_each(|x| rest.keys.push_front(x));
-                wrong = Some(e.to_string());
-            }
-        }
+        // Behind the others, see `fetch`.
+        found.into_iter().zip(open_yet).filter(|x| x.1).for_each(|(x, _)| rest.keys.push_back(x));
         drop(rest);
         MOVED.notify_all();
-        if let Some(e) = wrong {
-            trouble("The copy goes on with a new connection to the other server", e);
-            if fresh {
+        if let Err(e) = r {
+            trouble("The copy goes on with a new connection to the other server", e.to_string());
+            if fresh && none {
                 std::thread::sleep(Duration::from_secs(1));
             }
         }
@@ -596,7 +872,7 @@ fn find(t: &mut Thread) {
     while sv.store.marks.on() {
         let r = match source() {
             Ok(Some(s)) if s.pool => all_of_pool(t, &s.all, &mut seen),
-            Ok(Some(s)) => all(t, &s.all[0]),
+            Ok(Some(s)) => held().and_then(|()| reach(&s.all)).and_then(|(w, p)| all(t, w, p)),
             _ => return,
         };
         if !sv.store.marks.on() {
@@ -617,54 +893,88 @@ fn find(t: &mut Thread) {
         std::thread::sleep(Duration::from_secs(1));
     }
 }
-/// Goes through all databases of the other server, ahead of those that bring the keys. Returns why one did not come.
-/// After a cut it begins anew: the other server may have started again, and its cursors are worth nothing then.
-fn all(t: &mut Thread, from: &(String, u16)) -> Result<Option<String>, Error> {
-    let (s, mut w) = (&srv().store, open_one(from)?);
-    let mut r = REST.lock().unwrap();
-    (r.keys.clear(), r.bad = None);
-    drop(r);
-    let list = ask(&mut w, &[b"INFO", b"keyspace"]);
-    if let Ok(Answer::Bulk(b)) = &list {
-        let number = |l: &str| l.strip_prefix("db")?.split_once(':')?.0.parse::<usize>().ok();
-        if let Some(n) = text::lossy(b).lines().filter_map(number).find(|n| *n >= s.dbs()) {
-            return Err(refused(format!("it has data in database {n}, so databases must be more than that here")));
+/// The way through all keys of one server.
+struct Walk {
+    w: Wire,
+    cursor: Vec<u8>,
+}
+impl Walk {
+    fn begin(mut w: Wire) -> Result<Walk, Error> {
+        let list = ask(&mut w, &[b"INFO", b"keyspace"]);
+        if let Ok(Answer::Bulk(b)) = &list {
+            let number = |l: &str| l.strip_prefix("db")?.split_once(':')?.0.parse::<usize>().ok();
+            if let Some(n) = text::lossy(b).lines().filter_map(number).find(|n| *n >= srv().store.dbs()) {
+                return Err(refused(format!("it has data in database {n}, so databases must be more than that here")));
+            }
         }
+        // A server may not know this list. No answer at all is another matter.
+        if let Err(e) = list
+            && e.kind() != ErrorKind::Other
+        {
+            return Err(e);
+        }
+        let mut x = Walk { w, cursor: vec![] };
+        x.enter(0)?;
+        Ok(x)
     }
-    // A server may not know this list. No answer at all is another matter.
-    if let Err(e) = list
-        && e.kind() != ErrorKind::Other
-    {
-        return Err(e);
-    }
-    for db in 0..s.dbs() {
-        match ask(&mut w, &[b"SELECT", db.to_string().as_bytes()]) {
+    /// False: there is no such database.
+    fn enter(&mut self, db: usize) -> Result<bool, Error> {
+        if db >= srv().store.dbs() {
+            return Ok(false);
+        }
+        match ask(&mut self.w, &[b"SELECT", db.to_string().as_bytes()]) {
             // Some servers have only one.
-            Err(e) if e.kind() == ErrorKind::Other && db > 0 => break,
+            Err(e) if e.kind() == ErrorKind::Other && db > 0 => return Ok(false),
             r => r?,
         };
         // Not before: the first real answer shows that we may read there.
         to("copying");
-        w.db = Some(db as i64);
-        let mut cursor = b"0".to_vec();
-        loop {
-            let Answer::List(l) = ask(&mut w, &[b"SCAN", &cursor, b"COUNT", b"1000"])? else {
-                return Err(ErrorKind::InvalidData.into());
-            };
-            let [Answer::Bulk(next), Answer::List(keys)] = &l[..] else {
-                return Err(ErrorKind::InvalidData.into());
-            };
-            let name = |k: &Answer| if let Answer::Bulk(k) = k { Some((db, k.clone())) } else { None };
-            let keys = missing(t, keys.iter().filter_map(name).collect());
-            let sizes = if keys.is_empty() { vec![] } else { sizes(&mut w, &keys)? };
-            offer(t, keys.into_iter().zip(sizes).map(|(name, size)| Find { name, size, end: None }).collect());
-            if next == b"0" || !s.marks.on() {
-                break;
-            }
-            cursor = next.clone();
+        (self.w.db, self.cursor) = (Some(db as i64), b"0".to_vec());
+        Ok(true)
+    }
+    /// The next part of its list. False: that was the last one.
+    fn step(&mut self, t: &mut Thread) -> Result<bool, Error> {
+        let (db, w) = (self.w.db.unwrap_or(0) as usize, &mut self.w);
+        let Answer::List(l) = ask(w, &[b"SCAN", &self.cursor, b"COUNT", b"1000"])? else {
+            return Err(ErrorKind::InvalidData.into());
+        };
+        let [Answer::Bulk(next), Answer::List(keys)] = &l[..] else {
+            return Err(ErrorKind::InvalidData.into());
+        };
+        let name = |k: &Answer| if let Answer::Bulk(k) = k { Some((db, k.clone())) } else { None };
+        let keys = missing(t, keys.iter().filter_map(name).collect());
+        let sizes = if keys.is_empty() { vec![] } else { sizes(w, &keys)? };
+        offer(t, keys.into_iter().zip(sizes).map(|(name, size)| Find { name, size, end: None }).collect());
+        if next == b"0" {
+            return self.enter(db + 1);
+        }
+        self.cursor = next.clone();
+        Ok(true)
+    }
+}
+/// Goes through all databases of the other server, or of all primaries of a cluster by turns, ahead of those that bring the
+/// keys. Returns why one did not come. After a cut it begins anew: the other server may have started again, and its cursors
+/// are worth nothing then.
+fn all(t: &mut Thread, w: Wire, parts: Option<Parts>) -> Result<Option<String>, Error> {
+    let mut r = REST.lock().unwrap();
+    (r.keys.clear(), r.bad = None);
+    drop(r);
+    let mut walks: VecDeque<Walk> = match &parts {
+        None => VecDeque::from([Walk::begin(w)?]),
+        Some(p) => p.all.iter().map(|x| Walk::begin(open_one(x)?)).collect::<Result<_, _>>()?,
+    };
+    while let Some(mut x) = walks.pop_front() {
+        if x.step(t)? && srv().store.marks.on() {
+            walks.push_back(x);
         }
     }
-    Ok(room(0).bad.take())
+    let bad = room(0).bad.take();
+    match parts {
+        Some(p) if bad.is_none() && srv().store.marks.on() && p.moved()? => {
+            Ok(Some("slots went from one of its servers to another meanwhile".into()))
+        }
+        _ => Ok(bad),
+    }
 }
 /// Those that are not settled yet.
 fn missing(t: &Thread, mut l: Vec<Name>) -> Vec<Name> {
@@ -690,7 +1000,7 @@ struct Seen {
     turns: usize,
 }
 /// The same for Memcached servers. One that is gone does not hold up the others.
-fn all_of_pool(t: &mut Thread, from: &[(String, u16)], seen: &mut Seen) -> Result<Option<String>, Error> {
+fn all_of_pool(t: &mut Thread, from: &[Address], seen: &mut Seen) -> Result<Option<String>, Error> {
     let (mut wrong, mut again) = (None, vec![]);
     for (i, (host, port)) in from.iter().enumerate() {
         if seen.done.contains(&i) {
