@@ -31,6 +31,8 @@ together() {
       dragonfly) more=(--replicaof "127.0.0.1:$port") ;;
       *) more=(--replicaof "127.0.0.1 $port") ;;
     esac
+    # KeyDB reads the settings of its command line word by word.
+    [ $1 = keydb ] && [ $i != 0 ] && more=(--replicaof 127.0.0.1 $port)
     SERVER_CORES=${cores[i]} start $1 $((port + i)) "${more[@]}" || return 1
     PIDS+=($PID)
   done

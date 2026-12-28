@@ -28,6 +28,8 @@ for s in $2; do
   port=$(free_port)
   start $s $port $([ $s = dragonfly ] && echo --dbfilename=dump) || continue
   t=$(now); MOST=3600 load $BENCH fill --port $port --keys $KEYS --lines "$RECORDS/events.jsonl" --threads 16 > /dev/null; t=$(($(now) - t))
+  # A machine that is too small: the system killed the server, or it refused to take more.
+  kill -0 $PID 2>/dev/null || { echo "$s: gone after $((t / 1000)) s"; printf '%s\t%s\t-\t-\t-\t-\t-\tkilled\t-\n' $s $KEYS >> "$OUT"; continue; }
   # What came in last is packed when it has been quiet for a moment.
   a=0 b=$(rss); while [ $a != $b ]; do sleep 5; a=$b b=$(rss); [ $(((a - b) * 1000 / a)) = 0 ] && break; done; memory=$(rss)
   w=$(now); cli save > /dev/null; w=$(($(now) - w)); sync; bytes=$(du -sb "$DIR" | cut -f1)
