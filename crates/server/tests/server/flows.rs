@@ -317,3 +317,38 @@ fn a_limit_counts_the_whole_reply() {
         assert_eq!(all(), gets, "{limit}");
     }
 }
+/// Short replies wait as output of a client that does not read, so its memory counts as with other servers.
+#[test]
+fn short_replies_wait_in_the_output() {
+    for l in ["epoll", "io_uring"] {
+        let s = Server::start(&["--event-loop", l]);
+        let mut o = s.client();
+        o.ask(&["setrange", "k", &(1 << 20).to_string(), "v"]);
+        o.ask(&["hset", "h", "7", &"x".repeat(300)]);
+        let mut c = s.client();
+        c.ask(&["client", "setname", "slow"]);
+        let has = |o: &mut Client<_>| {
+            let list = o.ask(&["client", "list"]);
+            let line = list.lines().find(|l| l.contains("name=slow")).unwrap_or("").to_string();
+            line.split(' ').find_map(|w| w.strip_prefix("tot-mem=")).map_or(0, |n| n.parse::<usize>().unwrap())
+        };
+        let mut n = 0;
+        while has(&mut o) < 20 << 20 {
+            n += 1;
+            assert!(n < 100, "{l}: only {}", has(&mut o));
+            assert!(c.send(&["get", "k"]) && c.send(&["hget", "h", "7"]));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // It still gets all of them, in order.
+        for i in 0..n {
+            assert_eq!(c.answer().unwrap().len(), (1 << 20) + 1, "{l}: {i}");
+            assert_eq!(c.answer().unwrap(), "x".repeat(300), "{l}: {i}");
+        }
+        assert_eq!(c.ask(&["ping"]), "PONG");
+        (0..n).for_each(|_| assert!(c.send(&["get", "k"])));
+        until("the output waits", || has(&mut o) > 10 << 20);
+        o.ask(&["client", "no-evict", "on"]);
+        o.ask(&["config", "set", "maxmemory-clients", "1"]);
+        until("it is closed", || has(&mut o) == 0);
+    }
+}

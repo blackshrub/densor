@@ -2106,7 +2106,7 @@ impl Worker {
         c.flags &= !state::REPLIED;
         self.t.known = if hash != 0 { (a[1].as_ptr() as usize, a[1].len(), hash) } else { (0, 0, 0) };
         if c.flags & WHOLE == 0 && !c.info.mc && !LIMITED.load(Relaxed) {
-            (c.out.flows, c.out.turn) = (true, TURN);
+            (c.out.flows, c.out.turn) = (true, c.out.b.len() + TURN);
         }
         request(&mut self.t, c, cmd, a);
         (c.out.flows, c.out.turn) = (false, usize::MAX);

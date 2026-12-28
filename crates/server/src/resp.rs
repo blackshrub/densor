@@ -53,8 +53,9 @@ pub const PAGE: usize = 64 << 10;
 pub const TURN: usize = PAGE - 64;
 /// A page that is made while others wait is over after so many bytes.
 pub const FULL: usize = PAGE / 2;
-/// A text of up to this length stays in one piece: that costs nobody more time than several pages would.
-pub const PIECE: usize = 256 << 10;
+/// A text of up to this length stays in one piece. Others wait for 0.2 ms at most, and somebody who sends requests
+/// without reading the replies gets output that waits, as with other servers.
+pub const PIECE: usize = (1 << 20) + PAGE;
 impl Default for Out {
     fn default() -> Out {
         Out::new(false)
@@ -71,13 +72,15 @@ impl Out {
         let x = self.more.get_or_insert_default();
         x.len += full.len();
         x.pages.push(full);
+        self.turn = TURN;
     }
     /// A text that does not fit into this page.
     #[cold]
     fn long(&mut self, b: &[u8]) {
         let whole = b.len() <= PIECE;
         let room = if whole { PAGE.max(b.len() + 64) } else { PAGE };
-        if self.b.len() > FULL {
+        // What was there before the reply began does not count.
+        if self.b.len() > self.turn - (TURN - FULL) {
             self.turn_page(room);
         } else {
             self.b.reserve(room);
