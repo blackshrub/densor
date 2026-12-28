@@ -581,45 +581,126 @@ fn what_fits_packed_stays() {
     const KEYS: usize = 60_000;
     for policy in ["noeviction", "allkeys-lru"] {
         let s = Server::start(&["--maxmemory", "14mb", "--maxmemory-policy", policy]);
-        scope(|t| {
-            for part in 0..4 {
-                let mut c = s.client();
-                t.spawn(move || {
-                    let mut x = part as u64 + 1;
-                    let mut any = |n: u64| {
-                        (x ^= x << 13, x ^= x >> 7, x ^= x << 17);
-                        x % n
-                    };
-                    let mine: Vec<usize> = (0..KEYS).filter(|i| i % 4 == part).collect();
-                    for l in mine.chunks(32) {
-                        for i in l {
-                            let v = format!(
-                                r#"{{"id":{i},"customer":{{"name":"Customer {}","email":"user{}@example.com","active":{}}},"#,
-                                any(100_000),
-                                any(1_000_000),
-                                any(2) == 0,
-                            ) + &format!(
-                                r#""address":{{"street":"{} Main Street","city":"City {}","country":"Country {}"}},"#,
-                                any(1000),
-                                any(500),
-                                any(100),
-                            ) + &format!(
-                                r#""order":{{"status":"delivered","currency":"EUR","total":{}.{:02},"items":{}}},"#,
-                                any(5000),
-                                any(100),
-                                any(20),
-                            ) + r#""tags":["online","returning"],"note":"Leave the parcel at the front desk, please","#
-                                + r#""history":[{"event":"created"},{"event":"paid"},{"event":"shipped"}]}"#;
-                            c.send(&["set", &format!("order:{i}"), &v]);
-                        }
-                        l.iter().for_each(|_| assert_eq!(c.answer().unwrap(), "OK", "{policy}"));
-                    }
-                });
-            }
-        });
+        orders(&s, KEYS);
         let size: usize = s.client().ask(&["strlen", "order:1"]).parse().unwrap();
         assert!(size * KEYS > 21 << 20, "{size} bytes for each are not more than fit");
         assert_eq!((s.client().ask(&["dbsize"]), s.info("evicted_keys")), (KEYS.to_string(), "0".into()), "{policy}");
+    }
+}
+/// Writes so many records that look alike, of about 380 bytes each, as fast as four clients can.
+fn orders(s: &Server, keys: usize) {
+    scope(|t| {
+        for part in 0..4 {
+            let mut c = s.client();
+            t.spawn(move || {
+                let mut x = part as u64 + 1;
+                let mut any = |n: u64| {
+                    (x ^= x << 13, x ^= x >> 7, x ^= x << 17);
+                    x % n
+                };
+                let mine: Vec<usize> = (0..keys).filter(|i| i % 4 == part).collect();
+                for l in mine.chunks(32) {
+                    for i in l {
+                        let v = format!(
+                            r#"{{"id":{i},"customer":{{"name":"Customer {}","email":"user{}@example.com","active":{}}},"#,
+                            any(100_000),
+                            any(1_000_000),
+                            any(2) == 0,
+                        ) + &format!(
+                            r#""address":{{"street":"{} Main Street","city":"City {}","country":"Country {}"}},"#,
+                            any(1000),
+                            any(500),
+                            any(100),
+                        ) + &format!(
+                            r#""order":{{"status":"delivered","currency":"EUR","total":{}.{:02},"items":{}}},"#,
+                            any(5000),
+                            any(100),
+                            any(20),
+                        ) + r#""tags":["online","returning"],"note":"Leave the parcel at the front desk, please","#
+                            + r#""history":[{"event":"created"},{"event":"paid"},{"event":"shipped"}]}"#;
+                        c.send(&["set", &format!("order:{i}"), &v]);
+                    }
+                    l.iter().for_each(|_| assert_eq!(c.answer().unwrap(), "OK"));
+                }
+            });
+        }
+    });
+}
+/// The most memory that the process had while this ran.
+fn most_memory(s: &Server, f: impl FnOnce()) -> u64 {
+    let stop = AtomicBool::new(false);
+    scope(|t| {
+        let look = t.spawn(|| {
+            let mut most = 0;
+            while !stop.load(Relaxed) {
+                let l = std::fs::read_to_string(format!("/proc/{}/statm", s.p.id())).unwrap();
+                most = most.max(l.split(' ').nth(1).unwrap().parse::<u64>().unwrap() * 4096);
+                sleep(Duration::from_millis(2));
+            }
+            most
+        });
+        let r = catch_unwind(AssertUnwindSafe(f));
+        stop.store(true, Relaxed);
+        r.unwrap_or_else(|e| resume_unwind(e));
+        look.join().unwrap()
+    })
+}
+/// Without a limit in the settings the machine has one. Data that fits when it is packed gets in, however fast it comes, also
+/// with the copy that a replica takes.
+#[test]
+fn a_small_machine_gets_more_in() {
+    const MB: u64 = 1 << 20;
+    let small = ["--memory-guard-total", "96mb"];
+    let s = Server::start(&small);
+    let most = most_memory(&s, || orders(&s, 250_000));
+    assert!(most < 96 * MB, "{} MB of 96", most / MB);
+    assert_eq!((s.client().ask(&["dbsize"]), s.info("evicted_keys")), ("250000".into(), "0".into()));
+    let r = Server::start(&small);
+    let most = most_memory(&r, || {
+        assert_eq!(r.client().ask(&["replicaof", "127.0.0.1", &s.port.to_string()]), "OK");
+        until("the replica has a copy", || r.info("master_link_status") == "up");
+    });
+    assert!(most < 96 * MB, "{} MB of 96 in the replica", most / MB);
+    same(&s, &r);
+}
+/// A server that has used up its machine refuses to write instead of being killed, and goes on when there is room again.
+/// With a policy that lets keys go, they do.
+#[test]
+fn a_full_machine_ends_no_server() {
+    const MB: u64 = 1 << 20;
+    for policy in ["noeviction", "allkeys-lru"] {
+        let s = Server::start(&["--memory-guard-total", "80mb", "--maxmemory-policy", policy]);
+        let mut c = s.client();
+        assert_eq!(c.ask(&["set", "first", "one"]), "OK");
+        let mut n = 7u64;
+        let mut value = || {
+            let mut digits = || {
+                n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                format!("{:016x}", n)
+            };
+            (0..32).map(|_| digits()).collect::<String>()
+        };
+        let mut last = String::new();
+        let most = most_memory(&s, || {
+            for i in 0..400_000 {
+                last = c.ask(&["set", &format!("k:{i}"), &value()]);
+                if last != "OK" {
+                    break;
+                }
+            }
+        });
+        assert!(most < 80 * MB, "{} MB of 80, {policy}", most / MB);
+        if policy == "allkeys-lru" {
+            assert_eq!(last, "OK");
+            assert!(s.info("evicted_keys").parse::<u64>().unwrap() > 1000);
+            continue;
+        }
+        assert_eq!(last, "OOM command not allowed: the memory of this machine is used up.");
+        assert_eq!((c.ask(&["get", "first"]), s.info("memory_guard")), ("one".into(), "full".into()));
+        assert_eq!((c.ask(&["del", "first"]), c.ask(&["flushall"])), ("1".into(), "OK".into()));
+        until("it takes writes again", || c.ask(&["set", "again", "two"]) == "OK");
+        assert_eq!(c.ask(&["config", "set", "memory-guard", "no"]), "OK");
+        until("the guard is off", || s.info("memory_guard") == "off");
     }
 }
 /// What packing frees goes back to the system, also when the clients are quiet and only some pieces of a run were freed.

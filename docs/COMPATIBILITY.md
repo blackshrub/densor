@@ -56,6 +56,10 @@ always. Between two connections there is an order only when one of them has its 
 exceeded by about 1% for a moment. `OBJECT ENCODING` names the encoding that Redis would use for a value of that size, the
 data itself is stored in another way.
 
+**A full machine.** Without `maxmemory` Redis grows until the system kills it. Densor keeps to the memory of the machine or
+of its container: when little is left it packs before it takes more, and when all is packed, commands that need memory get
+an `OOM` error, or keys go if `maxmemory-policy` allows that. `memory-guard no` switches this off.
+
 **Eviction.** All policies of Redis exist, and which keys go first is an estimate. `OBJECT IDLETIME` is coarse.
 `OBJECT FREQ` answers 5, 6, 8 or 12. `RESTORE` accepts `IDLETIME` and `FREQ` and does not keep them.
 

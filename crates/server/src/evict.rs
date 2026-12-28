@@ -9,7 +9,7 @@ use crate::cmd::client;
 use crate::exec::{self, Thread, Why};
 use crate::interest::Waiter;
 use crate::server::{gate, srv};
-use crate::{clock, config, latency, log, memory, net};
+use crate::{clock, config, latency, log, machine, memory, net};
 use densor_store::epoch::{self, wait};
 use densor_store::evict::Rule;
 use densor_store::tidy::Help;
@@ -43,17 +43,52 @@ fn rule() -> Option<(Rule, bool)> {
         _ => return None,
     })
 }
+#[derive(Clone, Copy, PartialEq)]
+struct Limits {
+    /// From here on values are packed before more is written.
+    packs: u64,
+    /// From here on that takes as long as it needs, and nothing more is taken when it does not help.
+    ends: u64,
+    /// This server takes all that comes, after it has packed: a replica follows its primary, and when others have used up
+    /// the machine it helps nobody to refuse.
+    open: bool,
+}
+/// What `maxmemory` says, or the machine if it has less. None: there is no limit.
+fn limits() -> Option<Limits> {
+    let (max, free, near) = (config::MAX_MEMORY.size() as u64, ignores(), machine::guard());
+    if max != 0 && !free {
+        let ends = near.filter(|g| g.mine).map_or(max, |g| g.ends.min(max));
+        let packs = near.map_or(ends, |g| g.packs).min(ends - ends / 32);
+        return Some(Limits { packs, ends, open: false });
+    }
+    near.map(|g| Limits { packs: g.packs, ends: g.ends, open: free || !g.mine })
+}
+/// Whether commands have to look for room at all.
+pub fn is_limited() -> bool {
+    config::MAX_MEMORY.on() || machine::guard().is_some()
+}
+/// The memory that this server may count on.
+pub fn reach() -> usize {
+    let all = machine::all() as usize;
+    if config::MAX_MEMORY.on() { all.min(config::MAX_MEMORY.size()) } else { all }
+}
 /// After a change of the limit or the policy.
 pub fn adjust() {
-    let s = &srv().store;
-    s.evict.on.store(config::MAX_MEMORY.on() && rule().is_some(), Relaxed);
+    let (sv, on) = (srv(), is_limited());
+    let s = &sv.store;
+    s.evict.on.store(on && rule().is_some(), Relaxed);
     s.evict.forget();
     TOO_MUCH.store(false, Relaxed);
-    ROOM.store(0, SeqCst);
-    if config::MAX_MEMORY.on() {
+    sv.gate(gate::MEMORY, on);
+    look_again();
+    if on {
         BEHIND.store(true, Relaxed);
         s.tidy.wake();
     }
+}
+/// Every thread looks for room before its next command.
+pub fn look_again() {
+    ROOM.store(0, SeqCst);
 }
 /// Any key may go, and some went because the data does not fit.
 pub fn is_full() -> bool {
@@ -62,9 +97,8 @@ pub fn is_full() -> bool {
 /// While a log is read no key goes: it has changes for keys that it expects to be there. Values are packed all the same.
 pub fn keep_all(on: bool) {
     KEEPS.store(on, SeqCst);
-    if !on && config::MAX_MEMORY.on() {
-        // Everybody looks again now.
-        ROOM.store(0, SeqCst);
+    if !on && is_limited() {
+        look_again();
         BEHIND.store(true, Relaxed);
         srv().store.tidy.wake();
     }
@@ -84,14 +118,28 @@ fn step(limit: u64) -> u64 {
 pub fn make_room(t: &mut Thread, me: &Client) -> bool {
     has_room(t) || look(t, Some(me))
 }
-/// A replica leaves it to its primary which keys go.
+/// A replica leaves it to its primary which keys go, and takes all that comes.
 fn ignores() -> bool {
     srv().has(gate::REPLICA) && srv().config.on("replica-ignore-maxmemory")
 }
 /// What counts for the limit, when that is more than the limit and this server keeps to it.
 pub fn over() -> Option<u64> {
-    let limit = config::MAX_MEMORY.size() as u64;
-    if limit == 0 || ignores() { None } else { Some(memory::counted()).filter(|n| *n > limit) }
+    let limit = limits()?.ends;
+    Some(memory::counted()).filter(|n| *n > limit)
+}
+/// Whether the limit that nobody may pass now is that of the machine.
+pub fn is_machine_full() -> bool {
+    let max = config::MAX_MEMORY.size() as u64;
+    machine::guard().is_some_and(|g| g.mine && (max == 0 || g.ends < max))
+}
+/// Packs for a moment when the machine has little left. For threads that bring in what nobody refuses, such as the data of
+/// a primary.
+#[inline(always)]
+pub fn relieve(t: &mut Thread) {
+    if machine::guard().is_some() && !has_room(t) {
+        let _turn = srv().store.epochs.turn(t.id);
+        look(t, None);
+    }
 }
 /// The same at the end of a turn, for what the replies took.
 #[inline(always)]
@@ -110,10 +158,10 @@ pub fn room() -> u64 {
 }
 #[cold]
 fn look(t: &mut Thread, me: Option<&Client>) -> bool {
-    let limit = config::MAX_MEMORY.size() as u64;
+    let limits = limits();
     // What packs and removes is shared by all that this thread does.
     let open = epoch::open(false);
-    let (ok, room) = look_for(t, limit, me);
+    let (ok, room) = look_for(t, limits, me);
     epoch::open(open);
     t.looked = memory::own(&t.l);
     if room == 0 {
@@ -121,24 +169,25 @@ fn look(t: &mut Thread, me: Option<&Client>) -> bool {
         t.looked = t.looked.wrapping_add(i64::MAX);
     } else if room != ROOM.load(Relaxed) {
         ROOM.store(room, SeqCst);
-        if config::MAX_MEMORY.size() as u64 != limit {
-            ROOM.store(0, SeqCst);
+        if self::limits() != limits {
+            look_again();
         }
     }
     ok
 }
 /// Makes room if it has to. Tells whether there is some, and how much each thread may take before it looks again.
 /// `me`: the client whose command this thread is about to run.
-fn look_for(t: &mut Thread, limit: u64, me: Option<&Client>) -> (bool, u64) {
+fn look_for(t: &mut Thread, limits: Option<Limits>, me: Option<&Client>) -> (bool, u64) {
     let sv = srv();
-    if limit == 0 {
-        return (true, NO_LIMIT);
-    }
+    let Some(Limits { packs, ends: limit, open }) = limits else {
+        // A replica may become a primary at any moment.
+        return (true, if config::MAX_MEMORY.on() { 0 } else { NO_LIMIT });
+    };
     // A script that this thread runs may hold the locks of any key.
-    if t.aside || sv.has(gate::PAUSED) || ignores() {
+    if t.aside || sv.has(gate::PAUSED) {
         return (true, 0);
     }
-    let (rule, step) = (rule().filter(|_| !KEEPS.load(Relaxed)), step(limit));
+    let (rule, step) = (rule().filter(|_| !KEEPS.load(Relaxed) && !open), step(limit));
     let want = if rule.is_some() { step } else { 0 };
     // First what others are about to free, then what is in use: so nothing they free meanwhile counts as missing.
     let (mut going, mut used) = (GOING.load(Relaxed), memory::counted());
@@ -170,10 +219,10 @@ fn look_for(t: &mut Thread, limit: u64, me: Option<&Client>) -> (bool, u64) {
     // keys go all the time does not wait for that.
     let all = rule.is_none() || !TOO_MUCH.load(Relaxed) && sv.store.packs_much();
     // It begins a little earlier, so that what is written meanwhile has room.
-    let early = if all { limit / 32 } else { 0 };
+    let early = if all { limit - packs } else { 0 };
     if used + want > limit && (all || sv.store.packing_pays()) && !usual {
         sv.store.tidy.hurry(t.now);
-        return (used <= limit, 0);
+        return (open || used <= limit, 0);
     }
     if used + want + early > limit && (all || sv.store.packing_pays()) && usual {
         sv.store.tidy.hurry(t.now);
@@ -195,7 +244,7 @@ fn look_for(t: &mut Thread, limit: u64, me: Option<&Client>) -> (bool, u64) {
         let most = (limit - used) / sv.workers as u64 / 2;
         return (true, (step << (most / step).max(1).ilog2()).min(1 << 20));
     }
-    let mut ok = used <= limit;
+    let mut ok = open || used <= limit;
     if let Some(rule) = rule {
         // Others may be at it, but every thread makes room for its own command.
         let (over, least) = ((used + want - limit) as i64, if me.is_some() { step as i64 } else { 0 });
@@ -369,8 +418,7 @@ pub fn behind(t: &mut Thread) -> bool {
     let s = &srv().store;
     s.epochs.enter(t.id);
     t.sync_clock();
-    let limit = config::MAX_MEMORY.size() as u64;
-    let more = look(t, None) && BEHIND.load(Relaxed) && limit != 0;
+    let more = look(t, None) && BEHIND.load(Relaxed) && is_limited();
     s.epochs.leave(t.id);
     if std::mem::take(&mut t.pushed) {
         // Replicas hear of the keys that went.

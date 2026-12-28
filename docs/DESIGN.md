@@ -142,6 +142,27 @@ With `maxmemory` set, data is packed before anything has to go. After that, whol
 - Copies of the change stream for replicas and working memory of the packers do not count, as in Redis. Otherwise a full
   server would remove keys to make room for the news that keys were removed.
 
+## When the machine runs out of memory (`machine`)
+
+A server without `maxmemory` grows until the system kills it. That would also hit data that has room once it is packed,
+because it can come in faster than it is packed. So the server looks ten times a second how much is left of the memory of
+the machine, and of every group of processes around it that has a limit, such as the one of a container.
+
+- With less than a quarter left it works out how much data still fits. For that it takes what a byte of data cost at the
+  best of the last minute. Memory that was just freed goes back to the system with a delay, so the numbers of this moment
+  would say that nothing helps.
+- 32 MB stay free, and 8 MB for each thread, or a 64th of the memory if that is more: a thread fills some blocks of 2 MB while
+  it empties others. When only twice as much is left, every thread packs before it writes more. At the end a write waits
+  until packing has made room. When all is packed it is refused with an `OOM` error, or keys go if `maxmemory-policy`
+  allows that.
+- When other programs have most of the memory, the server packs and refuses nothing. A replica takes all that its primary
+  sends, after it has packed.
+- Fewer blocks are prepared ahead, and freed memory goes back to the system at once.
+
+`a_small_machine_gets_more_in` and `a_full_machine_ends_no_server` check it with the hidden setting `memory-guard-total`.
+With a real limit of 1,500 MB, 8 million JSON records (4.4 GB) came in with eight threads, eight times out of eight. Without
+the guard the system killed the server. `memory-guard no` switches it off, and `memory_guard` in `INFO` says how it stands.
+
 ## Order of changes (`feed`, `aof`, `repl`, `link`)
 
 Every change goes to one feed, in the order in which the locks were held. The place in it is the replication offset. The

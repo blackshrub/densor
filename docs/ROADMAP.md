@@ -145,6 +145,7 @@ A data store stays for ten or twenty years. This is what keeps it from being the
 | **Quantum computers** | Keys for a connection from X25519 with ML-KEM-768, or from ML-KEM-1024. Certificates signed with ML-DSA (FIPS 204) for servers, clients and replicas, with a second certificate for older clients. An [audit record](AUDIT.md) signed with ML-DSA. AES-256. Checked with OpenSSL 3.5.9 | Sealed backups, signed releases |
 | **New algorithms** | Certificates, key exchange and ciphers change while the server runs | The same for keys of files. Argon2id for stored passwords |
 | **New machines** | Up to 1,024 threads. Up to 2 TiB of records for one server, larger collections come on top. io_uring where the kernel has it, epoll elsewhere | ARM64 and several sockets, measured. Blocks on NVMe and on memory behind CXL |
+| **A full machine** | When memory runs out, also that of a container, values are packed before more is written. Then writes are refused or old keys go. The system does not kill the server | |
 | **Dates** | Keys can end in any year up to 19,000. 2038 and 2106, where 32 bits run out, are years like any other | |
 | **Your way out** | Files in the documented formats of Redis. A Redis or Valkey server can follow Densor live and take everything over | |
 | **The licence** | Apache-2.0 without a contributor agreement. Nobody holds the right to close the code later, and that includes us | |

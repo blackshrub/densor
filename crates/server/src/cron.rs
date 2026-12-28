@@ -157,6 +157,7 @@ fn work() {
     let turns = sv.sum(|s| &s.turns) / sv.workers as u64;
     sv.rates.sample(now, [calls, sv.sum(|s| &s.net_in), sv.sum(|s| &s.net_out), copied_in, copied_out, turns]);
     memory::used();
+    crate::machine::look();
     sv.pause.end(now, None);
     save::cron();
     crate::tls::look_again();

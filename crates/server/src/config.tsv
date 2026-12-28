@@ -144,6 +144,8 @@ maxmemory-eviction-tenacity	i	10	0..100
 maxmemory-policy	e	noeviction	volatile-lru,volatile-lfu,volatile-random,volatile-ttl,allkeys-lru,allkeys-lfu,allkeys-random,noeviction
 maxmemory-samples	i	5	1..64
 maxmemory-scripts	m	0	-100..9223372036854775807	%
+memory-guard	b	yes
+memory-guard-total	m	0	0..9223372036854775807	H
 memcached-port	i	0	0..65535
 memcached-tls	b	no
 min-io-threads-avoid-copy-reply	i	7	0..2147483647	H

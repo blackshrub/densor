@@ -57,6 +57,8 @@ fast! {
     AUDIT_STRICT "audit-strict"
     MAX_MEMORY "maxmemory"
     MAX_POLICY "maxmemory-policy"
+    GUARD "memory-guard"
+    GUARD_ALL "memory-guard-total"
     MAX_SAMPLES "maxmemory-samples"
     LFU_DECAY "lfu-decay-time"
     LFU_FACTOR "lfu-log-factor"

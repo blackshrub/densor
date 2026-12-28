@@ -909,7 +909,7 @@ impl Run {
             }
         }
         if t.full() && cmd.has(flag::DENYOOM) && !self.allow_oom && !self.obeyed && !self.wrote {
-            return Err(format!("-{}", crate::gate::OOM).into());
+            return Err(format!("-{}", crate::gate::oom()).into());
         }
         if (cmd.has(flag::ADMIN) && crate::audit::on() || sv.has(gate::AUDIT))
             && !self.obeyed

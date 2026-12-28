@@ -63,6 +63,8 @@ pub struct Arena {
     /// Blocks that were taken by threads that had just filled one, and how many should be ready for them.
     taken: AtomicU32,
     goal: AtomicU32,
+    /// No more than so many, however fast they are taken: the machine has little memory left.
+    ahead: AtomicU32,
     large: Mutex<Large>,
     bell: Mutex<bool>,
     ring: Condvar,
@@ -138,6 +140,7 @@ impl Arena {
             free: Default::default(),
             taken: AtomicU32::new(0),
             goal: AtomicU32::new(0),
+            ahead: AtomicU32::new(u32::MAX),
             large: Default::default(),
             bell: Mutex::new(false),
             ring: Condvar::new(),
@@ -206,7 +209,15 @@ impl Arena {
     /// So many blocks keep their memory for the next time.
     fn most(&self) -> usize {
         let (used, goal) = (self.in_use.load(Relaxed), self.goal.load(Relaxed));
-        (4 + used / 64).max(2 + goal + goal / 2) as usize
+        (4 + used / 64).max(2 + goal + goal / 2).min(self.ahead.load(Relaxed)) as usize
+    }
+    /// Blocks that nobody uses may take so many bytes from now on.
+    pub fn keep(&self, bytes: u64) {
+        let most = (bytes / BLOCK as u64).min(u32::MAX as u64) as u32;
+        self.ahead.store(most, Relaxed);
+        if self.free.lock().unwrap().warm.len() as u64 > most as u64 {
+            self.trim(most as usize);
+        }
     }
     /// Gives the memory of the others back to the system.
     fn trim(&self, most: usize) {
@@ -268,6 +279,7 @@ impl Arena {
         } else {
             (2 * taken).max(goal - goal.div_ceil(8)).clamp(1 + used / 64, (1 + used / 16).min(256).max(1 + used / 64))
         };
+        let goal = goal.min(self.ahead.load(Relaxed));
         self.goal.store(goal, Relaxed);
         loop {
             let b = {

@@ -157,6 +157,12 @@ fn sum() -> (u64, u64) {
 pub fn started() {
     let _ = pack::TAKEN.set(|| OWN.get().map_or(0, |c| c.net()));
     START.store(used(), Relaxed);
+    BARE.store(resident().saturating_sub(used()), Relaxed);
+}
+/// What the process has of the machine's memory without any data and beside what the allocator gave out: the program itself.
+static BARE: AtomicU64 = AtomicU64::new(0);
+pub fn bare() -> u64 {
+    BARE.load(Relaxed)
 }
 pub fn forget_peak() {
     PEAK.store(0, Relaxed);

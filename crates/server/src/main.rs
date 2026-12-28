@@ -27,6 +27,7 @@ mod json;
 mod latency;
 mod link;
 mod log;
+mod machine;
 mod manifest;
 mod memcached;
 mod memcached_binary;

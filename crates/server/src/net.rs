@@ -1463,12 +1463,9 @@ impl Worker {
             }
         }
     }
-    /// These buffers of all threads together stay below a 64th of the memory limit.
+    /// These buffers of all threads together stay below a 64th of the memory.
     fn most(&self) -> usize {
-        match config::MAX_MEMORY.size() {
-            0 => READ,
-            n => (n / 64 / srv().workers).clamp(READ_FIRST, READ),
-        }
+        (crate::evict::reach() / 64 / srv().workers).clamp(READ_FIRST, READ)
     }
     /// Reads requests and runs them. True: they have to wait for the mail. Who heard that a key changed or a message was
     /// sent, and asks something then, gets that news before the reply.

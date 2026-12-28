@@ -1342,6 +1342,7 @@ impl Wire {
                 self.ask(&[b"REPLCONF", b"densor-role", b"hand-over"])?;
             }
             let need = self.run(r)?;
+            crate::evict::relieve(r.t);
             let (now, owes) = (clock::now_ms(), link.owes.load(SeqCst));
             let synced = owes != 0 && sv.log.whole() && sv.log.synced() >= owes;
             if synced {

@@ -1,10 +1,10 @@
 //! Loads a file with all workers. One thread reads it and passes on pieces of whole records. The workers load them one
 //! after the other and look after their clients in between.
+use crate::evict;
 use crate::exec::Thread;
 use crate::net::{Mail, Worker};
 use crate::save::Loader;
 use crate::server::srv;
-use crate::{config, evict};
 use densor_rdb::{Error, Piece};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering::*;
@@ -12,10 +12,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 /// So many bytes may wait for each worker. When there are more, the thread that reads loads a piece itself.
 const WAITING: usize = 512 << 10;
-/// The same for all of them, and never more than a sixteenth of the limit for memory.
+/// The same for all of them, and never more than a sixteenth of the memory.
 fn waiting() -> usize {
-    let (all, limit) = (WAITING * srv().workers, config::MAX_MEMORY.size());
-    if limit == 0 { all } else { all.min(limit as usize / 16) }
+    (WAITING * srv().workers).min(evict::reach() / 16)
 }
 /// Over the limit for memory nothing more is loaded as long as every turn makes at least so much room.
 const PROGRESS: u64 = 64 << 10;

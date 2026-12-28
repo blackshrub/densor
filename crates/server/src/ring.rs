@@ -1,6 +1,6 @@
 //! io_uring: one call into the system hands over all replies that are ready, and brings back what arrived meanwhile,
 //! with the bytes already in buffers of ours. A worker uses epoll where the system has no io_uring or forbids it.
-use crate::{config, log, server::srv, text};
+use crate::{log, server::srv, text};
 use io_uring::types::{BufRingEntry, Fd, SubmitArgs, Timespec};
 use io_uring::{IoUring, cqueue, opcode, squeue};
 use std::collections::VecDeque;
@@ -365,13 +365,9 @@ impl Ring {
         }
     }
 }
-/// Bytes for the buffers of one thread. All threads together take a 64th of the memory limit at most.
+/// Bytes for the buffers of one thread. All threads together take a 64th of the memory at most.
 fn most() -> usize {
-    let all = match config::MAX_MEMORY.size() {
-        0 => ALL,
-        n => ALL.min(n / 64),
-    };
-    (all / srv().workers).clamp(FEW * SMALL, OWN)
+    (ALL.min(crate::evict::reach() / 64) / srv().workers).clamp(FEW * SMALL, OWN)
 }
 impl Pool {
     /// How many the system has.

@@ -431,7 +431,7 @@ impl Server {
         let table = Table::new(&handlers, &renamed)?;
         assert!(table.all.len() <= COMMANDS);
         let limit = config.num("maxmemory");
-        let memory = if limit > 0 { limit as u64 } else { machine_memory() };
+        let memory = if limit > 0 { limit as u64 } else { crate::machine::all() };
         let stats = |_| Stats { ..Default::default() };
         let now = clock::now_ms();
         let s = Server {
@@ -492,7 +492,7 @@ impl Server {
         self.slow_ticks.store(ticks(config::SLOW_TIME.get()).min(spike), Relaxed);
         self.look_at_disk();
         crate::log::LEVEL.store(config::LOG_LEVEL.get(), Relaxed);
-        self.gate(gate::MEMORY, config::MAX_MEMORY.on());
+        self.gate(gate::MEMORY, crate::evict::is_limited());
         self.log.adjust();
         repl::adjust();
     }
@@ -598,11 +598,4 @@ impl Server {
         v.sort_by_key(|i| i.id);
         v
     }
-}
-/// Memory of the machine, or of the container if that has less.
-pub fn machine_memory() -> u64 {
-    // SAFETY: plain questions to the system.
-    let all = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) as u64 * libc::sysconf(libc::_SC_PAGESIZE) as u64 };
-    let limit = std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok().and_then(|s| s.trim().parse().ok());
-    all.min(limit.unwrap_or(u64::MAX)).max(1 << 28)
 }

@@ -824,6 +824,7 @@ impl rdb::Sink for Loader<'_> {
             s.collect(&mut self.t.l, self.now);
             if self.crew.is_none() {
                 s.epochs.enter(self.t.id);
+                crate::evict::relieve(self.t);
             }
         }
         // Who reads for the workers is in a turn only as long as it changes something itself.

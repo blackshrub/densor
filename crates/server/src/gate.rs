@@ -7,7 +7,14 @@ use crate::server::{gate, srv};
 use crate::{acl, config, group};
 use std::sync::atomic::Ordering::*;
 
-pub const OOM: &str = "OOM command not allowed when used memory > 'maxmemory'.";
+/// Why a command that needs memory is refused.
+pub fn oom() -> &'static str {
+    if crate::evict::is_machine_full() {
+        "OOM command not allowed: the memory of this machine is used up."
+    } else {
+        "OOM command not allowed when used memory > 'maxmemory'."
+    }
+}
 pub const READ_ONLY: &str = "READONLY You can't write against a read only replica.";
 pub const LOADING: &str = "LOADING Valkey is loading the dataset in memory";
 pub const STALE: &str = "MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.";
@@ -136,7 +143,7 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
                 // The usual worker knows more ways to make room.
                 me.flags |= state::LATER;
             } else {
-                reject(t, me, Some(cmd), OOM);
+                reject(t, me, Some(cmd), oom());
             }
             return false;
         }

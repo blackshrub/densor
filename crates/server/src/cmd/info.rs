@@ -452,7 +452,7 @@ fn ratio(a: u64, b: u64) -> f64 {
 fn about_memory(p: &mut Page) {
     let r = memory::report();
     let sv = srv();
-    let total = crate::server::machine_memory();
+    let (left, guard) = crate::machine::state();
     let data = r.used.saturating_sub(r.overhead);
     let limit = config::MAX_MEMORY.size() as u64;
     let less = |a: u64, b: u64| a as i64 - b as i64;
@@ -467,7 +467,9 @@ fn about_memory(p: &mut Page) {
     p.put("allocator_allocated", r.given);
     p.put("allocator_active", r.active);
     p.put("allocator_resident", r.held);
-    p.size("total_system_memory", total);
+    p.size("total_system_memory", crate::machine::all());
+    p.size("available_system_memory", left);
+    p.put("memory_guard", guard);
     let [eval, functions] = script::memory();
     p.put("used_memory_lua", eval);
     p.put("used_memory_vm_eval", eval);
