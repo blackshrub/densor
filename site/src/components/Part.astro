@@ -1,0 +1,74 @@
+---
+// One part of a page: what it is about on the left, the words and commands on the right. What needs the whole width comes below.
+interface Props {
+  title: string
+  id?: string
+  tone?: 'light' | 'dark'
+}
+const { title, id, tone } = Astro.props
+const wide = Astro.slots.has('wide')
+---
+
+<section {id} class:list={[tone]}>
+  <div class="wide">
+    <div class="part">
+      <h2>{title}</h2>
+      <div class="words"><slot /></div>
+    </div>
+    {wide && <div class="below"><slot name="wide" /></div>}
+  </div>
+</section>
+
+<style is:global>
+  .words > * + * {
+    margin-top: 0.8em;
+  }
+  .words > :is(p, ul, ol) {
+    max-width: 62ch;
+  }
+  .words h3 {
+    margin-top: 1.7em;
+    font-size: 1.2rem;
+  }
+  .words h3:first-child {
+    margin-top: 0;
+  }
+  .words li {
+    padding-block: 9px;
+    border-top: 1px solid var(--line);
+  }
+  .words .with-copy + p,
+  .words p + .with-copy {
+    margin-top: 1em;
+  }
+  .words :is(p, li, td) code {
+    padding: 0.08em 0.3em;
+    background: var(--hover);
+    overflow-wrap: anywhere;
+  }
+</style>
+<style>
+  section {
+    padding-block: clamp(36px, 4.4vw, 72px);
+  }
+  .light {
+    background: var(--field);
+  }
+  .part {
+    display: grid;
+    grid-template-columns: minmax(0, 4fr) minmax(0, 8fr);
+    gap: 14px clamp(24px, 5vw, 90px);
+  }
+  h2 {
+    font-size: clamp(1.6rem, 2.5vw, 2.5rem);
+    line-height: 1.06;
+  }
+  .below {
+    margin-top: clamp(22px, 2.6vw, 40px);
+  }
+  @media (max-width: 899px) {
+    .part {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>

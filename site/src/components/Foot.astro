@@ -1,4 +1,5 @@
 ---
+import { compare, guides, tools } from '../lib/pages'
 const repo = 'https://github.com/blackshrub/densor'
 /** From astro.config.mjs: the code that this page was built from. */
 declare const __CODE__: [string, string]
@@ -6,8 +7,28 @@ const [commit, date] = __CODE__
 ---
 
 <footer class="wide small soft">
+  <nav aria-label="All pages">
+    {
+      [
+        ['Compare', compare],
+        ['Guides', guides],
+        ['Tools', [...tools, { href: '/docs/', name: 'Docs' }, { href: repo, name: 'GitHub' }]],
+      ].map(([title, list]) => (
+        <div>
+          <b>{title}</b>
+          <ul>
+            {(list as { href: string; name: string }[]).map((p) => (
+              <li>
+                <a href={p.href}>{p.name}</a>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))
+    }
+  </nav>
   <p>
-    <a href={`${repo}/blob/main/LICENSE`}>Apache-2.0</a> · <a href={`${repo}/tree/main/docs`}>Documentation</a> · <a href={`${repo}/issues`}>Issues</a> ·{' '}
+    <a href={`${repo}/blob/main/LICENSE`}>Apache-2.0</a> · <a href={`${repo}/issues`}>Issues</a> ·{' '}
     <a href={`${repo}/security/advisories/new`}>Report a security problem</a> · Built from <a href={`${repo}/commit/${commit}`}>{commit}</a>, {date}
   </p>
   <p>Redis is a registered trademark of Redis Ltd. Valkey is a trademark of LF Projects, LLC. All other names belong to their owners. None of them has a part in Densor.</p>
@@ -16,7 +37,27 @@ const [commit, date] = __CODE__
 <style>
   footer {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 8px;
     padding-block: 32px 56px;
+  }
+  nav {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 24px clamp(20px, 4vw, 64px);
+    max-width: 900px;
+    margin-bottom: 22px;
+  }
+  nav b {
+    color: var(--ink);
+    font-weight: 660;
+  }
+  nav a {
+    display: inline-block;
+    padding-block: 5px;
+    text-decoration: none;
+  }
+  nav a:hover {
+    text-decoration: underline;
   }
 </style>

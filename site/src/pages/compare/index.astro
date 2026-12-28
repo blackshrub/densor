@@ -1,0 +1,154 @@
+---
+// Ten servers in one list. Two bars for each: what it answers, and what a record takes.
+import Part from '../../components/Part.astro'
+import Places from '../../components/Places.astro'
+import Article from '../../layouts/Article.astro'
+import { about } from '../../lib/compare'
+import { compare, tools } from '../../lib/pages'
+import { line, names, servers, show, versions, type Server } from '../../lib/numbers'
+
+const speed = line('Requests per second, values of 100 bytes', '16 at once').values
+const bytes = line('Bytes of memory for each record', 'JSON event of about 480 bytes').values
+const wait = line('Longest wait of other clients, milliseconds', 'a Lua script that counts to 100 million').values
+const order: Server[] = ['redis', ...servers.filter((s) => s !== 'redis' && s !== 'densor'), 'densor']
+const most = (v: Partial<Record<Server, number>>) => Math.max(...Object.values(v))
+const part = (v: Partial<Record<Server, number>>, s: Server) => `width:${((100 * v[s]!) / most(v)).toFixed(2)}%`
+---
+
+<Article
+  title="Redis alternatives compared: nine servers, measured"
+  description="Valkey, Dragonfly, KeyDB, Garnet, Redict, Kvrocks, Memcached, Pogocache and Densor next to Redis: licence, speed, memory and longest wait on one machine."
+  h1="Redis alternatives, measured"
+  name="Compare"
+  kind="CollectionPage"
+  from={['site/src/lib/compare.ts', 'site/src/data/measured.json']}
+  next={tools}
+>
+  <p slot="lead">Ten servers on the same machine on the same day, with 8 threads each. One of them, Densor, is ours, so <a href="https://github.com/blackshrub/densor/tree/main/bench">scripts and raw numbers</a> are public.</p>
+  <section class="light">
+    <div class="wide">
+      <div class="row head small soft" aria-hidden="true">
+        <span>Server and licence</span><span>Requests a second, pipeline of 16</span><span>Bytes for a JSON event</span><span class="last">Longest wait during a script</span>
+      </div>
+      <ul>
+        {
+          order.map((s) => (
+            <li class:list={['row', { ours: s === 'densor' }]}>
+              <div>
+                <h2>
+                  {names[s]} <span class="num soft">{s === 'densor' ? '' : versions[s]}</span>
+                </h2>
+                <p class="small">
+                  <a href={about[s].at}>{about[s].licence}</a>. <span class="soft">{about[s].note}</span>
+                </p>
+              </div>
+              <p>
+                <span class="small soft label">Requests a second</span>
+                <b class="num">{show(speed[s], 'count')}</b>
+                <i aria-hidden="true" style={part(speed, s)} />
+              </p>
+              <p>
+                <span class="small soft label">Bytes for a JSON event</span>
+                <b class="num">{show(bytes[s], 'bytes')}</b>
+                <i aria-hidden="true" style={part(bytes, s)} />
+              </p>
+              <p class="last">
+                <span class="small soft label">Longest wait during a script</span>
+                {wait[s] === undefined ? <span class="soft">{s === 'garnet' ? 'scripts are off by default' : 'no scripts'}</span> : <b class="num">{show(wait[s], 'ms')} ms</b>}
+              </p>
+            </li>
+          ))
+        }
+      </ul>
+    </div>
+  </section>
+  <Part title="Which one?">
+    <ul>
+      <li><b>JSON documents, search or vectors in the store:</b> Redis 8, or Valkey with its bundle of modules.</li>
+      <li><b>Redis as it was, under an open licence:</b> Valkey.</li>
+      <li><b>A cache for plain values and nothing else:</b> Memcached or Pogocache.</li>
+      <li><b>More data than memory:</b> Kvrocks.</li>
+      <li><b>All cores, less memory for JSON, and the client you have:</b> <a href="/">Densor</a>. It is young: <a href="/docs/roadmap/">what is still missing</a>.</li>
+    </ul>
+  </Part>
+  <Part title="Two at a time" tone="light">
+    <Places places={compare.slice(1)} />
+  </Part>
+</Article>
+
+<style>
+  .light {
+    background: var(--field);
+    padding-block: clamp(20px, 2.6vw, 40px) clamp(36px, 4.4vw, 72px);
+  }
+  .row {
+    display: grid;
+    grid-template-columns: minmax(0, 5fr) repeat(2, minmax(0, 3fr)) minmax(0, 2fr);
+    gap: 10px clamp(18px, 3vw, 48px);
+    align-items: center;
+    padding-block: 14px;
+    border-top: 1px solid var(--line);
+  }
+  .head {
+    align-items: end;
+    border: 0;
+    padding-bottom: 10px;
+  }
+  .last {
+    text-align: right;
+  }
+  h2 {
+    font-size: 1.34rem;
+    line-height: 1.2;
+    letter-spacing: -0.01em;
+  }
+  h2 span {
+    font-size: 0.94rem;
+    font-weight: 440;
+    font-stretch: 100%;
+    letter-spacing: 0;
+  }
+  div > p {
+    max-width: 58ch;
+    margin-top: 2px;
+  }
+  .label {
+    display: none;
+  }
+  b {
+    font-weight: 600;
+  }
+  .ours b {
+    font-weight: 780;
+  }
+  i {
+    display: block;
+    height: 8px;
+    margin-top: 5px;
+    background: var(--them);
+  }
+  .ours i {
+    background: var(--ink);
+  }
+  @media (max-width: 799px) {
+    .head {
+      display: none;
+    }
+    .row {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      align-items: start;
+    }
+    .row > div,
+    .last {
+      grid-column: 1 / -1;
+    }
+    .last {
+      display: flex;
+      justify-content: space-between;
+      text-align: left;
+    }
+    .label {
+      display: block;
+    }
+  }
+</style>

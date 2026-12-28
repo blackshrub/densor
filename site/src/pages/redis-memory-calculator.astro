@@ -1,0 +1,107 @@
+---
+// What records take in memory: the calculator of the front page, with the numbers behind it.
+import Fold from '../components/Fold.astro'
+import Part from '../components/Part.astro'
+import Pieces from '../components/Pieces.astro'
+import Terminal from '../components/Terminal.astro'
+import Article from '../layouts/Article.astro'
+import { compare, guides } from '../lib/pages'
+import { fair, group, servers, show, type Server } from '../lib/numbers'
+import { lines } from '../lib/weight'
+
+const list = group('Bytes of memory for each record').lines.filter((l) => !l.what.startsWith('connection'))
+const order: Server[] = ['redis', 'valkey', 'dragonfly', 'keydb', 'memcached', 'kvrocks', 'densor']
+const kept = order.filter((s) => servers.includes(s))
+---
+
+<Article
+  title="Redis memory calculator: bytes per key, measured"
+  description="How much memory your keys take in Redis, Valkey, Dragonfly and Densor: JSON, hashes, sorted sets or your own records, with the price for a month."
+  h1="Redis memory calculator"
+  name="Redis memory calculator"
+  kind="WebApplication"
+  from={['site/src/data/measured.json', 'site/src/components/Pieces.astro']}
+  proof="https://github.com/blackshrub/densor/tree/main/bench"
+  next={[...compare.slice(0, 2), guides[1]!, guides[0]!]}
+>
+  <p slot="lead">Type how many keys you have and how long their values are. The bars show what they take in each server, from a measurement with a million keys.</p>
+  <div class="calc"><Pieces own="#own" full /></div>
+  <Part title="What else takes memory" tone="light">
+    <ul>
+      <li><b>The key itself:</b> about {Math.round(lines.redis.fixed)} bytes in Redis, and {lines.redis.slope.toFixed(2)} times the text of its value. This is a straight line through two sets of JSON that we measured, so take it as an estimate.</li>
+      <li><b>Copies:</b> each replica needs the same again.</li>
+      <li><b>Saving:</b> Redis makes a second process for a snapshot. What is written meanwhile exists twice, so leave free memory for it.</li>
+      <li><b>Expiry:</b> a key that has a time to live needs some more bytes.</li>
+    </ul>
+  </Part>
+  <Part title="Your own records">
+    <p>What Densor needs depends on what your records have in common, because it keeps that only once. Paste some of yours to see how much that is.</p>
+    <Fold slot="wide" />
+  </Part>
+  <Part title="Bytes for each record" tone="light">
+    <div class="scroll" tabindex="0" role="region" aria-label="Bytes for each record in seven servers">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col"><span class="hide">Record</span></th>
+            {kept.map((s) => <th scope="col">{fair(s)}</th>)}
+          </tr>
+        </thead>
+        <tbody>
+          {list.map((l) => {
+            const least = Math.min(...kept.map((s) => l.values[s] ?? Infinity))
+            return (
+            <tr>
+              <th scope="row">{l.what}</th>
+              {kept.map((s) => <td class:list={{ best: l.values[s] === least }}>{show(l.values[s], 'bytes') || <span class="soft">none</span>}</td>)}
+            </tr>
+            )
+          })}
+        </tbody>
+      </table>
+    </div>
+    <p class="small soft">Memory of the whole process with a million records, without the empty server. <a href="/docs/scoreboard/">How it was measured</a></p>
+  </Part>
+  <Part title="Ask your own server">
+    <Terminal label="Ask a running server for the size of its keys" text={`$ redis-cli info memory | grep used_memory_human\n$ redis-cli memory usage user:42\n$ redis-cli --memkeys`} />
+    <p>The last one lists the largest keys of each type. It reads with <code>SCAN</code>, so other clients go on.</p>
+    <p>Densor can look as well. It reads some thousand records, changes nothing, and says what they would take packed:</p>
+    <Terminal label="Let Densor look at a running server" text={`$ densor-server --check 10.0.0.5:6379`} />
+  </Part>
+</Article>
+
+<style>
+  .calc {
+    padding-bottom: clamp(36px, 4.4vw, 72px);
+  }
+  .scroll {
+    overflow-x: auto;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.94rem;
+    font-variant-numeric: tabular-nums lining-nums;
+  }
+  th,
+  td {
+    padding: 8px 0 8px 14px;
+    text-align: right;
+    font-weight: 440;
+    border-bottom: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  th:first-child {
+    padding-left: 0;
+    text-align: left;
+    white-space: normal;
+    min-width: 13rem;
+  }
+  thead th {
+    font-weight: 640;
+    border-bottom: 2px solid var(--ink);
+  }
+  .best {
+    font-weight: 740;
+  }
+</style>

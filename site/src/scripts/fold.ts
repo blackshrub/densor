@@ -49,7 +49,7 @@ function put(r: { cut: string[]; packed: number }, whose: string) {
   whole.replaceChildren(...pieces(r.cut).map(span))
   left.replaceChildren(...rest(r.cut).map(span))
   const bytes = new TextEncoder().encode(r.cut.join('')).length
-  one('[data-out=freed]').textContent = r.packed < bytes ? `${(bytes - r.packed).toLocaleString('en')} bytes back` : ''
+  one('[data-out=freed]').textContent = r.packed < bytes ? `${(bytes - r.packed).toLocaleString('en')} bytes less` : ''
   one('[data-out=fold]').textContent =
     r.packed < bytes
       ? `Bold is what only this record has. The rest is in a dictionary that was learned from ${whose}: ${bytes.toLocaleString('en')} bytes of text become ${r.packed.toLocaleString('en')}.`
@@ -108,7 +108,7 @@ own.addEventListener('submit', async (e) => {
   if (list.length < 16) {
     status.textContent = list.length
       ? `${list.length === 1 ? 'This is one record' : `These are only ${list.length} records`}. Densor learns from what repeats, so paste some hundred.`
-      : 'There is nothing to weigh yet. Paste some records first.'
+      : 'There is nothing to measure yet. Paste some records first.'
     return text.focus()
   }
   const button = own.querySelector('button')!
@@ -141,7 +141,9 @@ own.addEventListener('submit', async (e) => {
   let kept = true
   try {
     const about = `of your own records, ${Math.round(mean).toLocaleString('en')} bytes of text on average`
-    sessionStorage.setItem('densor-own', JSON.stringify({ id: 'own', name: 'Your own records', guess: true, weights, about }))
+    const found = { id: 'own', name: 'Your own records', guess: true, weights, about }
+    document.dispatchEvent(new CustomEvent('weighed', { detail: found }))
+    sessionStorage.setItem('densor-own', JSON.stringify(found))
   } catch {
     kept = false
   }
@@ -149,6 +151,6 @@ own.addEventListener('submit', async (e) => {
   const say = (x: number) => Math.round(x).toLocaleString('en')
   status.replaceChildren(
     `${n.toLocaleString('en')} records, ${say(mean)} bytes of text on average. With the key, one takes about ${say(weights.valkey)} bytes in Valkey, ${say(weights.redis)} in Redis and ${say(weights.densor)} in Densor. `,
-    ...(kept ? [Object.assign(document.createElement('a'), { href: '/#pieces', textContent: 'See what that is for millions of them' })] : []),
+    ...(kept ? [Object.assign(document.createElement('a'), { href: document.getElementById('pieces') ? '#pieces' : '/#pieces', textContent: 'See what that is for millions of them' })] : []),
   )
 })

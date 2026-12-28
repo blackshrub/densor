@@ -1,0 +1,49 @@
+---
+// A list of pages with what each one answers.
+import type { Place } from '../lib/pages'
+interface Props {
+  places: Place[]
+}
+---
+
+<ul>
+  {
+    Astro.props.places.map((p) => (
+      <li>
+        <a href={p.href}>
+          <b>{p.name}</b>
+          <span class="soft">{p.what}</span>
+        </a>
+      </li>
+    ))
+  }
+</ul>
+
+<style>
+  ul {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr));
+    gap: 0 clamp(24px, 4vw, 64px);
+  }
+  ul > li {
+    padding: 0;
+    border: 0;
+  }
+  a {
+    display: grid;
+    height: 100%;
+    align-content: start;
+    padding-block: 14px 18px;
+    border-top: 1px solid var(--line);
+    text-decoration: none;
+  }
+  b {
+    font-size: 1.16rem;
+    font-weight: 680;
+    line-height: 1.3;
+  }
+  a:hover b {
+    text-decoration: underline;
+    text-decoration-thickness: 2px;
+  }
+</style>

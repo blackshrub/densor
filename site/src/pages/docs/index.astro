@@ -1,0 +1,24 @@
+---
+// The one place for everything that is longer than a picture.
+import Part from '../../components/Part.astro'
+import Places from '../../components/Places.astro'
+import Article from '../../layouts/Article.astro'
+import { compare, documents, guides, place, tools } from '../../lib/pages'
+const [start, more] = [documents.slice(0, 3), documents.slice(3)]
+---
+
+<Article
+  title="Densor documentation, guides and comparisons"
+  description="Switch from Redis, Valkey, Dragonfly or Memcached, run a group of three, and find out what blocks a server, what a failover loses and what your keys weigh."
+  h1="Docs"
+  name="Docs"
+  trail={[]}
+  kind="CollectionPage"
+  from={['site/src/lib/pages.ts']}
+>
+  <p slot="lead">Densor speaks the protocol of Redis, so most of what you know stays true. Here is what is different, and what we measured on the way.</p>
+  <Part title="Start here" tone="light"><Places places={start.map(place)} /></Part>
+  <Part title="Guides"><Places places={guides} /></Part>
+  <Part title="Compare and count" tone="light"><Places places={[...compare, ...tools]} /></Part>
+  <Part title="Run it"><Places places={more.map(place)} /></Part>
+</Article>

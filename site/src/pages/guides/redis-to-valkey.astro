@@ -1,0 +1,124 @@
+---
+import Part from '../../components/Part.astro'
+import Terminal from '../../components/Terminal.astro'
+import Article from '../../layouts/Article.astro'
+import { compare, documents, place } from '../../lib/pages'
+/** The ways, and what each one can do: clients write meanwhile, streams and expiring fields come along, without another program. */
+const ways: [string, string, boolean, boolean, boolean][] = [
+  ['setting', 'A setting of Valkey', true, false, true],
+  ['between', 'Densor in between', true, true, false],
+  ['log', 'A log of commands', false, true, true],
+]
+---
+
+<Article
+  title="Redis 8 to Valkey: Can't handle RDB format version"
+  description={`Valkey stops at a file of Redis 8 with "Can't handle RDB format version 17". Three ways that worked in our trials, two of them while clients went on writing.`}
+  h1={'From Redis\u00a08 to Valkey'}
+  name="From Redis 8 to Valkey"
+  proof="https://github.com/blackshrub/densor/blob/main/bench/switch.py"
+  proofName="The script of our trials"
+  next={[compare[1]!, place(documents[0]), compare[0]!]}
+>
+  <p slot="lead">By default Valkey 9.2 does not read what Redis 8.12 writes. It stops with <code>Can't handle RDB format version 17</code>. Three ways worked in our trials, and two of them while clients went on writing.</p>
+  <section class="light">
+    <div class="wide">
+      <table>
+        <thead class="small soft">
+          <tr><th scope="col"><span class="hide">Way</span></th><th scope="col">Clients may write meanwhile</th><th scope="col">Streams and hash fields that expire</th><th scope="col">Without another program</th></tr>
+        </thead>
+        <tbody>
+          {ways.map(([id, name, ...can]) => (
+            <tr>
+              <th scope="row"><a href={`#${id}`}>{name}</a></th>
+              {can.map((yes) => <td class:list={{ no: !yes }}>{yes ? 'yes' : 'no'}</td>)}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  <Part id="setting" title="1. A setting of Valkey">
+    <p>Redis runs on 10.0.0.5 here. On 10.0.0.7 Valkey copies its data and keeps up:</p>
+    <Terminal label="Valkey follows Redis" text={`$ valkey-server --rdb-version-check relaxed --replicaof 10.0.0.5 6379`} />
+    <p>When <code>info replication</code> says <code>master_link_status:up</code> there, Redis hands over the writes:</p>
+    <Terminal label="Redis hands over to Valkey" text={`$ redis-cli -h 10.0.0.5 failover to 10.0.0.7 6379 timeout 5000`} />
+    <p>22,828 writes came in during our trial, and none was lost.</p>
+    <p>A stream, or a hash with a field that expires, ends the copy: <code>Can't handle foreign type or opcode 27 in RDB with version 17</code>. The setting exists since Valkey 8.1.</p>
+  </Part>
+  <Part id="between" title="2. Densor in between" tone="dark">
+    <p>Densor reads the files of both, and both can follow it. On 10.0.0.6 it copies the data and keeps up:</p>
+    <Terminal label="Densor follows Redis" text={`$ densor-server --port 6380 --replicaof 10.0.0.5 6379`} />
+    <p>Redis hands over to Densor. You can also stop here: <a href="/">what Densor does better</a>.</p>
+    <Terminal label="Redis hands over to Densor" text={`$ redis-cli -h 10.0.0.5 failover to 10.0.0.6 6380 timeout 5000`} />
+    <p>Valkey follows Densor on 10.0.0.7, and takes over:</p>
+    <Terminal label="Valkey follows Densor" text={`$ valkey-server --replicaof 10.0.0.6 6380`} />
+    <Terminal label="Densor hands over to Valkey" text={`$ redis-cli -h 10.0.0.6 -p 6380 failover to 10.0.0.7 6379 timeout 5000`} />
+    <p>49,593 writes came in during the two moves, and none was lost. Streams with their groups and fields that expire came along. <a href="/docs/switching/">How to install Densor</a></p>
+  </Part>
+  <Part id="log" title="3. A log of commands">
+    <p>Stop your clients. Then Redis writes all its data as commands:</p>
+    <Terminal label="Redis writes its data as commands" text={`$ redis-cli config set aof-use-rdb-preamble no\n$ redis-cli config set appendonly yes`} />
+    <p>If the log is on already, <code>bgrewriteaof</code> takes the place of the second line. Repeat this until it says 0:</p>
+    <Terminal label="Ask whether Redis is done" text={`$ redis-cli info persistence | grep aof_rewrite_in_progress`} />
+    <p>Valkey runs the commands of a copy:</p>
+    <Terminal label="Valkey starts with a copy of the log" text={`$ cp -r /var/lib/redis/appendonlydir /var/lib/valkey/\n$ valkey-server --dir /var/lib/valkey --appendonly yes`} />
+    <p>All 1,817 keys of our trial were the same afterwards.</p>
+  </Part>
+  <Part title="Look at this first" tone="light">
+    <ul>
+      <li><b>Passwords:</b> a new server on another machine needs the password of the old one, as <code>requirepass</code> and as <code>masterauth</code>. Without a password it turns other machines away.</li>
+      <li><b>Commands:</b> <code>redis-cli info commandstats</code> shows what your clients use. What only Redis 8 has, Valkey refuses.</li>
+      <li><b>JSON documents, vector sets, time series:</b> Redis 8 keeps them in types of its own. We did not try them.</li>
+      <li><b>Redis 7.2 and older:</b> Valkey <a href="https://valkey.io/topics/migration/">reads their files</a> and follows them.</li>
+      <li><b>And back:</b> Redis 8.12 follows Valkey 9.2 without any of this. It does not start with a file of Valkey: <code>Wrong signature trying to load DB from file</code>.</li>
+    </ul>
+  </Part>
+</Article>
+
+<style>
+  .light {
+    background: var(--field);
+    padding-block: clamp(16px, 2vw, 30px) clamp(24px, 3vw, 44px);
+  }
+  table {
+    width: 100%;
+    max-width: 1000px;
+    border-collapse: collapse;
+  }
+  th,
+  td {
+    padding: 14px 0 14px 18px;
+    text-align: left;
+    font-weight: 440;
+    border-top: 1px solid var(--line);
+  }
+  thead th {
+    border: 0;
+    vertical-align: bottom;
+  }
+  tr > :first-child {
+    padding-left: 0;
+  }
+  tbody th {
+    font-weight: 660;
+    font-size: clamp(1.02rem, 1.3vw, 1.2rem);
+  }
+  td {
+    font-weight: 700;
+  }
+  .no {
+    font-weight: 440;
+    color: var(--soft);
+  }
+  @media (max-width: 599px) {
+    th,
+    td {
+      padding-left: 10px;
+    }
+    thead th {
+      font-size: 0.78rem;
+      line-height: 1.3;
+    }
+  }
+</style>

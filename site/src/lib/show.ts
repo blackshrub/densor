@@ -9,7 +9,7 @@ export function show(v: number | undefined, unit: Unit): string {
   }
   if (unit === 'gone') return v >= 1 || !v ? Math.round(v).toLocaleString('en') : 'under 1'
   if (unit === 'bytes') return Math.round(v).toLocaleString('en')
-  return v < 1 ? v.toFixed(3) : v < 10 ? v.toFixed(2) : Math.round(v).toLocaleString('en')
+  return v < 1 ? v.toFixed(3) : v < 10 ? v.toFixed(2) : v < 100 && unit === 's' ? v.toFixed(1) : Math.round(v).toLocaleString('en')
 }
 /** The same rule as in bench/score.py: 5%, and for times two thousandths of a millisecond. */
 export function against(own: number, other: number, better: 'more' | 'less', unit: Unit): State {

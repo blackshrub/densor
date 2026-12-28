@@ -1,0 +1,104 @@
+---
+import Part from '../../components/Part.astro'
+import Terminal from '../../components/Terminal.astro'
+import Article from '../../layouts/Article.astro'
+import { compare, guides, place, documents } from '../../lib/pages'
+import { slot } from '../../lib/slot'
+const first = ['cart:42', 'profile:42']
+---
+
+<Article
+  title="CROSSSLOT Keys in request don't hash to the same slot"
+  description="Why a Redis or Valkey cluster refuses commands with several keys, how hash tags fix it, and a calculator that shows the slot of your keys."
+  h1="CROSSSLOT: keys in request don't hash to the same slot"
+  name="CROSSSLOT"
+  next={[guides[2]!, compare[1]!, place(documents[0])]}
+>
+  <p slot="lead">A cluster divides all keys into 16,384 slots. One command, transaction or script may only use keys of one slot. Yours are in two, so the server refuses it, even when both live on the same machine.</p>
+  <Part title="Which slot is it?" tone="light">
+    <form id="slots">
+      <label for="keys">Your keys, one on each line</label>
+      <textarea id="keys" rows="3" spellcheck="false" autocomplete="off">{first.join('\n')}</textarea>
+      <ul class="num" id="found">
+        {first.map((k) => <li><code>{k}</code> <b>{slot(k).toLocaleString('en')}</b></li>)}
+      </ul>
+      <p role="status" id="verdict">Different slots: a cluster answers with CROSSSLOT.</p>
+    </form>
+  </Part>
+  <Part title="1. Hash tags">
+    <p>When a key has a part in braces, only that part decides about the slot. Give the keys that belong together the same one:</p>
+    <Terminal label="Two keys with the same hash tag" text={`$ redis-cli -c mget cart:{42} profile:{42}`} />
+    <p>Take something with many values, such as the number of a customer. One tag for everything puts all keys into one slot, on one server.</p>
+  </Part>
+  <Part title="2. One command for each slot" tone="light">
+    <p><code>MGET</code>, <code>MSET</code> and <code>DEL</code> can be cut into parts, one for each slot. Some libraries do it for you, for example redis-py with <code>mget_nonatomic</code>. Another client may see the first part before the second one is there.</p>
+  </Part>
+  <Part title="3. No cluster">
+    <p>Many clusters exist because one Redis process uses one core for commands. A server that uses all of them has no need to divide the keys.</p>
+    <p>Densor answers cluster clients and has all slots itself. <code>MGET</code>, transactions and scripts may use any keys, and your application stays as it is. <a href="/features/#shardless">Shardless</a></p>
+  </Part>
+</Article>
+
+<script>
+  import { slot } from '../../lib/slot'
+  const keys = document.querySelector<HTMLTextAreaElement>('#keys')!
+  const [found, verdict] = [document.getElementById('found')!, document.getElementById('verdict')!]
+  document.getElementById('slots')!.addEventListener('submit', (e) => e.preventDefault())
+  keys.addEventListener('input', () => {
+    const list = keys.value.split('\n').map((k) => k.trim()).filter(Boolean).slice(0, 50)
+    const slots = list.map(slot)
+    found.replaceChildren(
+      ...list.map((k, i) => {
+        const li = document.createElement('li')
+        const [code, b] = [document.createElement('code'), document.createElement('b')]
+        code.textContent = k
+        b.textContent = slots[i]!.toLocaleString('en')
+        li.append(code, ' ', b)
+        return li
+      }),
+    )
+    const count = new Set(slots).size
+    verdict.textContent = !list.length ? 'Write a key to see its slot.' : count > 1 ? 'Different slots: a cluster answers with CROSSSLOT.' : list.length > 1 ? 'The same slot: one command may use them all.' : 'One key is always in one slot.'
+  })
+</script>
+
+<style>
+  label {
+    display: block;
+    margin-bottom: 8px;
+    font-weight: 600;
+  }
+  textarea {
+    display: block;
+    width: 100%;
+    max-width: 640px;
+    padding: 12px 14px;
+    border: 0;
+    border-radius: 0;
+    box-shadow: inset 0 0 0 2px var(--ink);
+    background: var(--ground);
+    line-height: 1.6;
+    resize: vertical;
+  }
+  ul {
+    max-width: 640px;
+    margin-top: 16px;
+  }
+  #found :global(li) {
+    display: flex;
+    justify-content: space-between;
+    gap: 16px;
+    padding-block: 8px;
+    border-top: 1px solid var(--line);
+  }
+  #found :global(b) {
+    font-weight: 700;
+  }
+  #found :global(code) {
+    overflow-wrap: anywhere;
+  }
+  #verdict {
+    margin-top: 12px;
+    font-weight: 600;
+  }
+</style>

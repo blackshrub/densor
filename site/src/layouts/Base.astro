@@ -1,14 +1,54 @@
 ---
 import '../styles/site.css'
+import { changed } from '../lib/changed'
 interface Props {
   title: string
   /** The one in a post that links here, when it is not the one that search engines show. */
   share?: string
   description: string
   index?: boolean
+  /** Where the page is: the pages above it, from the top, without the front page. */
+  trail?: [name: string, href: string][]
+  /** The name of this page at the end of the trail. */
+  name?: string
+  /** What the page is for search engines. */
+  kind?: 'WebPage' | 'TechArticle' | 'WebApplication' | 'CollectionPage'
+  /** Files whose changes make this page a new one, besides its own. */
+  from?: string[]
 }
-const { title, share = title, description, index = true } = Astro.props
-const address = new URL(Astro.url.pathname, Astro.site)
+const { title, share = title, description, index = true, trail = [], name = title, kind = 'WebPage', from = [] } = Astro.props
+const address = new URL(Astro.url.pathname, Astro.site).href
+const at = `site/src/pages${Astro.routePattern === '/' ? '/index' : Astro.routePattern}`
+const day = changed(`${at}.astro`, `${at}/index.astro`, ...from)
+const home = new URL('/', Astro.site).href
+const maker = { '@type': 'Organization', '@id': `${home}#densor`, name: 'Densor', url: home, logo: new URL('/apple-touch-icon.png', Astro.site).href, sameAs: ['https://github.com/blackshrub/densor'] }
+// What the page says about itself in a form that programs read. The sitemap takes the day from here.
+const facts = {
+  '@context': 'https://schema.org',
+  '@graph': [
+    maker,
+    { '@type': 'WebSite', '@id': `${home}#site`, name: 'Densor', url: home, publisher: { '@id': maker['@id'] } },
+    {
+      '@type': kind,
+      ...(kind === 'TechArticle' ? { headline: title, author: { '@id': maker['@id'] }, image: new URL('/social.png', Astro.site).href } : { name: title }),
+      ...(kind === 'WebApplication' ? { applicationCategory: 'DeveloperApplication', operatingSystem: 'Any', offers: { '@type': 'Offer', price: 0, priceCurrency: 'USD' } } : {}),
+      description,
+      url: address,
+      inLanguage: 'en',
+      isPartOf: { '@id': `${home}#site` },
+      publisher: { '@id': maker['@id'] },
+      ...(day ? { dateModified: day } : {}),
+    },
+    ...(address === home
+      ? [{ '@type': 'SoftwareApplication', name: 'Densor', description, url: home, applicationCategory: 'DeveloperApplication', applicationSubCategory: 'In-memory data store', operatingSystem: 'Linux', license: 'https://www.apache.org/licenses/LICENSE-2.0', isAccessibleForFree: true, offers: { '@type': 'Offer', price: 0, priceCurrency: 'USD' }, publisher: { '@id': maker['@id'] } }]
+      : [
+          {
+            '@type': 'BreadcrumbList',
+            itemListElement: [['Densor', '/'], ...trail, [name, Astro.url.pathname]].map(([name, href], i) => ({ '@type': 'ListItem', position: i + 1, name, item: new URL(href!, Astro.site).href })),
+          },
+        ]),
+  ],
+}
 ---
 
 <!doctype html>
@@ -24,7 +64,7 @@ const address = new URL(Astro.url.pathname, Astro.site)
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <meta name="theme-color" content="#10171e" />
-    <meta property="og:type" content="website" />
+    <meta property="og:type" content={kind === 'TechArticle' ? 'article' : 'website'} />
     <meta property="og:site_name" content="Densor" />
     <meta property="og:title" content={share} />
     <meta property="og:description" content={description} />
@@ -34,6 +74,7 @@ const address = new URL(Astro.url.pathname, Astro.site)
     <meta property="og:image:height" content="640" />
     <meta property="og:image:alt" content="Memory for 500 million JSON events: Redis, Valkey and Dragonfly in many pieces, Densor in one that is a quarter of the size." />
     <meta name="twitter:card" content="summary_large_image" />
+    {index && <script is:inline type="application/ld+json" set:html={JSON.stringify(facts).replaceAll('<', '\\u003c')} />}
     {/* The web server allows this script by its hash. When it changes, densor-site-deploy says what to write there. */}
     <script is:inline>
       // The name that was chosen on one page moves to its place on the next one.

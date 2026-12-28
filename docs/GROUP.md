@@ -148,17 +148,17 @@ bench/faults.sh valkey --seconds 300 --faults kill,stop,cut,mute,deaf
 Five minutes of that on a [rented machine](../bench/results/2026-12-28), each with about eleven faults. All servers had the same
 faults at the same times:
 
-| | Acknowledged writes | Of them lost | Longest silence |
+| | Acknowledged writes | Of them lost | Longest outage |
 |---|--:|--:|--:|
 | **Densor**, a group of three | 3,638,271 | **0** | **1.5 s** |
-| Redis 8.12, as it comes, with Sentinels | 3,831,356 | 19% | 3.2 s |
-| Valkey 9.2, as it comes, with Sentinels | 3,665,874 | 8.6% | 3.8 s |
-| KeyDB 6.3, as it comes, with Sentinels | 3,564,831 | 5.2% | 3.7 s |
-| Redict 7.3, as it comes, with Sentinels | 3,846,795 | 4.7% | 3.2 s |
+| Redis 8.12, default settings, with Sentinels | 3,831,356 | 19% | 3.2 s |
+| Valkey 9.2, default settings, with Sentinels | 3,665,874 | 8.6% | 3.8 s |
+| KeyDB 6.3, default settings, with Sentinels | 3,564,831 | 5.2% | 3.7 s |
+| Redict 7.3, default settings, with Sentinels | 3,846,795 | 4.7% | 3.2 s |
 | Redis with `min-replicas-to-write 1` | 1,836,239 | 2.2% | 21 s |
 | Valkey with `min-replicas-to-write 1` | 2,549,239 | 6.7% | 15 s |
 | Redis with that and `WAIT 1` after each write | 1,513,445 | 0 | 16 s |
 | Valkey with that and `WAIT 1` after each write | 1,375,285 | 0 | 21 s |
 
-Most of what Redis lost, 622,159 of 726,233 writes, went in one of the five minutes. The silence is the median of the longest
+Most of what Redis lost, 622,159 of 726,233 writes, went in one of the five minutes. The outage is the median of the longest
 one in each minute.

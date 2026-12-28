@@ -1,0 +1,35 @@
+---
+interface Props {
+  trail: [string, string][]
+  name: string
+}
+const { trail, name } = Astro.props
+---
+
+{
+  trail.length > 0 && (
+    <nav class="small" aria-label="Where this page is">
+      <ol>
+        {trail.map(([name, href]) => <li><a href={href}>{name}</a></li>)}
+        <li aria-current="page" class="soft">{name}</li>
+      </ol>
+    </nav>
+  )
+}
+
+<style>
+  ol {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+  }
+  li + li::before {
+    content: '/';
+    margin-inline: 0.6em;
+    color: var(--soft);
+  }
+  a {
+    display: inline-block;
+    padding-block: 6px;
+  }
+</style>

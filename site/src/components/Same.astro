@@ -1,5 +1,11 @@
 ---
-import { line, names, show, type Server } from '../lib/numbers'
+import { fair as named, line, names, show, type Server } from '../lib/numbers'
+
+interface Props {
+  /** On a page about the others the name says which one is ours. */
+  fair?: boolean
+}
+const { fair = false } = Astro.props
 
 const { values } = line('Requests per second, values of 100 bytes', '16 at once, all read one key')
 const list = (Object.entries(values) as [Server, number][]).sort((a, b) => b[1] - a[1])
@@ -17,7 +23,7 @@ const strokes = (v: number, unit: number, width: number) => {
     {
       list.map(([s, v]) => (
         <li class:list={{ ours: s === 'densor' }}>
-          <span class="name">{names[s]}</span>
+          <span class="name">{fair ? named(s) : names[s]}</span>
           <span class="lane" aria-hidden="true">
             <svg class="wide-lane" viewBox={`0 0 ${WIDE} 26`} preserveAspectRatio="none"><path d={strokes(v, flat, WIDE)} /></svg>
             <svg class="slim-lane" viewBox={`0 0 ${SLIM} 26`} preserveAspectRatio="none"><path d={strokes(v, tall, SLIM)} /></svg>

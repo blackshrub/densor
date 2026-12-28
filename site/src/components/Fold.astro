@@ -12,7 +12,7 @@ const back = (cut.join('').length - packed).toLocaleString('en')
     <div class="sheet">
       <div class="record whole">{pieces(cut).map((p) => <span class={p.own ? 'own' : 'shared'}>{p.text}</span>)}</div>
       <div class="record rest" aria-hidden="true">{rest(cut).map((p) => (p ? <span class="own">{p.text}</span> : <i />))}</div>
-      <b class="freed num" aria-hidden="true" data-out="freed">{back} bytes back</b>
+      <b class="freed num" aria-hidden="true" data-out="freed">{back} bytes less</b>
     </div>
     <figcaption>
       <button type="button" class="turn needs-js" aria-pressed="false">Fold the shared parts away</button>
@@ -24,7 +24,7 @@ const back = (cut.join('').length - packed).toLocaleString('en')
     <label for="text"><b>Try your own.</b> Paste a few hundred records, one on each line, or a JSON array.</label>
     <textarea id="text" rows="6" spellcheck="false" autocomplete="off" placeholder={'{"id":1,"user":"rina","cart":[{"sku":"A-114","n":2}]}\n{"id":2,"user":"budi","cart":[]}'}></textarea>
     <div class="end">
-      <button class="solid">Weigh them</button>
+      <button class="solid">Measure them</button>
       <label class="file">or choose a file<input type="file" accept=".json,.jsonl,.ndjson,.txt,.csv,.log,text/*" /></label>
       <p class="small" role="status">Your browser does the packing, with the code of the server. Nothing is sent anywhere.</p>
     </div>

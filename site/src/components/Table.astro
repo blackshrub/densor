@@ -1,0 +1,79 @@
+---
+// Every measured line for a few servers. The best of these stands in bold.
+import { fair, groups, show, type Server } from '../lib/numbers'
+interface Props {
+  servers: Server[]
+}
+const { servers } = Astro.props
+const plain = (s: string) => s.replaceAll('`', '')
+const some = groups
+  .map((g) => ({ ...g, lines: g.lines.filter((l) => servers.slice(0, 2).some((s) => l.values[s] !== undefined)) }))
+  .filter((g) => g.lines.length)
+---
+
+<div class="scroll" tabindex="0" role="region" aria-label="All measured lines for these servers">
+  <table>
+    <thead>
+      <tr>
+        <th scope="col"><span class="hide">Test</span></th>
+        {servers.map((s) => <th scope="col">{fair(s)}</th>)}
+      </tr>
+    </thead>
+    {
+      some.map((g) => (
+        <tbody>
+          <tr class="group">
+            <th colspan={servers.length + 1} scope="rowgroup">{plain(g.title)}</th>
+          </tr>
+          {g.lines.map((l) => {
+            const there = servers.filter((s) => l.values[s] !== undefined)
+            const best = [...there].sort((a, b) => (g.better === 'more' ? l.values[b]! - l.values[a]! : l.values[a]! - l.values[b]!))[0]
+            return (
+              <tr>
+                <th scope="row">{plain(l.what)}</th>
+                {servers.map((s) => (
+                  <td class:list={{ best: s === best }}>{show(l.values[s], g.unit) || <span class="soft">not measured</span>}</td>
+                ))}
+              </tr>
+            )
+          })}
+        </tbody>
+      ))
+    }
+  </table>
+</div>
+
+<style>
+  .scroll {
+    overflow-x: auto;
+  }
+  table {
+    width: 100%;
+    max-width: 1000px;
+    border-collapse: collapse;
+    font-size: 0.94rem;
+    font-variant-numeric: tabular-nums lining-nums;
+  }
+  th,
+  td {
+    padding: 7px 0 7px 16px;
+    text-align: right;
+    font-weight: 440;
+    border-bottom: 1px solid var(--line);
+  }
+  th:first-child {
+    padding-left: 0;
+    text-align: left;
+  }
+  thead th {
+    font-weight: 660;
+    border-bottom: 2px solid var(--ink);
+  }
+  .group th {
+    padding-top: 24px;
+    font-weight: 700;
+  }
+  .best {
+    font-weight: 740;
+  }
+</style>

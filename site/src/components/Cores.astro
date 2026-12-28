@@ -1,0 +1,39 @@
+---
+// Which thread may touch which keys: a block is a part of the data, a square is a thread. The same picture as on the front page.
+import type { Shape } from '../lib/features'
+import type { Server } from '../lib/numbers'
+import Strip from './Strip.astro'
+interface Props {
+  server: Server
+}
+/** Parts of the data, and threads for each. All with 8 threads. */
+const how: Partial<Record<Server, [number, number, string]>> = {
+  redis: [1, 1, 'One thread runs every command.'],
+  valkey: [1, 1, 'One thread runs every command.'],
+  dragonfly: [8, 1, 'Each thread has its own part of the keys.'],
+  memcached: [1, 8, 'Every thread works on all keys, with plain values.'],
+  densor: [1, 8, 'Every thread works on all keys, of every type.'],
+}
+const [parts, threads, says] = how[Astro.props.server]!
+const [wide, gap] = [300, 6]
+const one = (wide - gap * (parts - 1)) / parts
+const shapes: Shape[] = Array.from({ length: parts }, (_, i) => i * (one + gap)).flatMap((x) => [
+  { k: 'r' as const, c: 'ours', x, y: 0, w: one, h: 44 },
+  ...Array.from({ length: threads }, (_, n) => ({ k: 'r' as const, c: 'on-ours', x: x + 8 + n * 14, y: 28, w: 8, h: 8 })),
+])
+---
+
+<div class="cores">
+  <Strip {shapes} />
+  <p class="small soft">{says}</p>
+</div>
+
+<style>
+  .cores {
+    max-width: 300px;
+    margin-block: 14px 18px;
+  }
+  p {
+    margin-top: 8px;
+  }
+</style>
