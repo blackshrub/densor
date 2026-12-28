@@ -127,6 +127,7 @@ paying customers six work here and six are planned.
 |---|---|
 | **Forkless Snapshots** | 10 million keys are on disk in 1.1 s and answer 1.2 s after a start. Redis: 12.5 s and 4.7 s |
 | **Warm Takeover** | Densor takes the place of a whole cluster, of Dragonfly or of a Memcached pool and [fetches a key when somebody asks for it](SWITCHING.md). No cold cache on moving day |
+| **Mirror Back** | After a move the old servers get every change, so [the way back is one command](SWITCHING.md#mirror-back), for a whole cluster too |
 | **Preflight Check** | `densor-server --check HOST:PORT` reads from your server and says [which commands and data would not work here](SWITCHING.md) |
 | **Memory Guard** | A full machine or container kills no server. Values get packed first, then writes are refused or old keys go ([how](DESIGN.md#when-the-machine-runs-out-of-memory-machine)) |
 | **Signed Audit Log** | Who did what, each line chained to the one before and signed with ML-DSA. [A changed line shows](AUDIT.md) |

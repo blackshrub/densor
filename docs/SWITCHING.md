@@ -22,7 +22,7 @@ The list of commands and the differences are in [COMPATIBILITY.md](COMPATIBILITY
 | [Redict 7.3](#redis-valkey-redict-keydb) | works, while it runs | writes, for a moment | works, while it runs |
 | [KeyDB 6.3](#redis-valkey-redict-keydb) | works, while it runs | writes, for a moment | works, while it runs |
 | [Dragonfly 2.2](#dragonfly) | works, while it runs | nobody | works, while it runs |
-| [A cluster of Redis or Valkey](#a-cluster) | works, while it runs | writes, until your application has the new address | works, with the application stopped |
+| [A cluster of Redis or Valkey](#a-cluster) | works, while it runs | writes, until your application has the new address | works, while it runs |
 | [Memcached 1.5.6 to 1.6, one server or a pool](#memcached) | works, while it runs | nobody | works, with a file |
 | [Amazon ElastiCache, Redis Cloud](#managed-services) | with an exported `.rdb` file | writes, while it is exported and read | with a file |
 | [Garnet, Kvrocks](#garnet-and-kvrocks) | next | | |
@@ -207,13 +207,16 @@ One Densor takes the place of all primaries. The cluster is 10.0.0.5, 10.0.0.7 a
 
 ```sh
 # 1. Densor names one or two servers of the cluster and finds the others. From now on writes wait there, and reads go on.
-densor-server --port 6379 --dir /data --cluster-enabled yes \
-  --takeover 10.0.0.5:6379,10.0.0.7:6379 --takeover-pause-writes yes
+densor-server --port 6379 --dir /data --cluster-enabled yes --takeover-pause-writes yes \
+  --takeover 10.0.0.5:6379,10.0.0.7:6379 --mirror 10.0.0.5:6379,10.0.0.7:6379
 
 # 2. Give your application 10.0.0.6:6379 in place of its list of servers. It works at once.
 
-# 3. Everything is here when this says done.
-redis-cli -h 10.0.0.6 info replication | grep takeover_state
+# 3. Everything is here when this says done. From then on the old cluster gets every change.
+redis-cli -h 10.0.0.6 info replication | grep -e takeover_state -e mirror_state
+
+# The way back, whenever you want: your application goes on, and moves to the old servers by itself.
+redis-cli -h 10.0.0.6 failover to 10.0.0.5 6379 timeout 5000
 ```
 
 Your client stays in cluster mode, and Densor tells it that one server has all slots. Commands and scripts may use keys of
@@ -224,28 +227,19 @@ it is told to wait as well, one more reason to be quick with step 2.
 Do step 2 soon after step 1. Clients of the old cluster see their writes wait, and most give up after some seconds. If you stop
 Densor before step 2, the old cluster takes writes again within 30 seconds, and nothing has changed there.
 
-**The way back.** Stop your application and start Densor without the options of cluster mode, because the tool wants a source
-that is no cluster. The first command empties the old cluster, so that nothing returns that was deleted meanwhile:
+The old cluster is up to date all the time, and the last command holds the writes until it has the last of them. What Densor
+does meanwhile, and when it refuses, stands under [Mirror Back](#mirror-back).
 
-```sh
-densor-server --port 6379 --dir /data                                                   # on 10.0.0.6
-valkey-cli --cluster call 10.0.0.5:6379 flushall --cluster-only-primaries
-valkey-cli --cluster import 10.0.0.5:6379 --cluster-from 10.0.0.6:6379 --cluster-copy --cluster-replace
-```
+Tried on 28 December 2026 with Valkey 9.2.2 and Redis 8.12.2, three primaries with a replica each, and eight clients that write
+all the time, before, meanwhile and after. One primary was killed during the move, and another one before the way back:
 
-The tool copies one key after the other, which takes hours for many millions. That the old cluster gets every change while you
-try Densor is [next on the roadmap](ROADMAP.md).
+| | Acknowledged writes | Lost | Keys compared | Different | All data here after | Longest wait of a write | The way back took |
+|---|---|---|---|---|---|---|---|
+| Valkey 9.2.2 | 143,912 | 0 | 201,816 | 0 | 3.9 s | 2.6 s | 22 ms |
+| Redis 8.12.2 | 172,335 | 0 | 201,816 | 0 | 5.8 s | 4.5 s | 276 ms |
 
-Tried on 28 December 2026 with Valkey 9.2.2 and Redis 8.12.2, three primaries with a replica each, eight clients that write all
-the time and a primary that is killed on the way:
-
-| | Acknowledged writes | Lost | Keys compared, there and back | Different | All data there after | Longest wait of a write |
-|---|---|---|---|---|---|---|
-| Valkey 9.2.2 | 73,203 | 0 | 201,816 and 201,824 | 0 | 5.0 s | 3.3 s |
-| Redis 8.12.2 | 59,253 | 0 | 201,816 and 201,824 | 0 | 4.9 s | 4.0 s |
-
-The same with a million keys while 2,500 slots moved to another server: no difference. You can repeat the move with
-`bench/switch.py --cluster "valkey-server" "densor-server"`.
+The same with a million keys while 2,500 slots moved to another server: no difference. You can repeat all of it, there and back,
+with `bench/switch.py --cluster "valkey-server" "densor-server"`.
 
 ## Memcached
 
@@ -371,12 +365,63 @@ While the data comes:
 `--tls-replication yes` encrypts the way to the old server. Tried with Densor on both sides and a login, for the protocol of
 Redis and for the one of Memcached. ElastiCache, MemoryDB and Redis Cloud were not tried yet.
 
+## Mirror Back
+
+After the move Densor sends every change to the servers you came from. So they are ready when you want them again, and nothing
+that was written meanwhile is missing there. It is for servers that cannot follow another one, such as those of a cluster. A
+single Redis, Valkey, Redict, KeyDB or Dragonfly [follows Densor](#redis-valkey-redict-keydb) without it.
+
+```sh
+redis-cli -h 10.0.0.6 config set mirror 10.0.0.5:6379,10.0.0.7:6379     # or --mirror at the start
+redis-cli -h 10.0.0.6 info replication | grep mirror
+```
+
+| `mirror_state` | |
+|---|---|
+| `waiting` | the move is still going on |
+| `connecting` | not all old servers answer. They get the changes when they do |
+| `copying` | they get everything again. Your application goes on |
+| `following` | they get each change as it happens. `mirror_keys_waiting` counts those on their way |
+| `refused` | they have keys that did not come from here, so Densor touches nothing. `mirror-overwrite yes` lets it |
+| `handed-back` | they have the data again, and this server gives no answers from it |
+
+**Going back** is `failover to HOST PORT timeout 5000`, with one address of the mirror. Writes wait until everything is there and
+each old server has taken a write that changes nothing. One that is gone, became a replica or has a full disk gets nothing back.
+Then Densor sends the clients of a cluster to the old servers with `MOVED`, tells all others `READONLY` until they have the old
+address, and stays that way when it is restarted. If all this takes longer than these 5,000 milliseconds, Densor goes on and
+nothing has changed. `failover abort` does the same at once.
+
+`replicaof no one` ends `handed-back`. The old servers have the newer data then, so Densor asks again with `refused` before it
+writes there, also when `mirror-overwrite` was on.
+
+- An `OK` does not wait for the mirror. If the machine of Densor breaks down, the old servers miss its last moments. The
+  command above loses nothing.
+- What an old server does not know, such as hash fields with an end of their own before Redis 7.4 and Valkey 9, does not go
+  there. `mirror_keys_refused` counts these keys, `mirror_last_error` names one, and going back needs `force` then.
+- After a restart in order Densor goes on where it was. After a crash, or when somebody else wrote to the old servers, it asks
+  with `refused`, and `mirror-overwrite yes` sends everything once more.
+- Give the old servers the same login as for the take-over: `primaryuser`, `primaryauth` and `tls-replication`.
+- It does not work in a [group of three](GROUP.md) yet, and replicas of Densor do not learn that the data went back.
+
+**Tried** on 28 December 2026 with the two clusters [above](#a-cluster) and with single servers: Redis 5.0, 6.2, 7.0 and 8.12,
+Valkey 9.2, Redict 7.3, KeyDB 6.3, Dragonfly 2.2 and Kvrocks. Each got 18,000 commands of 30 kinds. Then it took the data back
+while eight clients wrote. Of 222,250 acknowledged writes in eleven trials none was lost, and of 2,851 keys none was different.
+You can repeat it:
+
+```sh
+bench/switch.py --mirror "redis-server" "densor-server"        # or HOST:PORT of an empty server
+```
+
+Garnet keeps three kinds of data in ways of its own: streams, HyperLogLogs and positions (`GEOADD`). These do not go back to it
+yet, all others do.
+
 ## What comes next
 
 ### Garnet and Kvrocks
 
 Both refuse `PSYNC` and write files of their own. Kvrocks gives its values with `DUMP`, but the whole way was not tried yet.
-Garnet does not, so Densor has to read them type by type. That is next.
+Garnet does not, so Densor has to read them type by type. That is next. The way back works already, with [Mirror
+Back](#mirror-back).
 
 ### Products with a protocol of their own
 

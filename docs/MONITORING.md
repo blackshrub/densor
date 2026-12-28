@@ -11,7 +11,7 @@ Densor answers monitoring tools over HTTP by itself. This is off until a port is
 | `/metrics` | The numbers of `INFO`, for Prometheus and OpenTelemetry | When the default user has a password |
 | `/health` | 200 while the process answers, also while it loads data | Never |
 | `/leader`, `/follower` | 200 when this server leads its [group](GROUP.md), or follows in it. Otherwise 503. For load balancers | Never |
-| `/ready` | 200 when requests get their data. Otherwise 503 and one word: `loading`, `stopping`, or `disconnected` for a replica without its primary | Never |
+| `/ready` | 200 when requests get their data. Otherwise 503 and one word: `loading`, `stopping`, `disconnected` for a replica without its primary, or `handed-back` when the [old servers](SWITCHING.md#mirror-back) have the data again | Never |
 
 Names, labels and units are those of [redis_exporter](https://github.com/oliver006/redis_exporter), so dashboards and alerts written for it work here. What the exporter reads from other commands than `INFO`, such as the slow log or the size of single keys, is not there. Numbers that only Densor has begin with `densor_`.
 
@@ -66,6 +66,7 @@ groups:
       - { alert: SnapshotFailed, expr: redis_rdb_last_bgsave_status == 0 }
       - { alert: LogNotWritten, expr: redis_aof_last_write_status == 0 }
       - { alert: ThreadsFull, for: 5m, expr: 'avg by (instance) (rate(densor_thread_busy_seconds_total[1m])) > 0.9' }
+      - { alert: MirrorBehind, for: 10m, expr: densor_mirror_following == 0 or densor_mirror_keys_refused > 0 }   # with a mirror
       - { alert: AuditIncomplete, expr: 'increase(densor_audit_errors_total[5m]) > 0' }   # with an audit file
       - { alert: CertificateEnds, expr: redis_tls_server_cert_expires_in_seconds < 14 * 86400 }
 ```

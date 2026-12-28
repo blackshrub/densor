@@ -123,6 +123,7 @@ folder back to begin a new group with it.
 - Every server has all data. A group makes your data safe, it does not make room for more of it.
 - A leader that is cut off keeps the changes that nobody confirmed until it hears from the others. Then it takes a whole copy.
 - Replicas that are not in the list may follow the leader. They see changes before these count.
+- The [mirror](SWITCHING.md#mirror-back) that keeps old servers up to date runs on a single server only. For a group it is next.
 - Each server measures short times with its own clock. The clocks need not show the same time, but they have to go on: a
   virtual machine that is paused without its clock showing that can give an old answer for the rest of `group-patience`.
 - Two to nine servers are possible. An even number survives no more than the odd number below it.

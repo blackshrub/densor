@@ -13,7 +13,7 @@ differ, Redis 7.2 decides. This page lists what is missing, what is different, a
 | Clients in cluster mode: redis-py 8.2.1, ioredis 6.2.0, `valkey-cli -c` and memtier_benchmark, with one server and a replica. The first two counted while `CLUSTER FAILOVER` changed the roles four times | every answer was the one before plus one |
 | Replication with Redis 5.0.14, 6.2.24, 7.0.15, 7.4.12 and 8.12.2, Valkey 8.1.13 and 9.2.2, Redict 7.3.6 and KeyDB 6.3.4: 1,504 keys of every type copied from them, changed, and copied back ([how](SWITCHING.md)) | no difference, key by key |
 | Dragonfly 2.2.1: its file read by Densor, then Dragonfly as a replica of Densor | no difference, key by key |
-| Clusters of Valkey 9.2.2 and Redis 8.12.2, three primaries with a replica each, moved into one Densor while clients write and a primary is killed, and back ([how](SWITCHING.md#a-cluster)) | 132,456 acknowledged writes, none lost, no difference, key by key |
+| Clusters of Valkey 9.2.2 and Redis 8.12.2, three primaries with a replica each, moved into one Densor while clients write and a primary is killed, and back ([how](SWITCHING.md#a-cluster)) | 316,247 acknowledged writes, none lost, no difference, key by key |
 | The same clusters while 2,500 slots move from two of their servers to the third | 1,001,816 keys, no difference |
 | `dump.rdb` and `appendonlydir` of Redis 8.12.2 and Valkey 9.2.2, read by Densor, and the other way | the same `DEBUG DIGEST` |
 | The settings files that Valkey 7.2 and 9.2, Redis 8.12, Redict 7.3 and KeyDB 6.3 ship | Densor starts with each of them |

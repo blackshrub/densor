@@ -245,6 +245,26 @@ and repeats it every two seconds. Nothing is read before the writes wait, and wi
 Values of Redis-like servers come as `DUMP`, those of Memcached with `mg` or `get`. For a pool every server is asked for every
 key, and of several copies the one that was used last wins. Which server a client library would ask does not matter then.
 
+## Every change goes back as well (`mirror`)
+
+Servers of a cluster refuse `REPLICAOF`, and Kvrocks and Garnet follow nobody. So Densor writes to the old servers as a client
+does. One thread reads the stream of changes like a replica and sends each command on, to the server that has the slot of its
+key.
+
+Any doubt is settled by the whole value. When a command could end differently there, because that version does not know it, the
+slot moves, an answer never came or the key is in its last seconds, the name of the key is noted. Then its value of now goes
+there, as plain commands that Redis 5.0 knows too. It is read together with the place in the stream, so changes that are in the
+value already are left out.
+
+A copy begins with the names of the keys there: what is not here goes away. Then every key here follows. Servers of a cluster
+tell their names twice, because a key that moved from one to another meanwhile may have been in no list.
+
+Data of others stays. Densor writes only to servers that were empty, that its data came from, or that `mirror-overwrite` allows.
+After a restart it knows them again by their run and by how much was written there.
+
+On the way back writes wait, everything arrives, and each server there takes a write that changes nothing. From then on this
+server refuses requests for data, so at no moment do both sides take writes. The file `densor-mirror` keeps that over a restart.
+
 ## Clients of Memcached (`memcached`, `memcached_binary`)
 
 The port has a parser of its own, and then the same path as everything else: rights, limits, the feed, replicas and the log.
