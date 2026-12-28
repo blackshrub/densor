@@ -1,6 +1,7 @@
 //! Long replies are made while they are sent.
 use super::*;
-use std::net::Shutdown;
+use crate::http::free_ports;
+use std::net::{Shutdown, TcpStream};
 
 /// Fills a server with values of every kind and of many sizes.
 const FILL: &str = "
@@ -246,6 +247,60 @@ fn who_leaves_during_a_long_reply() {
     scope(|s| {
         for way in ["io_uring", "epoll"] {
             s.spawn(move || leave(way));
+        }
+    });
+}
+
+/// Sends a small request half a million times at once. Gives how many of them ran between two replies to another client,
+/// which asks for the number all the time: one in ten times it was less than that.
+fn between<S: Sync>(s: &Server, to: S, one: &str, silent: bool) -> i64
+where
+    for<'a> &'a S: Read + Write,
+{
+    const MANY: usize = 500_000;
+    let mut c = s.client();
+    c.ask(&["set", "n", "0"]);
+    let mut all = one.repeat(MANY);
+    if silent {
+        all = format!("CLIENT REPLY OFF\r\n{all}CLIENT REPLY ON\r\n");
+    }
+    let (mut left, mut seen) = (if silent { 1 } else { MANY }, vec![]);
+    scope(|x| {
+        x.spawn(|| (&to).write_all(all.as_bytes()).unwrap());
+        x.spawn(|| {
+            let mut b = vec![0; 256 << 10];
+            while left > 0 {
+                let n = (&to).read(&mut b).unwrap();
+                assert!(n > 0, "the server closed the connection");
+                left -= b[..n].iter().filter(|b| **b == b'\n').count();
+            }
+        });
+        until("all of them ran", || {
+            // Many in one step, and only the last tells how many of them came to be.
+            (0..100).for_each(|_| seen.push(c.ask(&["get", "n"]).parse::<i64>().unwrap()));
+            *seen.last().unwrap() == MANY as i64
+        });
+    });
+    let mut d: Vec<i64> = seen.windows(2).map(|w| w[1] - w[0]).filter(|d| *d > 0).collect();
+    assert!(d.len() > 20, "only {} requests of another client got a reply meanwhile", d.len());
+    d.sort();
+    d[d.len() / 10]
+}
+#[test]
+fn a_long_pipeline_delays_only_its_sender() {
+    scope(|x| {
+        for how in ["io_uring", "epoll"] {
+            x.spawn(move || {
+                let mc = free_ports::<1>()[0].to_string();
+                let s = Server::start(&["--threads", "1", "--event-loop", how, "--memcached-port", &mc]);
+                let one = || UnixStream::connect(s.socket()).unwrap();
+                let n = [
+                    between(&s, one(), "*2\r\n$4\r\nINCR\r\n$1\r\nn\r\n", false),
+                    between(&s, one(), "INCR n\r\n", true),
+                    between(&s, TcpStream::connect(format!("127.0.0.1:{mc}")).unwrap(), "incr n 1\r\n", false),
+                ];
+                assert!(n.iter().all(|n| *n < 2500), "{how}: so many requests of one client ran at once: {n:?}");
+            });
         }
     });
 }

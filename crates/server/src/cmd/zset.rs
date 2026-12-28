@@ -7,7 +7,7 @@ use crate::notify::{GENERIC, ZSET as CLASS};
 use crate::resp::Out;
 use crate::text;
 use densor_store::bytes::{IntText, Item};
-use densor_store::epoch::worked;
+use densor_store::epoch::{filled, worked};
 use densor_store::index::prefetch;
 use densor_store::map::SetRef;
 use densor_store::record::Kind;
@@ -767,24 +767,52 @@ fn inter(v: &[Option<Source>], mut f: impl FnMut(Item, &[f64]) -> bool) {
 /// Members of a result, each once, with their scores.
 #[derive(Default)]
 struct Rows {
-    /// The members as `Item::put` writes them.
-    text: Vec<u8>,
+    /// The members as `Item::put` writes them, in pieces: nothing has to move when more of them come.
+    text: Vec<Vec<u8>>,
     rows: Vec<Row>,
 }
 struct Row {
     score: f64,
+    /// Number of the piece, and the place in it in the lowest 16 bits.
     at: usize,
     len: u32,
     hash: u32,
 }
+impl Row {
+    fn text<'a>(&self, text: &'a [Vec<u8>]) -> &'a [u8] {
+        &text[self.at >> 16][self.at & 0xFFFF..][..self.len as usize]
+    }
+    fn member<'a>(&self, text: &'a [Vec<u8>]) -> Item<'a> {
+        Item::read(self.text(text), &mut 0)
+    }
+}
 impl Rows {
+    /// For at most so many.
+    fn room(n: usize) -> Rows {
+        Rows { text: vec![], rows: Vec::with_capacity(n) }
+    }
     fn member(&self, r: &Row) -> Item<'_> {
-        Item::read(&self.text, &mut { r.at })
+        r.member(&self.text)
     }
     fn push(&mut self, m: Item, score: f64) {
-        let at = self.text.len();
-        m.put(&mut self.text);
-        self.rows.push(Row { score, at, len: (self.text.len() - at) as u32, hash: m.hash() });
+        self.add(score, m.hash(), |t| m.put(t));
+    }
+    fn add(&mut self, score: f64, hash: u32, put: impl FnOnce(&mut Vec<u8>)) {
+        /// A piece with that many bytes takes no more members.
+        const FULL: usize = 60 << 10;
+        if self.text.last().is_none_or(|t| t.len() >= FULL) {
+            self.text.push(Vec::with_capacity(if self.text.is_empty() { 0 } else { 64 << 10 }));
+        }
+        let i = self.text.len() - 1;
+        let t = &mut self.text[i];
+        let from = t.len();
+        put(t);
+        self.rows.push(Row { score, at: i << 16 | from, len: (t.len() - from) as u32, hash });
+    }
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.text.truncate(1);
+        self.text.iter_mut().for_each(|t| t.clear());
     }
     /// All members of some sets. What several of them have is joined, in their order.
     fn union(src: &[(Source, f64)], join: impl Fn(f64, f64) -> f64) -> Rows {
@@ -793,7 +821,8 @@ impl Rows {
         // The last set needs no places: nothing is looked up after it.
         let last = src.len().saturating_sub(1);
         let known: usize = src[..last].iter().map(|s| s.0.len()).sum();
-        let mut u = Union { all: Rows::default(), places: vec![0; (known * 2).next_power_of_two()] };
+        let all = Rows::room(src.iter().map(|s| s.0.len()).sum());
+        let mut u = Union { all, places: filled(0, (known * 2).next_power_of_two()) };
         for (i, (s, w)) in src.iter().enumerate() {
             let mut some = Rows::default();
             s.each(|m, x| {
@@ -810,11 +839,10 @@ impl Rows {
     }
     fn sort(&mut self) {
         let text = &self.text;
-        let member = |r: &Row| Item::read(text, &mut { r.at });
         // Whole sets come in order already, and the sort makes use of that.
         self.rows.sort_by(|x, y| {
             worked(1);
-            x.score.partial_cmp(&y.score).unwrap().then_with(|| member(x).cmp(&member(y)))
+            x.score.partial_cmp(&y.score).unwrap().then_with(|| x.member(text).cmp(&y.member(text)))
         });
     }
     /// The rows are in order.
@@ -830,11 +858,12 @@ impl Rows {
         let enc = self.rows.len() > config::ZSET_ENTRIES.size() || self.rows.iter().any(long);
         let rows = self.rows.iter().enumerate().map(|(i, r)| {
             if let Some(r) = self.rows.get(i + 16) {
-                prefetch(self.text[r.at..].as_ptr());
+                prefetch(r.text(&self.text).as_ptr());
             }
-            (r.score, &self.text[r.at..][..r.len as usize], r.hash)
+            (r.score, r.text(&self.text), r.hash)
         });
-        ZSet::of(rows, enc as u8)
+        let bytes = self.text.iter().map(|t| t.len()).sum();
+        ZSet::of(rows, bytes, enc as u8)
     }
 }
 /// Rows that are found by their members.
@@ -858,16 +887,16 @@ impl Union {
                 prefetch(&self.all.rows[v as u32 as usize - 1] as *const Row as *const u8);
             }
             for v in some.rows.iter().filter_map(|r| near(self, r)) {
-                prefetch(self.all.text[self.all.rows[v as u32 as usize - 1].at..].as_ptr());
+                prefetch(self.all.rows[v as u32 as usize - 1].text(&self.all.text).as_ptr());
             }
         }
         'row: for r in &some.rows {
-            let (m, mut p) = (&some.text[r.at..][..r.len as usize], r.hash as usize & mask);
+            let (m, mut p) = (r.text(&some.text), r.hash as usize & mask);
             while (look || note) && self.places[p] != 0 {
                 let v = self.places[p];
                 if look && v >> 32 == r.hash as u64 {
                     let old = &mut self.all.rows[v as u32 as usize - 1];
-                    if self.all.text[old.at..][..old.len as usize] == *m {
+                    if old.text(&self.all.text) == m {
                         old.score = join(old.score, r.score);
                         continue 'row;
                     }
@@ -877,13 +906,10 @@ impl Union {
             if note {
                 self.places[p] = (r.hash as u64) << 32 | (self.all.rows.len() + 1) as u64;
             }
-            let at = self.all.text.len();
-            self.all.text.extend_from_slice(m);
-            self.all.rows.push(Row { at, ..*r });
+            self.all.add(r.score, r.hash, |t| t.extend_from_slice(m));
         }
         worked(some.rows.len() as u32 * 2);
-        some.rows.clear();
-        some.text.clear();
+        some.clear();
     }
 }
 /// Results up to this size are made by adding one member after the other.
@@ -927,7 +953,13 @@ fn combine(c: &mut Ctx, a: Args, op: Op, keep: bool) -> Res {
         _ => x.max(y),
     };
     let (rows, new) = from_many(c, &a[from..from + n], v, |src| {
-        let mut all = Rows::default();
+        let some = |s: &Option<Source>| s.as_ref().map_or(0, |s| s.len());
+        let most = match op {
+            Op::Inter => src.iter().map(some).min().unwrap_or(0),
+            Op::Diff => some(&src[0]),
+            Op::Union => 0,
+        };
+        let mut all = Rows::room(most);
         match op {
             Op::Inter => inter(src, |m, s| {
                 all.push(m, s.iter().zip(&weights).map(|(s, w)| real(s * w)).reduce(join).unwrap());

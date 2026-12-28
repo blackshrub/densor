@@ -9,7 +9,7 @@ use crate::manifest::{Manifest, Place};
 use crate::replay::{self, End, Runner};
 use crate::save::STOPPED;
 use crate::server::{Server, gate, helper, srv};
-use crate::{clock, config, latency, log, memory, repl, rewrite, save, script, text};
+use crate::{clock, config, files, latency, log, memory, repl, rewrite, save, script, text};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::Error;
@@ -591,7 +591,7 @@ impl Log {
             self.put_in_place(state, at, &tmp, rdb)
         });
         if r.is_err() {
-            let _ = fs::remove_file(&tmp);
+            let _ = files::remove(&tmp);
             if state == WAIT {
                 self.abandon(me);
             }
@@ -659,7 +659,7 @@ impl Log {
             l.save(&p)
         };
         if let Err(e) = all() {
-            made.iter().for_each(|m| drop(fs::remove_file(m)));
+            made.iter().for_each(|m| drop(files::remove(m)));
             return Err(e);
         }
         f.list = l;
@@ -693,7 +693,7 @@ impl Log {
         }
         let f = self.files.lock().unwrap();
         let name = f.place.temp_incr();
-        if fs::remove_file(f.place.file(&name)).is_ok() {
+        if files::remove(f.place.file(&name)).is_ok() {
             log::note(&format!("Removing the temp incr aof file {name} in the background"));
         }
         drop(f);
@@ -720,7 +720,7 @@ impl Log {
         }
         for h in &old {
             log::note(&format!("Removing the history file {} in the background", h.name));
-            let _ = fs::remove_file(p.file(&h.name));
+            let _ = files::remove(p.file(&h.name));
         }
         let mut f = self.files.lock().unwrap();
         f.list.history.retain(|h| !old.contains(h));
@@ -934,7 +934,7 @@ impl Log {
             log::note(&format!("There is no log yet. {} becomes its base file {name}", dump.display()));
             // Later saves get a new file, so this one can have two names.
             let to = p.file(&name);
-            let _ = fs::remove_file(&to);
+            let _ = files::remove(&to);
             return fs::hard_link(&dump, &to)
                 .or_else(|_| {
                     fs::copy(&dump, &to)?;

@@ -51,8 +51,8 @@ thread_local! {
     static OPEN: Cell<bool> = const { Cell::new(false) };
     /// What it does is squeezed into the work of another request on this thread, whose locks it must not wait for.
     static NESTED: Cell<bool> = const { Cell::new(false) };
-    /// Work done since the last look at the clock, in steps.
-    static STEPS: Cell<u32> = const { Cell::new(0) };
+    /// Work done since the last look at the clock, in steps, and how many of them come before the next one.
+    static STEPS: Cell<(u32, u32)> = const { Cell::new((0, 256)) };
     /// It is one of `long`.
     static LONG: Cell<bool> = const { Cell::new(false) };
 }
@@ -75,16 +75,30 @@ pub fn nested(on: bool) -> bool {
 /// lock stays valid memory, but may be out of date afterwards.
 #[inline(always)]
 pub fn worked(steps: u32) {
-    let n = STEPS.get() + steps;
-    STEPS.set(n);
-    if n >= 256 {
+    let (n, most) = STEPS.get();
+    STEPS.set((n + steps, most));
+    if n + steps >= most {
         breathe();
     }
 }
-/// The same after more work.
+/// The steps since the last look took `much` times as long as they should: the next look comes sooner or later.
+pub fn pace(much: f64) {
+    let most = STEPS.get().1 as f64 / much.max(0.5);
+    STEPS.set((0, most.clamp(8.0, 1024.0) as u32));
+}
+/// So many times the same, made in steps.
+pub fn filled<T: Copy>(x: T, n: usize) -> Vec<T> {
+    let (mut v, step) = (Vec::with_capacity(n), (16 << 10) / size_of::<T>());
+    while v.len() < n {
+        v.resize((v.len() + step).min(n), x);
+        worked(32);
+    }
+    v
+}
+/// Like `worked`, after more work.
 #[cold]
 pub fn breathe() {
-    STEPS.set(0);
+    STEPS.set((0, STEPS.get().1));
     if OPEN.get()
         && let Some(f) = MEANWHILE.get()
     {
@@ -145,6 +159,7 @@ impl Epochs {
     }
     /// Start of a turn. Waits while another thread has stopped the world.
     #[inline]
+    #[cfg_attr(feature = "steps", track_caller)]
     pub fn enter(&self, id: usize) {
         debug_assert!(!NESTED.get(), "a turn inside of a turn");
         TURN.set((self, id));
@@ -152,6 +167,7 @@ impl Epochs {
             // The exchange is a full fence: every later load sees what was unlinked before this mark was visible.
             self.marks[id].0.store(self.now.load(Relaxed), SeqCst);
             if !self.stop.load(SeqCst) {
+                steps::begins();
                 return;
             }
             self.marks[id].0.store(AWAY, SeqCst);
@@ -164,9 +180,11 @@ impl Epochs {
     #[inline]
     pub fn leave(&self, id: usize) {
         self.marks[id].0.store(AWAY, Release);
+        steps::ends();
         TURN.set((std::ptr::null(), 0));
     }
     /// The turn that this thread is in already, or a new one until the guard is dropped.
+    #[cfg_attr(feature = "steps", track_caller)]
     pub fn turn(&self, id: usize) -> Turn<'_> {
         let new = TURN.get().0.is_null();
         if new {

@@ -508,7 +508,7 @@ const REPL: [(&str, f64); 5] =
 
 impl State {
     fn new(functions: bool) -> State {
-        let mut vm = Vm::new(Limits { hook_interval: 10_000, ..Limits::default() });
+        let mut vm = Vm::new(Limits { hook_interval: 2_000, ..Limits::default() });
         vm.seed_random(clock::now_us() as i32 ^ clock::ticks() as i32);
         let mut name = |s: &str| {
             let v = vm.string(s.as_bytes());
@@ -948,7 +948,7 @@ impl Run {
     }
 }
 impl Host for Run {
-    /// Comes about every ten thousand instructions.
+    /// Comes about every two thousand instructions.
     fn on_hook(&mut self) -> Result<(), String> {
         if !self.busy {
             // Others may use a part of the time, which does not count for this script.

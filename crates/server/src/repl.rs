@@ -6,6 +6,7 @@ use crate::client::{Client, Info, state};
 use crate::cluster::Address;
 use crate::exec::{Ctx, Res, Thread, Why};
 use crate::feed::{self, Reader};
+use crate::files::{self, Nameless};
 use crate::interest::Waiter;
 use crate::link::{self, linked};
 use crate::net::{self, Mail};
@@ -215,7 +216,7 @@ impl Side {
 #[derive(Clone)]
 enum Piece {
     Bytes(Arc<[u8]>),
-    File(Arc<File>, u64),
+    File(Arc<Nameless>, u64),
     /// Nothing is missing any more.
     End,
     Failed,
@@ -967,7 +968,7 @@ fn copy(list: &[Arc<Copy>], direct: bool) -> Result<(), String> {
     } else {
         file_copy(&write, &alone).map(|(f, size)| {
             give(Piece::Bytes(format!("${size}\r\n").into_bytes().into()));
-            give(Piece::File(Arc::new(f), size));
+            give(Piece::File(Arc::new(Nameless::new(f)), size));
         })
     };
     sv.store.end_snapshot(me, snap);
@@ -978,16 +979,15 @@ fn file_copy(
     write: &dyn Fn(save::Put) -> Result<(), String>,
     alone: &(dyn Fn() -> bool + Sync),
 ) -> Result<(File, u64), String> {
-    use std::io::Write;
     let name = format!("temp-{}.copy.rdb", std::process::id());
     let why = |e: std::io::Error| text::os(&e);
-    let mut f = File::options().read(true).write(true).create(true).truncate(true).open(&name).map_err(why)?;
+    let f = File::options().read(true).write(true).create(true).truncate(true).open(&name).map_err(why)?;
     std::fs::remove_file(&name).map_err(why)?;
     let mut size = 0;
     write(&mut |b| {
         alone();
         size += b.len() as u64;
-        f.write_all(b)
+        files::write(&f, b, size - b.len() as u64)
     })?;
     Ok((f, size))
 }

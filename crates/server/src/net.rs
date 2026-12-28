@@ -325,6 +325,8 @@ pub struct Worker {
     debt: i64,
     /// There may be more to clean.
     cleans: bool,
+    /// Something happened when it waited last.
+    busy: bool,
     /// For one that works in the middle of a request: when its time is over, and when the parked clients are to try
     /// again, in ticks.
     until: u64,
@@ -345,30 +347,66 @@ struct Helpers {
 }
 /// So many requests may be on their way at the same time on one thread, besides the first.
 const LEVELS: usize = 3;
-/// Microseconds that a long request works before others get as many.
+/// Microseconds that a long request works before others get as many, also when nothing tells that somebody waits.
 const SHARE: f64 = 250.0;
+/// Without io_uring only a call can tell that. It also gets that much time between two turns of others.
+const LOOKS: f64 = 50.0;
+/// Microseconds from one look to the next.
+const OFTEN: f64 = 10.0;
+/// Microseconds of a short wait, and how many of them follow after work.
+const SHORT: u64 = 500;
+const SHORT_WAITS: u64 = 10;
 thread_local! {
     /// A second worker for the same clients, for the time that a slow script keeps the first one. It only says so.
     static SECOND: RefCell<Option<Box<Worker>>> = const { RefCell::new(None) };
     static HELPERS: RefCell<Helpers> = const { RefCell::new(Helpers { free: vec![], level: 0, make: None }) };
     /// When the request that runs now began, in ticks, and `exec::lent` at that time.
     static BEGAN: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
-    /// When others were served last.
-    static SERVED: Cell<u64> = const { Cell::new(0) };
+    /// When others were served last, and how long that took.
+    static SERVED: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    /// When a long request looked last whether others wait.
+    static LOOKED: Cell<u64> = const { Cell::new(0) };
+    /// The clients of this thread and its number.
+    static MINE: RefCell<Option<(Rc<RefCell<Conns>>, usize)>> = const { RefCell::new(None) };
     /// Helpers were at work since the first worker looked after what they left.
     static HELPED: Cell<bool> = const { Cell::new(false) };
+}
+/// Whether something came for this thread since it last looked, `since` ticks ago.
+fn has_news(since: u64) -> bool {
+    MINE.with_borrow(|m| {
+        let Some((l, id)) = m else { return false };
+        let Ok(mut l) = l.try_borrow_mut() else { return false };
+        steps::looks_free();
+        let came = l.ring.as_mut().map(|r| r.news());
+        came.unwrap_or_else(|| since > (clock::rate() * LOOKS) as u64)
+            || !l.flows.is_empty()
+            || srv().mail[*id].full.load(Relaxed)
+    })
+}
+/// Whether others wait for this thread, which began with something `us` microseconds ago or earlier.
+pub fn others_wait(began: u64, us: f64) -> bool {
+    let since = clock::ticks().wrapping_sub(began);
+    since > (clock::rate() * us) as u64 && has_news(since)
 }
 /// Uses the time in the middle of a request for the other clients of this thread. True when there was something to do.
 pub fn serve_others(p: Pause) -> bool {
     let (sv, now) = (srv(), clock::ticks());
     let share = (clock::rate() * SHARE) as u64;
-    let (began, lent) = BEGAN.get();
-    if p == Pause::Works && now.wrapping_sub(began.max(SERVED.get())) < share {
-        return false;
+    let ((began, lent), (served, took)) = (BEGAN.get(), SERVED.get());
+    if p == Pause::Works {
+        epoch::pace(now.wrapping_sub(LOOKED.replace(now)) as f64 / (clock::rate() * OFTEN));
+        // Others go first as soon as something came for them. In between the long request gets as much time as they took,
+        // but not more than they can wait for.
+        let took = took.min((clock::rate() * LOOKS) as u64);
+        let (since, took) = if served > began { (now - served, took) } else { (now.wrapping_sub(began), 0) };
+        if since < share && (since < took || !has_news(since)) {
+            return false;
+        }
     }
     if p == Pause::Waits || sv.has(gate::BUSY | gate::LOADING) {
-        SERVED.set(now);
-        return answer_others();
+        let served = answer_others();
+        SERVED.set((clock::ticks(), 0));
+        return served;
     }
     if sv.store.epochs.stopping() {
         // The sooner this request is over, the sooner everybody goes on.
@@ -396,7 +434,8 @@ pub fn serve_others(p: Pause) -> bool {
     epoch::open(open);
     let end = clock::ticks();
     BEGAN.set((began, lent));
-    SERVED.set(end);
+    SERVED.set((end, end.wrapping_sub(now)));
+    LOOKED.set(end);
     HELPED.set(true);
     exec::set_lent(before + end.wrapping_sub(now));
     let served = w.turns != turns;
@@ -474,6 +513,7 @@ impl Worker {
             worked: 0,
             debt: 0,
             cleans: false,
+            busy: false,
             until: 0,
             again: 0,
             stop: false,
@@ -492,6 +532,7 @@ impl Worker {
             };
             HELPERS.with_borrow_mut(|h| h.make = Some(Box::new(make)));
         }
+        MINE.set(Some((self.conns.clone(), self.t.id)));
         epoch::meanwhile(serve_others);
         while !self.stop {
             self.round(1000);
@@ -603,14 +644,16 @@ impl Worker {
             self.turn(|w| w.unpark());
         }
         steps::mark();
-        if !self.t.aside && !self.conns().flows.is_empty() {
-            self.turn(|w| w.next_page());
-        }
-        steps::mark();
         if self.rings {
             self.reports();
         } else {
             self.events(n);
+        }
+        steps::mark();
+        if !self.t.aside && !self.conns().flows.is_empty() {
+            // What is ready goes out before the next page of a long reply is made.
+            self.flush();
+            self.turn(|w| w.next_page());
         }
         steps::mark();
         if self.began > self.looks && !self.t.aside && !self.copies {
@@ -777,19 +820,39 @@ impl Worker {
         let news = mb.full.load(SeqCst) || self.cleans || parked || (self.copies && news());
         let most = if news { 0 } else { most };
         steps::look();
-        let n = if self.rings {
-            let mut l = self.conns();
-            let r = l.ring();
-            r.enter(if most == 0 || r.len() > 0 { Wait::Look } else { Wait::For(most) });
-            r.len()
-        } else {
-            let e = &mut self.events;
-            // SAFETY: the buffer has room for this many events.
-            unsafe { libc::epoll_wait(self.poll, e.as_mut_ptr(), e.len() as i32, most as i32) }.max(0) as usize
-        };
+        // Requests often come close behind each other. When nothing is to happen for longer, the processor goes so deep
+        // asleep that it needs 0.1 to 0.2 ms to wake up. So the first waits after some work are short.
+        let mut short = if self.busy && most > SHORT_WAITS * SHORT / 1000 { SHORT_WAITS } else { 0 };
+        let mut n = 0;
+        while short > 0 && n == 0 {
+            n = self.wait(SHORT);
+            short -= 1;
+        }
+        if n == 0 {
+            n = self.wait(most * 1000);
+        }
+        self.busy = n > 0;
         steps::looked();
         mb.sleeps.store(false, SeqCst);
         n
+    }
+    /// Waits for something, at most so many microseconds. Tells how many events there are.
+    fn wait(&mut self, us: u64) -> usize {
+        if self.rings {
+            let mut l = self.conns();
+            let r = l.ring();
+            r.enter(if us == 0 || r.len() > 0 { Wait::Look } else { Wait::For(us) });
+            return r.len();
+        }
+        let (e, n) = (self.events.as_mut_ptr(), self.events.len() as i32);
+        if us % 1000 == 0 {
+            // SAFETY: the buffer has room for this many events.
+            return unsafe { libc::epoll_wait(self.poll, e, n, (us / 1000) as i32) }.max(0) as usize;
+        }
+        let t = libc::timespec { tv_sec: 0, tv_nsec: us as i64 * 1000 };
+        // SAFETY: as above, and the time lives long enough. An older system does not know this call and gives an error.
+        let r = unsafe { libc::syscall(libc::SYS_epoll_pwait2, self.poll, e, n, &t, std::ptr::null::<u8>(), 0) };
+        r.max(0) as usize
     }
     /// Hands over the replies that wait for the next call into the system.
     fn flush(&mut self) {
@@ -1669,7 +1732,7 @@ impl Worker {
         if c.out.b.capacity() == 0 {
             c.out.b = self.page();
         }
-        let much = c.out.b.len() + TURN;
+        let (much, start) = (c.out.b.len() + TURN, clock::ticks());
         let mut args = std::mem::take(&mut self.args);
         let mut batch = std::mem::take(&mut self.batch);
         // From here on others can be served whenever a request waits or takes long.
@@ -1731,6 +1794,9 @@ impl Worker {
                 }
             }
             self.t.last = 0;
+            if at < data.len() && !c.stopped() && others_wait(start, 2.0 * LOOKS) {
+                c.flow = Some(Box::default());
+            }
             if c.stopped() || at != next {
                 break;
             }
@@ -1807,8 +1873,13 @@ impl Worker {
         (c.net.need, c.net.head) = (0, 0);
         // Clients that did not log in may send small requests only.
         let limit = if c.authed { config::MAX_BULK.size() } else { 16 << 10 };
-        let mut at = 0;
+        let (mut at, mut n, start) = (0, 0, clock::ticks());
         while at < data.len() && c.flags & state::STOPPED == 0 {
+            n += 1;
+            if n % 32 == 0 && others_wait(start, 2.0 * LOOKS) {
+                c.flow = Some(Box::default());
+                break;
+            }
             if at > 0 && self.is_over() {
                 c.flags |= state::LATER;
                 self.put_aside(c);

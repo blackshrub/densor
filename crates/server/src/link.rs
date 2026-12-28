@@ -11,7 +11,7 @@ use crate::replay::Runner;
 use crate::resp::{Limits, Parsed, encode, parse};
 use crate::server::{gate, helper, random_name, srv};
 use crate::tls::Session;
-use crate::{clock, config, cron, feed, log, memory, save, script, text};
+use crate::{clock, config, cron, feed, files, log, memory, save, script, text};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Write};
@@ -1123,8 +1123,8 @@ impl Wire {
         let file = file.map(|tmp| {
             let to = save::paths().0;
             sv.group.puts_aside(&to.to_string_lossy());
-            std::fs::rename(&tmp, &to).map(|()| to.clone()).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
+            files::rename(&tmp, &to).map(|()| to.clone()).map_err(|e| {
+                let _ = files::remove(&tmp);
                 Stop::Lost(format!(
                     "Failed trying to rename the temp DB into {} in MASTER <-> REPLICA synchronization: {}",
                     to.display(),
@@ -1151,7 +1151,7 @@ impl Wire {
             })
         });
         if r.is_err() {
-            let _ = std::fs::remove_file(&name);
+            let _ = files::remove(&name);
         }
         r.map(|()| name.into())
     }
@@ -1317,7 +1317,7 @@ impl Wire {
             && save::points().is_empty()
         {
             log::note("Removing the RDB file obtained from the master. This replica has persistence disabled");
-            let _ = std::fs::remove_file(f);
+            let _ = files::remove(f);
         }
         // Who waits for keys that are other ones now hears about it.
         sv.store.epochs.enter(me);

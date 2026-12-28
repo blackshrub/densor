@@ -2,7 +2,7 @@
 //! no header per entry, and a copy for a snapshot shares every bucket until it is changed.
 use crate::bytes::{Item, Rng, get_score, get_var, skip_item};
 use crate::chunk::{Chunk, TIMED};
-use crate::epoch::worked;
+use crate::epoch::{filled, worked};
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -126,7 +126,7 @@ impl<S: Shape> Dict<S> {
         let buckets = (b.len() as u64).div_ceil(BYTES).max((n as u64).div_ceil(ENTRIES)).min(n as u64).max(1) as usize;
         let mut d = Dict { pages: vec![], buckets, len: n as u64, bytes: b.len() as u64, ..Self::new() };
         // Entries and bytes of each bucket first, and where each entry goes.
-        let (mut sizes, mut to, mut at) = (vec![(0u32, 0usize); buckets], Vec::with_capacity(n), 0);
+        let (mut sizes, mut to, mut at) = (filled((0u32, 0usize), buckets), Vec::with_capacity(n), 0);
         while at < b.len() {
             let (i, end) = (d.index(S::hash(b, at)), S::end(b, at, false));
             sizes[i].0 += 1;
@@ -136,13 +136,15 @@ impl<S: Shape> Dict<S> {
             worked(1);
         }
         debug_assert_eq!(to.len(), n);
-        let mut end = 0;
-        let start = |s: &(u32, usize)| {
-            end += s.1;
-            end - s.1
-        };
-        let mut next: Vec<usize> = sizes.iter().map(start).collect();
-        let (mut sorted, mut at) = (vec![0; b.len()], 0);
+        let (mut next, mut end) = (Vec::with_capacity(buckets), 0);
+        for some in sizes.chunks(256) {
+            next.extend(some.iter().map(|s| {
+                end += s.1;
+                end - s.1
+            }));
+            worked(8);
+        }
+        let (mut sorted, mut at) = (filled(0, b.len()), 0);
         for i in to {
             let (end, p) = (S::end(b, at, false), &mut next[i as usize]);
             sorted[*p..*p + end - at].copy_from_slice(&b[at..end]);

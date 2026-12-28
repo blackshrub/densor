@@ -311,11 +311,13 @@ impl Default for ZSet {
 }
 impl ZSet {
     /// A large set of rows that are in order, with each member once: score, member as `Item::put` writes it, its hash.
-    pub fn of<'a>(rows: impl Iterator<Item = (f64, &'a [u8], u32)>, enc: u8) -> ZSet {
+    pub fn of<'a>(rows: impl ExactSizeIterator<Item = (f64, &'a [u8], u32)>, bytes: usize, enc: u8) -> ZSet {
         // As full as pieces that are filled from the end.
         const BYTES: usize = Ranked::BYTES * 9 / 10;
         const MOST: usize = 115;
-        let (mut seq, mut index, mut b, mut n) = (Seq::default(), vec![], Vec::with_capacity(BYTES), 0);
+        // An entry of the index has a hash and the score as well.
+        let index = Vec::with_capacity(bytes + rows.len() * 13);
+        let (mut seq, mut index, mut b, mut n) = (Seq::default(), index, Vec::with_capacity(BYTES), 0);
         for (score, m, h) in rows {
             if n == MOST || n > 0 && b.len() + m.len() + 9 > BYTES {
                 seq.insert_piece(None, Chunk::new(&b, n));
@@ -489,7 +491,7 @@ mod tests {
                     (s as f64, b, x.hash())
                 })
                 .collect();
-            let mut z = ZSet::of(rows.iter().map(|(s, b, h)| (*s, &b[..], *h)), 0);
+            let mut z = ZSet::of(rows.iter().map(|(s, b, h)| (*s, &b[..], *h)), 0, 0);
             for i in 0..n * 2 {
                 if i % n == 0 {
                     let (order, mut all) = (sorted(&m), vec![]);

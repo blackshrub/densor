@@ -59,7 +59,7 @@ pub enum Wait {
     No,
     /// Also takes what is there.
     Look,
-    /// Waits for something, at most so many milliseconds.
+    /// Waits for something, at most so many microseconds.
     For(u64),
 }
 /// Output on its way to a client. The system reads the bytes at any time until it reports them as sent.
@@ -132,6 +132,7 @@ impl Ring {
         let io = IoUring::builder()
             .setup_single_issuer()
             .setup_defer_taskrun()
+            .setup_taskrun_flag()
             .setup_submit_all()
             .setup_cqsize(REPORTS)
             .build(QUEUE)?;
@@ -211,8 +212,8 @@ impl Ring {
             Wait::No => s.submit(),
             // SAFETY: a plain call without an argument.
             Wait::Look => unsafe { s.enter::<libc::sigset_t>(n as u32, 0, GETEVENTS, None) },
-            Wait::For(ms) => {
-                let t = Timespec::new().sec(ms / 1000).nsec((ms % 1000) as u32 * 1_000_000);
+            Wait::For(us) => {
+                let t = Timespec::new().sec(us / 1_000_000).nsec((us % 1_000_000) as u32 * 1000);
                 s.submit_with_args(1, &SubmitArgs::new().timespec(&t))
             }
         };
@@ -225,6 +226,10 @@ impl Ring {
         self.todo.extend(self.io.completion().map(|c| (c.user_data(), c.result(), c.flags())));
         self.came += (self.todo.len() - before) as u64;
         self.queued = self.io.submission().len();
+    }
+    /// Whether something happened since the last call, without a call.
+    pub fn news(&mut self) -> bool {
+        !self.todo.is_empty() || self.io.submission().taskrun() || !self.io.completion().is_empty()
     }
     /// Reports that wait.
     pub fn len(&self) -> usize {

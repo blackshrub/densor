@@ -1047,15 +1047,23 @@ fn a_script_and_a_new_log_keep_nobody_waiting() {
 /// a member from one set to the other and back, which the long commands must see in exactly one of them.
 #[test]
 fn a_long_request_delays_only_its_sender() {
-    let s = Server::start(&["--threads", "1"]);
+    scope(|x| {
+        x.spawn(|| delays_only_its_sender("io_uring"));
+        x.spawn(|| delays_only_its_sender("epoll"));
+    });
+}
+fn delays_only_its_sender(how: &str) {
+    let s = Server::start(&["--threads", "1", "--event-loop", how]);
     let mut c = s.client();
+    c.ask(&["eval", "for i = 1, 300000 do redis.call('set', 'key:' .. i, i) end", "0"]);
     for k in ["a", "b"] {
         let fill = "for i = 1, 200000, 1000 do local t = {} for j = i, i + 999 do t[#t + 1] = j t[#t + 1] = \
                     KEYS[1] .. j end redis.call('zadd', KEYS[1], unpack(t)) end return redis.call('zcard', KEYS[1])";
         assert_eq!(c.ask(&["eval", fill, "1", k]), "200000");
     }
     c.ask(&["zadd", "a", "7", "it"]);
-    let long: [(&[&str], &str); 5] = [
+    let long: [(&[&str], &str); 6] = [
+        (&["keys", "nobody:*"], ""),
         (&["zunionstore", "sum", "2", "a", "b"], "400001"),
         (&["zunionstore", "sum", "2", "b", "a", "aggregate", "max"], "400001"),
         (&["sort", "b", "alpha", "limit", "0", "200000", "store", "sorted"], "200000"),

@@ -5,7 +5,7 @@
 use crate::crew::Crew;
 use crate::exec::Thread;
 use crate::server::{gate, helper, srv};
-use crate::{clock, cmd, config, feed, latency, log, memory, repl, script, text};
+use crate::{clock, cmd, config, feed, files, latency, log, memory, repl, script, text};
 use densor_rdb::{self as rdb, Access, Error, Options, StreamId, StreamRef, Target, ValueRef, Writer};
 use densor_store::bytes::Item;
 use densor_store::db::Store;
@@ -447,6 +447,8 @@ pub fn each_part<F: Form>(
         let _count = memory::Counted::new();
         let mut p = new();
         let mut go = true;
+        // Somebody who serves clients may wait for this processor.
+        let (share, mut last) = ((clock::rate() * 50.0) as u64, clock::ticks());
         while go && !ends() {
             let mut n = 0;
             go = snap.next(&sv.store, |db, r, v| {
@@ -454,6 +456,10 @@ pub fn each_part<F: Form>(
                     fail(e);
                 }
                 n += 1;
+                if clock::ticks().wrapping_sub(last) > share {
+                    std::thread::yield_now();
+                    last = clock::ticks();
+                }
                 if delay != 0 {
                     pause(delay, &ends);
                 }
@@ -532,12 +538,7 @@ impl NewFile {
     }
     /// Fills a place.
     fn write(&self, b: &[u8], at: u64) -> io::Result<()> {
-        use std::os::{fd::AsRawFd, unix::fs::FileExt};
-        self.file.write_all_at(b, at)?;
-        let (fd, at, n) = (self.file.as_raw_fd(), at as i64, b.len() as i64);
-        // SAFETY: starts to write back a part of our file. Without this the end takes long.
-        unsafe { libc::sync_file_range(fd, at, n, libc::SYNC_FILE_RANGE_WRITE) };
-        Ok(())
+        files::write(&self.file, b, at)
     }
 }
 /// Writes a file through a second name, so that the old one stays whole until the new one is.
@@ -557,14 +558,14 @@ pub fn replace<R>(to: &PathBuf, tmp: &PathBuf, f: impl FnOnce(&NewFile) -> Resul
         Ok(r)
     });
     if r.is_err() {
-        let _ = std::fs::remove_file(tmp);
+        let _ = files::remove(tmp);
     }
     r
 }
 /// Gives a file its name, for good.
 fn rename(from: &PathBuf, to: &PathBuf) -> Result<(), String> {
     let dir = to.parent().filter(|p| !p.as_os_str().is_empty()).map_or(PathBuf::from("."), |p| p.into());
-    std::fs::rename(from, to).and_then(|()| std::fs::File::open(dir)?.sync_all()).map_err(|e| text::os(&e))
+    files::rename(from, to).and_then(|()| std::fs::File::open(dir)?.sync_all()).map_err(|e| text::os(&e))
 }
 /// Saves with a snapshot and so many threads. The caller began the job and is thread `me`, which holds no locks.
 fn save(me: usize, threads: usize) -> Result<(), String> {
@@ -586,7 +587,7 @@ fn save(me: usize, threads: usize) -> Result<(), String> {
         let _one = LAST_STEP.lock().unwrap();
         let r = if stop.load(SeqCst) { Err(STOPPED.into()) } else { rename(&tmp, &to) };
         if r.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = files::remove(&tmp);
         }
         r
     });

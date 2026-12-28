@@ -38,8 +38,9 @@ const FRESH: u64 = 2000;
 const CLASSES: usize = 256 * 8;
 /// The first dictionary of a class is made from this many bytes, later ones each time from 8 times as many.
 const FIRST: u64 = 2 << 20;
-/// So many bytes of a large value are packed at a time: its lock is held.
-const VISIT: isize = 48 << 10;
+/// So many bytes of a large value are packed at a time, which takes some 50 microseconds: whoever wants to change a key
+/// near it has to wait for that long.
+const VISIT: isize = 6 << 10;
 /// An open block with this many bytes is taken from its thread when most of them are dead, or when they could be packed
 /// and nothing was added for so many milliseconds.
 const STALE: u64 = 64 << 10;
@@ -306,9 +307,10 @@ impl State {
     }
     /// Between two steps of the background thread, where it holds no lock.
     fn breathe(&self) {
-        let n = self.pause.load(Relaxed);
-        if n != 0 {
-            std::thread::sleep(Duration::from_micros(n as u64));
+        match self.pause.load(Relaxed) {
+            // Somebody who serves clients may wait for this processor.
+            0 => std::thread::yield_now(),
+            n => std::thread::sleep(Duration::from_micros(n as u64)),
         }
     }
     pub(crate) fn version(&self) -> u32 {
@@ -694,7 +696,13 @@ impl Store {
             None => {}
         }
         self.tidy.breathe();
-        did |= self.next_object(l, now, VISIT, false);
+        for _ in 0..8 {
+            if !self.next_object(l, now, VISIT, false) {
+                break;
+            }
+            did = true;
+            self.tidy.breathe();
+        }
         if !did && !self.tidy.lessons.lock().unwrap().is_empty() {
             // There will be work soon.
             std::thread::sleep(Duration::from_millis(1));
@@ -735,7 +743,7 @@ impl Store {
                 let (b, look) = match job {
                     Some(Job::Clean(b)) => (b, false),
                     Some(Job::Look(b)) => (b, true),
-                    _ => return what.pack && self.next_object(l, now, VISIT / 4, what.now),
+                    _ => return what.pack && self.next_object(l, now, VISIT, what.now),
                 };
                 let Some(t) = Task::new(self, b, look, now, false) else { return true };
                 t
