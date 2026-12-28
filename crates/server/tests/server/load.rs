@@ -204,7 +204,10 @@ fn a_replica_hears_what_its_primary_left_out() {
     assert_eq!(s.client().ask(&["save"]), "OK");
     s.args.extend(["--maxmemory", "12mb", "--maxmemory-policy", "allkeys-lru"].map(String::from));
     s.crash();
-    assert_ne!(s.info("evicted_keys"), "0");
-    assert_eq!(copies(&s), (once(), never()), "keys went");
+    until("keys go", || s.info("evicted_keys") != "0");
+    // Nobody heard of keys that went while the file was read, so the replica gets everything. When the values were not
+    // packed before the end of the file, all of them go afterwards, and it hears of each.
+    let how = copies(&s);
+    assert!(how == (once(), never()) || how == (never(), once()), "{how:?}");
     assert_ne!(r.client().ask(&["dbsize"]), "150000");
 }

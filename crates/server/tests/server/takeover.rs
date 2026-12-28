@@ -125,6 +125,32 @@ fn commands_go_on_without_the_other_server() {
     assert_eq!(new.info("takeover_state"), "cut_off");
     assert!(!c.ask(&["get", "there"]).contains("answer"));
 }
+/// A long command serves other clients in between. What they ask for may be a key that it keeps locked itself.
+#[test]
+fn nobody_waits_for_the_request_below() {
+    let old = TcpListener::bind("127.0.0.1:0").unwrap();
+    let from = old.local_addr().unwrap().to_string();
+    let new = Server::start(&["--threads", "1", "--takeover", &from]);
+    for k in ["to", "a", "b"] {
+        assert_eq!(new.client().ask(&["set", k, &"x".repeat(4 << 20)]), "OK");
+    }
+    let between = AtomicUsize::new(0);
+    let again = |i: usize, c: &mut Client| {
+        if i > 0 {
+            assert_eq!(c.ask(&["exists", "to"]), "1");
+            between.fetch_add(1, SeqCst);
+        } else {
+            sleep(Duration::from_millis(1));
+            c.ask(&["get", "a"]);
+        }
+    };
+    meanwhile(&new, again, || {
+        let mut c = new.client();
+        (0..60).for_each(|_| assert_eq!(c.ask(&["bitop", "or", "to", "a", "b"]), (4 << 20).to_string()));
+    });
+    assert!(between.into_inner() > 60);
+    assert_ne!(new.info("takeover_state"), "done");
+}
 /// Every connection of the old server is cut several times.
 #[test]
 fn a_cut_loses_nothing() {
