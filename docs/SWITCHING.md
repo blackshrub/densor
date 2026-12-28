@@ -235,8 +235,8 @@ all the time, before, meanwhile and after. One primary was killed during the mov
 
 | | Acknowledged writes | Lost | Keys compared | Different | All data here after | Longest wait of a write | The way back took |
 |---|---|---|---|---|---|---|---|
-| Valkey 9.2.2 | 143,912 | 0 | 201,816 | 0 | 3.9 s | 2.6 s | 22 ms |
-| Redis 8.12.2 | 172,335 | 0 | 201,816 | 0 | 5.8 s | 4.5 s | 276 ms |
+| Valkey 9.2.2 | 147,414 | 0 | 201,816 | 0 | 3.9 s | 3.0 s | 43 ms |
+| Redis 8.12.2 | 168,738 | 0 | 201,816 | 0 | 5.9 s | 4.5 s | 22 ms |
 
 The same with a million keys while 2,500 slots moved to another server: no difference. You can repeat all of it, there and back,
 with `bench/switch.py --cluster "valkey-server" "densor-server"`.
@@ -405,7 +405,7 @@ writes there, also when `mirror-overwrite` was on.
 
 **Tried** on 28 December 2026 with the two clusters [above](#a-cluster) and with single servers: Redis 5.0, 6.2, 7.0 and 8.12,
 Valkey 9.2, Redict 7.3, KeyDB 6.3, Dragonfly 2.2 and Kvrocks. Each got 18,000 commands of 30 kinds. Then it took the data back
-while eight clients wrote. Of 222,250 acknowledged writes in eleven trials none was lost, and of 2,851 keys none was different.
+while eight clients wrote. Of 278,096 acknowledged writes in nine trials none was lost, and no key was different.
 You can repeat it:
 
 ```sh

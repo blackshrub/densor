@@ -70,7 +70,7 @@ export const from: From[] = [
       { title: 'You change one address', note: 'In your application. The data follows, and a key comes when somebody asks for it.', run: ready, app: 'new', flow: 'in' },
       { title: 'The way back', note: 'The old cluster gets every change, and your application moves back by itself.', run: 'redis-cli -h 10.0.0.6 failover to 10.0.0.5 6379 timeout 5000', app: 'old', flow: 'out' },
     ],
-    tried: '316,247 writes on the way over and back, 0 lost, with clusters of Valkey 9.2 and Redis 8.12, two primaries killed in each. 403,632 keys compared, 0 different.',
+    tried: '316,152 writes on the way over and back, 0 lost, with clusters of Valkey 9.2 and Redis 8.12, two primaries killed in each. 403,632 keys compared, 0 different.',
     notice: 'Writes wait from step 1 until your application has the new address.',
     apart: 'Data of modules, such as JSON documents and vectors.',
   },
