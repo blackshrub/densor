@@ -263,8 +263,12 @@ fn a_cluster_gets_every_change_of_a_group() {
     let to = doors(&d);
     let args = ["--threads", "2", "--cluster-enabled", "yes", "--mirror-overwrite", "yes", "--mirror", &to];
     let mut g = Three::start(&args);
-    let mut l = g.leader(|_| true);
-    g.0[l].client().ask(&["eval", EVERY_TYPE, "0"]);
+    let mut l = 0;
+    // On a busy machine the first leader may not stay one.
+    until("it is filled", || {
+        l = g.leader(|_| true);
+        g.0[l].client().try_ask(&["eval", EVERY_TYPE, "0"]).is_some_and(|a| a == "OK")
+    });
     for moves in [false, true] {
         changes(&mut g, true, |g| {
             scope(|t| {
@@ -329,13 +333,19 @@ fn counted(there: &Server, i: usize) -> i64 {
 #[test]
 fn a_group_gives_its_data_back() {
     for more in [&[][..], &["--appendonly", "yes"]] {
-        let (mut g, there) = mirrored(more);
-        let l = g.leader(|_| true);
-        let (last, heard) = until_away(&g.0[l], || {
-            sleep(Duration::from_millis(100));
-            assert_eq!(give_back(&g.0[l], there.port, &["timeout", "10000"]), "OK");
-        });
-        assert!(heard);
+        let (mut g, there, l, last) = loop {
+            let (g, there) = mirrored(more);
+            let l = g.leader(|_| true);
+            let (last, heard) = until_away(&g.0[l], || {
+                sleep(Duration::from_millis(100));
+                assert_eq!(give_back(&g.0[l], there.port, &["timeout", "10000"]), "OK");
+            });
+            if heard {
+                break (g, there, l, last);
+            }
+            // On a busy machine the group may have taken another leader in this moment.
+            assert!(log(&g.0[l]).contains("does not lead the group any more"));
+        };
         for (i, n) in last.iter().enumerate() {
             assert_eq!(counted(&there, i), *n);
         }

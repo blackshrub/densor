@@ -1,5 +1,5 @@
 //! The server as a whole: started as a process of its own, and asked through a socket.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -1269,7 +1269,7 @@ fn who_keeps_a_key_hears_of_every_change() {
         }
         let (mut c, stop_) = (s.client(), &stop);
         t.spawn(move || {
-            let v = "y".repeat(1000);
+            let v = load::noise(1000);
             for n in 1.. {
                 c.ask(&["set", &format!("filler:{n}"), &v]);
                 if n % 30_000 == 0 {
@@ -1302,6 +1302,7 @@ fn who_keeps_a_key_hears_of_every_change() {
             })
             .collect();
         sleep(Duration::from_secs(4));
+        until("room had to be made", || s.info("evicted_keys") != "0");
         stop.store(true, Relaxed);
         keepers.into_iter().map(|k| k.join().unwrap()).collect()
     });
@@ -1319,6 +1320,70 @@ fn who_keeps_a_key_hears_of_every_change() {
     }
     println!("{kept} keys kept, evicted {}, expired {}", s.info("evicted_keys"), s.info("expired_keys"));
     assert!(kept > 0 && s.info("evicted_keys") != "0" && s.info("expired_keys") != "0");
+}
+/// Very many keys are over at the same moment. All threads remove them, and whoever has to know hears of each one once.
+#[test]
+fn all_threads_remove_what_is_over() {
+    const EACH: usize = 100_000;
+    const FEW: usize = 40;
+    const FILL: &str = "for i = 1, ARGV[2] do redis.call('set', KEYS[1] .. i, ARGV[1], 'px', 1) end";
+    let v = load::noise(100);
+    for l in ["io_uring", "epoll"] {
+        let s = Server::start(&[
+            "--event-loop",
+            l,
+            "--notify-keyspace-events",
+            "Ex",
+            "--client-output-buffer-limit",
+            "pubsub 0 0 0",
+        ]);
+        let r = Server::start(&["--replicaof", &format!("127.0.0.1 {}", s.port)]);
+        until("the copy is complete", || r.info("master_link_status") == "up");
+        let (mut c, mut news, mut knows) = (s.client(), s.client(), s.client());
+        assert_eq!(c.ask(&["debug", "set-active-expire", "0"]), "OK");
+        for part in ["a:", "b:", "c:", "d:"] {
+            c.ask(&["eval", FILL, "1", part, &v, &EACH.to_string()]);
+        }
+        let now = || std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
+        let end = now() + 1000;
+        let at = end.to_string();
+        // Some wait for something in a key that goes, and one knows what was in others.
+        let mut wait: Vec<Client> = (0..FEW)
+            .map(|i| {
+                let (mut c, k) = (s.client(), format!("stream:{i}"));
+                c.ask(&["xgroup", "create", &k, "g", "$", "mkstream"]);
+                assert_eq!(c.ask(&["pexpireat", &k, &at]), "1");
+                c.send(&["xreadgroup", "group", "g", "me", "block", "0", "streams", &k, ">"]);
+                c
+            })
+            .collect();
+        knows.ask(&["hello", "3"]);
+        assert_eq!(knows.ask(&["client", "tracking", "on"]), "OK");
+        for i in 0..FEW {
+            let k = format!("known:{i}");
+            c.ask(&["set", &k, "v", "pxat", &at]);
+            assert_eq!(knows.ask(&["get", &k]), "v");
+        }
+        news.ask(&["subscribe", "__keyevent@0__:expired"]);
+        until("all are over", || now() > end);
+        let all = 4 * EACH + 2 * FEW;
+        assert_eq!(c.ask(&["dbsize"]), all.to_string());
+        assert_eq!(c.ask(&["debug", "set-active-expire", "1"]), "OK");
+        let mut heard = HashSet::new();
+        while heard.len() < all {
+            let m = news.answer().unwrap();
+            let k = m.strip_prefix("message __keyevent@0__:expired ").expect(&m).to_string();
+            assert!(heard.insert(k), "{l}: twice: {m}");
+        }
+        assert_eq!((c.ask(&["dbsize"]), s.info("expired_keys")), ("0".into(), all.to_string()), "{l}");
+        wait.iter_mut().for_each(|c| assert!(c.answer().unwrap().starts_with("NOGROUP"), "{l}"));
+        let mut known: HashSet<String> = (0..FEW).map(|i| format!("known:{i}")).collect();
+        while !known.is_empty() {
+            let m = knows.answer().unwrap();
+            m.strip_prefix("invalidate ").expect(&m).split(' ').for_each(|k| assert!(known.remove(k), "{l}: {m}"));
+        }
+        until("the replica removed them", || r.client().ask(&["dbsize"]) == "0");
+    }
 }
 #[test]
 fn settings_files_of_others_work() {

@@ -29,7 +29,7 @@ for i = 1, 40000 do
 end
 "#;
 /// Text that cannot be packed.
-fn noise(len: usize) -> String {
+pub fn noise(len: usize) -> String {
     let mut n = 88172645463325252u64;
     let next = |_| {
         n ^= n << 13;

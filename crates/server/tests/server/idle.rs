@@ -54,6 +54,8 @@ fn a_silent_client_comes_back_as_it_was() {
         b.ask(&["select", "3"]);
         b.ask(&["set", "k", "of 3"]);
         let ids = [a.ask(&["client", "id"]), b.ask(&["client", "id"])];
+        // The list hears of a request a moment after the client has its answer.
+        until("the list is up to date", || ids.iter().all(|id| about(&mut o, id).contains(" cmd=client|id ")));
         let before = ids.each_ref().map(|id| about(&mut o, id));
         assert!(before[0].contains("name=worker-1 ") && before[0].contains(" user=anna "), "{}", before[0]);
         wait_for(&mut o, 3);

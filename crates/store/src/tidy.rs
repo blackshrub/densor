@@ -15,6 +15,7 @@ use crate::record::{
 use crate::seq::{Row, Seq};
 use crate::value::{Text, Value, View};
 use crate::zset::{Sorted, ZSet};
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
@@ -122,6 +123,8 @@ enum Job {
 /// Blocks with work, each list with the most urgent one at its end.
 #[derive(Default)]
 struct Jobs {
+    /// Nothing in them counts any more: they only have to be given back.
+    empty: Vec<u32>,
     due: Vec<u32>,
     clean: Vec<u32>,
     /// What is in them was not packed yet.
@@ -130,17 +133,18 @@ struct Jobs {
     again: Vec<u32>,
 }
 impl Jobs {
-    /// `expire`: also what only the background thread does.
-    fn next(&mut self, expire: bool, what: Help) -> Option<Job> {
+    fn next(&mut self, what: Help) -> Option<Job> {
         let pop = |on: bool, v: &mut Vec<u32>| if on { v.pop() } else { None };
-        let clean =
-            pop(expire, &mut self.due).map(Job::Expire).or_else(|| pop(what.clean, &mut self.clean).map(Job::Clean));
+        let empty = pop(what.clean, &mut self.empty).map(Job::Clean);
+        let due = empty.or_else(|| pop(what.clean, &mut self.due).map(Job::Expire));
+        let clean = due.or_else(|| pop(what.clean, &mut self.clean).map(Job::Clean));
         clean.or_else(|| pop(what.pack, &mut self.new).or_else(|| pop(what.again, &mut self.again)).map(Job::Look))
     }
 }
 /// What a thread that serves clients can do for the background thread.
 #[derive(Clone, Copy)]
 pub struct Help {
+    /// The hook hears of keys that are over, so this is only for a thread without a request.
     clean: bool,
     pack: bool,
     again: bool,
@@ -148,7 +152,7 @@ pub struct Help {
     now: bool,
 }
 impl Help {
-    /// Clear dead records away.
+    /// Remove what is over and clear dead records away.
     pub const CLEAN: Help = Help { clean: true, pack: false, again: false, now: false };
     /// Pack what was not packed yet.
     pub const PACK: Help = Help { clean: false, pack: true, again: false, now: false };
@@ -174,6 +178,9 @@ pub struct State {
     pub press: AtomicU32,
     /// Microseconds that the background thread sleeps between two steps, so that others get its core.
     pub pause: AtomicU32,
+    /// Until this moment it gives its core to nobody, in microseconds since `start`.
+    keeps: AtomicU64,
+    start: Instant,
     planned: AtomicU64,
     /// Held by the thread that makes a plan.
     planning: Mutex<()>,
@@ -232,6 +239,8 @@ impl Default for State {
             lessons: Default::default(),
             press: AtomicU32::new(0),
             pause: AtomicU32::new(0),
+            keeps: AtomicU64::new(0),
+            start: Instant::now(),
             planned: AtomicU64::new(0),
             planning: Mutex::new(()),
             many_due: AtomicBool::new(false),
@@ -307,9 +316,17 @@ impl State {
     }
     /// Between two steps of the background thread, where it holds no lock.
     fn breathe(&self) {
+        let now = || self.start.elapsed().as_micros() as u64;
         match self.pause.load(Relaxed) {
-            // Somebody who serves clients may wait for this processor.
-            0 => std::thread::yield_now(),
+            0 => {
+                // Somebody who serves clients may wait for this processor. Who needs all of it gets nearly all of it.
+                let since = now();
+                if since >= self.keeps.load(Relaxed) {
+                    std::thread::yield_now();
+                    let until = now();
+                    self.keeps.store(until + ((until - since) / 2).min(200), Relaxed);
+                }
+            }
             n => std::thread::sleep(Duration::from_micros(n as u64)),
         }
     }
@@ -332,6 +349,19 @@ fn old_class(r: &Rec) -> u16 {
     (r.prefix as u16) << 3 | r.kind() as u16
 }
 
+thread_local! {
+    /// Tells whether somebody waits for this thread, which began with something so many microseconds ago.
+    static OTHERS: Cell<Option<fn(u64) -> bool>> = const { Cell::new(None) };
+}
+/// Sets what a thread that serves clients asks in the middle of a step of `help`. When somebody waits, the step ends.
+pub fn others_wait(f: fn(u64) -> bool) {
+    OTHERS.set(Some(f))
+}
+/// Whether a step that began then has to end.
+fn is_over(since: Instant) -> bool {
+    let took = since.elapsed();
+    took > STEP || OTHERS.get().is_some_and(|f| f(took.as_micros() as u64))
+}
 /// A record found by a walk through a block.
 struct Spot {
     loc: u64,
@@ -360,7 +390,7 @@ impl Walk {
         &mut self,
         s: &Store,
         l: &mut Local,
-        want: impl Fn(&Rec) -> bool,
+        mut want: impl FnMut(&Rec) -> bool,
         mut f: impl FnMut(&mut Local, &Db, &Spot, &[u8]),
     ) -> bool {
         let since = Instant::now();
@@ -374,7 +404,12 @@ impl Walk {
             self.keys.clear();
             self.spots.clear();
             self.done = 0;
+            let mut n = 0;
             while self.at < self.end && self.spots.len() < BATCH {
+                n += 1;
+                if n % 256 == 0 && is_over(since) {
+                    break;
+                }
                 let p = s.arena.at(start + self.at);
                 prefetch(p.wrapping_add(320));
                 // SAFETY: records below `used` are complete, and the block is not released while it is claimed.
@@ -392,7 +427,7 @@ impl Walk {
         while let Some(x) = self.spots.get(self.done) {
             f(l, db, x, &self.keys[x.key.0..x.key.1]);
             self.done += 1;
-            if self.done.is_multiple_of(4) && since.elapsed() > STEP {
+            if self.done.is_multiple_of(4) && is_over(since) {
                 break;
             }
         }
@@ -404,29 +439,35 @@ impl Walk {
 pub(crate) enum Task {
     Look(Box<Looking>),
     Empty(Box<Emptying>),
+    Expire(Box<Expiring>),
 }
 impl Task {
-    /// Begins a job: claims the block to clear dead records away, or to look whether it gets smaller. None when there is
-    /// nothing to do any more. `expire`: what is over goes as well. Otherwise it is left to the background thread.
-    fn new(s: &Store, b: u32, look: bool, now: u64, expire: bool) -> Option<Task> {
+    /// Begins a job: claims the block to remove what is over, to clear dead records away, or to look whether it gets
+    /// smaller. None when there is nothing to do any more. `expire`: what is over goes on the way.
+    fn new(s: &Store, job: Job, now: u64, expire: bool) -> Option<Task> {
+        let (Job::Expire(b) | Job::Clean(b) | Job::Look(b)) = job;
         let m = s.arena.meta(b);
         let mine = s.claim(b);
-        if !mine || m.closed.load(Acquire) != 2 || m.seq.load(Acquire) == 0 {
+        // Records that are still being added are in nobody's way when others go.
+        let full = m.closed.load(Acquire) == 2 && m.seq.load(Acquire) != 0;
+        if !mine || !full && !matches!(job, Job::Expire(_)) {
             if mine {
                 s.unclaim(b);
             }
             s.tidy.tasks.fetch_sub(1, Release);
             return None;
         }
-        Some(match look {
-            true => Task::Look(Box::new(Looking::new(s, b, expire))),
-            false => Task::Empty(Box::new(Emptying::new(s, b, now.saturating_sub(FRESH), expire))),
+        Some(match job {
+            Job::Expire(_) => Task::Expire(Box::new(Expiring::new(s, b, now))),
+            Job::Clean(_) => Task::Empty(Box::new(Emptying::new(s, b, now.saturating_sub(FRESH), expire))),
+            Job::Look(_) => Task::Look(Box::new(Looking::new(s, b, expire))),
         })
     }
     /// False when it is done.
     fn step(&mut self, s: &Store, l: &mut Local, now: u64) -> bool {
         s.tidy.worked.store(now, Relaxed);
         let more = match self {
+            Task::Expire(x) => x.step(s, l),
             Task::Empty(x) => x.step(s, l, now),
             Task::Look(x) => match x.step(s, l) {
                 Next::Go => true,
@@ -443,6 +484,66 @@ impl Task {
             s.tidy.tasks.fetch_sub(1, Release);
         }
         more
+    }
+}
+/// Removes what is over in a block, and finds out when there is more of that.
+pub(crate) struct Expiring {
+    walk: Walk,
+    /// Threads may still add records that the walk does not see.
+    grows: bool,
+    now: u64,
+    /// The first moment when something else is over, and that of some records from everywhere in the block.
+    next: u64,
+    some: Vec<u64>,
+    n: usize,
+}
+impl Expiring {
+    fn new(s: &Store, b: u32, now: u64) -> Expiring {
+        let m = s.arena.meta(b);
+        // Commands that shorten an expiry from now on lower it again. If one did just now, this sees that the block is in
+        // use again, or still open.
+        m.min_exp.swap(u64::MAX, SeqCst);
+        let grows = m.closed.load(SeqCst) != 2;
+        Expiring { walk: Walk::new(s, b), grows, now, next: u64::MAX, some: vec![], n: 0 }
+    }
+    fn step(&mut self, s: &Store, l: &mut Local) -> bool {
+        let (now, b) = (self.now, self.walk.b);
+        let m = s.arena.meta(b);
+        if s.tidy.passive.load(Relaxed) {
+            // From now on the primary tells what is over. If that ends, this comes first.
+            self.next = now;
+        } else if m.seq.load(Acquire) != 0 {
+            let every = 1 + m.used.load(Relaxed) as usize / 100 / 256;
+            let Expiring { walk, next, some, n, .. } = self;
+            let next = Cell::from_mut(next);
+            let want = |r: &Rec| {
+                if r.exp > now {
+                    next.set(next.get().min(r.exp));
+                }
+                if r.has(EXP) {
+                    *n += 1;
+                    if n.is_multiple_of(every) && r.exp > now {
+                        some.push(r.exp);
+                    }
+                }
+                r.expired(now) || (r.kind() == Kind::Hash && !r.has(PACKED))
+            };
+            if walk.step(s, l, want, |l, db, x, key| next.set(next.get().min(s.expire_one(l, db, x, key, now)))) {
+                return true;
+            }
+            if !self.walk.gone && s.tidy.many_due.load(Relaxed) {
+                // With very many blocks that hold a mix of expiries, each waits until about a twentieth is due.
+                self.some.sort_unstable();
+                let much = self.some.get(self.some.len() / 20).copied().unwrap_or(self.next);
+                self.next = self.next.max(much.min(now + LATE));
+            }
+        }
+        if self.grows {
+            self.next = self.next.min(now + LATE);
+        }
+        m.min_exp.fetch_min(self.next, SeqCst);
+        s.unclaim(b);
+        false
     }
 }
 /// Moves the live records of a block elsewhere, in the best form known, and then frees the block.
@@ -578,7 +679,7 @@ impl Looking {
             x.was += r.size();
             x.could += room(code, r.exp != 0, if better { self.out.len() } else { r.vlen });
             self.done += 1;
-            if since.elapsed() > STEP {
+            if is_over(since) {
                 break;
             }
         }
@@ -684,16 +785,10 @@ impl Store {
             did = true;
         }
         self.plan(l.id, now, PLAN);
-        let job = self.next_job(now, true, Help::ALL);
+        let job = self.next_job(now, Help::ALL);
         did |= job.is_some();
-        match job {
-            Some(Job::Expire(b)) => {
-                self.expire(l, b, now);
-                self.tidy.tasks.fetch_sub(1, Release);
-            }
-            Some(Job::Clean(b)) => self.work(l, b, false, now),
-            Some(Job::Look(b)) => self.work(l, b, true, now),
-            None => {}
+        if let Some(t) = job.and_then(|job| Task::new(self, job, now, true)) {
+            self.finish(l, t, now);
         }
         self.tidy.breathe();
         for _ in 0..8 {
@@ -709,11 +804,6 @@ impl Store {
             did = true;
         }
         did
-    }
-    fn work(&self, l: &mut Local, b: u32, look: bool, now: u64) {
-        if let Some(t) = Task::new(self, b, look, now, true) {
-            self.finish(l, t, now);
-        }
     }
     fn finish(&self, l: &mut Local, mut t: Task, now: u64) {
         while t.step(self, l, now) {
@@ -734,18 +824,14 @@ impl Store {
         let mut t = match l.task.take() {
             Some(t) => t,
             None => {
-                let mut job = self.next_job(now, false, what);
+                let mut job = self.next_job(now, what);
                 if job.is_none() && what.pack && !what.clean {
                     // There may be new blocks since the last plan, which takes longer the more blocks there are.
                     self.plan(l.id, now, 1 + self.arena.top() as u64 / 1000);
-                    job = self.next_job(now, false, what);
+                    job = self.next_job(now, what);
                 }
-                let (b, look) = match job {
-                    Some(Job::Clean(b)) => (b, false),
-                    Some(Job::Look(b)) => (b, true),
-                    _ => return what.pack && self.next_object(l, now, VISIT, what.now),
-                };
-                let Some(t) = Task::new(self, b, look, now, false) else { return true };
+                let Some(job) = job else { return what.pack && self.next_object(l, now, VISIT, what.now) };
+                let Some(t) = Task::new(self, job, now, what.clean) else { return true };
                 t
             }
         };
@@ -754,10 +840,10 @@ impl Store {
         }
         true
     }
-    fn next_job(&self, now: u64, expire: bool, what: Help) -> Option<Job> {
+    fn next_job(&self, now: u64, what: Help) -> Option<Job> {
         let t = &self.tidy;
         let mut jobs = t.jobs.lock().unwrap();
-        let job = jobs.next(expire, what);
+        let job = jobs.next(what);
         if job.is_some() {
             // Whoever sees that nothing is left sees that somebody is at it.
             t.tasks.fetch_add(1, Relaxed);
@@ -888,7 +974,7 @@ impl Store {
             return;
         }
         t.planned.store(now, Relaxed);
-        let (mut new, mut again, mut cleans, mut due) = (vec![], vec![], vec![], vec![]);
+        let (mut new, mut again, mut cleans, mut due, mut empty) = (vec![], vec![], vec![], vec![], vec![]);
         // `old`: dead bytes that can be cleared away.
         let (mut used, mut dead, mut old, mut fresh) = (0, 0, 0, 0);
         // First of all: what comes while this looks around is news for the next plan.
@@ -913,8 +999,9 @@ impl Store {
             if m.claim.load(Relaxed) != 0 {
                 continue;
             }
-            if m.min_exp.load(Relaxed) <= now && !passive {
-                due.push(b);
+            let exp = m.min_exp.load(Relaxed);
+            if exp <= now && !passive {
+                due.push((exp, b));
             }
             match m.closed.load(Acquire) {
                 _ if still => continue,
@@ -939,6 +1026,10 @@ impl Store {
                 }
                 _ => {}
             }
+            if d == u {
+                empty.push(b);
+                continue;
+            }
             old += d;
             cleans.push((d * 1000 / u.max(1), d, b));
             let since = m.since.load(Relaxed);
@@ -962,9 +1053,12 @@ impl Store {
         t.dead.store(dead, Relaxed);
         t.waiting.store((new.len() + again.len()) as u32, Relaxed);
         t.many_due.store(due.len() > 64, Relaxed);
-        // More than a sixth of all bytes: garbage comes faster than one thread clears it.
+        // More than a sixth of all bytes: garbage comes faster than one thread clears it. The same when keys that are over
+        // have to wait: the longer they do, the more others help.
         let more = old.saturating_sub(used / 6 + 8 * BLOCK as u64);
-        t.press.store(if more == 0 { 0 } else { 20 + (more * 3000 / used).min(480) as u32 }, Relaxed);
+        let more = (more * 3000).checked_div(used).unwrap_or(0).min(480);
+        let waits = now.saturating_sub(due.iter().map(|x| x.0).min().unwrap_or(now)).saturating_sub(PLAN).min(2000);
+        t.press.store(if more + waits == 0 { 0 } else { 20 + more.max(waits) as u32 }, Relaxed);
         // The block that was written longest ago is looked at first: jobs are taken from the end.
         let sorted = |mut v: Vec<(u64, u32)>| {
             v.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
@@ -984,23 +1078,9 @@ impl Store {
         chosen.reverse();
         let mut jobs = t.jobs.lock().unwrap();
         t.new.store(new.len() as u32, Release);
-        *jobs = Jobs { due, clean: chosen, new: sorted(new), again: sorted(again) };
+        *jobs = Jobs { empty, due: sorted(due), clean: chosen, new: sorted(new), again: sorted(again) };
         drop(jobs);
         t.seen.store(news, Release);
-    }
-    /// Calls `f` for the records of a block that `want` picks, a few in each turn. False: the database is gone.
-    fn walk(
-        &self,
-        l: &mut Local,
-        b: u32,
-        want: impl Fn(&Rec) -> bool,
-        mut f: impl FnMut(&mut Local, &Db, &Spot, &[u8]),
-    ) -> bool {
-        let mut w = Walk::new(self, b);
-        while w.step(self, l, &want, &mut f) {
-            self.tidy.breathe();
-        }
-        !w.gone
     }
     pub(crate) fn rec(&self, loc: u64) -> Rec {
         // SAFETY: callers hold the claim of the block or the lock of the key, inside a turn.
@@ -1009,73 +1089,26 @@ impl Store {
 
     // ---- expiry
 
-    fn expire(&self, l: &mut Local, b: u32, now: u64) {
-        if !self.claim(b) {
-            return;
-        }
-        let m = self.arena.meta(b);
-        // Commands that shorten an expiry from now on lower it again.
-        m.min_exp.store(u64::MAX, SeqCst);
-        let mut later: Vec<u64> = vec![];
-        let next = std::cell::Cell::new(u64::MAX);
-        let want = |r: &Rec| {
-            if r.exp > now {
-                next.set(next.get().min(r.exp));
-            }
-            r.expired(now) || (r.kind() == Kind::Hash && !r.has(PACKED))
-        };
-        let whole = m.seq.load(Acquire) == 0
-            || self.walk(l, b, want, |l, db, s, key| {
-                let seg = db.seg_of(s.h);
-                db.lock(self, seg, false);
-                if let Some(hit) = db.segments()[seg].find_loc(&self.arena, s.h, s.loc) {
-                    if hit.rec.expired(now) {
-                        db.drop_hit(self, l, s.h, &hit);
-                        self.tidy.expired.fetch_add(1, Relaxed);
-                        self.tell(db, Gone::Expired(key));
-                    } else {
-                        if hit.rec.exp != 0 {
-                            later.push(hit.rec.exp);
-                        }
-                        if hit.rec.kind() == Kind::Hash {
-                            later.push(self.expire_fields(l, db, &Key { b: key, h: s.h }, now));
-                        }
-                    }
+    /// Removes a key, or fields of a hash, if they are over. Gives the moment when this record has its next turn.
+    fn expire_one(&self, l: &mut Local, db: &Db, x: &Spot, key: &[u8], now: u64) -> u64 {
+        let (seg, mut next) = (db.seg_of(x.h), u64::MAX);
+        db.lock(self, seg, false);
+        if let Some(hit) = db.segments()[seg].find_loc(&self.arena, x.h, x.loc) {
+            if hit.rec.expired(now) {
+                db.drop_hit(self, l, x.h, &hit);
+                self.tidy.expired.fetch_add(1, Relaxed);
+                self.tell(db, Gone::Expired(key));
+            } else {
+                if hit.rec.exp != 0 {
+                    next = hit.rec.exp;
                 }
-                db.unlock(seg, false);
-            });
-        let mut next = later.into_iter().min().unwrap_or(u64::MAX).min(next.get());
-        if whole && self.tidy.many_due.load(Relaxed) {
-            // With very many blocks that hold a mix of expiries, each waits until about a twentieth is due.
-            let mut some = vec![];
-            let mut n = 0;
-            let step = 1 + m.used.load(Relaxed) as usize / 100 / 256;
-            self.each_exp(b, |e| {
-                n += 1;
-                if n % step == 0 && e > now {
-                    some.push(e);
+                if hit.rec.kind() == Kind::Hash {
+                    next = next.min(self.expire_fields(l, db, &Key { b: key, h: x.h }, now));
                 }
-            });
-            some.sort_unstable();
-            next = next.max(some.get(some.len() / 20).copied().unwrap_or(next).min(now + LATE));
-        }
-        if m.closed.load(Relaxed) == 0 {
-            // Its thread may have added a record in this moment, and neither of the two saw the other.
-            next = next.min(now + LATE);
-        }
-        m.min_exp.fetch_min(next, SeqCst);
-        self.unclaim(b);
-    }
-    fn each_exp(&self, b: u32, mut f: impl FnMut(u64)) {
-        let (mut at, end) = (2, self.arena.meta(b).used.load(Acquire) as usize);
-        while at < end {
-            // SAFETY: the block is claimed.
-            let r = unsafe { Rec::read(self.arena.at(b as usize * BLOCK + at)) };
-            if r.has(EXP) {
-                f(r.exp);
             }
-            at += r.size();
         }
+        db.unlock(seg, false);
+        next
     }
     /// Removes the fields of a hash that expired. Returns when the next one is due. The lock is held.
     pub fn expire_fields(&self, l: &mut Local, db: &Db, k: &Key, now: u64) -> u64 {

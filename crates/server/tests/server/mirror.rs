@@ -21,11 +21,14 @@ pub fn equal(s: &Server, there: &Server) {
     // Some keys may still go by themselves, at a time that differs a little.
     sleep(Duration::from_millis(150));
     arrived(s);
-    let (a, b) = (digest(s), digest(there));
-    if a != b {
-        let l = differences(s, there);
-        panic!("not the same: {}, the log says {}", l.join(""), log(s));
+    let same = || digest(s) == digest(there);
+    if same() {
+        return;
     }
+    let l = differences(s, there);
+    assert!(l.is_empty(), "not the same: {}, the log says {}", l.join(""), log(s));
+    // The digest counts a key whose time is over until it is removed.
+    until("both sides removed what is over", same);
 }
 pub fn log(s: &Server) -> String {
     let l = std::fs::read_to_string(s.dir.join("log")).unwrap();

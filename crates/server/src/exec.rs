@@ -157,6 +157,10 @@ pub fn set_lent(ticks: u64) {
     LENT.set(ticks)
 }
 impl Thread {
+    /// Others have to hear of something that it did.
+    fn told(&self) -> bool {
+        !self.own.is_empty() || !self.changes.is_empty()
+    }
     pub fn new(id: usize) -> Thread {
         let sv = srv();
         ID.set(id);
@@ -684,6 +688,21 @@ pub fn gone(db: &Db, g: Gone) {
         }
         commit(t);
     })
+}
+/// Whether `gone` told something on this thread, which serves clients and has not passed it on yet.
+pub fn has_gone() -> bool {
+    SIDE.with_borrow(|side| side.as_ref().is_some_and(|x| x.pushed || !x.ready.is_empty() || x.told()))
+}
+/// Passes on what `gone` told on a thread that serves clients: whom to serve, and what to send.
+pub fn take_gone(t: &mut Thread) {
+    SIDE.with_borrow_mut(|side| {
+        let Some(x) = side.as_mut() else { return };
+        crate::tracking::broadcast(x);
+        t.pushed |= std::mem::take(&mut x.pushed);
+        t.ready.append(&mut x.ready);
+        t.own.append(&mut x.own);
+    });
+    serve(t);
 }
 /// Serves the clients that waited for a key which `gone` told about. The thread is not in a turn.
 pub fn after_gone() {

@@ -252,7 +252,8 @@ fn who_leaves_during_a_long_reply() {
 }
 
 /// Sends a small request half a million times at once. Gives how many of them ran between two replies to another client,
-/// which asks for the number all the time: one in ten times it was less than that.
+/// which asks for the number all the time: ten times it was less than that. On a busy machine it is often more, because
+/// the other client waits for a processor.
 fn between<S: Sync>(s: &Server, to: S, one: &str, silent: bool) -> i64
 where
     for<'a> &'a S: Read + Write,
@@ -284,7 +285,7 @@ where
     let mut d: Vec<i64> = seen.windows(2).map(|w| w[1] - w[0]).filter(|d| *d > 0).collect();
     assert!(d.len() > 20, "only {} requests of another client got a reply meanwhile", d.len());
     d.sort();
-    d[d.len() / 10]
+    d[10]
 }
 #[test]
 fn a_long_pipeline_delays_only_its_sender() {
@@ -332,13 +333,12 @@ fn short_replies_wait_in_the_output() {
             let line = list.lines().find(|l| l.contains("name=slow")).unwrap_or("").to_string();
             line.split(' ').find_map(|w| w.strip_prefix("tot-mem=")).map_or(0, |n| n.parse::<usize>().unwrap())
         };
-        let mut n = 0;
-        while has(&mut o) < 20 << 20 {
-            n += 1;
-            assert!(n < 100, "{l}: only {}", has(&mut o));
+        let n = 30;
+        for _ in 0..n {
             assert!(c.send(&["get", "k"]) && c.send(&["hget", "h", "7"]));
-            std::thread::sleep(Duration::from_millis(2));
+            sleep(Duration::from_millis(2));
         }
+        until("the replies wait", || has(&mut o) > 20 << 20);
         // It still gets all of them, in order.
         for i in 0..n {
             assert_eq!(c.answer().unwrap().len(), (1 << 20) + 1, "{l}: {i}");

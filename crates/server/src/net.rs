@@ -15,7 +15,7 @@ use densor_store::db::give_back;
 use densor_store::epoch::{self, Pause};
 use densor_store::index::{Bucket, prefetch};
 use densor_store::steps;
-use densor_store::tidy::Help;
+use densor_store::tidy::{self, Help};
 use std::cell::{Cell, RefCell, RefMut};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::File;
@@ -555,6 +555,7 @@ impl Worker {
         }
         MINE.set(Some((self.conns.clone(), self.t.id)));
         epoch::meanwhile(serve_others);
+        tidy::others_wait(|us| us > 20 && has_news((us as f64 * clock::rate()) as u64));
         while !self.stop {
             self.round(1000);
         }
@@ -705,6 +706,10 @@ impl Worker {
         }
         if !self.t.aside && !self.t.open {
             self.clean(n == 0, now);
+            if exec::has_gone() {
+                // Keys went whose time was over. Clients may wait for them, or want to hear of it.
+                self.turn(|w| exec::take_gone(&mut w.t));
+            }
         }
     }
     /// Sends every replica what is new for it.
