@@ -243,7 +243,7 @@ Less is better.
 | The tests of Sentinel that come with Valkey 7.2.17, with real Sentinels and Densor servers | all 221 pass |
 | 404 of the 425 commands and subcommands of Valkey 9.2.2 | twelve of the missing ones belong to its path hash type |
 | Moving to Densor and back while eight clients write, with Redis 5.0 to 8.12, Valkey 8.1 and 9.2, Redict, KeyDB, and clusters of Redis 8.12 and Valkey 9.2 | no acknowledged write lost or done twice, every key the same: `bench/switch.py` |
-| A group of three keeps the server it came from up to date and gives it the data back, while six leaders end: Redis 5.0 to 8.12, Valkey, Redict, KeyDB, Dragonfly, Kvrocks, Garnet | 0 of 122,103 confirmed writes lost, every key the same: `bench/switch_group.py` |
+| A group of three keeps the server it came from up to date and gives it the data back, while six leaders end: Redis 5.0 to 8.12, Valkey, Redict, KeyDB, Dragonfly, Kvrocks, Garnet | 0 of 132,160 confirmed writes lost, every key the same: `bench/switch_group.py` |
 | Random requests to Memcached 1.6.47 and to Densor, over its text, meta and binary protocol | the same answers: `bench/memcached.py` |
 | Two servers of Memcached give their place to one Densor while four clients work, 500,000 keys | no wrong answer, no differing key: `bench/switch-memcached.py` |
 

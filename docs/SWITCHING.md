@@ -412,8 +412,8 @@ Valkey 9.2, Redict 7.3, KeyDB 6.3, Dragonfly 2.2 and Kvrocks. Each got 18,000 co
 while eight clients wrote. Of 278,096 acknowledged writes in nine trials none was lost, and no key was different.
 
 A group did the same with these nine and Garnet 2.2. In each trial its leader was killed four times, stopped once and changed by
-command once. Of [122,103 confirmed writes](../bench/results/2026-12-28/mirror-group.txt) none was lost, no key was different,
-and all data went over only once. You can repeat both:
+command once. Of [132,160 confirmed writes](../bench/results/2026-12-28/mirror-group.txt) none was lost, and no key was
+different. You can repeat both:
 
 ```sh
 bench/switch.py --mirror "redis-server" "densor-server"        # or HOST:PORT of an empty server
