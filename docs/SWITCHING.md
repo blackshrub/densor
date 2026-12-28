@@ -401,15 +401,23 @@ writes there, also when `mirror-overwrite` was on.
 - After a restart in order Densor goes on where it was. After a crash, or when somebody else wrote to the old servers, it asks
   with `refused`, and `mirror-overwrite yes` sends everything once more.
 - Give the old servers the same login as for the take-over: `primaryuser`, `primaryauth` and `tls-replication`.
-- It does not work in a [group of three](GROUP.md) yet, and replicas of Densor do not learn that the data went back.
+- Replicas of Densor hear that the data went back, and give no answers from it either.
+
+**In a [group of three](GROUP.md)** give every server the same `mirror`. The old servers get only what the group has confirmed.
+When the leader ends, the next one goes on where it was, without a new copy, unless an old server refused some keys. `failover
+to` and `replicaof no one` go to the leader, and the others follow. After a stop of the whole group Densor asks with `refused`.
 
 **Tried** on 28 December 2026 with the two clusters [above](#a-cluster) and with single servers: Redis 5.0, 6.2, 7.0 and 8.12,
 Valkey 9.2, Redict 7.3, KeyDB 6.3, Dragonfly 2.2 and Kvrocks. Each got 18,000 commands of 30 kinds. Then it took the data back
 while eight clients wrote. Of 278,096 acknowledged writes in nine trials none was lost, and no key was different.
-You can repeat it:
+
+A group did the same with these nine and Garnet 2.2. In each trial its leader was killed four times, stopped once and changed by
+command once. Of [122,103 confirmed writes](../bench/results/2026-12-28/mirror-group.txt) none was lost, no key was different,
+and all data went over only once. You can repeat both:
 
 ```sh
 bench/switch.py --mirror "redis-server" "densor-server"        # or HOST:PORT of an empty server
+bench/switch_group.py "redis-server" "densor-server"
 ```
 
 Garnet keeps three kinds of data in ways of its own: streams, HyperLogLogs and positions (`GEOADD`). These do not go back to it

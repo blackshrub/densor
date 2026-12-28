@@ -299,6 +299,11 @@ fn until_away(s: &Server, f: impl FnOnce()) -> (Vec<i64>, bool) {
         (all.iter().map(|x| x.0).collect(), all.iter().any(|x| x.1))
     })
 }
+/// What a client counted there. One that never got an answer has no key.
+fn counted(there: &Server, i: usize) -> i64 {
+    let n = there.client().ask(&["get", &format!("count:{i}")]);
+    if n == "(nil)" { 0 } else { n.parse().unwrap() }
+}
 /// Every server of the group knows it, also the next leader, and after a start of one or all of them. One command at the
 /// leader takes the data home, for all of them.
 #[test]
@@ -312,7 +317,7 @@ fn a_group_gives_its_data_back() {
         });
         assert!(heard);
         for (i, n) in last.iter().enumerate() {
-            assert_eq!(there.client().ask(&["get", &format!("count:{i}")]), n.to_string());
+            assert_eq!(counted(&there, i), *n);
         }
         is_back(&g.0[l]);
         let all = |g: &Three| until("all know it", || g.0.iter().all(is_away));
@@ -378,7 +383,7 @@ fn a_way_back_happens_for_all_or_for_none() {
             g.0.iter().all(is_away)
         });
         for (i, n) in last.iter().enumerate() {
-            let now: i64 = there.client().ask(&["get", &format!("count:{i}")]).parse().unwrap();
+            let now = counted(&there, i);
             assert!((*n..=*n + 1).contains(&now), "client {i}: {n} answered, {now} there");
         }
     }

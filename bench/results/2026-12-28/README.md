@@ -8,6 +8,7 @@ Redis and Valkey and back. [facts.txt](facts.txt) describes the machine.
 | `days.tsv`, `days/` | five minutes with about eleven faults each, for ten setups | `bench/days.sh` |
 | `big.tsv` | 100 million JSON events: fill, memory, save, start, and every value read again | `bench/big.sh` |
 | `switch-redis.txt`, `switch-valkey.txt` | to Densor and back while eight clients write | `bench/switch.py` |
+| `mirror-group.txt` | a group of three keeps ten servers up to date while its leaders end, on another machine | `bench/switch_group.py` |
 | `check.txt` | `densor-server --check` on a Valkey with a million events | |
 
 `bench/score.py bench/results/2026-12-28` prints the table for the days.

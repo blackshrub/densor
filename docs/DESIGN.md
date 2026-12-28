@@ -265,6 +265,12 @@ After a restart it knows them again by their run and by how much was written the
 On the way back writes wait, everything arrives, and each server there takes a write that changes nothing. From then on this
 server refuses requests for data, so at no moment do both sides take writes. The file `densor-mirror` keeps that over a restart.
 
+In a group the leader does this, and sends only what cannot be undone: a value read a moment ago waits until the group has
+confirmed it. With each beat the others hear up to which place the old servers have everything, and they keep the stream from
+there on. So the next leader needs no copy. What the last one may have sent already goes again as whole values. Before the first
+of them it ends the connections that the last leader left there, and an old leader that wakes up finds a newer name and stops.
+That the data went back is an entry in the stream, so whoever has the data knows it as well.
+
 ## Clients of Memcached (`memcached`, `memcached_binary`)
 
 The port has a parser of its own, and then the same path as everything else: rights, limits, the feed, replicas and the log.

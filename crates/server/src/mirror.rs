@@ -811,6 +811,7 @@ enum News {
         keys: u64,
         /// See `rewrite::whole`.
         few: bool,
+        garnet: bool,
     },
     /// It does not any more, and why.
     Down(String, Lost),
@@ -882,7 +883,7 @@ impl Line {
     fn open(&self, had: &mut (String, i64)) -> Result<(Wire, News), Error> {
         let mut w = takeover::open_one(&self.to)?;
         let (all, run) = about(&mut w, b"")?;
-        let (mut kvrocks, mut keys) = (false, 0);
+        let (mut kvrocks, mut garnet, mut keys) = (false, false, 0);
         for l in all.lines() {
             match l.trim().split_once(':') {
                 // It would look as if it had no keys.
@@ -890,6 +891,7 @@ impl Line {
                 Some(("role", "slave")) => return Err(Error::other("it follows another server")),
                 Some(("run_id", v)) if v == srv().run_id => return Err(Error::other("it is this server")),
                 Some(("kvrocks_version", _)) => kvrocks = true,
+                Some(("garnet_version", _)) => garnet = true,
                 Some((n, v)) if n.starts_with("db") => {
                     let n = v.strip_prefix("keys=").and_then(|v| v.split(',').next());
                     keys += n.and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
@@ -952,7 +954,7 @@ impl Line {
             return Err(Error::other("this server does not lead the group"));
         }
         let turn = self.work.lock().unwrap().turn;
-        Ok((w, News::Up { turn, dbs, run, keys, few }))
+        Ok((w, News::Up { turn, dbs, run, keys, few, garnet }))
     }
     /// Sends what comes, one batch after the other. Returns why it ended, and the keys nobody knows about.
     fn serve(&self, mut w: Wire) -> (String, Lost) {
@@ -1095,6 +1097,7 @@ struct Node {
     doubt: bool,
     /// It knows less about streams.
     few: bool,
+    garnet: bool,
     /// Keys that go whole, in the order of their names: everyone has its turn.
     noted: BTreeSet<Name>,
     last: Option<Name>,
@@ -1669,7 +1672,7 @@ impl<'a> Mirror<'a> {
             self.mark = None;
         }
         match news {
-            News::Up { turn, dbs, run, keys, few } => {
+            News::Up { turn, dbs, run, keys, few, garnet } => {
                 let run = if run.is_empty() { "?".into() } else { run };
                 if !x.run.is_empty() && x.run != run {
                     // It started again, and may have lost what it had answered.
@@ -1677,7 +1680,7 @@ impl<'a> Mirror<'a> {
                     x.doubt = keys > 0;
                 }
                 (x.up, x.turn, x.dbs, x.keys, x.db, x.heard, x.run) = (true, turn, dbs, keys, 0, 0, run);
-                x.few = few;
+                (x.few, x.garnet) = (few, garnet);
                 x.foreign.clear();
                 self.trouble(String::new());
                 self.names.1 = self.runs();
@@ -1891,6 +1894,7 @@ impl<'a> Mirror<'a> {
             copy,
             doubt: false,
             few: false,
+            garnet: false,
             noted: BTreeSet::new(),
             last: None,
             bytes: 0,
@@ -2083,6 +2087,8 @@ impl<'a> Mirror<'a> {
             && !cmd.has(flag::SORT)
             // The field may be gone there already.
             && !matches!(cmd.real(), "hpersist" | "hpexpireat")
+            // Behind the end of a value Garnet shows what was in its memory before.
+            && !(x.garnet && cmd.real() == "setrange")
             && !(ENDINGS.load(SeqCst) > 0 && {
                 let l = ENDING.lock().unwrap();
                 names.iter().any(|k| l.contains_key(k))

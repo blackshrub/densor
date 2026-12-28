@@ -174,7 +174,7 @@ READ = {
     b"set": lambda c, k: sorted(c("SMEMBERS", k)),
     # Servers before 7.2 write a score with more digits, and mean the same number.
     b"zset": lambda c, k: [(m, float(s)) for m, s in zip(*[iter(c("ZRANGE", k, 0, -1, "WITHSCORES"))] * 2)],
-    b"stream": lambda c, k: (c("XRANGE", k, "-", "+"), c("XPENDING", k, "group") if k == b"stream:1" else 0),
+    b"stream": lambda c, k: (c("XRANGE", k, "-", "+"), c("XINFO", "GROUPS", k) and c("XPENDING", k, "group")),
 }
 
 

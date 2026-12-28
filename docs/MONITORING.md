@@ -11,7 +11,7 @@ Densor answers monitoring tools over HTTP by itself. This is off until a port is
 | `/metrics` | The numbers of `INFO`, for Prometheus and OpenTelemetry | When the default user has a password |
 | `/health` | 200 while the process answers, also while it loads data | Never |
 | `/leader`, `/follower` | 200 when this server leads its [group](GROUP.md), or follows in it. Otherwise 503. For load balancers | Never |
-| `/ready` | 200 when requests get their data. Otherwise 503 and one word: `loading`, `stopping`, `disconnected` for a replica without its primary, or `handed-back` when the [old servers](SWITCHING.md#mirror-back) have the data again | Never |
+| `/ready` | 200 when requests get their data. Otherwise 503 and one word: `loading`, `stopping`, `disconnected` for a replica without its primary, `handing-back` and then `handed-back` when the [old servers](SWITCHING.md#mirror-back) have the data again | Never |
 
 Names, labels and units are those of [redis_exporter](https://github.com/oliver006/redis_exporter), so dashboards and alerts written for it work here. What the exporter reads from other commands than `INFO`, such as the slow log or the size of single keys, is not there. Numbers that only Densor has begin with `densor_`.
 

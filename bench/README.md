@@ -88,6 +88,11 @@ done twice or out of order shows. Then it compares every key of both.
     bench/switch.py --cluster "valkey-server" "target/release/densor-server"         # a cluster of three, there and back
     bench/switch.py --mirror "keydb-server" "target/release/densor-server"           # one that gets every change of Densor
 
+`switch_group.py` lets a group of three Densor servers keep another server up to date. Its leader is killed four times, stopped
+once and changed by command once while clients write. Then every key is compared, and the data goes back.
+
+    bench/switch_group.py "redis-server" "target/release/densor-server"
+
 `switch-memcached.py` does it with a pool of Memcached servers: Densor takes their place, fetches a key when somebody asks
 for it and brings all others in the background. Every answer is compared with what the old servers had, and so is every key at
 the end, with its flags and its end.
