@@ -937,7 +937,7 @@ impl Line {
         }
         *had = (run.clone(), if let Ok(Answer::Int(n)) = takeover::ask(&mut w, &[b"CLIENT", b"ID"]) { n } else { 0 });
         // A command for a database that is not there would go to the one before.
-        let nature = takeover::nature(&mut w, &all)?;
+        let nature = takeover::nature(&mut w, &all, takeover::wait())?;
         let (mut dbs, mut most) = (1, if nature.one { 1 } else { srv().store.dbs() });
         while dbs < most {
             let n = (dbs + most) / 2;

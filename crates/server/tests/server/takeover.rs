@@ -35,7 +35,7 @@ fn like_the_old(old: &Server, new: &Server, l: &[&[&str]]) {
 }
 /// Four clients give the same random commands to both servers and compare each answer, while something else goes on.
 /// Returns how many commands there were before all data had come.
-fn compare<R>(new: &Server, whole: &Server, db: &str, steps: usize, f: impl FnOnce() -> R) -> usize {
+pub fn compare<R>(new: &Server, whole: &Server, db: &str, steps: usize, f: impl FnOnce() -> R) -> usize {
     let early = AtomicUsize::new(0);
     let work = |n: u64| {
         let (mut a, mut b, mut seed) = (new.client(), whole.client(), n + 1);
@@ -519,7 +519,7 @@ impl Doors {
     }
 }
 /// Bytes that are read as if they came from a server.
-struct Words<'a>(&'a [u8]);
+pub struct Words<'a>(pub &'a [u8]);
 impl Read for Words<'_> {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
         self.0.read(b)

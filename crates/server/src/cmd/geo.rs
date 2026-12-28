@@ -560,6 +560,14 @@ mod tests {
     use super::*;
     use densor_store::bytes::Rng;
 
+    /// Scores that Garnet 2.2.15 and Redis have after the same GEOADD.
+    #[test]
+    fn positions_of_garnet() {
+        let (there, here) = (3_476_004_292_229_755.0, 3_479_099_956_230_698.0);
+        assert_eq!((from_garnet(there), to_garnet(here)), (Some(here), there));
+        assert!(look_like([there, 5.0]) && !look_like([there, 0.5]) && !look_like([1_790_000_000_000.0]));
+        assert_eq!(from_garnet(encode(0.0, 89.0, 90.0, STEP).bits as f64), None);
+    }
     #[test]
     fn a_search_finds_what_a_look_at_every_place_finds() {
         let mut r = Rng::new(8);

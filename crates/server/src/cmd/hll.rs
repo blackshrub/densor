@@ -592,6 +592,36 @@ mod tests {
             assert!(raw == m && !is_dense(&v));
         }
     }
+    /// Registers that Garnet 2.2.15 has after PFADD of these.
+    #[test]
+    fn elements_have_the_places_of_garnet() {
+        let there = [("a", 11025, 6), ("Jakarta", 9264, 1), ("0812345678", 10213, 1)];
+        let mut l = there.map(|x| place(x.0.as_bytes(), true));
+        l.sort();
+        assert_eq!(l, [(9264, 1), (10213, 1), (11025, 6)]);
+        assert_eq!(place(b"a", true), (11025, 6));
+        // The same registers in its sparse form.
+        let mut b = b"\0\0\0\0LLYH\0\0\0\0\0\0\0\x80\x86\0".to_vec();
+        for (x, n) in [(0xff, 72), (0xaf, 1), (0, 1), (0xce, 1), (0xff, 6), (0xe4, 1), (0, 1), (0x99, 1), (0xff, 6)] {
+            b.resize(b.len() + n, x);
+        }
+        b.extend([0x90, 5, 0xed]);
+        b.resize(b.len() + 41, 0xff);
+        b.resize(274, 0);
+        config::HLL_SPARSE.put(3000);
+        let mut raw = [0; REGS];
+        merge(&mut raw, &from_garnet(&b).unwrap()).map_err(|e| e.0).unwrap();
+        let some: Vec<_> = raw.iter().enumerate().filter(|x| *x.1 > 0).map(|(i, x)| (i, *x)).collect();
+        assert_eq!(some, l);
+        // It goes back in the other form, and comes from there as the same.
+        let back = leave(&from_garnet(&b).unwrap(), true).unwrap().unwrap();
+        assert!(back.len() == 12304 && back.starts_with(b"\0\0\0\x01LLYH"));
+        let mut again = [0; REGS];
+        merge(&mut again, &from_garnet(&back).unwrap()).map_err(|e| e.0).unwrap();
+        assert!(raw == again);
+        b[HEAD] -= 1;
+        assert!(from_garnet(&b).is_none(), "a register is missing");
+    }
     #[test]
     fn damaged_values_are_refused() {
         let mut r = Rng::new(9);

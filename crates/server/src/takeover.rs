@@ -418,13 +418,12 @@ pub struct Nature {
     pub one: bool,
 }
 /// `info`: what INFO says about the server.
-pub fn nature(w: &mut Wire, info: &str) -> Result<Nature, Error> {
+pub fn nature(w: &mut Wire, info: &str, wait: Duration) -> Result<Nature, Error> {
     let has = |name: &str| info.lines().any(|l| l.starts_with(name));
     let mut n = Nature { garnet: has("garnet_version:"), kvrocks: has("kvrocks_version:"), one: false };
     if n.kvrocks {
-        n.one = match ask(w, &[b"CONFIG", b"GET", b"redis-databases"]) {
-            Ok(Answer::List(l)) => !matches!(l.last(), Some(Answer::Bulk(n)) if text::int(n) > Some(0)),
-            Err(e) if e.kind() != ErrorKind::Other => return Err(e),
+        n.one = match w.ask(&[b"CONFIG", b"GET", b"redis-databases"], wait)? {
+            Answer::List(l) => !matches!(l.last(), Some(Answer::Bulk(n)) if text::int(n) > Some(0)),
             _ => true,
         };
     }
@@ -435,8 +434,9 @@ static SINGLE: AtomicBool = AtomicBool::new(false);
 static GARNET: AtomicBool = AtomicBool::new(false);
 /// What DUMP gives there is not what the key holds.
 static BY_TYPE: AtomicBool = AtomicBool::new(false);
-/// Fields of hashes may have ends there.
+/// Fields of hashes may have ends there, and members of sorted sets.
 static ENDS: AtomicBool = AtomicBool::new(false);
+static MEMBERS: AtomicBool = AtomicBool::new(false);
 /// Whether the data comes, or came, from a server with one database for all numbers.
 pub fn is_single() -> bool {
     SINGLE.load(Relaxed)
@@ -452,7 +452,7 @@ fn look(w: &mut Wire) -> Result<(), Error> {
         Err(e) if e.kind() != ErrorKind::Other => return Err(e),
         _ => String::new(),
     };
-    let n = nature(w, &info)?;
+    let n = nature(w, &info, wait())?;
     if n.one {
         log::warn(
             "Kvrocks has one database for all numbers, and here each number has its own. Its data goes to database 0",
@@ -460,14 +460,9 @@ fn look(w: &mut Wire) -> Result<(), Error> {
         SINGLE.store(true, Relaxed);
     }
     BY_TYPE.store(n.kvrocks, Relaxed);
-    // Not with names from there: Kvrocks repeats them as they are when it does not know a command, and a line that ends
-    // in the middle of one ruins all answers after it.
-    let known = match ask(w, &[b"HPEXPIRETIME", b"densor", b"FIELDS", b"1", b"field"]) {
-        Err(e) if e.kind() != ErrorKind::Other => return Err(e),
-        Err(e) => !e.to_string().to_ascii_lowercase().contains("unknown command"),
-        Ok(_) => true,
-    };
-    ENDS.store(known, Relaxed);
+    let way = pieces::Way::of(w, n.garnet, wait())?;
+    ENDS.store(way.ends, Relaxed);
+    MEMBERS.store(way.members, Relaxed);
     if n.garnet {
         GARNET.store(true, Relaxed);
         cmd::hll::as_garnet();
@@ -504,10 +499,7 @@ pub fn open_one((host, port): &Address) -> Result<Wire, Error> {
     Ok(w)
 }
 pub fn ask(w: &mut Wire, l: &[&[u8]]) -> Result<Answer, Error> {
-    let mut b = vec![];
-    encode(&mut b, l);
-    w.send(&b, wait())?;
-    match w.answer()? {
+    match w.ask(l, wait())? {
         Answer::Error(e) => Err(refused(e)),
         x => Ok(x),
     }
@@ -619,8 +611,10 @@ fn receive(
                 parts.push(*i);
                 continue;
             }
+            // Nor has it such a key.
+            (Answer::Int(_), Answer::Error(e)) if is_own(&e) => restore(t, x, None),
             // Others mean that the whole server cannot answer now.
-            (Answer::Error(e), _) | (_, Answer::Error(e)) if is_own(&e) => Err(e),
+            (Answer::Error(e), _) if is_own(&e) => Err(e),
             (Answer::Error(e), _) | (_, Answer::Error(e)) => return Err(refused(e)),
             (_, Answer::Nil | Answer::Line(_)) => restore(t, x, None),
             (Answer::Int(n), Answer::Bulk(v)) => {
@@ -630,7 +624,8 @@ fn receive(
         };
         done(*i, r.err().map(refusal), w.more());
     }
-    let way = pieces::Way { asking, still: srv().config.on(PAUSE_WRITES), ends: ENDS.load(Relaxed), wait: wait() };
+    let (still, ends, members) = (srv().config.on(PAUSE_WRITES), ENDS.load(Relaxed), MEMBERS.load(Relaxed));
+    let way = pieces::Way { asking, still, ends, members, wait: wait() };
     parts.sort_by_key(|i| l[*i].0);
     for part in parts.chunk_by(|a, b| l[*a].0 == l[*b].0) {
         let db = l[part[0]].0;

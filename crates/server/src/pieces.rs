@@ -65,7 +65,23 @@ pub struct Way {
     pub still: bool,
     /// Fields of hashes may have ends of their own.
     pub ends: bool,
+    /// Members of sorted sets too, as only Garnet knows it.
+    pub members: bool,
     pub wait: Duration,
+}
+/// Whether that server knows a command. Never with names from there: Kvrocks repeats them as they are when it does not, and
+/// a line that ends in the middle of one ruins all answers after it.
+pub fn knows(w: &mut Wire, command: &[&[u8]], wait: Duration) -> Result<bool, Error> {
+    let a = w.ask(command, wait)?;
+    Ok(!matches!(a, Answer::Error(e) if e.to_ascii_lowercase().contains("unknown command")))
+}
+impl Way {
+    /// What has to be asked there about ends.
+    pub fn of(w: &mut Wire, garnet: bool, wait: Duration) -> Result<Way, Error> {
+        let ends = knows(w, &[b"HPEXPIRETIME", b"densor", b"FIELDS", b"1", b"field"], wait)?;
+        let members = garnet && knows(w, &[b"ZPEXPIRETIME", b"densor", b"MEMBERS", b"1", b"member"], wait)?;
+        Ok(Way { asking: false, still: false, ends, members, wait })
+    }
 }
 /// Reads these keys of the database that is selected there.
 pub fn read(w: &mut Wire, keys: &[&[u8]], way: Way) -> Result<Vec<Got>, Error> {
@@ -84,6 +100,8 @@ pub fn read(w: &mut Wire, keys: &[&[u8]], way: Way) -> Result<Vec<Got>, Error> {
 enum More {
     /// Ends of these fields.
     Ends(usize, usize, usize),
+    /// Whether any of its members ends.
+    Members(usize),
     /// Consumers and unconfirmed entries of a group.
     Consumers(usize, usize),
     Pending(usize, usize),
@@ -92,7 +110,7 @@ enum More {
 fn attempt(
     w: &mut Wire,
     keys: &[&[u8]],
-    Way { asking, still, ends: may_end, wait }: Way,
+    Way { asking, still, ends: may_end, members, wait }: Way,
 ) -> Result<Option<Vec<Got>>, Error> {
     let (mut q, now) = (Batch { asking, ..Default::default() }, clock::now_ms());
     for k in keys {
@@ -147,6 +165,15 @@ fn attempt(
                     more.push(More::Ends(i, n * FIELDS, part.len()));
                 }
             }
+            Ok(Some((Value::ZSet(l), _))) if members => {
+                for part in l.chunks(FIELDS) {
+                    let count = part.len().to_string();
+                    let mut c = vec![&b"ZPEXPIRETIME"[..], k, b"MEMBERS", count.as_bytes()];
+                    c.extend(part.iter().map(|x| &x.0[..]));
+                    q.add(&c);
+                    more.push(More::Members(i));
+                }
+            }
             Ok(Some((Value::Stream(s), _))) => {
                 for (n, g) in s.groups.iter().enumerate() {
                     q.add(&[b"XINFO", b"CONSUMERS", k, &g.name]);
@@ -168,9 +195,10 @@ fn attempt(
     let mut l = q.run(w, wait)?;
     for m in more {
         let a = l.next().ok_or(ErrorKind::InvalidData)?;
-        let (More::Ends(i, ..) | More::Consumers(i, _) | More::Pending(i, _)) = m;
+        let (More::Ends(i, ..) | More::Members(i) | More::Consumers(i, _) | More::Pending(i, _)) = m;
         let done = match (&mut got[i], m) {
             (Ok(Some((Value::Hash(l), _))), More::Ends(_, from, n)) => ends(&mut l[from..from + n], a),
+            (Ok(Some(_)), More::Members(_)) => stay(a),
             (Ok(Some((Value::Stream(s), _))), More::Consumers(_, g)) => consumers(&mut s.groups[g], a, now),
             (Ok(Some((Value::Stream(s), _))), More::Pending(_, g)) => pending(&mut s.groups[g], a, now),
             _ => Ok(()),
@@ -183,6 +211,9 @@ fn attempt(
     for x in &mut got {
         if let Ok(Some((Value::Hash(l), _))) = x {
             l.retain(|f| f.2 != Some(0));
+            if l.is_empty() {
+                *x = Ok(None);
+            }
         }
     }
     match l.nth(1) {
@@ -221,7 +252,7 @@ fn two(l: Vec<Answer>) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
 fn value(kind: &str, l: Vec<Answer>) -> Result<Option<Value>, String> {
     let mut l = l.into_iter();
     let all = |l: Vec<Answer>| l.into_iter().map(bytes).collect::<Result<Vec<_>, _>>();
-    Ok(Some(match kind {
+    let v = match kind {
         "none" => return Ok(None),
         "sortedint" => match l.next() {
             Some(Answer::Bulk(b)) => crate::cmd::dump::read(&b).map_err(|e| e.to_string())?,
@@ -243,10 +274,31 @@ fn value(kind: &str, l: Vec<Answer>) -> Result<Option<Value>, String> {
             Value::ZSet(two(list(l.next())?)?.into_iter().map(score).collect::<Result<_, _>>()?)
         }
         "hash" => Value::Hash(two(list(l.next())?)?.into_iter().map(|(k, v)| (k, v, None)).collect()),
-        "stream" => Value::Stream(Box::new(stream(list(l.next())?, list(l.next())?, list(l.next())?)?)),
+        "stream" => {
+            let (entries, about) = (list(l.next())?, l.next());
+            if matches!(&about, Some(Answer::Error(e)) if e.contains("no such key")) {
+                return Ok(None);
+            }
+            Value::Stream(Box::new(stream(entries, list(about)?, list(l.next())?)?))
+        }
         "hyperloglog" => return Err("this server gives nobody the contents of a HyperLogLog".into()),
         _ => return Err(format!("its type is {kind}, which does not exist here")),
-    }))
+    };
+    // It ended after its type was told.
+    let gone = match &v {
+        Value::List(l) | Value::Set(l) => l.is_empty(),
+        Value::ZSet(l) => l.is_empty(),
+        Value::Hash(l) => l.is_empty(),
+        _ => false,
+    };
+    Ok((!gone).then_some(v))
+}
+/// Err: some members of a sorted set end by themselves.
+fn stay(a: Answer) -> Result<(), String> {
+    match list(Some(a))?.iter().all(|x| matches!(x, Answer::Int(-1))) {
+        true => Ok(()),
+        false => Err("some of its members end by themselves (ZPEXPIRE), which does not exist here".into()),
+    }
 }
 /// When fields of a hash end. Some(0): it is gone already.
 fn ends(l: &mut [(Vec<u8>, Vec<u8>, Option<u64>)], a: Answer) -> Result<(), String> {
@@ -346,5 +398,14 @@ mod tests {
     fn a_type_that_nobody_knows_is_named() {
         assert!(value("ReJSON-RL", vec![]).unwrap_err().contains("ReJSON-RL"));
         assert_eq!(value("none", vec![]), Ok(None));
+    }
+    #[test]
+    fn what_ended_meanwhile_is_no_empty_value() {
+        for kind in ["list", "set", "zset", "hash"] {
+            assert_eq!(value(kind, vec![Answer::List(vec![])]), Ok(None));
+        }
+        let none = || Answer::Error("ERR no such key".into());
+        assert_eq!(value("stream", vec![Answer::List(vec![]), none(), none()]), Ok(None));
+        assert!(stay(Answer::List(vec![Answer::Int(-1), Answer::Int(1_800_000_000_000)])).is_err());
     }
 }

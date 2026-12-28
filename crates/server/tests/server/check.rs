@@ -3,7 +3,7 @@ use super::*;
 use std::net::TcpListener;
 
 /// The answer with the exit code. Everything that must stay out of it has "secret" in it.
-fn check(to: &str, more: &[&str]) -> (String, i32) {
+pub fn check(to: &str, more: &[&str]) -> (String, i32) {
     let mut c = Command::new(env!("CARGO_BIN_EXE_densor-server"));
     let o = c.args(["--check", to]).args(more).env("REDISCLI_AUTH", "secretword").output().unwrap();
     let t = String::from_utf8(o.stdout).unwrap();

@@ -109,8 +109,10 @@ impl Wire {
         let s = TcpStream::connect_timeout(&net::resolve(host, port)?, wait)?;
         s.set_nodelay(true)?;
         let _ = (s.set_read_timeout(Some(wait)), s.set_write_timeout(Some(wait)));
-        let s = Stream::new(s, tls.then(|| host.to_string()).as_ref())?;
-        Ok(Wire { s, db: None, b: vec![], at: 0, used: 0 })
+        Ok(Wire::over(Stream::new(s, tls.then(|| host.to_string()).as_ref())?))
+    }
+    pub(crate) fn over(s: Stream) -> Wire {
+        Wire { s, db: None, b: vec![], at: 0, used: 0 }
     }
     /// Sends commands. Their answers are read one by one.
     pub(crate) fn send(&mut self, b: &[u8], wait: Duration) -> Result<(), Error> {
@@ -118,6 +120,13 @@ impl Wire {
         let _ = (self.s.to.set_read_timeout(Some(wait)), self.s.to.set_write_timeout(Some(wait)));
         self.s.write_all(b)?;
         self.s.flush()
+    }
+    /// One command and its answer.
+    pub(crate) fn ask(&mut self, command: &[&[u8]], wait: Duration) -> Result<Answer, Error> {
+        let mut b = vec![];
+        encode(&mut b, command);
+        self.send(&b, wait)?;
+        self.answer()
     }
     /// More of an answer is here already.
     pub(crate) fn more(&self) -> bool {
@@ -180,7 +189,7 @@ impl Wire {
     }
     /// Sends commands and reads their answers. Returns those that came, and what went wrong: while writing, and the
     /// error.
-    fn ask(&mut self, b: &[&[u8]], n: usize) -> (Vec<Vec<u8>>, Option<(bool, Error)>) {
+    fn lines(&mut self, b: &[&[u8]], n: usize) -> (Vec<Vec<u8>>, Option<(bool, Error)>) {
         (self.b.clear(), self.at = 0);
         for b in b {
             if let Err(e) = self.s.write_all(b).and_then(|_| self.s.flush()) {
@@ -248,7 +257,7 @@ fn hand_over(p: &Plan, from: &mut dyn Source) -> Result<usize, String> {
         }
         let (hellos, answers, fault) = loop {
             let (hello, n) = w.hello(p);
-            let (l, fault) = w.ask(&[&hello, &body], n + sent.len());
+            let (l, fault) = w.lines(&[&hello, &body], n + sent.len());
             let late = |e: &Error| matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut);
             match &fault {
                 // The other side may have closed a connection that waited here.

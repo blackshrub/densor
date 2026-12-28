@@ -5,8 +5,9 @@
 //! The answer names commands, types, settings and libraries. It never holds a key, a value, a password or code.
 use crate::command::Table;
 use crate::config::{Config, is_missed};
+use crate::migrate::{Answer, Wire};
 use crate::text::{self, lossy};
-use crate::{cmd, resp, tls};
+use crate::{cmd, garnet, pieces, resp, takeover, tls};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Error, ErrorKind, IsTerminal, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -345,6 +346,10 @@ struct Sample {
     /// Bytes that went through the connection.
     came: usize,
     hidden: Option<&'static str>,
+    /// How to read a server whose DUMP does not know all types, or changes what it gives.
+    by_type: Option<(Wire, pieces::Way)>,
+    /// Sorted sets that look like positions of Garnet.
+    places: usize,
 }
 impl Sample {
     fn take(&mut self, c: &mut Client<tls::Stream>, s: &mut Second, names: &[Vec<u8>]) -> Result<(), String> {
@@ -361,7 +366,7 @@ impl Sample {
             self.keys += 1;
             let here = self.kinds.entry(kind.clone()).or_default();
             here.keys += 1;
-            if !TYPES.contains(&&kind[..]) {
+            if self.by_type.is_none() && !TYPES.contains(&&kind[..]) {
                 continue;
             }
             if bytes.is_some_and(|n| n > LARGE) {
@@ -386,7 +391,20 @@ impl Sample {
         s: &mut Second,
         l: &[(&Vec<u8>, String, String, Option<u64>)],
     ) -> Result<(), String> {
-        let values = c.all(&l.iter().map(|x| vec![&b"DUMP"[..], x.0]).collect::<Vec<_>>())?;
+        let values = match &mut self.by_type {
+            None => c.all(&l.iter().map(|x| vec![&b"DUMP"[..], x.0]).collect::<Vec<_>>())?,
+            Some((w, way)) => {
+                let got = pieces::read(w, &l.iter().map(|x| &x.0[..]).collect::<Vec<_>>(), *way).map_err(why)?;
+                let mut all = vec![];
+                for (x, got) in l.iter().zip(got) {
+                    all.push(packed(got, &mut self.places).unwrap_or_else(|e| {
+                        *self.kinds.get_mut(&x.1).unwrap().refused.entry(e).or_default() += 1;
+                        Reply::Nil
+                    }));
+                }
+                all
+            }
+        };
         let mut given = vec![];
         for (x, v) in l.iter().zip(&values) {
             if let Reply::Text(v) = v {
@@ -443,6 +461,18 @@ impl Sample {
 }
 
 /// The answer, no wider than 60 signs.
+/// A value that came in parts, as DUMP would give it.
+fn packed(got: pieces::Got, places: &mut usize) -> Result<Reply, String> {
+    let Some((mut v, _)) = got? else { return Ok(Reply::Nil) };
+    match garnet::come_as(None, &mut v) {
+        // Nobody can tell from outside. It stays as it is, and the page asks for names.
+        Err(e) if e == garnet::ASKS => *places += 1,
+        r => drop(r?),
+    }
+    let opt = densor_rdb::Options { target: densor_rdb::Target::Valkey, ..Default::default() };
+    v.with_ref(|x| densor_rdb::dump(x, opt)).map(Reply::Text).map_err(|e| e.to_string())
+}
+
 #[derive(Default)]
 struct Page(String);
 impl Page {
@@ -483,8 +513,8 @@ fn some_of(l: &[String], most: usize) -> String {
 
 /// A command that was used there, how often, and whether it ever worked.
 type Used = (String, u64, bool);
-/// Asks everything, and gives the answer with the exit code.
-fn look(w: &Wish) -> Result<(String, i32), String> {
+/// A connection of somebody who may ask.
+fn enter(w: &Wish) -> Result<Client<tls::Stream>, String> {
     let mut c = Client::connect(w)?;
     if !w.pass.is_empty() {
         let (user, pass) = (w.user.as_bytes(), w.pass.as_bytes());
@@ -493,6 +523,11 @@ fn look(w: &Wish) -> Result<(String, i32), String> {
             return Err(e.into());
         }
     }
+    Ok(c)
+}
+/// Asks everything, and gives the answer with the exit code.
+fn look(w: &Wish) -> Result<(String, i32), String> {
+    let mut c = enter(w)?;
     let first = c.ask("INFO server")?;
     if let (Reply::No(e), Some(why)) = (&first, first.refusal())
         && e.starts_with("NOAUTH")
@@ -562,7 +597,16 @@ fn look(w: &Wish) -> Result<(String, i32), String> {
     // ---- data
     let mut second = Second::start(spaces.iter().map(|x| x.0 + 1).max().unwrap_or(1).max(16))?;
     let before = second.used(Duration::from_millis(300))?;
-    let (mut s, mut at, mut whole) = (Sample::default(), 0, true);
+    let (mut s, mut at, mut whole, mut one) = (Sample::default(), 0, true, false);
+    if ["Garnet", "Kvrocks"].contains(&&product[..]) {
+        let mut c = enter(w)?;
+        c.ask("CLIENT NO-TOUCH ON")?;
+        let mut wire = Wire::over(c.0.into_inner());
+        let name = format!("{}_version:", product.to_ascii_lowercase());
+        one = takeover::nature(&mut wire, &name, PATIENCE).map_err(why)?.one;
+        let way = pieces::Way::of(&mut wire, product == "Garnet", PATIENCE).map_err(why)?;
+        s.by_type = Some((wire, way));
+    }
     let terminal = std::io::stderr().is_terminal();
     for (db, keys) in spaces {
         if db != at {
@@ -572,6 +616,11 @@ fn look(w: &Wish) -> Result<(String, i32), String> {
                 continue;
             }
             second.c.ask(&to)?;
+            if let Some((w, _)) = &mut s.by_type {
+                if let Answer::Error(e) = w.ask(&[b"SELECT", db.to_string().as_bytes()], PATIENCE).map_err(why)? {
+                    return Err(e);
+                }
+            }
             at = db;
         }
         // Each database gives its share of the sample.
@@ -609,7 +658,7 @@ fn look(w: &Wish) -> Result<(String, i32), String> {
     let (kept, large) = (sum(|k| k.kept.values().sum()), sum(|k| k.large));
     let mut lost = vec![];
     for (name, k) in &kinds {
-        if !TYPES.contains(&&name[..]) {
+        if s.by_type.is_none() && !TYPES.contains(&&name[..]) {
             lost.push(format!("{name}, {} of {} keys: Densor has no such type", count(k.keys), count(s.keys)));
         }
         for (e, n) in &k.refused {
@@ -639,6 +688,16 @@ fn look(w: &Wish) -> Result<(String, i32), String> {
     }
     if large > 0 {
         p.say("", &format!("{} keys above 1 MB not tried, so that the server does not have to wait", count(large)));
+    }
+    if s.places > 0 {
+        let some =
+            format!("{} sorted sets look like those of GEOADD, which Garnet keeps in another way.", count(s.places));
+        p.say("Positions", &format!("{some} Give patterns for their names, or a name that does not exist"));
+    }
+    let numbers = one && used.iter().any(|x| x.0 == "select");
+    if one {
+        let more = if numbers { ", and with single-database yes all numbers lead there too" } else { "" };
+        p.say("Databases", &format!("{product} has one for all numbers of SELECT. Its data goes to 0 here{more}"));
     }
 
     // ---- memory
@@ -752,22 +811,27 @@ fn look(w: &Wish) -> Result<(String, i32), String> {
 
     let keys = if counted { format!("{} keys", count(total)) } else { "number of keys not visible".into() };
     let head = format!("{} at {}:{}, {keys}\n\n", format!("{product} {version}").trim(), w.host, w.port);
-    let next = match &product[..] {
-        "Dragonfly" | "Garnet" | "Kvrocks" => format!("docs/SWITCHING.md, no replica of {product} is possible"),
-        _ if !lost.is_empty() => "docs/SWITCHING.md, for what cannot move".into(),
-        _ if w.tls.is_some() => "docs/SWITCHING.md, for a replica with TLS".into(),
-        _ => {
-            let user = if w.user.is_empty() { "" } else { " --masteruser NAME" };
-            let pass = if w.pass.is_empty() { "" } else { " --masterauth PASSWORD" };
-            if cluster {
-                let more = "--takeover-pause-writes yes";
-                format!(
-                    "densor-server --port 6380 --cluster-enabled yes --takeover {}:{}{user}{pass} {more}",
-                    w.host, w.port
-                )
-            } else {
-                format!("densor-server --port 6380 --replicaof {} {}{user}{pass}", w.host, w.port)
-            }
+    let next = if !lost.is_empty() {
+        "docs/SWITCHING.md, for what cannot move".into()
+    } else if w.tls.is_some() {
+        "docs/SWITCHING.md, for a server with TLS".into()
+    } else {
+        let user = if w.user.is_empty() { "" } else { " --masteruser NAME" };
+        let pass = if w.pass.is_empty() { "" } else { " --masterauth PASSWORD" };
+        let (host, port) = (&w.host, w.port);
+        let begin =
+            if cluster { "densor-server --port 6380 --cluster-enabled yes" } else { "densor-server --port 6380" };
+        if cluster || ["Dragonfly", "Garnet", "Kvrocks"].contains(&&product[..]) {
+            let wait = "\n      From then on writes wait there until they come here.";
+            let more = match &product[..] {
+                "Garnet" if s.places > 0 => " --garnet-geo-keys 'PATTERNS'".into(),
+                "Garnet" => String::new(),
+                _ if numbers => format!(" --takeover-pause-writes yes --single-database yes{wait}"),
+                _ => format!(" --takeover-pause-writes yes{wait}"),
+            };
+            format!("{begin} --takeover {host}:{port}{user}{pass}{more}")
+        } else {
+            format!("{begin} --replicaof {host} {port}{user}{pass}")
         }
     };
     let code = if missing { 1 } else { 2 * blind as i32 };
