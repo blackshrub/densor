@@ -1,0 +1,47 @@
+---
+import Days from '../../components/Days.astro'
+import Part from '../../components/Part.astro'
+import Terminal from '../../components/Terminal.astro'
+import Article from '../../layouts/Article.astro'
+import { compare, guides, place, documents } from '../../lib/pages'
+---
+
+<Article
+  title="Redis failover data loss: 54 failures, measured"
+  description="Redis says OK before a replica has the write. In our test it lost 19% of the confirmed writes over 54 failures. What WAIT and min-replicas-to-write change."
+  h1="How many writes does a failover lose?"
+  name="Lost writes in a failover"
+  from={['site/src/data/features.json']}
+  proof="https://github.com/blackshrub/densor/tree/main/bench/results/2026-12-28"
+  next={[place(documents[3]), guides[1]!, compare[1]!]}
+>
+  <p slot="lead">By default Redis lost 19% of the writes that it had confirmed, and Valkey 8.6%, while a server failed eleven times a minute. That is about one second of writes for each failure in Redis, and half a second in Valkey. Both answer <code>OK</code> before a replica has the write.</p>
+  <section class="light">
+    <div class="wide"><Days fair /></div>
+  </section>
+  <Part title="Why it differs so much">
+    <p>622,159 of the 726,233 writes that Redis lost went in a single minute. For 19 seconds in a row every write got its <code>OK</code>, and then a server without them became the primary. In another minute nothing was lost, so a test with one clean <code>kill</code> says little.</p>
+  </Part>
+  <Part title="Three settings against it" tone="light">
+    <h3>1. Stop writes when no replica listens</h3>
+    <Terminal label="A primary without a replica refuses writes" text={`$ redis-cli config set min-replicas-to-write 1\n$ redis-cli config set min-replicas-max-lag 10`} />
+    <p>A primary that is cut off refuses writes after 10 seconds. What it took until then is still lost: 2.2% here. The price is waiting: the longest outage grew from 3 to 21 seconds.</p>
+    <h3>2. Ask for the copy, where it matters</h3>
+    <Terminal label="Wait until one replica has the writes of this connection" text={`$ redis-cli\nset order:42 paid\nwait 1 500`} />
+    <p><code>WAIT</code> answers how many replicas have your writes. When it says 0, the write is not safe yet, so your code has to look at the answer. Together with the first setting nothing was lost here. Each write then takes a second round trip.</p>
+    <h3>3. Never read from the old primary</h3>
+    <p>Ask a Sentinel for the address after every lost connection, and let the client close connections to a server that has become a replica. Most libraries do it when you give them the addresses of the Sentinels.</p>
+  </Part>
+  <Part title="Without a second command" tone="dark">
+    <p>In a Densor group of three an answer goes out when two servers have the write. The same 54 failures lost none, and the longest outage was 1.5 seconds. No Sentinels run beside it.</p>
+    <Terminal label="Start a group of three" text={`$ densor-server --group "10.0.0.1:6379 10.0.0.2:6379 10.0.0.3:6379"`} />
+    <p><a href="/docs/group/">How a group works</a></p>
+  </Part>
+</Article>
+
+<style>
+  .light {
+    background: var(--field);
+    padding-block: clamp(16px, 2vw, 30px) clamp(30px, 3.6vw, 60px);
+  }
+</style>

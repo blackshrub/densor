@@ -84,6 +84,7 @@ Densor and back while eight clients write. Every client appends its own numbers 
 done twice or out of order shows. Then it compares every key of both.
 
     bench/switch.py "valkey-server" "target/release/densor-server"
+    bench/switch.py "redis-server" "target/release/densor-server" "valkey-server"    # and on to a third one
 
 `switch-memcached.py` does it with a pool of Memcached servers: Densor takes their place, fetches a key when somebody asks
 for it and brings all others in the background. Every answer is compared with what the old servers had, and so is every key at

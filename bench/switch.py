@@ -3,9 +3,11 @@
 
     bench/switch.py "valkey-server" "target/release/densor-server"
     bench/switch.py "dragonfly --proactor_threads=4 --maxmemory=4gb" "target/release/densor-server"
+    bench/switch.py "redis-server" "target/release/densor-server" "valkey-server"
     bench/switch.py --cluster "valkey-server" "target/release/densor-server"
 
-Both arguments are commands. Each server gets a port and an empty folder of its own, and both end with this script.
+The arguments are commands. A third one is a server that takes over from Densor, instead of the way back. Each server gets a
+port and an empty folder of its own, and all end with this script.
 
 The old server is filled with all types of data. Densor follows it. Then FAILOVER TO moves the writes, on servers before
 Redis 6.2 four other commands do, and for Dragonfly it is a file. Each client appends its own numbers to a list of its own,
@@ -19,7 +21,7 @@ It ends with 1 when a write was lost or a key differs."""
 import binascii, re, shlex, shutil, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
-OLD, NEW, KEYS = 6500, 6600, 200_000
+OLD, NEW, LAST, KEYS = 6500, 6600, 6700, 200_000
 
 
 class Refused(Exception):
@@ -375,7 +377,7 @@ def by_file(a, new, folder):
     return process, not (wrong or again)
 
 
-def main(old, new, cluster):
+def main(old, new, last=None, cluster=False):
     folder, processes, good = Path(tempfile.mkdtemp(prefix="switch-")), [], False
     try:
         if cluster:
@@ -388,7 +390,7 @@ def main(old, new, cluster):
         fill(a)
         about = a.info("server")
         name = next((f"{n} {about[k]}" for k, n in (("dragonfly_version", "Dragonfly"), ("valkey_version", "Valkey"), ("redis_version", "Redis or KeyDB")) if k in about))
-        print(f"{name} to Densor and back ({old.split()[0]})")
+        print(f"{name} to Densor and {'on' if last else 'back'} ({(last or old).split()[0]})")
         if dragonfly:
             process, good = by_file(a, new, folder)
             processes.append(process)
@@ -396,7 +398,14 @@ def main(old, new, cluster):
             processes.append(start(new, NEW, folder / "new", "--save", "", "--replicaof", "127.0.0.1", str(OLD)))
             b = Client(NEW)
             wait("Densor follows", lambda: follows(b, a))
-            good = trial("over", a, b, (OLD, NEW)) & trial("back", b, a, (NEW, OLD))
+            good = trial("over", a, b, (OLD, NEW))
+            if last:
+                processes.append(start(last, LAST, folder / "last", "--save", "", "--replicaof", "127.0.0.1", str(NEW)))
+                c = Client(LAST)
+                wait("the last one follows", lambda: follows(c, b))
+                good &= trial("on", b, c, (NEW, LAST))
+            else:
+                good &= trial("back", b, a, (NEW, OLD))
     finally:
         for p in processes:
             p.kill()
@@ -407,6 +416,7 @@ def main(old, new, cluster):
 
 if __name__ == "__main__":
     words = [w for w in sys.argv[1:] if w != "--cluster"]
-    if len(words) != 2:
+    cluster = len(words) + 1 < len(sys.argv)
+    if len(words) not in ((2,) if cluster else (2, 3)):
         sys.exit(__doc__)
-    sys.exit(main(*words, "--cluster" in sys.argv))
+    sys.exit(main(*words, cluster=cluster))

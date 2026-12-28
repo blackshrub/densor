@@ -1,0 +1,42 @@
+---
+import Part from '../../components/Part.astro'
+import Same from '../../components/Same.astro'
+import Terminal from '../../components/Terminal.astro'
+import Article from '../../layouts/Article.astro'
+import { compare, guides } from '../../lib/pages'
+---
+
+<Article
+  title="Redis hot key: find it, and three ways out"
+  description="One key gets most of the requests and one core is full. How to find a hot key in Redis, why a cluster makes it worse, and what helps, with measurements."
+  h1="One hot key"
+  name="One hot key"
+  from={['site/src/data/measured.json']}
+  proof="https://github.com/blackshrub/densor/tree/main/bench"
+  next={[guides[1]!, guides[3]!, compare[2]!]}
+>
+  <p slot="lead">A sale, a breaking story, a setting that every request reads: one key gets most of the traffic. It lives on one server and one thread, so that thread is full while the others have nothing to do.</p>
+  <Part title="Find it" tone="light">
+    <h3>Redis 8.6 and newer</h3>
+    <Terminal label="Count for ten seconds, then list the busiest keys" text={`$ redis-cli hotkeys start metrics 1 cpu duration 10\n$ redis-cli hotkeys get`} />
+    <h3>Valkey, and older Redis</h3>
+    <Terminal label="List the busiest keys of a server with an lfu policy" text={`$ redis-cli config get maxmemory-policy\n$ redis-cli --hotkeys`} />
+    <p>This one only works when the policy ends in <code>lfu</code>. Do not change it on a server that is full: with <code>noeviction</code> it refuses new writes, with <code>allkeys-lfu</code> it starts to delete your keys.</p>
+  </Part>
+  <Part title="More servers do not help">
+    <p>A cluster gives each key to one of its servers. The hot one stays where it is, now with one eighth of the machine: eight Redis processes answered 1.31M reads a second of one key, a single Redis with eight I/O threads 2.90M.</p>
+    <Same slot="wide" fair />
+  </Part>
+  <Part title="Three ways out" tone="light">
+    <h3>1. Keep it in the application for a second</h3>
+    <p>A small map in each process, with a time to live of one second, turns thousands of reads into one. It is the cheapest way when a value may be a second old.</p>
+    <h3>2. Let the server tell clients when it changes</h3>
+    <p><code>CLIENT TRACKING ON</code> makes Redis remember who read a key, and send a message when it changes. Clients keep the value until then. redis-py, Lettuce and Jedis have it built in as client-side caching.</p>
+    <h3>3. Write it several times</h3>
+    <Terminal label="Several copies of one key" text={`$ redis-cli set price:42:1 9.90\n$ redis-cli set price:42:2 9.90`} />
+    <p>Readers choose a copy at random, and in a cluster the copies live on different servers. Writers have to change all of them.</p>
+  </Part>
+  <Part title="Or nothing at all" tone="dark">
+    <p>In Densor all cores answer for the same key: 18.7M reads a second with 8 threads. Nobody has to find it, split it or copy it. <a href="/features/#hot-key-proof">Hot-Key Proof</a></p>
+  </Part>
+</Article>

@@ -1,7 +1,15 @@
 ---
-import { group, names, show, type Server } from '../lib/numbers'
+import { fair as named, group, names, show, type Server } from '../lib/numbers'
 
+interface Props {
+  /** On a page about the others the name says which one is ours. */
+  fair?: boolean
+}
+const { fair = false } = Astro.props
 const all = group('Longest wait of other clients, milliseconds')
+/** On a page about the others only the shortest wait stands out. */
+const strong = (values: Partial<Record<Server, number>>, s: Server) =>
+  fair ? values[s] === Math.min(...FOUR.map((x) => values[x] ?? Infinity)) : s === 'densor'
 /** The requests that hold up others, in words. */
 const WHAT: Record<string, string> = {
   '`KEYS` over 5 million keys': 'KEYS over 5 million keys',
@@ -21,7 +29,7 @@ const lane = (ms: number) => {
 }
 ---
 
-<div class="waits">
+<div class:list={['waits', { fair }]}>
   {
     tests.map((t) => (
       <figure>
@@ -30,8 +38,8 @@ const lane = (ms: number) => {
         </figcaption>
         <ul>
           {FOUR.filter((s) => t.values[s] !== undefined).map((s) => (
-            <li class:list={{ ours: s === 'densor' }}>
-              <span class="name">{names[s]}</span>
+            <li class:list={{ strong: strong(t.values, s) }}>
+              <span class="name">{fair ? named(s) : names[s]}</span>
               <svg viewBox={`0 0 ${WIDTH} 18`} preserveAspectRatio="none" aria-hidden="true">
                 <path d={lane(t.values[s]!)} />
               </svg>
@@ -52,12 +60,16 @@ const lane = (ms: number) => {
     gap: clamp(28px, 3.4vw, 48px) clamp(28px, 5vw, 80px);
     margin-top: clamp(28px, 4vw, 48px);
   }
+  .fair {
+    --name: 7.2rem;
+    margin-top: 0;
+  }
   figcaption {
     margin-bottom: 8px;
   }
   li {
     display: grid;
-    grid-template-columns: 5.6rem 1fr 5.4rem;
+    grid-template-columns: var(--name, 5.6rem) 1fr 5.4rem;
     gap: 12px;
     align-items: center;
     min-height: 30px;
@@ -66,8 +78,8 @@ const lane = (ms: number) => {
     text-align: right;
     font-weight: 560;
   }
-  .ours .name,
-  .ours b {
+  .strong .name,
+  .strong b {
     font-weight: 780;
   }
   svg {

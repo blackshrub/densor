@@ -158,7 +158,7 @@ def pieces(d, phone):
     size = {s: each[s] * RECORDS / GIB for s in order}
     count = {s: 1 if s == "densor" else 8 if s == "dragonfly" else math.ceil(each[s] * RECORDS / PROCESS) for s in order}
     what = {s: f"{count[s]} shards" if s == "dragonfly" else "one process" if s == "densor" else f"{count[s]} processes" for s in order}
-    back = size["redis"] - size["densor"]
+    back = round(size["redis"]) - round(size["densor"])
     label = "Put your cluster back into one server. Memory for 500 million JSON events: " + ", ".join(f"{names[s]} {size[s]:.0f} GiB in {what[s]}" for s in order) + "."
     p = Picture(600, 1040, "dark", label, MOTION) if phone else Picture(1200, 704, "dark", label, MOTION)
     c = p.c
@@ -202,7 +202,7 @@ def pieces(d, phone):
             p.add('<g class="o">')
             p.rect(x, y, left + wide - x, tall, BACK, 3)
             p.add('</g><g class="b">')
-            p.text(left + wide - 18, y + tall / 2 + (12 if phone else 13), f"{back:.0f} GiB back", 34 if phone else 38, c["on"], weight=720, at="end")
+            p.text(left + wide - 18, y + tall / 2 + (12 if phone else 13), f"{back} GiB less", 34 if phone else 38, c["on"], weight=720, at="end")
             p.add("</g>")
     note = (
         "Memory for 500 million JSON events of about 480 bytes, measured with 1 million of them and multiplied. "
@@ -363,10 +363,10 @@ def failures(folder, setups):
 # Server, how it was set up, and the name of its files in bench/results/2026-12-28.
 DAYS = [
     ("densor", "a group of three", "densor"),
-    ("redis", "as it comes, with Sentinels", "redis"),
+    ("redis", "default settings, with Sentinels", "redis"),
     ("redis", "min-replicas-to-write 1", "redis-min"),
     ("redis", "the same, and WAIT 1 after each write", "redis-wait"),
-    ("valkey", "as it comes, with Sentinels", "valkey"),
+    ("valkey", "default settings, with Sentinels", "valkey"),
     ("valkey", "min-replicas-to-write 1", "valkey-min"),
     ("valkey", "the same, and WAIT 1 after each write", "valkey-wait"),
 ]

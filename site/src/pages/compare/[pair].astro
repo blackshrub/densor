@@ -1,0 +1,110 @@
+---
+// Two servers side by side: the answer, advice for both, how they grow with their threads, three more numbers with ours beside
+// them, and the way from one to the other.
+import Bars from '../../components/Bars.astro'
+import Cores from '../../components/Cores.astro'
+import Part from '../../components/Part.astro'
+import Table from '../../components/Table.astro'
+import Threads from '../../components/Threads.astro'
+import Article from '../../layouts/Article.astro'
+import { about, pairs, shown, type Pair } from '../../lib/compare'
+import { compare, tools } from '../../lib/pages'
+import { day, groups, line, machine, names, versions, type Server } from '../../lib/numbers'
+
+export const getStaticPaths = () => pairs.map((p) => ({ params: { pair: p.id }, props: { p } }))
+const { p } = Astro.props as { p: Pair }
+const [a, b] = p.servers
+const three: Server[] = [a, b, 'densor']
+const bars = shown.filter(([g, w]) => p.servers.every((s) => line(g, w).values[s] !== undefined)).slice(0, 3)
+const tests = groups.flatMap((g) => g.lines).filter((l) => p.servers.some((s) => l.values[s] !== undefined)).length
+---
+
+<Article
+  title={p.title}
+  description={p.description}
+  h1={`${names[a]} vs ${names[b]}`}
+  name={`${names[a]} vs ${names[b]}`}
+  trail={[['Docs', '/docs/'], ['Compare', '/compare/']]}
+  from={['site/src/lib/compare.ts', 'site/src/data/measured.json']}
+  proof="https://github.com/blackshrub/densor/tree/main/bench"
+  next={[...compare.filter((c) => c.href !== Astro.url.pathname).slice(0, 3), tools[0]!]}
+>
+  <p slot="lead">{p.lead}</p>
+  <section class="wide take">
+    {
+      p.servers.map((s, i) => (
+        <div class="words">
+          <h2>Take {names[s]} when</h2>
+          <Cores server={s} />
+          <ul>
+            {p.take[i]!.map((t) => (
+              <li>{t}</li>
+            ))}
+            <li class="soft">
+              Licence: <a href={about[s].at}>{about[s].licence}</a>
+            </li>
+          </ul>
+        </div>
+      ))
+    }
+  </section>
+  <section class="light">
+    <div class="wide">
+      <div class="bars">
+        <Threads servers={p.servers} />
+        {bars.map(([group, what, title]) => <Bars {group} {what} {title} servers={three} better={group.startsWith('Requests') ? 'more is better' : 'less is better'} />)}
+      </div>
+      <p class="small soft">
+        {names[a]} {versions[a]}, {names[b]} {versions[b]} and Densor on an {machine.processor}, {day}. The bars are with 8 threads each.
+      </p>
+      <details>
+        <summary>All {tests} tests as a table</summary>
+        <Table servers={three} />
+      </details>
+    </div>
+  </section>
+  <Part title="From one to the other">
+    <p set:html={p.move} />
+  </Part>
+  <Part title="What neither solves" tone="dark">
+    <p>{p.both}</p>
+    <h3>Densor</h3>
+    <Cores server="densor" />
+    <p>Records are packed, your client library stays, and one command moves you over or back. <a href="/#switch">See how to switch</a></p>
+  </Part>
+</Article>
+
+<style>
+  .light {
+    background: var(--field);
+    padding-block: clamp(30px, 3.6vw, 60px);
+  }
+  .bars {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr));
+    gap: clamp(26px, 3vw, 44px) clamp(28px, 4vw, 64px);
+    margin-bottom: 26px;
+  }
+  .take {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
+    gap: clamp(30px, 4vw, 56px) clamp(28px, 5vw, 80px);
+    padding-block: 0 clamp(36px, 4.4vw, 72px);
+  }
+  .take ul {
+    max-width: none;
+  }
+  h2 {
+    font-size: clamp(1.6rem, 2.5vw, 2.5rem);
+    line-height: 1.06;
+  }
+  summary {
+    cursor: pointer;
+    font-size: 1.06rem;
+    font-weight: 660;
+    padding-block: 8px;
+  }
+  details {
+    margin-top: 14px;
+  }
+</style>

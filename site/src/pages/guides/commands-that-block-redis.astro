@@ -1,0 +1,162 @@
+---
+import Part from '../../components/Part.astro'
+import Terminal from '../../components/Terminal.astro'
+import Waits from '../../components/Waits.astro'
+import Article from '../../layouts/Article.astro'
+import { compare, guides, tools } from '../../lib/pages'
+import { fair, group, show, type Server } from '../../lib/numbers'
+
+const g = group('Longest wait of other clients, milliseconds')
+const four: Server[] = ['redis', 'valkey', 'dragonfly', 'densor']
+const says: Record<string, [string, string]> = {
+  '`KEYS` over 5 million keys': ['KEYS over 5 million keys', '<code>SCAN 0 MATCH user:* COUNT 500</code>, until it answers 0'],
+  '`SMEMBERS` with 1 million names': ['SMEMBERS with 1 million names', '<code>SSCAN</code>. The same way <code>HSCAN</code> for <code>HGETALL</code>'],
+  '`ZUNIONSTORE` of two sets with 500,000 members': ['ZUNIONSTORE of two sets with 500,000 members', '<code>ZUNION</code> on a replica, and write the result in parts'],
+  'a Lua script that counts to 100 million': ['A Lua script that counts to 100 million', 'Short scripts that each do a part of the work'],
+  '`DEL` of a sorted set with 2 million members': ['DEL of a sorted set with 2 million members', '<code>UNLINK</code>, which frees the memory in the background'],
+  '1 million keys end at the same moment': ['1 million keys expire at the same moment', 'A few random seconds on top of each time to live'],
+  '`BGSAVE`': ['BGSAVE', 'Save on a replica. <code>INFO</code> tells the pause as <code>latest_fork_usec</code>'],
+  '`FLUSHALL`': ['FLUSHALL', '<code>FLUSHALL ASYNC</code>'],
+}
+const rows = g.lines.filter((l) => l.what in says).sort((a, b) => b.values.redis! - a.values.redis!)
+---
+
+<Article
+  title="Redis commands that block the server, measured"
+  description="KEYS, SMEMBERS, DEL, scripts and saves: how many milliseconds other clients wait in Redis, Valkey and Dragonfly, and which command to use instead."
+  h1="Commands that block Redis"
+  name="Commands that block"
+  from={['site/src/data/measured.json']}
+  proof="https://github.com/blackshrub/densor/tree/main/bench"
+  next={[guides[2]!, guides[0]!, compare[0]!, tools[1]!]}
+>
+  <p slot="lead">Redis runs one command after the other. While a long one runs, everybody else waits. Here is how long, and what to use instead.</p>
+  <section class="light">
+    <div class="wide"><Waits fair /></div>
+  </section>
+  <Part title="What to use instead">
+    <div class="scroll" tabindex="0" role="region" aria-label="Longest wait of other clients in milliseconds">
+      <table role="table">
+        <thead role="rowgroup">
+          <tr role="row">
+            <th scope="col" role="columnheader">While this runs, others wait</th>
+            {four.map((s) => <th scope="col" role="columnheader" class="num">{fair(s)}</th>)}
+            <th scope="col" role="columnheader" class="instead">Use instead</th>
+          </tr>
+        </thead>
+        <tbody role="rowgroup">
+          {rows.map((l) => {
+            const least = Math.min(...four.map((s) => l.values[s]!))
+            return (
+            <tr role="row">
+              <th scope="row" role="rowheader">{says[l.what]![0]}</th>
+              {four.map((s) => <td role="cell" class:list={['num', { best: l.values[s] === least }]} data-name={fair(s)}>{show(l.values[s], 'ms')} ms</td>)}
+              <td role="cell" class="instead" set:html={says[l.what]![1]} />
+            </tr>
+            )
+          })}
+        </tbody>
+      </table>
+    </div>
+  </Part>
+  <Part title="Find them on your server" tone="light">
+    <Terminal label="Find slow commands on a running server" text={`$ redis-cli slowlog get 10\n$ redis-cli info commandstats | sort -t= -k3 -rn | head\n$ redis-cli latency doctor`} />
+    <p>The first lists commands that took over 10 ms. The second shows which kinds took the most time in total. The third needs <code>latency-monitor-threshold</code>, for example 5.</p>
+    <p><code>SCRIPT KILL</code> ends a script that runs too long, as long as it has not written anything.</p>
+    <p>To keep <code>KEYS</code> and the like away from an application, give it a user without them:</p>
+    <Terminal label="A user without dangerous commands" text={`$ redis-cli acl setuser shop on '>secret' '~*' '&*' +@all -@dangerous`} />
+  </Part>
+</Article>
+
+<style>
+  .light {
+    background: var(--field);
+    padding-block: clamp(26px, 3vw, 48px) clamp(30px, 3.6vw, 60px);
+  }
+  .scroll {
+    overflow-x: auto;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.94rem;
+  }
+  th,
+  td {
+    padding: 10px 0 10px 16px;
+    text-align: left;
+    vertical-align: top;
+    font-weight: 440;
+    border-bottom: 1px solid var(--line);
+  }
+  th:first-child {
+    padding-left: 0;
+    min-width: 12rem;
+  }
+  .num {
+    text-align: right;
+    white-space: nowrap;
+  }
+  thead th {
+    font-weight: 640;
+    vertical-align: bottom;
+    border-bottom: 2px solid var(--ink);
+  }
+  .instead {
+    min-width: 15rem;
+    padding-left: 28px;
+  }
+  .best {
+    font-weight: 740;
+  }
+  @media (max-width: 760px) {
+    table,
+    tbody {
+      display: block;
+    }
+    thead {
+      position: absolute;
+      clip-path: inset(50%);
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+    }
+    tr {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 6px 8px;
+      padding-block: 16px;
+      border-top: 1px solid var(--line);
+    }
+    tbody th,
+    td {
+      padding: 0;
+      border: 0;
+    }
+    tbody th,
+    .instead {
+      grid-column: 1 / -1;
+      min-width: 0;
+    }
+    tbody th {
+      font-weight: 660;
+    }
+    .num {
+      text-align: left;
+    }
+    .instead {
+      padding: 0;
+    }
+    .num::before {
+      content: attr(data-name);
+      display: block;
+      font-size: 0.8rem;
+      font-weight: 440;
+      color: var(--soft);
+    }
+    .instead::before {
+      content: 'Instead: ';
+      color: var(--soft);
+    }
+  }
+</style>

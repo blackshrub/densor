@@ -52,15 +52,15 @@ export const draw = (shapes: Shape[]) =>
     )
     .join('')
 
-const docs = 'https://github.com/blackshrub/densor/blob/main/docs'
+const docs = '/docs'
 /** Smaller things with a name: what it is in a few words, and one sentence for those who ask. */
 export const more = [
-  { id: 'forkless-snapshots', name: 'Forkless Snapshots', what: '10M keys on disk in 1.1 s', text: 'Redis needs 12.5 seconds and a second process for it. After a start the keys answer in 1.2 seconds, there in 4.7.', link: `${docs}/SCOREBOARD.md` },
-  { id: 'warm-takeover', name: 'Warm Takeover', what: 'no cold cache on moving day', text: 'Densor takes the address of Dragonfly or of a whole Memcached pool, and fetches a key when somebody asks for it.', link: `${docs}/SWITCHING.md` },
-  { id: 'preflight-check', name: 'Preflight Check', what: 'says what will not fit', text: 'It reads from your server for some seconds, changes nothing, and names commands, data and settings that would not work here.', link: `${docs}/SWITCHING.md` },
-  { id: 'memory-guard', name: 'Memory Guard', what: 'a full machine kills no server', text: 'When memory runs out, values are packed before more is written. Then writes are refused or old keys go.', link: `${docs}/DESIGN.md` },
-  { id: 'signed-audit-log', name: 'Signed Audit Log', what: 'a changed line shows', text: 'Who did what, each entry chained to the one before and signed with ML-DSA. One command checks the file.', link: `${docs}/AUDIT.md` },
-  { id: 'dual-protocol', name: 'Dual Protocol', what: 'Redis and Memcached, same keys', text: 'Two ports, one set of data. Your Memcached clients can stay while new code speaks Redis.', link: `${docs}/COMPATIBILITY.md` },
-  { id: 'built-in-metrics', name: 'Built-in Metrics', what: 'Prometheus without an exporter', text: '/metrics, /health and /ready come from the server itself, with the names that your dashboards know.', link: `${docs}/MONITORING.md` },
+  { id: 'forkless-snapshots', name: 'Forkless Snapshots', what: '10M keys on disk in 1.1 s', text: 'Redis needs 12.5 seconds and a second process for it. After a start the keys answer in 1.2 seconds, there in 4.7.', link: `${docs}/scoreboard/` },
+  { id: 'warm-takeover', name: 'Warm Takeover', what: 'no cold cache on moving day', text: 'Densor takes the address of Dragonfly or of a whole Memcached pool, and fetches a key when somebody asks for it.', link: `${docs}/switching/` },
+  { id: 'preflight-check', name: 'Preflight Check', what: 'says what will not fit', text: 'It reads from your server for some seconds, changes nothing, and names commands, data and settings that would not work here.', link: `${docs}/switching/` },
+  { id: 'memory-guard', name: 'Memory Guard', what: 'a full machine kills no server', text: 'When memory runs out, values are packed before more is written. Then writes are refused or old keys go.', link: `${docs}/design/` },
+  { id: 'signed-audit-log', name: 'Signed Audit Log', what: 'a changed line shows', text: 'Who did what, each entry chained to the one before and signed with ML-DSA. One command checks the file.', link: `${docs}/audit/` },
+  { id: 'dual-protocol', name: 'Dual Protocol', what: 'Redis and Memcached, same keys', text: 'Two ports, one set of data. Your Memcached clients can stay while new code speaks Redis.', link: `${docs}/compatibility/` },
+  { id: 'built-in-metrics', name: 'Built-in Metrics', what: 'Prometheus without an exporter', text: '/metrics, /health and /ready come from the server itself, with the names that your dashboards know.', link: `${docs}/monitoring/` },
   { id: 'open-for-good', name: 'Open for Good', what: 'nobody can close it later', text: 'Apache-2.0 without a contributor agreement: everybody who helps keeps the rights to their part. That binds us, too.', link: 'https://github.com/blackshrub/densor/blob/main/LICENSE' },
 ]

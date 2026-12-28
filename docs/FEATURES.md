@@ -86,11 +86,11 @@ densor-server --group "10.0.0.1:6379 10.0.0.2:6379 10.0.0.3:6379"
 
 Five bad minutes, in which one of three servers was killed, stopped or cut off about eleven times a minute:
 
-| | Acknowledged writes lost | Longest silence |
+| | Acknowledged writes lost | Longest outage |
 |---|--:|--:|
 | **Densor**, a group of three | **0** | **1.5 s** |
-| Redis 8.12, as it comes, with Sentinels | 19% | 3.2 s |
-| Valkey 9.2, as it comes, with Sentinels | 8.6% | 3.8 s |
+| Redis 8.12, default settings, with Sentinels | 19% | 3.2 s |
+| Valkey 9.2, default settings, with Sentinels | 8.6% | 3.8 s |
 | Redis with `min-replicas-to-write 1` | 2.2% | 21 s |
 | Redis with that and `WAIT 1` after each write | 0 | 16 s |
 

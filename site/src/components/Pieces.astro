@@ -2,29 +2,37 @@
 // The memory that the same records need: one block for each piece, with the threads that may work on it. The visitor says
 // which server runs today, and what comes back is counted against that one.
 import { names } from '../lib/numbers'
-import { cases, COUNT, form, MOST, PRICE, pieces, room, SHOWN, THREADS } from '../lib/weight'
+import { cases, COUNT, form, less, lines, MOST, PRICE, pieces, room, SHOWN, THREADS } from '../lib/weight'
 
 const first = cases[0]!
 const most = Math.max(...Object.values(first.weights))
 const bytes = (s: (typeof SHOWN)[number]) => first.weights[s] * COUNT * 1e6
 const each = SHOWN.map((s) => `${names[s]} ${Math.round(first.weights[s])}`).join(', ')
 const [today] = SHOWN
-const freed = bytes(today) - bytes('densor')
+const freed = less(bytes(today), bytes('densor'))
+interface Props {
+  /** Where somebody can measure records of their own. */
+  own?: string
+  /** As a page of its own: any size of a record, the answer in words above the bars, and more about what they show. */
+  full?: boolean
+}
+const { own = '/features/#own', full = false } = Astro.props
 ---
 
-<div id="pieces" class="wide" data-cases={JSON.stringify(cases)}>
+<div id="pieces" class="wide" data-cases={JSON.stringify(cases)} data-lines={full ? JSON.stringify(lines) : undefined}>
   <form>
     <div class="ask">
       <p class="many">
-        <label><span class="hide">Millions of records</span><input id="count" type="text" inputmode="decimal" value={COUNT} autocomplete="off" /></label> million
+        <label><span class="hide">Millions of records</span><input id="count" type="text" inputmode="decimal" value={COUNT} autocomplete="off" /></label> million{full && <> keys<span data-out="text"> with <label><span class="hide">Bytes of text in each</span><input id="text-size" type="text" inputmode="numeric" value={first.text} autocomplete="off" /></label> bytes of text</span></>}
       </p>
       <div class="choice" role="group" aria-label="What is stored">
-        {cases.map((c, i) => <button type="button" data-case={c.id} aria-pressed={i === 0 ? 'true' : 'false'}>{c.name}</button>)}
+        {cases.map((c, i) => <button type="button" data-case={c.id} aria-pressed={i === 0 ? 'true' : 'false'}>{c.name}{full && <span class="size"> {c.size}</span>}</button>)}
         <button type="button" data-case="own" aria-pressed="false" class="needs-js" hidden>Your own records</button>
       </div>
     </div>
+    {full && <p class="big needs" data-out="needs" aria-live="polite">{names[today]} needs <b class="num">{room(bytes(today))}</b>, Densor <b class="num">{room(bytes('densor'))}</b>.</p>}
     <fieldset>
-      <legend class="small needs-js">Choose the one you run today:</legend>
+      <legend class="small"><span class="needs-js">Choose the one you run today.</span>{full && ' One block is a process of at most 25 GB, or a shard.'}</legend>
       <ul class="rows">
         {
           SHOWN.map((s, i) => {
@@ -49,7 +57,7 @@ const freed = bytes(today) - bytes('densor')
                   {s === 'densor' && (
                     <>
                       <div class="threads">{Array.from({ length: THREADS }, () => <u />)}</div>
-                      <div class="back" style={`--freed:${((freed / (most * COUNT * 1e6)) * 100).toFixed(2)}%`}><b class="num">{room(freed)} back</b></div>
+                      <div class="back" style={`--freed:${((freed / (most * COUNT * 1e6)) * 100).toFixed(2)}%`}><b class="num">{room(freed)} less</b></div>
                     </>
                   )}
                 </div>
@@ -60,10 +68,10 @@ const freed = bytes(today) - bytes('densor')
       </ul>
     </fieldset>
     <div class="bill">
-      <p>
-        At $<label><span class="hide">Price of one GiB for a month in dollars</span><input id="price" type="text" inputmode="decimal" value={PRICE.toFixed(2)} autocomplete="off" /></label> for a GiB each month, <span data-out="verdict" aria-live="polite"><b class="kept num">${Math.round((freed * PRICE) / 2 ** 30).toLocaleString('en')}</b> stays with you every month when you leave {names[today]}, and as much again for each replica.</span>
+      <p class:list={{ big: !full }}>
+        At $<label><span class="hide">Price of one GiB for a month in dollars</span><input id="price" type="text" inputmode="decimal" value={PRICE.toFixed(2)} autocomplete="off" /></label> for a GiB each month,{full && <span data-out="shop"> as at Amazon ElastiCache,</span>} <span data-out="verdict" aria-live="polite"><b class="kept num">${Math.round((freed * PRICE) / 2 ** 30).toLocaleString('en')}</b> stays with you every month when you leave {names[today]}, and as much again for each replica.</span>
       </p>
-      <p class="needs-js"><a href="/features/#own">Weigh your own records</a></p>
+      <p class="needs-js"><a href={own}>Paste your own records</a></p>
     </div>
   </form>
   <details class="small soft">
@@ -201,6 +209,9 @@ const freed = bytes(today) - bytes('densor')
     color: var(--ink);
     font-weight: 620;
   }
+  .mass[hidden] {
+    display: none;
+  }
   .mass {
     position: relative;
     display: flex;
@@ -319,13 +330,29 @@ const freed = bytes(today) - bytes('densor')
     gap: 14px clamp(24px, 5vw, 88px);
     align-items: end;
   }
-  .bill > p:first-child {
+  .size {
+    font-weight: 440;
+    font-size: 0.86em;
+    color: var(--soft);
+  }
+  .needs {
+    margin-block: clamp(20px, 2.4vw, 34px) clamp(18px, 2vw, 28px);
+  }
+  .needs :global(.num) {
+    white-space: nowrap;
+  }
+  .bill p:not(.big) {
+    max-width: 62ch;
+  }
+  .bill > .big {
+    min-height: 4.08em;
+  }
+  .big {
     font-size: clamp(1.3rem, 2.3vw, 2.1rem);
     font-weight: 540;
     line-height: 1.36;
     letter-spacing: -0.01em;
     max-width: 44ch;
-    min-height: 4.08em;
   }
   .bill :global(.num) {
     white-space: nowrap;

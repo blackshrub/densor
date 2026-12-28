@@ -2,11 +2,13 @@
 import Word from './Word.astro'
 const repo = 'https://github.com/blackshrub/densor'
 const here = Astro.url.pathname
+/** Guides, comparisons and the calculator belong to the documents. */
+const inside = (to: string) => to === here || (to === '/docs/' && /^\/(docs|guides|compare|redis-)/.test(here))
 const links = [
   ['/features/', 'Features'],
-  ['/#switch', 'Switch'],
+  ['/#switch', 'Migrate'],
   ['/scoreboard/', 'Scoreboard'],
-  [`${repo}/tree/main/docs`, 'Docs'],
+  ['/docs/', 'Docs'],
   [repo, 'GitHub'],
 ] as const
 ---
@@ -16,7 +18,7 @@ const links = [
   <div class="wide">
     <a href="/" class="mark" aria-label="Densor"><Word text="densor" width={138} height={23} /></a>
     <nav aria-label="Pages">
-      {links.map(([to, name]) => <a href={to} aria-current={to === here ? 'page' : undefined}>{name}</a>)}
+      {links.map(([to, name]) => <a href={to} aria-current={inside(to) ? (to === here ? 'page' : 'true') : undefined}>{name}</a>)}
     </nav>
   </div>
 </header>

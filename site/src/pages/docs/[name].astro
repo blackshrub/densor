@@ -1,0 +1,196 @@
+---
+import { getEntry, render } from 'astro:content'
+import Foot from '../../components/Foot.astro'
+import Head from '../../components/Head.astro'
+import Trail from '../../components/Trail.astro'
+import Base from '../../layouts/Base.astro'
+import { documents } from '../../lib/pages'
+
+export const getStaticPaths = () => documents.map((d) => ({ params: { name: d.id }, props: { d } }))
+const { d } = Astro.props as { d: (typeof documents)[number] }
+const entry = (await getEntry('docs', d.id))!
+const { headings } = await render(entry)
+const file = `docs/${d.id.toUpperCase()}.md`
+const repo = 'https://github.com/blackshrub/densor'
+/** Links between the documents stay here, all others inside of the repository lead to GitHub. */
+const lead = (to: string) => {
+  if (/^(https?:|mailto:|#)/.test(to)) return to
+  const [path, part = ''] = to.split(/(?=#)/)
+  const own = path!.match(/^([A-Z]+)\.md$/)?.[1]?.toLowerCase()
+  if (own && documents.some((d) => d.id === own)) return `/docs/${own}/${part}`
+  const at = new URL(path!, 'https://x/docs/').pathname
+  return `${repo}/${/\.\w+$|LICENSE$/.test(at) ? 'blob' : 'tree'}/main${at}${part}`
+}
+// The page has one light ground, so the pictures for a dark one are left out.
+const html = entry.rendered!.html
+  .replace(/<source[^>]*dark[^>]*>/g, '')
+  .replace(/(src|srcset)="pictures\//g, '$1="/docs/pictures/')
+  .replace(/href="([^"]*)"/g, (_, to: string) => `href="${lead(to)}"`)
+  .replace(/<table>/g, '<div class="scroll" tabindex="0"><table>')
+  .replace(/<\/table>/g, '</table></div>')
+const parts = headings.filter((h) => h.depth === 2)
+const trail: [string, string][] = [['Docs', '/docs/']]
+---
+
+<Base title={d.title} description={d.says} {trail} name={d.name} kind="TechArticle" from={[file]}>
+  <Head />
+  <main id="main" class="wide">
+    <Trail {trail} name={d.name} />
+    <div class="grid">
+      <nav aria-label="Documents">
+        <ul>
+          {documents.map((o) => (
+            <li>
+              <a href={`/docs/${o.id}/`} aria-current={o.id === d.id ? 'page' : undefined}>
+                {o.name}
+              </a>
+              {o.id === d.id && parts.length > 2 && (
+                <ul>
+                  {parts.map((p) => (
+                    <li>
+                      <a href={`#${p.slug}`} class="soft">
+                        {p.text}
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </li>
+          ))}
+        </ul>
+      </nav>
+      <article>
+        <Fragment set:html={html} />
+        <p class="small edit"><a href={`https://github.com/blackshrub/densor/blob/main/${file}`}>This page on GitHub</a></p>
+      </article>
+    </div>
+  </main>
+  <Foot />
+</Base>
+
+<script>
+  import '../../scripts/page'
+</script>
+
+<style>
+  main {
+    padding-block: clamp(18px, 2.4vw, 34px) clamp(40px, 5vw, 80px);
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: minmax(0, 250px) minmax(0, 1fr);
+    gap: clamp(32px, 6vw, 110px);
+    margin-top: clamp(14px, 2vw, 30px);
+    align-items: start;
+  }
+  nav[aria-label='Documents'] {
+    position: sticky;
+    top: 20px;
+    max-height: calc(100vh - 40px);
+    overflow-y: auto;
+    font-size: 0.94rem;
+    line-height: 1.35;
+  }
+  nav a {
+    display: block;
+    padding-block: 7px;
+    text-decoration: none;
+  }
+  nav a:hover {
+    text-decoration: underline;
+  }
+  nav [aria-current] {
+    font-weight: 720;
+  }
+  nav ul ul {
+    margin-bottom: 8px;
+    padding-left: 14px;
+    border-left: 2px solid var(--line);
+    font-size: 0.88rem;
+  }
+  nav ul ul a {
+    padding-block: 5px;
+  }
+  .edit {
+    margin-top: 48px;
+  }
+  /* The text itself comes from Markdown. */
+  article {
+    max-width: 860px;
+  }
+  article :global(h1) {
+    font-size: clamp(2.3rem, 4.4vw, 4.2rem);
+    margin-bottom: 0.5em;
+  }
+  article :global(h2) {
+    margin: 1.9em 0 0.5em;
+    font-size: clamp(1.6rem, 2.2vw, 2.2rem);
+    line-height: 1.1;
+  }
+  article :global(h3) {
+    margin: 1.8em 0 0.4em;
+    font-size: 1.24rem;
+  }
+  article :global(:is(p, ul, ol)) {
+    max-width: 72ch;
+  }
+  article :global(:is(p, ul, ol, pre, picture, .scroll) + :is(p, ul, ol, pre, picture, .scroll)) {
+    margin-top: 1em;
+  }
+  article :global(ul) {
+    list-style: disc;
+    padding-left: 1.2em;
+  }
+  article :global(ol) {
+    list-style: decimal;
+    padding-left: 1.4em;
+  }
+  article :global(li + li) {
+    margin-top: 0.4em;
+  }
+  article :global(:not(pre) > code) {
+    padding: 0.08em 0.3em;
+    background: var(--hover);
+    overflow-wrap: anywhere;
+  }
+  article :global(pre) {
+    overflow-x: auto;
+    padding: 16px 18px;
+    background: var(--code);
+    color: #e3e9ee;
+    line-height: 1.6;
+  }
+  article :global(img) {
+    max-width: 100%;
+    height: auto;
+  }
+  article :global(.scroll) {
+    overflow-x: auto;
+  }
+  article :global(table) {
+    border-collapse: collapse;
+    font-size: 0.94rem;
+    font-variant-numeric: tabular-nums lining-nums;
+  }
+  article :global(:is(th, td)) {
+    padding: 8px 18px 8px 0;
+    text-align: left;
+    vertical-align: top;
+    border-bottom: 1px solid var(--line);
+  }
+  article :global(th) {
+    font-weight: 660;
+    border-bottom: 2px solid var(--ink);
+  }
+  article :global(:is(th, td)[align='right']) {
+    text-align: right;
+  }
+  @media (max-width: 899px) {
+    .grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    nav[aria-label='Documents'] {
+      display: none;
+    }
+  }
+</style>

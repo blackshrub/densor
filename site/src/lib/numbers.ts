@@ -21,6 +21,8 @@ export interface Group {
 }
 export const groups = data.groups as unknown as Group[]
 export const names: Record<Server, string> = data.names
+/** On pages about other servers a chart says which one is ours. */
+export const fair = (s: Server) => (s === 'densor' ? `${names[s]} (ours)` : names[s])
 export const servers = Object.keys(names) as Server[]
 export const { versions, machine } = data
 

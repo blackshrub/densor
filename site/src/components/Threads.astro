@@ -1,0 +1,161 @@
+---
+// How two servers grow with their threads: where the lines cross, the better choice changes. The scale of the threads doubles
+// with every step.
+import { group, names, type Server } from '../lib/numbers'
+import { show } from '../lib/show'
+interface Props {
+  servers: Server[]
+}
+const { servers } = Astro.props
+const steps = group('Requests per second with more threads, 16 at once').lines.map((l) => ({ threads: parseInt(l.what), values: l.values }))
+const last = steps.at(-1)!
+const across = (threads: number) => (100 * Math.log2(threads)) / Math.log2(last.threads)
+const most = Math.max(...steps.flatMap((s) => servers.map((x) => s.values[x]!)))
+const up = (v: number) => (100 * v) / most
+const path = (s: Server) => steps.map((x) => `${across(x.threads).toFixed(1)},${(100 - up(x.values[s]!)).toFixed(1)}`).join(' ')
+/** At each step the higher number stands above its line and the lower one below. */
+const high = (s: Server, v: Partial<Record<Server, number>>) => servers.every((x) => v[x]! <= v[s]!)
+---
+
+<figure data-enter>
+  <figcaption>
+    <b>Requests a second, from 1 to {last.threads} threads</b>
+    <span class="small soft">pipeline of 16, more is better</span>
+  </figcaption>
+  <div class="plot">
+    <div class="field">
+      <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+        {servers.map((s, i) => <polyline points={path(s)} class={i ? 'second' : 'first'} />)}
+      </svg>
+      <ol>
+        {
+          steps.map(({ threads, values }) => (
+            <li style={`left:${across(threads).toFixed(1)}%`} tabindex="0" aria-label={`${threads} threads: ${servers.map((s) => `${names[s]} ${show(values[s], 'count')}`).join(', ')}`}>
+              {servers.map((s, i) => (
+                <span class:list={['at', i ? 'second' : 'first', { high: high(s, values) }]} style={`bottom:${up(values[s]!).toFixed(1)}%`}>
+                  <b class="num">{show(values[s], 'count')}</b>
+                </span>
+              ))}
+              <span class="tick num">{threads}</span>
+            </li>
+          ))
+        }
+      </ol>
+    </div>
+    <ul class="ends">
+      {servers.map((s, i) => <li class={i ? 'second' : 'first'} style={`bottom:${up(last.values[s]!).toFixed(1)}%`}>{names[s]}</li>)}
+    </ul>
+  </div>
+</figure>
+
+<style>
+  figure {
+    grid-column: 1 / -1;
+  }
+  figcaption {
+    display: grid;
+    line-height: 1.4;
+  }
+  .plot {
+    display: grid;
+    grid-template: 100% / minmax(0, 1fr) 7.4rem;
+    height: clamp(210px, 21vw, 290px);
+    margin-block: 34px 54px;
+  }
+  .field,
+  .ends {
+    position: relative;
+  }
+  .field {
+    margin-left: 14px;
+    border-bottom: 1px solid var(--soft);
+  }
+  svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    overflow: visible;
+  }
+  polyline {
+    fill: none;
+    stroke: var(--ink);
+    stroke-width: 4px;
+    vector-effect: non-scaling-stroke;
+  }
+  polyline.first {
+    stroke: var(--soft);
+    stroke-dasharray: 2 5;
+  }
+  ol li {
+    position: absolute;
+    inset-block: 0;
+    width: 44px;
+    margin-left: -22px;
+    padding: 0;
+    border: 0;
+  }
+  ol li:is(:hover, :focus-visible) {
+    background: linear-gradient(var(--line), var(--line)) center / 1px 100% no-repeat;
+    outline: 0;
+  }
+  .at {
+    position: absolute;
+    left: 50%;
+    width: 11px;
+    height: 11px;
+    margin: 0 0 -5.5px -5.5px;
+    background: var(--ink);
+    box-shadow: 0 0 0 2px var(--field);
+  }
+  .at.first {
+    background: var(--soft);
+  }
+  .at b {
+    position: absolute;
+    top: 13px;
+    left: 50%;
+    translate: -50%;
+    padding-inline: 3px;
+    background: var(--field);
+    font-size: 0.86rem;
+    font-weight: 640;
+    white-space: nowrap;
+    opacity: 0;
+    transition: opacity var(--quick);
+  }
+  .at.high b {
+    top: auto;
+    bottom: 13px;
+  }
+  ol li:is(:first-child, :last-child, :hover, :focus-visible) b {
+    opacity: 1;
+    z-index: 1;
+  }
+  .tick {
+    position: absolute;
+    top: calc(100% + 18px);
+    left: 50%;
+    translate: -50%;
+    font-size: 0.86rem;
+    color: var(--soft);
+  }
+  .ends li {
+    position: absolute;
+    left: 28px;
+    margin-bottom: -0.75em;
+    padding: 0;
+    border: 0;
+    font-weight: 700;
+    line-height: 1.5;
+  }
+  @media (max-width: 599px) {
+    .plot {
+      grid-template: 100% / minmax(0, 1fr) 6.7rem;
+    }
+    .ends li {
+      left: 22px;
+      font-size: 0.94rem;
+    }
+  }
+</style>

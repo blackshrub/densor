@@ -1,0 +1,87 @@
+---
+// One line of the measurements for a few servers: a name, a bar and the number. Longer means more, whatever is better. Ours is
+// lighter than the two that somebody asked for, and the best number is bold.
+import { fair, group as all, line, type Server } from '../lib/numbers'
+import { show } from '../lib/show'
+import { unitOf } from '../lib/compare'
+interface Props {
+  group: string
+  what: string
+  title: string
+  servers: Server[]
+  better?: string
+}
+const { group, what, title, servers, better } = Astro.props
+const { values } = line(group, what)
+const unit = unitOf(group)
+const tail = { count: '', ms: ' ms', s: ' s', us: ' µs', bytes: '', gone: '' }[unit]
+const there = servers.filter((s) => values[s] !== undefined)
+const [most, least] = [Math.max(...there.map((s) => values[s]!)), Math.min(...there.map((s) => values[s]!))]
+const best = all(group).better === 'more' ? most : least
+const wide = (s: Server) => `width:${Math.max(0.4, (100 * values[s]!) / most).toFixed(2)}%`
+---
+
+<figure data-enter>
+  <figcaption>
+    <b>{title}</b>
+    {better && <span class="small soft">{better}</span>}
+  </figcaption>
+  <ul>
+    {
+      there.map((s) => (
+        <li class:list={{ ours: s === 'densor' }}>
+          <span class="name">{fair(s)}</span>
+          <span class="bar" aria-hidden="true">
+            <i style={wide(s)} />
+          </span>
+          <b class:list={['num', { best: values[s] === best }]}>
+            {show(values[s], unit)}
+            {tail}
+          </b>
+        </li>
+      ))
+    }
+  </ul>
+</figure>
+
+<style>
+  figcaption {
+    display: grid;
+    margin-bottom: 10px;
+    line-height: 1.4;
+  }
+  li {
+    display: grid;
+    grid-template-columns: 7.2rem minmax(0, 1fr) 5.4rem;
+    gap: 12px;
+    align-items: center;
+    min-height: 30px;
+  }
+  li b {
+    text-align: right;
+    font-weight: 460;
+    white-space: nowrap;
+  }
+  .bar {
+    display: block;
+    height: 18px;
+  }
+  i {
+    display: block;
+    height: 100%;
+    background: var(--ink);
+    transform-origin: 0 0;
+  }
+  .ours i {
+    background: var(--them);
+  }
+  li .best {
+    font-weight: 760;
+  }
+  [data-enter] i {
+    transition: transform 0.6s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  [data-enter='wait'] i {
+    transform: scaleX(0);
+  }
+</style>
