@@ -9,7 +9,7 @@ const all = groups.flatMap((g) => g.lines)
 const count = (s: string) => all.filter((l) => l.state === s).length
 ---
 
-<Base title="Densor: scoreboard" description="Every measured line of Densor against Redis, Valkey, Dragonfly, KeyDB, Garnet, Redict, Kvrocks, Memcached and Pogocache, with the ones that others win.">
+<Base title="Densor scoreboard: benchmarks against Redis, Valkey, Dragonfly" description="Every benchmark of Densor against Redis, Valkey, Dragonfly, KeyDB, Garnet, Redict, Kvrocks, Memcached and Pogocache, also the ones that others win.">
   <Head />
   <main id="main" class="wide">
     <h1>{count('ahead')}&nbsp;ahead, {count('tie')}&nbsp;level, {count('behind')}&nbsp;behind</h1>

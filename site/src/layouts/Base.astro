@@ -2,10 +2,12 @@
 import '../styles/site.css'
 interface Props {
   title: string
+  /** The one in a post that links here, when it is not the one that search engines show. */
+  share?: string
   description: string
   index?: boolean
 }
-const { title, description, index = true } = Astro.props
+const { title, share = title, description, index = true } = Astro.props
 const address = new URL(Astro.url.pathname, Astro.site)
 ---
 
@@ -24,7 +26,7 @@ const address = new URL(Astro.url.pathname, Astro.site)
     <meta name="theme-color" content="#10171e" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Densor" />
-    <meta property="og:title" content={title} />
+    <meta property="og:title" content={share} />
     <meta property="og:description" content={description} />
     <meta property="og:url" content={address} />
     <meta property="og:image" content={new URL('/social.png', Astro.site)} />
@@ -32,6 +34,7 @@ const address = new URL(Astro.url.pathname, Astro.site)
     <meta property="og:image:height" content="640" />
     <meta property="og:image:alt" content="Memory for 500 million JSON events: Redis, Valkey and Dragonfly in many pieces, Densor in one that is a quarter of the size." />
     <meta name="twitter:card" content="summary_large_image" />
+    {/* The web server allows this script by its hash. When it changes, densor-site-deploy says what to write there. */}
     <script is:inline>
       // The name that was chosen on one page moves to its place on the next one.
       for (const when of ['pageswap', 'pagereveal'])
