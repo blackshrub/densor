@@ -517,23 +517,52 @@ fn files() -> String {
     l.sort();
     l.join(" ")
 }
+fn told_by(w: &mut Wire, part: &[u8]) -> Result<String, Error> {
+    let l = [&b"INFO"[..], part];
+    match takeover::ask(w, &l[..1 + !part.is_empty() as usize])? {
+        Answer::Bulk(b) => Ok(text::lossy(&b).to_string()),
+        _ => Err(ErrorKind::InvalidData.into()),
+    }
+}
+/// What a server tells about itself, and which run of it this is. One that has no name for it, such as Kvrocks, gets one
+/// from its process and the second in which that began.
+fn about(w: &mut Wire, part: &[u8]) -> Result<(String, String), Error> {
+    let get = |all: &str, name: &str| all.lines().find_map(|l| Some(l.strip_prefix(name)?.trim().to_string()));
+    let second = |w: &mut Wire| match takeover::ask(w, &[b"TIME"]) {
+        Ok(Answer::List(l)) => Ok(if let Some(Answer::Bulk(s)) = l.first() { text::int(s) } else { None }),
+        Err(e) if e.kind() != ErrorKind::Other => Err(e),
+        _ => Ok(None),
+    };
+    let mut all = told_by(w, part)?;
+    let mut run = get(&all, "run_id:").unwrap_or_default();
+    // The second must not change in between.
+    for _ in 0..if run.is_empty() { 5 } else { 0 } {
+        let Some(now) = second(w)? else { break };
+        all = told_by(w, part)?;
+        let up = get(&all, "uptime_in_seconds:").and_then(|n| n.parse::<i64>().ok());
+        let (Some(up), Some(process)) = (up, get(&all, "process_id:")) else { break };
+        if second(w)? == Some(now) {
+            run = format!("{process}-{}", now - up);
+            break;
+        }
+    }
+    Ok((all, run))
+}
 /// Which run of a server this is, and how many commands that write it has done. Both stay the same only while nobody
 /// changes anything there.
 fn stamp(to: &Address) -> Result<(String, u64), Error> {
     let mut w = takeover::open_one(to)?;
-    let mut info = |part: &[u8]| match takeover::ask(&mut w, &[b"INFO", part])? {
-        Answer::Bulk(b) => Ok(text::lossy(&b)),
-        _ => Err(Error::from(ErrorKind::InvalidData)),
-    };
-    let run = info(b"server")?.lines().find_map(|l| Some(l.strip_prefix("run_id:")?.trim().to_string()));
+    let run = about(&mut w, b"server")?.1;
     let mut n = 0;
-    for l in info(b"commandstats")?.lines() {
+    for l in told_by(&mut w, b"commandstats")?.lines() {
         let Some((name, rest)) = l.strip_prefix("cmdstat_").and_then(|l| l.split_once(":calls=")) else { continue };
         if srv().table.original(name.as_bytes()).is_none_or(|c| c.has(flag::WRITE)) {
             n += rest.split(',').next().and_then(|n| n.parse::<u64>().ok()).ok_or(ErrorKind::InvalidData)?;
         }
     }
-    let run = run.filter(|r| !r.is_empty() && !r.contains(' ')).ok_or(ErrorKind::InvalidData)?;
+    if run.is_empty() || run.contains(' ') {
+        return Err(ErrorKind::InvalidData.into());
+    }
     Ok((run, n))
 }
 /// This server starts. Nothing is loaded yet.
@@ -852,15 +881,15 @@ impl Line {
     /// `had`: which run of the server the last connection went to, and its number there.
     fn open(&self, had: &mut (String, i64)) -> Result<(Wire, News), Error> {
         let mut w = takeover::open_one(&self.to)?;
-        let Answer::Bulk(b) = takeover::ask(&mut w, &[b"INFO"])? else { return Err(ErrorKind::InvalidData.into()) };
-        let (mut run, mut keys) = (String::new(), 0);
-        for l in text::lossy(&b).lines() {
+        let (all, run) = about(&mut w, b"")?;
+        let (mut kvrocks, mut keys) = (false, 0);
+        for l in all.lines() {
             match l.trim().split_once(':') {
                 // It would look as if it had no keys.
                 Some(("loading" | "async_loading", "1")) => return Err(Error::other("it still loads its data")),
                 Some(("role", "slave")) => return Err(Error::other("it follows another server")),
                 Some(("run_id", v)) if v == srv().run_id => return Err(Error::other("it is this server")),
-                Some(("run_id", v)) => run = v.into(),
+                Some(("kvrocks_version", _)) => kvrocks = true,
                 Some((n, v)) if n.starts_with("db") => {
                     let n = v.strip_prefix("keys=").and_then(|v| v.split(',').next());
                     keys += n.and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
@@ -883,6 +912,14 @@ impl Line {
         *had = (run.clone(), if let Ok(Answer::Int(n)) = takeover::ask(&mut w, &[b"CLIENT", b"ID"]) { n } else { 0 });
         // A command for a database that is not there would go to the one before.
         let (mut dbs, mut most) = (1, srv().store.dbs());
+        if kvrocks {
+            // It takes every number, and has one database until it is set up for more.
+            match takeover::ask(&mut w, &[b"CONFIG", b"GET", b"redis-databases"]) {
+                Ok(Answer::List(l)) if matches!(l.last(), Some(Answer::Bulk(n)) if text::int(n) > Some(0)) => {}
+                Err(e) if e.kind() != ErrorKind::Other => return Err(e),
+                _ => most = 1,
+            }
+        }
         while dbs < most {
             let n = (dbs + most) / 2;
             match takeover::ask(&mut w, &[b"SELECT", n.to_string().as_bytes()]) {

@@ -72,9 +72,14 @@ fn copies(g: &Three) -> usize {
 }
 fn mirrored(more: &[&str]) -> (Three, Server) {
     let there = Server::start(&["--threads", "2"]);
-    let g = Three::start(&[&["--threads", "2", "--mirror", &place(&there)], more].concat());
-    let l = g.leader(|_| true);
-    g.0[l].client().ask(&["eval", EVERY_TYPE, "0"]);
+    // On a busy machine a leader waits long for a processor.
+    let patient = ["--threads", "2", "--group-patience", "1000", "--mirror", &place(&there)];
+    let g = Three::start(&[&patient, more].concat());
+    let mut l = 0;
+    until("it is filled", || {
+        l = g.leader(|_| true);
+        g.0[l].client().try_ask(&["eval", EVERY_TYPE, "0"]).is_some_and(|a| a == "OK")
+    });
     arrived(&g.0[l]);
     (g, there)
 }
