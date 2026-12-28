@@ -440,6 +440,50 @@ fn a_replica_goes_on_after_cuts() {
     same(&s, &r);
     assert_eq!((&s.info("sync_full")[..], &s.info("sync_partial_ok")[..]), ("1", "10"));
 }
+/// The first copy may take minutes. A server that is told to follow another one meanwhile does that at once.
+#[test]
+fn another_primary_ends_a_copy() {
+    let fill = |s: &Server, name: &str| s.client().ask(&["debug", "populate", "1000", name, "10000"]);
+    let debug = ["--enable-debug-command", "yes", "--repl-diskless-sync-delay", "0", "--rdbcompression", "no"];
+    // One sends its keys slowly, and the replica takes them from the connection. The other time the replica is slow, with a file.
+    let slow = [["--rdb-key-save-delay", "20000"], ["--rdbcompression", "no"]];
+    let replica = [["--repl-diskless-load", "flush-before-load"], ["--key-load-delay", "20000"]];
+    for (slow, replica) in slow.iter().zip(&replica) {
+        let (a, b) = (Server::start(&[&debug[..], slow].concat()), Server::start(&debug));
+        let r = Server::start(replica);
+        fill(&a, "a");
+        fill(&b, "b");
+        let mut c = r.client();
+        let follow = |c: &mut Client, s: &Server| c.ask(&["replicaof", "127.0.0.1", &s.port.to_string()]);
+        let goes_in = || until("a copy goes in", || r.info("loading") == "1");
+        assert_eq!(follow(&mut c, &a), "OK");
+        goes_in();
+        // Nobody gets an empty primary, and who says the same again changes nothing.
+        assert!(c.ask(&["replicaof", "no", "one"]).starts_with("LOADING"));
+        assert_eq!(follow(&mut c, &a), "OK Already connected to specified master");
+        assert!(c.ask(&["get", "a:1"]).starts_with("LOADING"));
+        assert_eq!(r.info("loading"), "1");
+        assert_eq!(c.ask(&["config", "set", "key-load-delay", "0"]), "OK");
+        let begun = Instant::now();
+        assert_eq!(follow(&mut c, &b), "OK");
+        assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
+        until("the replica has the other data", || r.info("master_link_status") == "up");
+        same(&b, &r);
+        // The same as a part of a transaction, which is how Sentinel asks for it.
+        assert_eq!(c.ask(&["config", "set", replica[0].trim_start_matches('-'), replica[1]]), "OK");
+        assert_eq!(follow(&mut c, &a), "OK");
+        goes_in();
+        assert_eq!(c.ask(&["multi"]), "OK");
+        assert_eq!(c.ask(&["slaveof", "127.0.0.1", &b.port.to_string()]), "QUEUED");
+        assert_eq!(c.ask(&["client", "kill", "type", "pubsub"]), "QUEUED");
+        let begun = Instant::now();
+        assert_eq!(c.ask(&["exec"]), "OK 0");
+        assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
+        assert_eq!(c.ask(&["config", "set", "key-load-delay", "0"]), "OK");
+        until("the replica has the other data again", || r.info("master_link_status") == "up");
+        same(&b, &r);
+    }
+}
 /// A primary that moves its writes to a replica holds them until it hears that the replica has everything.
 #[test]
 fn a_replica_says_soon_that_it_has_everything() {

@@ -60,7 +60,13 @@ pub struct Link {
     told: Mutex<Option<Address>>,
     /// What the primary still has to hear about its role.
     role: AtomicU8,
+    /// Whether a copy of all data goes into this server.
+    copy: AtomicU8,
 }
+/// It does.
+const GOES_IN: u8 = 1;
+/// It does, and nobody needs it any more.
+const UNWANTED: u8 = 2;
 /// It shall give its role to this server.
 const HAND_OVER: u8 = 1;
 /// This server has taken it.
@@ -145,6 +151,25 @@ fn call() {
 
 // ---- roles
 
+/// REPLICAOF while a copy goes into this server. Some(true): the copy is of no use for a server that shall follow another
+/// one, so it ends, and the client tries again right after that. Some(false): the command can run at once, because it
+/// changes nothing. None: it has to wait until the copy is complete.
+pub fn gives_up(host: &[u8], port: &[u8]) -> Option<bool> {
+    let copy = &srv().link.copy;
+    if copy.load(SeqCst) == 0 || host.eq_ignore_ascii_case(b"no") && port.eq_ignore_ascii_case(b"one") {
+        return None;
+    }
+    let (Some(port), Some(from)) = (text::int(port).and_then(|n| u16::try_from(n).ok()), upstream()) else {
+        return Some(false);
+    };
+    if srv().group.on() || port == from.port && text::lossy(host).eq_ignore_ascii_case(&from.host) {
+        return Some(false);
+    }
+    // It may have come to its end just now. Then the command runs right after that as well.
+    let _ = copy.compare_exchange(GOES_IN, UNWANTED, SeqCst, SeqCst);
+    call();
+    Some(true)
+}
 /// Copies from another server from now on.
 pub fn follow(t: &mut Thread, host: &str, port: u16) {
     let sv = srv();
@@ -452,6 +477,8 @@ enum Stop {
     Late,
     /// The other side follows this server.
     Elsewhere(String, u16),
+    /// The copy is of no use, because this server is about to follow another one.
+    Unwanted,
     Lost(String),
 }
 fn lost<T>(e: impl Into<String>) -> Result<T, Stop> {
@@ -487,6 +514,7 @@ fn work() {
             tries = 0;
             continue;
         }
+        let mut rest = pause(tries);
         match (stop, was) {
             (Stop::Changed, _) => {}
             // It brings the same changes without a detour, and it is the one that clients have to know.
@@ -512,15 +540,20 @@ fn work() {
             (Stop::Ended | Stop::Closed, SYNC) => log::warn("I/O error trying to sync with MASTER: connection lost"),
             (Stop::Ended | Stop::Closed, _) => log::warn("Master did not respond to command during SYNC handshake"),
             (Stop::Lost(e), _) => log::warn(&e),
+            (Stop::Unwanted, _) => {
+                log::note("MASTER <-> REPLICA sync: Aborted, this server is about to follow another one");
+                // Who wants that tries again now.
+                rest = 1000;
+            }
         }
         if was == UP {
             // A transaction that cut the link goes to its end before the link comes back.
             drop(sv.store.epochs.turn(me));
             link.down.store(clock::now_ms(), SeqCst);
             log::note("Caching the disconnected master state.");
-            tries = 0;
+            (tries, rest) = (0, 0);
         }
-        let until = clock::now_ms() + pause(tries);
+        let until = clock::now_ms() + rest;
         tries += 1;
         while link.version.load(SeqCst) == version && clock::now_ms() < until {
             mail.poll(-1, 0, (until - clock::now_ms().min(until)) as i32);
@@ -529,6 +562,14 @@ fn work() {
         let how = if was == UP { "" } else { " after failure" };
         log::note(&format!("Reconnecting to MASTER {host}:{port}{how}"));
     }
+}
+/// The copy is complete, or it is gone. All other threads are stopped.
+fn goes_no_more() {
+    let sv = srv();
+    sv.gate(gate::LOADING | gate::ASIDE, false);
+    sv.link.copy.store(0, SeqCst);
+    // Somebody may wait to name another primary.
+    net::resume();
 }
 /// One connection, from its start to its end.
 fn attempt(r: &mut Runner, version: u64, host: &str, port: u16) -> Stop {
@@ -756,6 +797,9 @@ impl Wire {
         let sv = srv();
         if sv.link.version.load(SeqCst) != self.version {
             return Err(Stop::Changed);
+        }
+        if sv.link.copy.load(SeqCst) == UNWANTED {
+            return Err(Stop::Unwanted);
         }
         let mails = sv.mail[sv.workers + helper::REPLICA].take();
         match mails.iter().any(|m| matches!(m, Mail::Kill { id } if *id == self.id)) {
@@ -1172,7 +1216,7 @@ impl Wire {
         let sv = srv();
         let (link, me) = (&sv.link, r.t.id);
         {
-            // From here on nobody can choose another primary.
+            // From here on nobody can choose another primary before this copy has come to its end, see `gives_up`.
             let _alone = sv.store.epochs.stop_world(me);
             self.look()?;
             if sv.group.on() && !sv.group.loses(self.version) {
@@ -1180,6 +1224,7 @@ impl Wire {
             }
             let same = aside && past.as_ref().is_some_and(|p| p.id == sv.repl.names.lock().unwrap().id);
             sv.gate(if same { gate::ASIDE } else { gate::LOADING }, true);
+            link.copy.store(GOES_IN, SeqCst);
             if !aside {
                 link.known.store(false, SeqCst);
                 repl::part_with_all();
@@ -1216,7 +1261,7 @@ impl Wire {
                 } else {
                     crate::cmd::keys::empty_all(r.t, None);
                 }
-                sv.gate(gate::LOADING | gate::ASIDE, false);
+                goes_no_more();
                 return Err(self.why.take().unwrap_or(Stop::Lost(e)));
             }
         };
@@ -1250,7 +1295,7 @@ impl Wire {
                 // The file is a save of what is here.
                 sv.unsaved_from.store(sv.sum(|s| &s.dirty), Relaxed);
             }
-            sv.gate(gate::LOADING | gate::ASIDE, false);
+            goes_no_more();
         }
         r.me.db = db;
         r.past = Some(past);
@@ -1571,6 +1616,10 @@ struct Alive<'a> {
 impl Read for Alive<'_> {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
         self.wire.alive();
+        if srv().link.copy.load(SeqCst) == UNWANTED {
+            self.wire.why = Some(Stop::Unwanted);
+            return Err(Error::other("another primary is wanted"));
+        }
         self.from.read(b)
     }
 }

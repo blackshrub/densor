@@ -44,6 +44,22 @@ pub fn protected(me: &Client, cmd: &Command) -> Option<String> {
         )),
     }
 }
+/// REPLICAOF while a copy of another server goes in, also as a part of a transaction, as Sentinel sends it. None: the client
+/// has to come again when the copy is complete. Otherwise see `link::gives_up`.
+fn other_primary(me: &Client, cmd: &Command, a: Args) -> Option<bool> {
+    let names = |cmd: &Command| matches!(cmd.name.as_str(), "replicaof" | "slaveof");
+    match &me.multi {
+        None if names(cmd) => crate::link::gives_up(a[1], a[2]),
+        Some(m) if cmd.has(flag::EXEC) && !m.broken => {
+            let q = m.queue.iter().find(|q| names(q.cmd))?;
+            let rest = m.queue.iter().all(|q| q.cmd.has(flag::LOADING) || names(q.cmd));
+            rest.then(|| crate::link::gives_up(&q.args[1], &q.args[2]))?
+        }
+        // EXEC decides.
+        Some(_) if names(cmd) => Some(false),
+        _ => None,
+    }
+}
 /// False: the command was answered, put aside or queued.
 pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> bool {
     let sv = srv();
@@ -182,11 +198,17 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
         return no(me, STALE);
     }
     // The commands that are loaded run as a client of the server itself.
-    if gates & gate::LOADING != 0 && !loading_ok && me.id != 0 {
-        return no(me, LOADING);
-    }
-    if gates & gate::ASIDE != 0 && any & flag::NO_ASYNC_LOADING != 0 {
-        return no(me, LOADING);
+    if gates & gate::LOADING != 0 && !loading_ok && me.id != 0
+        || gates & gate::ASIDE != 0 && any & flag::NO_ASYNC_LOADING != 0
+    {
+        match other_primary(me, cmd, a) {
+            Some(false) => {}
+            Some(true) => {
+                me.flags |= state::PAUSED;
+                return false;
+            }
+            None => return no(me, LOADING),
+        }
     }
     // What a primary sends goes on. A change waits for the script if it has to.
     if busy_now && !cmd.has(flag::ALLOW_BUSY) && !obeyed {
