@@ -720,6 +720,26 @@ fn without_the_other_server_nothing_goes_back() {
     assert_eq!(give_back(&s, there.port, &["force"]), "OK");
     is_back(&s);
 }
+/// Much is still on its way to the old server, so everybody writes on until it has most of that.
+#[test]
+fn nobody_waits_for_what_was_left_behind() {
+    let there = Server::start(&["--threads", "1"]);
+    let s = Server::start(&["--threads", "2", "--mirror", &place(&there)]);
+    let mut c = s.client();
+    c.ask(&["set", "n", "0"]);
+    arrived(&s);
+    signal(&there, "-STOP");
+    let large = "x".repeat(100_000);
+    (0..300).for_each(|i| drop(c.ask(&["set", &format!("k{i}"), &large])));
+    assert_eq!(give_back(&s, there.port, &["timeout", "20000"]), "OK");
+    let start = Instant::now();
+    (0..100).for_each(|_| drop(c.ask(&["incr", "n"])));
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    assert_eq!(s.info("master_failover_state"), "waiting-for-sync");
+    signal(&there, "-CONT");
+    is_back(&s);
+    assert_eq!([there.client().ask(&["get", "n"]), there.client().ask(&["dbsize"])], ["100", "301"]);
+}
 /// The data goes back only to a server that takes writes.
 #[test]
 fn a_server_that_takes_no_writes_gets_nothing_back() {

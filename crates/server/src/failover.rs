@@ -15,6 +15,10 @@ const STARTS: u8 = 1;
 const WAITS: u8 = 2;
 /// Asks the replica to take over.
 const GOES: u8 = 3;
+/// Lets the mirror come closer while everybody still writes.
+const NEARS: u8 = 4;
+/// So long at most, when there is no limit for all of it. Otherwise half of that.
+const NEAR: u64 = 10_000;
 
 /// Who shall take over.
 #[derive(Default, Clone)]
@@ -64,6 +68,8 @@ struct Plan {
     wait: u64,
     /// So many keys had not arrived at the mirror when somebody looked last.
     left: u64,
+    /// When writes have to wait although much is still on its way there.
+    near: u64,
 }
 /// How long to wait for a replica that is not connected any more. Writes wait all that time.
 const GONE: u64 = 5000;
@@ -92,6 +98,7 @@ impl Failover {
     }
     /// Gives no answer: a replica that asked for this reads none.
     pub fn begin(&self, c: &mut Ctx, to: To, ms: u64, force: bool) -> Res {
+        let back = matches!(to, To::Mirror(_));
         {
             let mut p = self.plan.lock().unwrap();
             if self.runs() {
@@ -103,7 +110,6 @@ impl Failover {
             if c.sv.has(gate::AWAY) {
                 return Err("ERR This server gave its data back already".into());
             }
-            let back = matches!(to, To::Mirror(_));
             if back {
                 mirror::may_end(force)?;
             }
@@ -126,11 +132,17 @@ impl Failover {
                 }
             }
             log::note(&format!("FAILOVER requested to {}.", to.name()));
-            *p = Plan { to, until: if ms == 0 { 0 } else { c.now + ms }, force, gone: 0, wait: GONE, left: 0 };
+            let near = c.now + if ms == 0 { NEAR } else { ms / 2 };
+            *p =
+                Plan { to, until: if ms == 0 { 0 } else { c.now + ms }, force, wait: GONE, near, ..Default::default() };
             if back {
                 mirror::ask();
             }
-            self.stage.store(STARTS, SeqCst);
+            self.stage.store(if back { NEARS } else { STARTS }, SeqCst);
+        }
+        if back {
+            self.nears(c.t);
+            return Ok(());
         }
         // Nothing changes any more when this returns, so what the replicas need is certain.
         c.sv.pause.start(Pause::FAILOVER, u64::MAX, false, (!c.t.alone()).then_some(c.t.id));
@@ -167,10 +179,23 @@ impl Failover {
         }
         mirror::wake();
     }
+    /// Writes begin to wait when only little is missing at the mirror.
+    fn nears(&self, t: &Thread) {
+        let late = self.plan.lock().unwrap().near <= clock::now_ms();
+        if (late || mirror::is_near()) && self.stage.compare_exchange(NEARS, STARTS, SeqCst, SeqCst).is_ok() {
+            srv().pause.start(Pause::FAILOVER, u64::MAX, false, (!t.alone()).then_some(t.id));
+            self.waits();
+        }
+    }
     /// The same for the mirror. True when this is not about it.
     pub fn others(&self, t: &mut Thread) -> bool {
-        if self.stage.load(Relaxed) != WAITS {
-            return true;
+        match self.stage.load(Relaxed) {
+            NEARS => {
+                self.nears(t);
+                return false;
+            }
+            WAITS => {}
+            _ => return true,
         }
         let mut p = self.plan.lock().unwrap();
         if self.stage.load(SeqCst) != WAITS || !matches!(p.to, To::Mirror(_)) {
@@ -218,7 +243,7 @@ impl Failover {
     }
     /// Goes on when a replica has everything, or the time is over. The thread holds no lock.
     pub fn look(&self, t: &mut Thread) {
-        if self.stage.load(Relaxed) != WAITS {
+        if !matches!(self.stage.load(Relaxed), NEARS | WAITS) {
             return;
         }
         if !self.others(t) {

@@ -92,6 +92,7 @@ const NOTHING: Shown = Shown {
     refused: 0,
     trouble: String::new(),
     at: None,
+    far: 0,
     asked: 0,
 };
 
@@ -106,6 +107,8 @@ struct Shown {
     trouble: String,
     /// It is true for the stream up to here.
     at: Option<u64>,
+    /// About so many bytes of that are on their way.
+    far: u64,
     /// See `Mirror::prove`.
     asked: u64,
 }
@@ -238,6 +241,11 @@ pub fn ask() {
 /// They have everything.
 pub fn all_there() -> bool {
     info().is_some_and(|x| x.0 == "following" && x.1 == 0)
+}
+/// So little is missing there that writes can wait for it.
+pub fn is_near() -> bool {
+    let (at, far) = (|s: &Shown| (s.at.unwrap_or(0), s.far))(&SHOWN.lock().unwrap());
+    info().is_some_and(|x| x.0 == "following") && far + srv().feed.position().saturating_sub(at) < 256 << 10
 }
 /// The data belongs to the servers there from now on. All other threads are stopped. `me` is the thread that calls.
 pub fn leave(me: usize) {
@@ -824,8 +832,9 @@ struct Work {
     /// Another one with every connection.
     turn: u64,
     next: Batch,
-    /// So many are under way.
+    /// So many are under way, and their bytes.
     busy: usize,
+    size: usize,
     /// The connection shall begin anew.
     again: bool,
     end: bool,
@@ -901,7 +910,7 @@ impl Line {
             lost.all |= rest.all;
             // Whoever counts what is on its way finds these keys in one place or the other.
             self.news(News::Down(why, lost));
-            (w.busy, w.again) = (0, false);
+            (w.busy, w.size, w.again) = (0, 0, false);
             if self.bell.wait_timeout_while(w, pause, |w| !w.end).unwrap().0.end {
                 return;
             }
@@ -985,7 +994,7 @@ impl Line {
                 return (String::new(), Lost::default());
             }
             let b = std::mem::take(&mut x.next);
-            x.busy = b.list.len();
+            (x.busy, x.size) = (b.list.len(), b.bytes.len());
             drop(x);
             if b.list.is_empty() {
                 // One that is gone is noticed before somebody needs it.
@@ -998,7 +1007,9 @@ impl Line {
             if let Err((e, lost)) = self.batch(&mut w, b, &mut bad, &mut told) {
                 return (e.to_string(), lost);
             }
-            self.work.lock().unwrap().busy = 0;
+            let mut x = self.work.lock().unwrap();
+            (x.busy, x.size) = (0, 0);
+            drop(x);
             NEWS.store(true, SeqCst);
             BELL.ring();
         }
@@ -1133,9 +1144,10 @@ struct Node {
     sent: u64,
     held: VecDeque<Batch>,
     step: Step,
-    /// So many bytes were waiting at the last look, and so many commands had no answer.
+    /// So many bytes were waiting at the last look, and so many commands had no answer, with those under way.
     ahead: usize,
     open: usize,
+    far: usize,
     /// Nothing goes there before this time.
     rest: u64,
     /// So many messages came from there.
@@ -1662,6 +1674,7 @@ impl<'a> Mirror<'a> {
             let w = x.line.work.lock().unwrap();
             let held = x.held.iter().fold((0, 0), |n, b| (n.0 + b.bytes.len(), n.1 + b.list.len()));
             (x.ahead, x.open) = (w.next.bytes.len() + held.0, w.next.list.len() + w.busy + held.1);
+            x.far = x.ahead + w.size;
         }
     }
     fn news(&mut self, now: u64) -> bool {
@@ -1927,6 +1940,7 @@ impl<'a> Mirror<'a> {
             step: Step::Answer(0),
             ahead: 0,
             open: 0,
+            far: 0,
             rest: 0,
             heard: 0,
             foreign: HashMap::new(),
@@ -2446,6 +2460,8 @@ impl<'a> Mirror<'a> {
         s.refused = (self.odd.len() - self.waits) as u64;
         s.trouble.clone_from(&self.trouble);
         (s.at, s.asked) = (Some(self.read), self.asked);
+        // Nobody knows how large the keys are that go whole.
+        s.far = self.nodes.iter().map(|x| (x.far + x.out.bytes.len() + (x.noted.len() << 10)) as u64).sum();
         if state == "following" && s.waiting == 0 {
             self.logged.clear();
         }
