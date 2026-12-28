@@ -54,6 +54,9 @@ an error, because the setting `group` says that.
 **Order between connections.** Several threads run commands at the same time. A connection gets its replies in order, as
 always. Between two connections there is an order only when one of them has its reply before the other one sends.
 
+**Long replies.** A reply of more than 64 KB is made while it is sent, so it needs little memory. If
+`client-output-buffer-limit` has a limit for normal clients, replies are made whole and that limit counts all of it.
+
 **Memory.** Densor packs values before it evicts anything. The limit holds for the whole server, and under load it can be
 exceeded by about 1% for a moment. `OBJECT ENCODING` names the encoding that Redis would use for a value of that size, the
 data itself is stored in another way.

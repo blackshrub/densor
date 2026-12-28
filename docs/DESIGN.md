@@ -11,24 +11,39 @@ A connection stays with one thread. That thread reads requests, runs them, and w
 - Each thread has an io_uring of its own. The kernel puts what clients send into buffers that belong to the thread, not
   to a connection, so ten thousand quiet connections need no buffers. The replies of one round go out with one system
   call. A reply waits for others at most 0.2 ms, and never while a command runs that may take long.
-- Containers often forbid io_uring, and kernels before 6.1 lack parts of it. The thread uses epoll then. `INFO` says
-  which of the two it is (`multiplexing_api`), the setting is `event-loop`.
+- Containers often forbid io_uring, and kernels before 6.1 lack parts of it. The thread uses epoll then. The log and
+  `INFO` (`multiplexing_api`) say which of the two it is, the setting is `event-loop`.
+- Ubuntu's kernel 6.8.0-139 refuses the call that hands over the buffers, because its test of the spare fields is the
+  wrong way round. The thread tries once more with a spare field filled.
 - Requests that came together are looked at together: the thread finds all commands and hashes all keys first, and asks
   the processor to fetch the index buckets, then the records. When the commands run, their data is in the cache.
+- When a client asks for one key several times in a row and one of these requests writes, the lock of that key stays
+  until the last of them, at most 10 µs. Then the others get it.
 - A command is one of four kinds: it needs nothing (reads of one key), shared locks, write locks, or the world, which
   means that all other threads stop for a moment. All locks are taken before the command starts, in one order.
 - A client that waits (`BLPOP`, `XREAD BLOCK`) is parked. The thread that brings the data runs the command for it and
   passes the reply to the thread that owns the connection.
-- Values from 16 KB on are handed to the kernel at once. An idle client costs 0.8 KB.
+- Values from 16 KB on are handed to the kernel at once.
+- A client that was silent for a second and waits for nothing becomes a record of 96 bytes (`idle`). The first byte it
+  sends makes a whole client of it again. `idle_clients` in `INFO` counts them.
+- After work a thread waits ten times for at most 0.5 ms before it sleeps longer. A core that rests longer than that goes
+  into a sleep from which it needs almost 0.2 ms to wake up.
 
 ## A long request delays only its sender (`net`, `epoch`)
 
 `ZUNIONSTORE` over large sets, `KEYS`, or `SMEMBERS` of a million names keep a thread for a long time. The other clients
 of that thread are served in between.
 
-- Every loop over many elements counts its steps (`epoch::worked`). After 0.25 ms of work the thread turns to its other
-  clients: a second worker of the same thread reads and runs their requests, then the long one goes on. The request that
-  was there first keeps at least half of the time. Three more can be in the middle of each other.
+- Every loop over many elements counts its steps (`epoch::worked`). About every 10 µs the thread looks into memory that
+  it shares with the kernel, whether something came. This needs no system call. With epoll it asks every 50 µs.
+- When something came, a second worker of the same thread reads and runs these requests, then the long one goes on. The
+  request that was there first keeps at least half of the time. Three more can be in the middle of each other.
+- A long reply is made while it is sent, in pages of at most 64 KB (`flow`). `SMEMBERS` of a million names needs the
+  memory of a few pages, and others get their turn between two of them. Who changes the set meanwhile copies the pieces
+  that it changes, as with snapshots. With a limit in `client-output-buffer-limit normal` replies are made whole.
+- A client that sends thousands of requests at once lets others in every 0.1 ms.
+- Large files are written in pieces of 128 KB and removed in steps of 1 MB (`files`). The kernel needs 0.2 s to take the
+  pages of a file of 600 MB away, and with one call nobody else would get the core meanwhile.
 - The same happens while a request waits for a lock, or for other threads to stop.
 - A request never moves to another thread: the io_uring of its connection belongs to the thread, and so do the buffers.
 - A long read of one large value holds on to the value and gives its lock back before others get their turn. Who writes
@@ -90,11 +105,12 @@ is what is written meanwhile, never a copy of the memory and never a pause that 
 
 ## The background pass (`tidy`)
 
-One thread does this all the time. The threads that serve clients help in two cases: when dead records come faster than
-the one thread can clear them away, each gives a part of its time that grows with the dead share, in steps of at most
-0.1 ms; and when they have nothing else to do.
+One thread does this all the time. The threads that serve clients help in two cases: when dead records, or keys whose
+time is over, come faster than the one thread can clear them away, each gives a part of its time that grows with what
+waits, in steps of at most 0.1 ms; and when they have nothing else to do.
 
-- Expiry: each block knows the earliest expiry in it. Only blocks where something is due are read.
+- Expiry: each block knows the earliest expiry in it. Only blocks where something is due are read. Those in which nothing
+  counts any more go first, as a whole, then the one that waits longest.
 - Cleaning: when more than a tenth of all bytes in blocks is dead, the live records of the worst blocks move elsewhere.
 - Packing: keys with one prefix and values of one type form a class. After 2 MB of values the class gets a zstd
   dictionary, learned from the values themselves, and a better one each time 8 times as much was written. A tenth of the
@@ -172,7 +188,8 @@ append-only file and all replicas read the same bytes from it.
 
 - `appendfsync always` holds replies back until the disk has the change, also replies that only show a change of
   somebody else. With `everysec` the file is written before the reply goes out: killing the process loses nothing that
-  was answered, losing power costs up to a second.
+  was answered, losing power costs up to a second. No reply waits for the disk then. Who finds the file taken is called
+  as soon as it is free, and the list of the files has a lock of its own.
 - The files are those of Redis 7: a base in RDB format, then commands. A replica keeps the stream of its primary in its
   own log as it came. After a restart it says where it stopped and goes on from there, without a new copy of all data.
 - One snapshot serves all replicas that wait for one, and goes from memory to the connection.
@@ -219,6 +236,8 @@ TLS runs on the threads that serve the clients, with [rustls](https://github.com
 - rustls has no buffers of its own here. A connection keeps only the bytes of a record that has not come whole. A quiet
   one costs 8 KB.
 - Replies are encrypted right before they are sent, at most 256 KB at once, so a large value is not there twice.
+- Clients that know ML-KEM get it. An older one gets X25519 with what it sent first. rustls alone would ask it to begin
+  again with P-384. A client gets one ticket for its next connection.
 - What a client sends counts as a request only after its certificate was checked.
 - The server looks at the certificate files as often as `tls-auto-reload-interval` says. If new ones cannot be used, the
   log says why and the old ones stay. Connections that are open go on with what they agreed on.

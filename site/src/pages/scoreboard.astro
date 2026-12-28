@@ -14,6 +14,7 @@ const count = (s: string) => all.filter((l) => l.state === s).length
   <main id="main" class="wide">
     <h1>{count('ahead')}&nbsp;ahead, {count('tie')}&nbsp;level, {count('behind')}&nbsp;behind</h1>
     <p class="lead">Under 5% apart counts as level. Measured on {day} on a rented machine: {machine.processor}, {machine.system}. "16 at once" are 16 requests under way on each connection. <a href="https://github.com/blackshrub/densor/tree/main/bench">Repeat it yourself</a></p>
+    <p class="lead soft">A new run follows. In this one a fault in the kernel of that machine left Densor with the slower of its two ways to serve clients, and the 75 bytes of Pogocache for a connection that does nothing are our mistake. <a href="https://github.com/blackshrub/densor/blob/main/docs/SCOREBOARD.md#measured">Details</a></p>
     <Scoreboard />
   </main>
   <Foot />

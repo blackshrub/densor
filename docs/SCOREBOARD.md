@@ -14,6 +14,13 @@ aspect. Aerospike, Hazelcast, Apache Ignite and ScyllaDB follow.
 
 `bench/setup.sh` and `bench/all.sh` repeat all of it on a fresh machine, see [bench/README.md](../bench/README.md).
 
+Two things are wrong with the run of 27 December, and a new one follows:
+
+- Densor served all clients with epoll, the slower of its two ways. The kernel of that machine, Ubuntu's 6.8.0-139,
+  refuses the call that io_uring needs. Since de06785 Densor gets along with it, and the log says which way it takes.
+- The 75 bytes of Pogocache for a connection that does nothing are our mistake. We started it with its limit of 1,024
+  connections, and most of the 5,000 were turned away. It needs more than that.
+
 <!-- measured -->
 Of 62 lines Densor is ahead in 35, level in 14 and behind in 13.
 
