@@ -712,9 +712,10 @@ fn a_small_machine_gets_more_in() {
 #[test]
 fn a_full_machine_ends_no_server() {
     const MB: u64 = 1 << 20;
-    for policy in ["noeviction", "allkeys-lru"] {
+    let fill = |policy: &str, alone: bool| {
         let s = Server::start(&["--memory-guard-total", "80mb", "--maxmemory-policy", policy]);
         let mut c = s.client();
+        assert_eq!(c.ask(&["debug", "pause-cron", if alone { "1" } else { "0" }]), "OK");
         assert_eq!(c.ask(&["set", "first", "one"]), "OK");
         let mut n = 7u64;
         let mut value = || {
@@ -726,26 +727,41 @@ fn a_full_machine_ends_no_server() {
         };
         let mut last = String::new();
         let most = most_memory(&s, || {
-            for i in 0..400_000 {
+            for i in 0..250_000 {
                 last = c.ask(&["set", &format!("k:{i}"), &value()]);
                 if last != "OK" {
                     break;
                 }
             }
         });
-        assert!(most < 80 * MB, "{} MB of 80, {policy}", most / MB);
+        assert!(most < 80 * MB, "{} MB of 80, {policy}, alone: {alone}", most / MB);
         if policy == "allkeys-lru" {
             assert_eq!(last, "OK");
             assert!(s.info("evicted_keys").parse::<u64>().unwrap() > 1000);
-            continue;
+            return;
         }
         assert_eq!(last, "OOM command not allowed: the memory of this machine is used up.");
-        assert_eq!((c.ask(&["get", "first"]), s.info("memory_guard")), ("one".into(), "full".into()));
+        // At the edge a little is freed now and then, so there is room for a few more.
+        let mut more = 0;
+        until("nothing has room", || {
+            more += 1;
+            c.ask(&["set", &format!("more:{more}"), &value()]) != "OK" && s.info("memory_guard") == "full"
+        });
+        assert_eq!(c.ask(&["get", "first"]), "one");
         assert_eq!((c.ask(&["del", "first"]), c.ask(&["flushall"])), ("1".into(), "OK".into()));
         until("it takes writes again", || c.ask(&["set", "again", "two"]) == "OK");
+        assert_eq!(c.ask(&["debug", "pause-cron", "0"]), "OK");
         assert_eq!(c.ask(&["config", "set", "memory-guard", "no"]), "OK");
         until("the guard is off", || s.info("memory_guard") == "off");
-    }
+    };
+    // Without the thread that looks ten times a second the others have to do it.
+    scope(|t| {
+        for policy in ["noeviction", "allkeys-lru"] {
+            for alone in [false, true] {
+                t.spawn(move || fill(policy, alone));
+            }
+        }
+    });
 }
 /// What packing frees goes back to the system, also when the clients are quiet and only some pieces of a run were freed.
 #[test]

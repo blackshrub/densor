@@ -146,7 +146,9 @@ With `maxmemory` set, data is packed before anything has to go. After that, whol
 
 A server without `maxmemory` grows until the system kills it. That would also hit data that has room once it is packed,
 because it can come in faster than it is packed. So the server looks ten times a second how much is left of the memory of
-the machine, and of every group of processes around it that has a limit, such as the one of a container.
+the machine, and of every group of processes around it that has a limit, such as the one of a container. On a machine whose
+processors are all busy that look may come late. So every thread that writes looks as well: after its part of a quarter of
+what was left, and when little is left as soon as the last look is a fifth of a second old.
 
 - With less than a quarter left it works out how much data still fits. For that it takes what a byte of data cost at the
   best of the last minute. Memory that was just freed goes back to the system with a delay, so the numbers of this moment

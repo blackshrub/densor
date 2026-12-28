@@ -136,7 +136,7 @@ pub fn is_machine_full() -> bool {
 /// a primary.
 #[inline(always)]
 pub fn relieve(t: &mut Thread) {
-    if machine::guard().is_some() && !has_room(t) {
+    if (machine::guard().is_some() || !config::MAX_MEMORY.on()) && !has_room(t) {
         let _turn = srv().store.epochs.turn(t.id);
         look(t, None);
     }
@@ -158,6 +158,10 @@ pub fn room() -> u64 {
 }
 #[cold]
 fn look(t: &mut Thread, me: Option<&Client>) -> bool {
+    // A script that this thread runs may hold the locks of any key.
+    if !t.aside {
+        machine::look_too();
+    }
     let limits = limits();
     // What packs and removes is shared by all that this thread does.
     let open = epoch::open(false);
@@ -181,9 +185,9 @@ fn look_for(t: &mut Thread, limits: Option<Limits>, me: Option<&Client>) -> (boo
     let sv = srv();
     let Some(Limits { packs, ends: limit, open }) = limits else {
         // A replica may become a primary at any moment.
-        return (true, if config::MAX_MEMORY.on() { 0 } else { NO_LIMIT });
+        let room = if config::GUARD.on() { machine::plenty() } else { NO_LIMIT };
+        return (true, if config::MAX_MEMORY.on() { 0 } else { room });
     };
-    // A script that this thread runs may hold the locks of any key.
     if t.aside || sv.has(gate::PAUSED) {
         return (true, 0);
     }

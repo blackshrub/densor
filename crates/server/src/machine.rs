@@ -2,14 +2,14 @@
 //! as a container.
 //!
 //! A server without `maxmemory` grows until nothing is left, and then the system kills it, also when its data would have
-//! had room once it was packed. So this server looks ten times a second how much there is. When little is left, every
-//! thread packs before it writes more, see `evict`. When all is packed and almost nothing is left, commands that need more
+//! had room once it was packed. So this server looks ten times a second how much there is, and each thread does the same
+//! after a part of what is left. When little is left, every thread packs before it writes more, see `evict`. When all is packed and almost nothing is left, commands that need more
 //! are refused, or keys go if the policy allows that. The server stays and goes on answering.
 use crate::{clock, config, evict, log, memory, server, text};
 use std::fs::read_to_string;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::{Mutex, MutexGuard};
 
 /// Memory in all, and how much of it this server could still get.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -175,6 +175,8 @@ static ENDS: AtomicU64 = AtomicU64::new(0);
 static MINE: AtomicBool = AtomicBool::new(false);
 static ALL: AtomicU64 = AtomicU64::new(0);
 static LEFT: AtomicU64 = AtomicU64::new(0);
+/// When somebody looked last, by `clock::mono_ms`.
+static LOOKED: AtomicU64 = AtomicU64::new(0);
 
 /// Memory of the machine, or of the group with the least.
 pub fn all() -> u64 {
@@ -203,7 +205,27 @@ fn rooms(w: &mut Watch) -> Vec<Room> {
 }
 /// Looks how much is left. Ten times in a second, or once when there is plenty and little has changed.
 pub fn look() {
-    let (mut w, now, on) = (WATCH.lock().unwrap(), clock::mono_ms().max(1), config::GUARD.on());
+    look_with(WATCH.lock().unwrap());
+}
+/// The same by a thread that has taken all it may before it looks again. The one that looks ten times a second gets no
+/// processor for a while when many others want it, and much is written in that time.
+pub fn look_too() {
+    let wait = if guard().is_some() { 200 } else { 10 };
+    if config::GUARD.on()
+        && clock::mono_ms() >= LOOKED.load(Relaxed) + wait
+        && let Ok(w) = WATCH.try_lock()
+    {
+        look_with(w);
+    }
+}
+/// What a thread may take before it looks again while there is plenty: all of them together a quarter of what is left. In
+/// steps of two, so that it does not change all the time.
+pub fn plenty() -> u64 {
+    1 << (LEFT.load(Relaxed) / 4 / server::srv().workers as u64).max(1 << 20).ilog2()
+}
+fn look_with(mut w: MutexGuard<Watch>) {
+    let (now, on) = (clock::mono_ms().max(1), config::GUARD.on());
+    LOOKED.store(now, Relaxed);
     let has = memory::resident();
     if guard().is_none() && now < w.looked + 1000 && has.abs_diff(w.own) < LEFT.load(Relaxed) / 64 {
         return;
