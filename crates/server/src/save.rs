@@ -4,6 +4,7 @@
 //! it made to a place of its own in the file.
 use crate::crew::Crew;
 use crate::exec::Thread;
+use crate::frames::{self, FRAME, Frame};
 use crate::server::{gate, helper, srv};
 use crate::{clock, cmd, config, feed, files, latency, log, memory, repl, script, text};
 use densor_rdb::{self as rdb, Access, Error, Options, StreamId, StreamRef, Target, ValueRef, Writer};
@@ -310,10 +311,18 @@ pub fn leaving() -> Options {
 /// What turns records into the bytes of a file. Every thread that helps has its own.
 pub trait Form {
     fn add(&mut self, db: usize, r: &Rec, v: View) -> Result<(), String>;
+    /// All keys of a segment were added.
+    fn segment(&mut self, _db: usize, _seg: usize) {}
     fn bytes(&self) -> &[u8];
+    /// Whether it is time to write the bytes.
+    fn full(&self) -> bool {
+        self.bytes().len() > PART
+    }
     /// Forgets the bytes, which are written now. What follows does not count on them.
     fn clear(&mut self);
 }
+/// So many bytes are written at once.
+const PART: usize = 512 << 10;
 struct Packer {
     w: Writer,
     db: Option<usize>,
@@ -341,6 +350,65 @@ impl Form for Packer {
     fn clear(&mut self) {
         self.db = None;
         self.w.reset();
+    }
+}
+/// Makes frames of the records, see there.
+struct Framer {
+    p: Packer,
+    /// The frame that gets the next records, its place, and those before it.
+    now: Frame,
+    from: usize,
+    frames: Vec<Frame>,
+    /// Keys in it when the last segment ended.
+    seen: u64,
+}
+impl Framer {
+    fn new(opt: Options) -> Framer {
+        Framer { p: Packer::new(Writer::fragment(opt)), now: Frame::default(), from: 0, frames: vec![], seen: 0 }
+    }
+    fn close(&mut self) {
+        let b = &self.p.w.bytes()[self.from..];
+        if !b.is_empty() {
+            let mut f = std::mem::take(&mut self.now);
+            (f.len, f.sum) = (b.len() as u64, rdb::crc64(0, b));
+            f.segs.sort_unstable();
+            self.from += b.len();
+            self.frames.push(f);
+            self.seen = 0;
+            // The next one says again which database it is about.
+            self.p.db = None;
+        }
+    }
+}
+impl Form for Framer {
+    fn add(&mut self, db: usize, r: &Rec, v: View) -> Result<(), String> {
+        if self.p.db != Some(db) {
+            self.close();
+            self.now.db = db;
+        }
+        self.now.keys += 1;
+        self.now.timed += (r.exp != 0) as u64;
+        self.p.add(db, r, v)
+    }
+    fn segment(&mut self, _: usize, seg: usize) {
+        // One without keys belongs to no frame: the next one may be about another database.
+        if self.now.keys > self.seen {
+            self.now.segs.push(seg as u32);
+            self.seen = self.now.keys;
+        }
+        if self.p.w.bytes().len() - self.from >= FRAME {
+            self.close();
+        }
+    }
+    fn bytes(&self) -> &[u8] {
+        self.p.w.bytes()
+    }
+    fn full(&self) -> bool {
+        self.from >= PART
+    }
+    fn clear(&mut self) {
+        self.p.clear();
+        self.from = 0;
     }
 }
 /// Extra words at the start of a file.
@@ -395,20 +463,28 @@ pub fn write_snapshot(
     }
     to.put(w.bytes())?;
     w.clear();
+    let head = (w.total(), w.sum());
 
-    let out = Mutex::new((w, to));
-    let part = |b: &[u8]| {
+    let out = Mutex::new((w, to, vec![]));
+    let part = |p: &mut Framer| {
+        p.close();
+        let add = |(n, sum): (u64, u64), f: &Frame| (n + f.len, rdb::joined(sum, f.sum, f.len));
+        let (len, sum) = p.frames.iter().fold((0, 0), add);
         let mut o = out.lock().unwrap();
-        let (w, to) = &mut *o;
+        let (w, to, all) = &mut *o;
         // The checksum takes the parts in the order of their places, so one thread at a time gets both.
-        w.pass(b);
-        let To::File(f) = *to else { return to.put(b) };
-        let at = f.place(b.len());
+        w.pass(len, sum);
+        all.append(&mut p.frames);
+        let To::File(f) = *to else { return to.put(p.bytes()) };
+        let at = f.place(p.bytes().len());
         drop(o);
-        f.write(b, at).map_err(|e| text::os(&e))
+        f.write(p.bytes(), at).map_err(|e| text::os(&e))
     };
-    each_part(snap, stop, threads, || Packer::new(Writer::fragment(opt)), part)?;
-    let (mut w, mut to) = out.into_inner().unwrap();
+    each_part(snap, stop, threads, || Framer::new(opt), part)?;
+    let (mut w, mut to, frames) = out.into_inner().unwrap();
+    if matches!(to, To::File(_)) && config::INSTANT.on() {
+        frames::Map { rule: srv().store.rule, head, frames }.write(&mut w);
+    }
     w.end();
     to.put(w.bytes())
 }
@@ -429,7 +505,7 @@ pub fn each_part<F: Form>(
     stop: &AtomicBool,
     threads: usize,
     new: impl Fn() -> F + Sync,
-    put: impl Fn(&[u8]) -> Result<(), String> + Sync,
+    put: impl Fn(&mut F) -> Result<(), String> + Sync,
 ) -> Result<(), String> {
     let sv = srv();
     let state = &sv.save;
@@ -450,8 +526,8 @@ pub fn each_part<F: Form>(
         // Somebody who serves clients may wait for this processor.
         let (share, mut last) = ((clock::rate() * 50.0) as u64, clock::ticks());
         while go && !ends() {
-            let mut n = 0;
-            go = snap.next(&sv.store, |db, r, v| {
+            let (mut n, mut over) = (0, None);
+            let add = |db, r: &Rec, v: View| {
                 if let Err(e) = p.add(db, r, v) {
                     fail(e);
                 }
@@ -463,11 +539,14 @@ pub fn each_part<F: Form>(
                 if delay != 0 {
                     pause(delay, &ends);
                 }
-            });
+            };
+            go = snap.next(&sv.store, add, |db, seg| over = Some((db, seg)));
+            if let Some((db, seg)) = over {
+                p.segment(db, seg);
+            }
             state.done.fetch_add(n, Relaxed);
-            let size = p.bytes().len();
-            if size > 512 << 10 || (size > 0 && (!go || delay != 0)) {
-                if let Err(e) = put(p.bytes()) {
+            if p.full() || (!p.bytes().is_empty() && (!go || delay != 0)) {
+                if let Err(e) = put(&mut p) {
                     fail(e);
                 }
                 p.clear();
@@ -571,6 +650,9 @@ fn rename(from: &PathBuf, to: &PathBuf) -> Result<(), String> {
 fn save(me: usize, threads: usize) -> Result<(), String> {
     let sv = srv();
     sv.save.stop.store(false, SeqCst);
+    if !frames::wait(&sv.save.stop) {
+        return Err(STOPPED.into());
+    }
     let (to, tmp) = paths();
     let start = clock::ticks();
     let moment = || (sv.sum(|s| &s.dirty), script::libraries(), repl::file_head(sv.feed.position()));
@@ -709,7 +791,7 @@ pub fn emptied() {
 pub fn cron() {
     let sv = srv();
     let st = &sv.save;
-    if st.busy() || sv.has(gate::LOADING | gate::ASIDE) {
+    if st.busy() || sv.has(gate::LOADING | gate::ASIDE | gate::PARTIAL) {
         return;
     }
     if st.scheduled.load(Relaxed) {
@@ -754,10 +836,12 @@ pub struct Loader<'a> {
     pub libraries: Vec<Vec<u8>>,
     pub aux: Vec<(Vec<u8>, Vec<u8>)>,
     pub keys: u64,
+    /// Those of them that end by themselves.
+    pub timed: u64,
     pub expired: u64,
     pub delay: i64,
     /// Our stream goes on where this data ends, if it says where that is.
-    begins: bool,
+    pub begins: bool,
     pub past: Option<repl::Past>,
     /// The workers load the data, this thread only reads it.
     crew: Option<Arc<Crew>>,
@@ -779,6 +863,7 @@ impl<'a> Loader<'a> {
             libraries: vec![],
             aux: vec![],
             keys: 0,
+            timed: 0,
             expired: 0,
             delay: config::LOAD_DELAY.get(),
             begins: false,
@@ -837,6 +922,7 @@ impl rdb::Sink for Loader<'_> {
             pause(self.delay, &|| false);
         }
         self.keys += 1;
+        self.timed += exp.is_some() as u64;
         if !self.part {
             sv.save.load.keys.fetch_add(1, Relaxed);
         }
@@ -872,6 +958,9 @@ impl rdb::Sink for Loader<'_> {
         Ok(())
     }
     fn aux(&mut self, k: &[u8], v: &[u8]) -> Result<(), Error> {
+        if frames::knows(k) {
+            return Ok(());
+        }
         self.aux.push((k.to_vec(), v.to_vec()));
         if self.begins {
             crate::group::read_head(k, v);
@@ -940,6 +1029,9 @@ pub struct Last {
 }
 /// Loads the last save, if there is one. It is the start of the server.
 pub fn load_last(t: &mut Thread) -> Result<Option<Last>, String> {
+    if let Some(r) = frames::begin(t) {
+        return r.map(|past| Some(Last { past }));
+    }
     let (from, path) = (clock::mono_ms(), paths().0);
     let mut l = Loader::new(t, true);
     l.begins = true;

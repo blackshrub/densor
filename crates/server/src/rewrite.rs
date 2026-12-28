@@ -227,5 +227,5 @@ pub fn write(snap: &Snapshot, libs: &[Vec<u8>], stop: &AtomicBool, to: &NewFile)
     libs.iter().for_each(|l| c.o.texts::<&[u8]>(&[b"FUNCTION", b"LOAD", l]));
     let put = |b: &[u8]| to.add(b).map_err(|e| text::os(&e));
     put(c.bytes())?;
-    save::each_part(snap, stop, save::helpers(), Commands::default, put)
+    save::each_part(snap, stop, save::helpers(), Commands::default, |c: &mut Commands| put(c.bytes()))
 }

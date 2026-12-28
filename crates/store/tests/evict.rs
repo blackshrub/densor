@@ -286,11 +286,15 @@ fn walks_find_the_few_keys_of_a_large_index() {
             });
         }
         let mut saved = HashSet::new();
-        while x.next(&s, |_, r, v| {
-            let mut k = vec![];
-            r.put_key(&mut k);
-            assert!(matches!(v, View::Str(b"old")) && saved.insert(k));
-        }) {}
+        while x.next(
+            &s,
+            |_, r, v| {
+                let mut k = vec![];
+                r.put_key(&mut k);
+                assert!(matches!(v, View::Str(b"old")) && saved.insert(k));
+            },
+            |_, _| (),
+        ) {}
         s.end_snapshot(1, x);
         assert_eq!(saved, old);
         for i in 0..round + 20 {

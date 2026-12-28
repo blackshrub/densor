@@ -32,6 +32,8 @@ pub mod gate {
     pub const AUDIT: u32 = 1 << 11;
     /// The data went back to the servers that it came from: see `mirror::leave`.
     pub const AWAY: u32 = 1 << 12;
+    /// A part of the data is still in the last save only, see `frames`.
+    pub const PARTIAL: u32 = 1 << 13;
 }
 
 /// A counter that one thread changes and all may read.
@@ -443,8 +445,10 @@ impl Server {
         let memory = if limit > 0 { limit as u64 } else { crate::machine::all() };
         let stats = |_| Stats { ..Default::default() };
         let now = clock::now_ms();
+        let seed = crate::frames::find(&config);
+        let store = Store::new(threads, config.num("databases") as usize, memory, config.on("cluster-enabled"));
         let s = Server {
-            store: Store::new(threads, config.num("databases") as usize, memory, config.on("cluster-enabled")),
+            store: store.with_seed(seed),
             stats: (0..threads).map(stats).collect(),
             table,
             gates: AtomicU32::new(gate::LOADING),

@@ -111,6 +111,8 @@ http-tls	b	no
 hz	i	10	0..2147483647
 ignore-warnings	s
 import-mode	b	no		D
+instant-start	b	yes
+instant-start-delay	i	0	0..1000000	H
 io-threads	i	1	1..256	D
 io-threads-always-active	b	no		H
 io-threads-do-reads	b	no

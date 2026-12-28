@@ -126,6 +126,7 @@ paying customers six work here and six are planned.
 | | |
 |---|---|
 | **Forkless Snapshots** | 10 million keys are on disk in 1.1 s and answer 1.2 s after a start. Redis: 12.5 s and 4.7 s |
+| **Instant Start** | After a restart clients are served while the saved file still loads. [A key that is not there yet comes first](DESIGN.md#a-start-with-a-saved-file-frames) |
 | **Warm Takeover** | Densor takes the place of a whole cluster, of Dragonfly, Kvrocks, Garnet or a Memcached pool and [fetches a key when somebody asks for it](SWITCHING.md). No cold cache on moving day |
 | **Mirror Back** | After a move the old servers get every change, so [the way back is one command](SWITCHING.md#mirror-back), for a whole cluster too |
 | **Preflight Check** | `densor-server --check HOST:PORT` reads from your server and says [which commands and data would not work here](SWITCHING.md) |

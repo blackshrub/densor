@@ -256,16 +256,16 @@ pub fn seed() -> u64 {
 }
 #[cold]
 fn new_seed() -> u64 {
+    let o = std::sync::atomic::Ordering::Relaxed;
+    let _ = SEED.compare_exchange(0, random(), o, o);
+    SEED.load(o)
+}
+/// A number that nobody can guess, and not 0.
+pub fn random() -> u64 {
     let mut b = [0u8; 8];
     // SAFETY: the buffer has the length that is passed.
     unsafe { libc::getrandom(b.as_mut_ptr() as *mut _, 8, 0) };
-    let _ = SEED.compare_exchange(
-        0,
-        u64::from_le_bytes(b) | 1,
-        std::sync::atomic::Ordering::Relaxed,
-        std::sync::atomic::Ordering::Relaxed,
-    );
-    SEED.load(std::sync::atomic::Ordering::Relaxed)
+    u64::from_le_bytes(b) | 1
 }
 
 pub struct Rng(pub u64);

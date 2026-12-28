@@ -73,6 +73,7 @@ fast! {
     APPEND_SYNC "appendfsync"
     RDB_COMPRESS "rdbcompression"
     RDB_CHECKSUM "rdbchecksum"
+    INSTANT "instant-start"
     STOP_ON_ERROR "stop-writes-on-bgsave-error"
     REPLICA_READ_ONLY "replica-read-only"
     REPLICA_STALE "replica-serve-stale-data"

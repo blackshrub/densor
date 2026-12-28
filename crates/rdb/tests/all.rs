@@ -208,7 +208,7 @@ fn round_trips() {
             want.push((b"part".to_vec(), Value::Str(b"1".to_vec()), None, Access::Unknown));
             file.extend_from_slice(w.bytes());
             w.clear();
-            w.pass(part.bytes());
+            w.pass(part.bytes().len() as u64, crc64(0, part.bytes()));
             file.extend_from_slice(part.bytes());
             w.end();
             file.extend_from_slice(w.bytes());

@@ -86,7 +86,7 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     {
         return no(me, &e);
     }
-    let gates = sv.gates.load(Relaxed);
+    let gates = sv.gates.load(Acquire);
     // What the command does, and what any or all commands of the transaction do that it runs.
     let of = |cmd: &Command, a: Args| if cmd.has(flag::SCRIPT) { crate::script::flags(cmd, a) } else { cmd.flags };
     let (mut any, mut all) = (of(cmd, a), cmd.flags);
@@ -118,6 +118,17 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
         let e = acl::denied(t.now, me, cmd, a, e, if me.multi.is_some() { "multi" } else { "toplevel" });
         reject(t, me, Some(cmd), &e);
         return false;
+    }
+    // From here on others look at the keys.
+    if gates & gate::PARTIAL != 0 && me.id != 0 {
+        match crate::frames::ready(t, me, cmd, a) {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(e) => {
+                reject(t, me, Some(cmd), e);
+                return false;
+            }
+        }
     }
     // In a group without a leader nobody knows yet whether it went back.
     let unsure = || sv.group.on() && sv.group.lacks() == group::NONE && sv.group.unsure();

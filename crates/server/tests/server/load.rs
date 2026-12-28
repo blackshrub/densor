@@ -20,7 +20,7 @@ for i = 1, tonumber(ARGV[2]) do
 end
 "#;
 /// Collections that are larger than a piece of the file.
-const LARGE: &str = r#"
+pub const LARGE: &str = r#"
 for i = 1, 40000 do
   redis.call('rpush', 'list', 'entry ' .. redis.sha1hex(i))
   redis.call('hset', 'hash', 'f' .. i, redis.sha1hex(i))
@@ -39,8 +39,13 @@ pub fn noise(len: usize) -> String {
     };
     (0..len).map(next).collect()
 }
+/// Waits for the rest of the data after an instant start.
+fn all_there(s: &Server) {
+    until("all data is there", || !super::takeover::comes(s));
+}
 /// What the server wrote about its last start with a file.
 fn told(s: &Server) -> String {
+    all_there(s);
     let log = std::fs::read_to_string(s.dir.join("log")).unwrap();
     let line = log.lines().rfind(|l| l.contains("Done loading RDB")).unwrap_or_default();
     line.split_once("keys loaded: ").unwrap_or_default().1.into()
@@ -103,7 +108,7 @@ fn a_damaged_file_gives_one_error() {
     std::fs::create_dir(&dir).unwrap();
     let error = |args: &[&str]| {
         let _ = std::fs::remove_file(dir.join("log"));
-        let args = args.iter().chain(&["--port", "0"]).map(|a| a.to_string()).collect();
+        let args = args.iter().chain(&["--port", "0", "--instant-start", "no"]).map(|a| a.to_string()).collect();
         let mut p = Server::run(&dir, &args);
         until("the server ends", || p.try_wait().unwrap().is_some());
         let log = std::fs::read_to_string(dir.join("log")).unwrap();
@@ -141,6 +146,7 @@ fn a_start_with_little_room_ends() {
     let used = |s: &Server| number(s, "used_memory") - number(s, "mem_not_counted_for_evict");
     s.args.extend(["--maxmemory", "12mb", "--maxmemory-policy", "allkeys-lru"].map(String::from));
     s.crash();
+    all_there(&s);
     let (now, peak, keys) = (used(&s), number(&s, "used_memory_peak"), s.client().ask(&["dbsize"]));
     // The most is for all that is in use: also what the threads pack with, which has nothing to do with the limit.
     assert!(now < 18 * MB && peak < 30 * MB, "{keys} keys, {now} bytes, at most {peak}");

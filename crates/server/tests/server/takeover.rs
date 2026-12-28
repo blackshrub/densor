@@ -33,6 +33,10 @@ fn like_the_old(old: &Server, new: &Server, l: &[&[&str]]) {
     }
     assert_eq!(digest(new), digest(old));
 }
+/// Whether a part of the data is still on its way.
+pub fn comes(s: &Server) -> bool {
+    s.info("instant_start_active") == "1" || !matches!(&s.info("takeover_state")[..], "" | "done")
+}
 /// Four clients give the same random commands to both servers and compare each answer, while something else goes on.
 /// Returns how many commands there were before all data had come.
 pub fn compare<R>(new: &Server, whole: &Server, db: &str, steps: usize, f: impl FnOnce() -> R) -> usize {
@@ -77,7 +81,7 @@ pub fn compare<R>(new: &Server, whole: &Server, db: &str, steps: usize, f: impl 
                     panic!("{w:?}, number {i} of client {n}: {x}, not {y}. EXISTS and PTTL: {now:?}, {state}");
                 }
             }
-            if i % 100 == 0 && new.info("takeover_state") != "done" {
+            if i % 100 == 0 && comes(new) {
                 early.fetch_add(100, SeqCst);
             }
         }
@@ -589,8 +593,9 @@ pub const KEYS: &str = "24000";
 fn one_from_many(f: impl FnOnce(&[Server], &Doors, &Server)) {
     let ((servers, doors), whole) = (cluster(), Server::start(&["--threads", "2"]));
     whole.client().ask(&["eval", load::FILL, "0", "0", KEYS]);
-    // Nobody is at the first address, and one that answers is enough.
-    let nobody = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    // Nobody is at the first address, and one that answers is enough. A connection has it, so no other test gets it.
+    let held = TcpStream::connect(("127.0.0.1", doors.ports[1])).unwrap();
+    let nobody = held.local_addr().unwrap();
     let from = format!("{nobody},{}", doors.place(1));
     let new = Server::start(&["--threads", "2", "--cluster-enabled", "yes", "--takeover", &from]);
     let early = compare(&new, &whole, "0", 4000, || {

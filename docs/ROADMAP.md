@@ -33,7 +33,7 @@ Read on 27 December 2026 on the pages of the makers. The names lead to the page 
 | A confirmed write survives the loss of a server | [Aerospike][a], [Hazelcast][h], [AWS MemoryDB][wm] | **works**, [Zero-Loss Failover](GROUP.md) |
 | A record of who did what | [Redis][ra], [Aerospike][aa], [Hazelcast][h] | **works**, [Signed Audit Log](AUDIT.md) |
 | Upgrade without an error | [Redis][ro], [Aerospike][a], [Hazelcast][h], [GridGain][g] | **works** with a replica, [Zero-Drop Upgrade](#zero-drop-upgrade) |
-| Back at once after a restart | [Aerospike][a], [Hazelcast][h] | planned, [Zero-Drop Upgrade](#zero-drop-upgrade) |
+| Back at once after a restart | [Aerospike][a], [Hazelcast][h] | **works** with a saved file, [Instant Start](DESIGN.md#a-start-with-a-saved-file-frames). Planned with a log of changes |
 | Metrics and a screen for everything | [Redis][rm], [Hazelcast][h] above 3 servers, [GridGain][g] | [metrics](MONITORING.md) **work**, [Live Console](#live-console) is planned |
 | Many customers in one server, limits for each | [Redis][rc], [Aerospike][a], [GridGain][g] | rights **work**, [Tenant Limits](#tenant-limits) are planned |
 | Several data centres that all accept writes | [Redis][ro], [Aerospike][ax], [Hazelcast][h], [AWS MemoryDB][wr] | planned, [Active-Active](#active-active) |

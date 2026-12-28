@@ -36,6 +36,38 @@ pub fn crc64(crc: u64, data: &[u8]) -> u64 {
     tables(crc, data)
 }
 
+/// The product of two remainders. As in the tables, bit 63 stands for 1 and bit 0 for x to the 63.
+const fn times(a: u64, mut b: u64) -> u64 {
+    let (mut r, mut i) = (0, 0);
+    while i < 64 {
+        if a << i >> 63 == 1 {
+            r ^= b;
+        }
+        b = if b & 1 == 1 { (b >> 1) ^ POLY } else { b >> 1 };
+        i += 1;
+    }
+    r
+}
+/// The checksum of two pieces of data that follow each other, from the checksum of each and the length of the second.
+/// So several threads can work on one.
+pub fn joined(first: u64, second: u64, mut len: u64) -> u64 {
+    /// What 1, 2, 4 and so on bytes behind the first piece multiply its checksum with.
+    static FAR: [u64; 61] = {
+        let (mut l, mut i) = ([1 << 55; 61], 1);
+        while i < 61 {
+            l[i] = times(l[i - 1], l[i - 1]);
+            i += 1;
+        }
+        l
+    };
+    let mut c = first;
+    while len > 0 {
+        c = times(c, FAR[len.trailing_zeros() as usize]);
+        len &= len - 1;
+    }
+    c ^ second
+}
+
 /// x to the power `n` modulo the polynomial. As in the tables, bit 63 stands for 1 and bit 0 for x to the 63.
 #[cfg(target_arch = "x86_64")]
 const fn power(mut n: u32) -> u64 {
@@ -123,6 +155,19 @@ fn known_values() {
     let data: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 251) as u8).collect();
     let slow = data.iter().fold(0, |c, b| crc64(c, &[*b]));
     assert_eq!(crc64(crc64(0, &data[..333]), &data[333..]), slow);
+}
+
+#[test]
+fn pieces_become_one() {
+    let data: Vec<u8> = (0..100_000u64).map(|i| (i * i % 253) as u8).collect();
+    let whole = crc64(0, &data);
+    for n in [0, 1, 7, 8, 255, 4096, 65_537, 99_999, 100_000] {
+        let (a, b) = data.split_at(n);
+        assert_eq!(joined(crc64(0, a), crc64(0, b), b.len() as u64), whole, "{n}");
+    }
+    let mut c = 0;
+    data.chunks(777).for_each(|x| c = joined(c, crc64(0, x), x.len() as u64));
+    assert_eq!(c, whole);
 }
 
 #[test]

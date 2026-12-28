@@ -515,6 +515,12 @@ fn about_disk(p: &mut Page) {
     let now = clock::now_ms();
     p.put("loading", sv.has(gate::LOADING) as u8);
     p.put("async_loading", sv.has(gate::ASIDE) as u8);
+    let start = crate::frames::left();
+    p.put("instant_start_active", start.is_some() as u8);
+    if let Some((left, all)) = start {
+        p.put("instant_start_total_bytes", all);
+        p.put("instant_start_left_bytes", left);
+    }
     for k in ["current_cow_peak", "current_cow_size", "current_cow_size_age"] {
         p.put(k, 0);
     }

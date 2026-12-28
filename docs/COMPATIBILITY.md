@@ -75,6 +75,10 @@ that, and for hash fields always, every millisecond counts.
 exists, the server loads that file, where Redis starts empty. With `appendfsync everysec` the log is written before the
 replies go out, so a killed process loses no acknowledged write. A power cut can still cost the last second.
 
+After a start with its own `dump.rdb` Densor serves clients at once and loads beside that, where others answer `LOADING`.
+What needs all keys waits until they are there, scripts included. `instant-start no` loads everything first
+([how it works](DESIGN.md#a-start-with-a-saved-file-frames)).
+
 `rdb-save-version` is a setting that others do not have. `auto` writes files as Redis 7.2 and later do, `10` as Redis 7.0 and
 `9` as Redis 5.0 to 6.2. With `auto` a replica that leaves with a complete copy, because it cannot read it, gets the next one
 in an older form. Functions and hash fields that expire do not exist in the older forms. When they would be lost, the copy

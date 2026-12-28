@@ -20,6 +20,7 @@ mod failover;
 mod feed;
 mod files;
 mod flow;
+mod frames;
 mod garnet;
 mod gate;
 mod group;

@@ -10,7 +10,7 @@ mod lzf;
 mod read;
 mod write;
 
-pub use densor_crc64::crc64;
+pub use densor_crc64::{crc64, joined};
 pub use read::{Access, Piece, Sink, known, read, restore};
 pub use write::{Fields, Items, Options, Scored, StreamEntries, StreamRef, Target, ValueRef, Writer, dump, encode};
 

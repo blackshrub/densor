@@ -63,6 +63,11 @@ pub struct Piece {
 }
 
 impl Piece {
+    /// Records from a file of this version, where a map says that they are whole.
+    pub fn new(b: Vec<u8>, db: u32, version: u32) -> Piece {
+        Piece { b, db, version, valkey: version >= 80 }
+    }
+
     pub fn read<S: Sink + ?Sized>(&self, sink: &mut S) -> Result<(), Error> {
         sink.select(self.db)?;
         let mut p = Parser::of_file(self.valkey, self.version);

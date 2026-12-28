@@ -302,7 +302,11 @@ fn finish(e: Ending, me: usize) -> bool {
     }
     let closed = sv.group.close();
     let mut kept = sv.log.close() && config::APPEND_ONLY.on() && !sv.has(gate::LOADING);
-    let wants = e.save.unwrap_or(!save::points().is_empty()) && !sv.has(gate::LOADING);
+    let mut wants = e.save.unwrap_or(!save::points().is_empty()) && !sv.has(gate::LOADING);
+    if wants && e.save.is_none() && sv.has(gate::PARTIAL) && save::changes() == 0 {
+        log::note("The data did not change since the start, so the last save stays as it is.");
+        wants = false;
+    }
     if wants {
         log::note("Saving the final RDB snapshot before exiting.");
         if !matches!(save::now(me), Some(Ok(()))) {

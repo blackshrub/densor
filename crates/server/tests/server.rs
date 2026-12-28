@@ -23,6 +23,8 @@ mod group;
 mod http;
 #[path = "server/idle.rs"]
 mod idle;
+#[path = "server/instant.rs"]
+mod instant;
 #[path = "server/load.rs"]
 mod load;
 #[path = "server/memcached.rs"]

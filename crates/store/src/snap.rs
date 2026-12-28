@@ -144,8 +144,9 @@ impl Snapshot {
         // SAFETY: the databases exist until `end_snapshot`.
         self.dbs.iter().map(|&(i, d)| (i, unsafe { &*d }.len(), unsafe { &*d }.timed())).collect()
     }
-    /// Hands the records of one more segment to `f`, with the number of their database. False when none is left.
-    pub fn next(&self, s: &Store, mut f: impl FnMut(usize, &Rec, View)) -> bool {
+    /// Hands all records of one more segment to `f`, with the number of their database. False when none is left.
+    /// `ends` gets the database and the segment when that is over.
+    pub fn next(&self, s: &Store, mut f: impl FnMut(usize, &Rec, View), ends: impl FnOnce(usize, usize)) -> bool {
         let first = || s.snaps.touched.lock().unwrap().pop();
         // A segment that a command emptied is no longer busy, but was copied before that.
         let (number, db, seg) = match first().map(Ok).or_else(|| self.busy().map(Err)).or_else(|| first().map(Ok)) {
@@ -185,6 +186,7 @@ impl Snapshot {
                 None => f(number, &r, r.small(&mut tmp)),
             }
         }
+        ends(number, seg);
         true
     }
 }

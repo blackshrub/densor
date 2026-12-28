@@ -1,7 +1,7 @@
 use crate::listpack::Builder;
 use crate::lzf::Lzf;
 use crate::read::Access;
-use crate::{Error, Group, StreamId, Value, crc64, parse_int};
+use crate::{Error, Group, StreamId, Value, crc64, joined, parse_int};
 
 /// Calls the function once per element, in order. It must give the same elements when it runs again, because a
 /// value that turns out too large for the packed form is written a second time.
@@ -555,6 +555,17 @@ impl Writer {
         put_str(value, &mut self.enc.lzf, &mut self.out);
     }
 
+    /// A word that only this program knows, with its value as it is. Returns the place of the value in the file.
+    pub fn plain_aux(&mut self, key: &[u8], value: &[u8]) -> u64 {
+        self.out.push(250);
+        put_len(key.len() as u64, &mut self.out);
+        self.out.extend_from_slice(key);
+        put_len(value.len() as u64, &mut self.out);
+        let at = self.total();
+        self.out.extend_from_slice(value);
+        at
+    }
+
     pub fn select(&mut self, db: u32) {
         self.out.push(254);
         put_len(u64::from(db), &mut self.out);
@@ -623,12 +634,16 @@ impl Writer {
         Ok(())
     }
 
-    /// Counts whole records made by [`Writer::fragment`] with the same options, which the caller writes out himself
-    /// behind everything before. No other bytes may wait here.
-    pub fn pass(&mut self, records: &[u8]) {
+    /// Counts so many bytes of whole records made by [`Writer::fragment`] with the same options, which the caller writes
+    /// out himself behind everything before. `sum` is their own checksum. No other bytes may wait here.
+    pub fn pass(&mut self, len: u64, sum: u64) {
         debug_assert!(self.out.is_empty());
-        self.crc = crc64(self.crc, records);
-        self.total += records.len() as u64;
+        self.crc = joined(self.crc, sum, len);
+        self.total += len;
+    }
+    /// The checksum of what was written out.
+    pub fn sum(&self) -> u64 {
+        self.crc
     }
 
     /// Adds the end mark and the checksum.

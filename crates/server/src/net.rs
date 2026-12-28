@@ -1147,16 +1147,28 @@ impl Worker {
             }
             Mail::Resume => {
                 let paused = std::mem::take(&mut self.conns().paused);
-                for id in paused {
-                    self.client(id, |w, s, c| {
-                        c.flags &= !state::PAUSED;
-                        c.info.paused.store(false, SeqCst);
-                        srv().interest.blocked.fetch_sub(1, Relaxed);
-                        w.go_on(s, c);
-                    });
-                }
+                paused.into_iter().for_each(|id| self.again(id));
             }
             Mail::Run(f) => f(self),
+        }
+    }
+    /// A client that waited tries its request again.
+    fn again(&mut self, id: u64) {
+        self.client(id, |w, s, c| {
+            c.flags &= !state::PAUSED;
+            c.info.paused.store(false, SeqCst);
+            srv().interest.blocked.fetch_sub(1, Relaxed);
+            w.go_on(s, c);
+        });
+    }
+    /// What these clients waited for is there.
+    pub fn unpause(&mut self, ids: &[u64]) {
+        for id in ids {
+            let mut l = self.conns();
+            let Some(i) = l.paused.iter().position(|x| x == id) else { continue };
+            l.paused.swap_remove(i);
+            drop(l);
+            self.again(*id);
         }
     }
     /// Writes news for a client if it is still there. `f` tells whether there are any. In the middle of a long reply

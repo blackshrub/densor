@@ -230,11 +230,15 @@ fn against_model(seed: u64, steps: usize) {
             if let Some((x, copy)) = snap.take() {
                 let mut got: Vec<World> = vec![World::new(), World::new()];
                 let x: densor_store::snap::Snapshot = x;
-                while x.next(&s, |n, r: &Rec, v| {
-                    let mut k = vec![];
-                    r.put_key(&mut k);
-                    assert!(got[n].insert(k, (model(v), r.exp)).is_none());
-                }) {}
+                while x.next(
+                    &s,
+                    |n, r: &Rec, v| {
+                        let mut k = vec![];
+                        r.put_key(&mut k);
+                        assert!(got[n].insert(k, (model(v), r.exp)).is_none());
+                    },
+                    |_, _| (),
+                ) {}
                 let copy: Vec<World> = copy;
                 for n in 0..2 {
                     assert_eq!(got[n].len(), copy[n].len());
@@ -403,16 +407,20 @@ fn many_threads() {
             while !stop.load(Relaxed) {
                 let Some((x, _)) = s.snapshot(7, || ()) else { continue };
                 let t = Instant::now();
-                while x.next(s, |_, r, v| {
-                    let mut k = vec![];
-                    r.put_key(&mut k);
-                    let k = std::str::from_utf8(&k).unwrap()[5..].parse().unwrap();
-                    match v {
-                        View::Str(b) => check(k, b),
-                        View::Hash(h) => h.get(Item::new(b"proof"), |e| check(k, &e.val.to_vec())).unwrap(),
-                        _ => panic!(),
-                    };
-                }) {}
+                while x.next(
+                    s,
+                    |_, r, v| {
+                        let mut k = vec![];
+                        r.put_key(&mut k);
+                        let k = std::str::from_utf8(&k).unwrap()[5..].parse().unwrap();
+                        match v {
+                            View::Str(b) => check(k, b),
+                            View::Hash(h) => h.get(Item::new(b"proof"), |e| check(k, &e.val.to_vec())).unwrap(),
+                            _ => panic!(),
+                        };
+                    },
+                    |_, _| (),
+                ) {}
                 s.end_snapshot(7, x);
                 snaps.fetch_add(1, Relaxed);
                 // Cleaning waits while a snapshot runs, so leave it some time.
@@ -510,10 +518,14 @@ fn transfers() {
             while !stop.load(Relaxed) {
                 let (x, _) = s.snapshot(6, || ()).unwrap();
                 let (mut sum, mut n) = (0, 0);
-                while x.next(s, |_, _, v| {
-                    sum += amount(Some((v, 0)));
-                    n += 1;
-                }) {}
+                while x.next(
+                    s,
+                    |_, _, v| {
+                        sum += amount(Some((v, 0)));
+                        n += 1;
+                    },
+                    |_, _| (),
+                ) {}
                 assert_eq!((n, sum), (N, N as i64 * 1000), "a snapshot saw half a transfer");
                 s.end_snapshot(6, x);
                 checked.fetch_add(1, Relaxed);

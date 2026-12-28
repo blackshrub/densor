@@ -41,7 +41,8 @@ of that thread are served in between.
 - A long reply is made while it is sent, in pages of at most 64 KB (`flow`). `SMEMBERS` of a million names needs the
   memory of a few pages, and others get their turn between two of them. Who changes the set meanwhile copies the pieces
   that it changes, as with snapshots. With a limit in `client-output-buffer-limit normal` replies are made whole.
-- A client that sends thousands of requests at once lets others in every 0.1 ms.
+- A client that sends thousands of requests at once lets others in every 0.1 ms. While more than 128 KB of its requests wait
+  for their turn, nothing more is read from it, so a fast sender waits and its requests do not pile up in the server.
 - Large files are written in pieces of 128 KB and removed in steps of 1 MB (`files`). The kernel needs 0.2 s to take the
   pages of a file of 600 MB away, and with one call nobody else would get the core meanwhile.
 - The same happens while a request waits for a lock, or for other threads to stop.
@@ -102,6 +103,26 @@ All threads stop for a moment, a number goes up, and they go on. From then on th
 its entries, 8 bytes for each key. Records are not overwritten in place while a snapshot runs, and blocks are not used
 again. A large value that is about to change is kept by a counter, and its pieces are copied when they change. The cost
 is what is written meanwhile, never a copy of the memory and never a pause that grows with the data.
+
+## A start with a saved file (`frames`)
+
+A saved file carries a map of itself, so clients are served as soon as the map is read. A key that is not in memory yet is
+loaded first, with its part of the file.
+
+- The file is made of frames of about 64 KB. Each holds all keys of some segments of the index, with a checksum of its own.
+- The map stands at the end of the file, in two extra fields that Redis, Valkey, Redict, KeyDB and Dragonfly skip. It tells
+  where each frame is and how many keys it has, so `DBSIZE` is right from the first moment.
+- A key finds its segment through a hash with a secret number. The map has this number, so that the next start puts each
+  key into the same segment. It is as secret as the data beside it. With `instant-start no` the file has neither.
+- Before a command runs, the server looks at its keys. When up to four frames are missing and the system has them in its
+  cache, they are loaded on the spot. Otherwise they are read first, the client waits, and the others go on.
+- The workers load all other frames beside their clients. `INFO` shows `instant_start_active` and the bytes that are left.
+- What needs all keys waits for the end: `KEYS`, `SCAN`, `RANDOMKEY`, `FLUSHALL`, `SWAPDB`, `SAVE`, scripts and functions.
+- A frame whose checksum is wrong ends the server, because going on would lose keys without a word. The next start reads
+  the whole file first and says what is wrong with it.
+
+A server with a log of changes (`appendonly yes`), a replica, a group, a cluster and a file of another product load
+everything first, on all cores. Do not write into the file while a server loads it. Put a new one in its place by renaming.
 
 ## The background pass (`tidy`)
 

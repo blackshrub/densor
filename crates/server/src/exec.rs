@@ -142,6 +142,8 @@ pub struct Thread {
     pub again: bool,
     /// The lock of a request like that, which stays for the next one: when it was taken, in ticks. 0 for none.
     kept: u64,
+    /// A part of the data is still on the disk.
+    pub start: Option<std::sync::Arc<crate::frames::Start>>,
 }
 thread_local! {
     static ID: Cell<usize> = const { Cell::new(usize::MAX) };
@@ -204,6 +206,7 @@ impl Thread {
             quick: false,
             again: false,
             kept: 0,
+            start: None,
         }
     }
     /// Gives back a lock that stayed for the next request.
@@ -1344,7 +1347,7 @@ pub fn request(t: &mut Thread, me: &mut Client, cmd: Option<&'static Command>, a
 }
 #[inline(always)]
 fn gated(me: &Client, sv: &Server) -> bool {
-    me.gate.0 != 0 || sv.gates.load(Relaxed) & !gate::MONITOR != 0
+    me.gate.0 != 0 || sv.gates.load(Acquire) & !gate::MONITOR != 0
 }
 pub const NO_AUTH: &str = "NOAUTH Authentication required.";
 pub fn wrong_arity(cmd: &Command) -> String {

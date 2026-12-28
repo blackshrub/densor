@@ -1,6 +1,6 @@
 //! Databases: numbered, each with its own segments, over one log.
 use crate::arena::{Arena, BLOCK, Zeros};
-use crate::bytes::{Rng, hash, seed};
+use crate::bytes::{Rng, hash, random, seed};
 use crate::chunk::Chunk;
 use crate::epoch::{Epochs, wait_holding, wait_open, worked};
 use crate::index::{HEAPED, Hit, Segment, TAG_BITS, Table, prefetch};
@@ -89,13 +89,32 @@ pub struct Db {
     ever_timed: AtomicBool,
 }
 
+/// How the segment of a key is found. A saved file names it, so that another process finds the keys in the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rule {
+    /// Whoever knows it can make keys that all land in one segment.
+    pub seed: u64,
+    /// There are two to the power of this many segments.
+    pub bits: u32,
+    /// The keys of a cluster slot are next to each other.
+    pub cluster: bool,
+}
+impl Rule {
+    #[inline(always)]
+    fn hash(&self, key: &[u8]) -> u64 {
+        let h = hash(self.seed, key);
+        if self.cluster { (slot(key) as u64) << 50 | h >> 14 } else { h }
+    }
+    pub fn segment(&self, key: &[u8]) -> usize {
+        (self.hash(key) >> (64 - self.bits)) as usize
+    }
+}
 pub struct Store {
     pub arena: Arena,
     pub epochs: Epochs,
     dbs: Box<[AtomicPtr<Db>]>,
     owners: Box<[AtomicPtr<Db>]>,
-    bits: u32,
-    pub cluster: bool,
+    pub rule: Rule,
     pub snaps: Snapshots,
     /// What needs no look at the server that this one takes over from.
     pub marks: Marks,
@@ -162,6 +181,8 @@ pub struct Local {
     pub grown: std::cell::Cell<i64>,
     /// Keys this thread added.
     pub born: u64,
+    /// What this thread adds is part of the numbers already, see `Db::expect`.
+    pub counted: bool,
     /// The block whose records are being moved: whether an eviction has seen them, and their age.
     pub(crate) moving: Option<(u32, u64)>,
     /// Work on a block that this thread does in between, a few records at a time.
@@ -210,8 +231,7 @@ impl Store {
             epochs: Epochs::new(threads),
             dbs: null(2 * dbs),
             owners: null(OWNERS),
-            bits,
-            cluster,
+            rule: Rule { seed: random(), bits, cluster },
             snaps: Snapshots::default(),
             marks: Marks::new(dbs * 2),
             next_id: AtomicU32::new(0),
@@ -223,6 +243,12 @@ impl Store {
             tidy: Default::default(),
             evict: Default::default(),
         }
+    }
+    /// The keys come from a file that was written with this seed. Then those that are next to each other there are next
+    /// to each other here.
+    pub fn with_seed(mut self, seed: Option<u64>) -> Store {
+        self.rule.seed = seed.unwrap_or(self.rule.seed);
+        self
     }
     pub fn local(&self, id: usize) -> Local {
         assert!(id < self.epochs.threads());
@@ -237,14 +263,14 @@ impl Store {
             now: 0,
             grown: Default::default(),
             born: 0,
+            counted: false,
             moving: None,
             task: None,
         }
     }
     #[inline(always)]
     pub fn key<'a>(&self, b: &'a [u8]) -> Key<'a> {
-        let h = hash(seed(), b);
-        Key { b, h: if self.cluster { (slot(b) as u64) << 50 | h >> 14 } else { h } }
+        Key { b, h: self.rule.hash(b) }
     }
     pub fn dbs(&self) -> usize {
         self.dbs.len() / 2
@@ -272,9 +298,9 @@ impl Store {
         let p = Box::into_raw(Box::new(Db {
             id: 0,
             number: AtomicU32::new(number as u32),
-            bits: self.bits,
-            segs: Zeros::new(1 << self.bits),
-            busy: (0..(1usize << self.bits) / 64).map(|_| AtomicU64::new(0)).collect(),
+            bits: self.rule.bits,
+            segs: Zeros::new(1 << self.rule.bits),
+            busy: (0..(1usize << self.rule.bits) / 64).map(|_| AtomicU64::new(0)).collect(),
             counts: (0..self.epochs.threads()).map(|_| Counts::default()).collect(),
             ever_timed: AtomicBool::new(false),
         }));
@@ -381,7 +407,7 @@ impl Store {
     }
     /// Whether a walk through a database that has come to this place has seen the whole segment of a key.
     pub fn passed(&self, cursor: u64, h: u64) -> bool {
-        h >> (64 - self.bits) < cursor >> (31 - self.bits)
+        h >> (64 - self.rule.bits) < cursor >> (31 - self.rule.bits)
     }
 
     // ---- locks
@@ -597,6 +623,12 @@ impl Db {
 }
 
 impl Db {
+    /// So many keys of a file are there from now on, and so many of them end by themselves. They come one after the other
+    /// from threads with `Local::counted`. With numbers below zero: these do not come.
+    pub fn expect(&self, l: &Local, keys: i64, timed: i64) {
+        self.counts[l.id].keys.fetch_add(keys, Relaxed);
+        self.counts[l.id].timed.fetch_add(timed, Relaxed);
+    }
     pub fn len(&self) -> usize {
         self.counts.iter().map(|c| c.keys.load(Relaxed)).sum::<i64>().max(0) as usize
     }
@@ -875,6 +907,9 @@ impl Db {
                 }
                 s.drop_table(l, t);
                 l.born += 1;
+                if l.counted {
+                    return;
+                }
                 c.keys.fetch_add(1, Relaxed);
                 if exp != 0 {
                     c.timed.fetch_add(1, Relaxed);

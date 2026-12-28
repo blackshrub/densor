@@ -275,11 +275,15 @@ fn cleaned_during_a_snapshot() -> bool {
         }
     }
     let mut sizes = vec![];
-    while snap.next(&s, |_, _, v| {
-        if let View::Set(x) = v {
-            sizes.push(x.len())
-        }
-    }) {}
+    while snap.next(
+        &s,
+        |_, _, v| {
+            if let View::Set(x) = v {
+                sizes.push(x.len())
+            }
+        },
+        |_, _| (),
+    ) {}
     s.end_snapshot(0, snap);
     assert_eq!(sizes, vec![500; LARGE], "the snapshot holds what came after it");
     true
