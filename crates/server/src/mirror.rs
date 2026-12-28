@@ -115,6 +115,8 @@ struct Shown {
 pub fn addresses(v: &str) -> Result<Vec<Address>, String> {
     takeover::addresses(v).ok_or_else(|| "it has the form HOST:PORT, or HOST:PORT,HOST:PORT for a cluster".into())
 }
+/// The names that its connections have there begin with this.
+pub const CALLED: &str = "densor-mirror-";
 /// Whether these are the servers that the data comes from: one of them is enough, since all named belong to one cluster.
 pub fn is_source(to: &str) -> bool {
     let (Ok(to), Ok(from)) = (addresses(to), addresses(&srv().config.text("takeover"))) else { return false };
@@ -702,7 +704,7 @@ impl Sign {
     /// after what comes now, so they end first.
     fn alone(&self, w: &mut Wire) -> Result<(), Error> {
         static COUNT: AtomicU64 = AtomicU64::new(0);
-        let head = format!("densor-mirror-{}-", self.who);
+        let head = format!("{CALLED}{}-", self.who);
         let own = format!("{head}{}-{}", self.term, COUNT.fetch_add(1, SeqCst));
         takeover::ask(w, &[b"CLIENT", b"SETNAME", own.as_bytes()])?;
         let until = Instant::now() + SECOND;
@@ -712,7 +714,7 @@ impl Sign {
             };
             let (mut here, mut others) = (false, false);
             for l in text::lossy(&l).lines() {
-                let field = |n: &str| l.split(' ').find_map(|x| x.strip_prefix(n));
+                let field = |n: &str| takeover::field(l, n);
                 let Some(name) = field("name=").filter(|n| n.starts_with(&head)) else { continue };
                 if name == own {
                     here = true;

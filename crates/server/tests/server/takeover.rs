@@ -698,6 +698,28 @@ fn late_writes_wait_there() {
             .contains("Memcached has no command for takeover-pause-writes")
     });
 }
+/// From the end of the move on the old server gets the changes of the new one. A write that somebody left there would come
+/// in between.
+#[test]
+fn who_still_waits_is_sent_away() {
+    let old = Server::start(&["--threads", "2"]);
+    let mut there = old.client();
+    there.ask(&["rpush", "l", "0"]);
+    // The data comes only when the second address answers, so that the pause is there before the end.
+    assert_eq!(there.ask(&["client", "pause", "20000", "write"]), "OK");
+    let (mut waits, mut reads) = (old.client(), old.client());
+    waits.send(&["rpush", "l", "late"]);
+    reads.ask(&["get", "l:none"]);
+    let at = format!("127.0.0.1:{}", old.port);
+    let new = takes(&old, &["--takeover-pause-writes", "yes", "--mirror", &at]);
+    let mut c = new.client();
+    assert_eq!(c.ask(&["rpush", "l", "1"]), "2");
+    until("the old server gets the changes", || new.info("mirror_state") == "following");
+    until("the change is there", || there.ask(&["lrange", "l", "0", "-1"]) == "0 1");
+    assert_eq!(waits.try_ask(&["ping"]), None, "it hears that its write was not done");
+    assert_eq!(reads.ask(&["ping"]), "PONG");
+    assert_eq!(there.ask(&["set", "k", "v"]), "OK", "the pause is over");
+}
 /// When the old server does not let its writes wait, nothing is read from it.
 #[test]
 fn without_the_pause_no_key_comes() {

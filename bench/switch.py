@@ -7,6 +7,7 @@
     bench/switch.py --cluster "valkey-server" "target/release/densor-server"
     bench/switch.py --mirror "keydb-server" "target/release/densor-server"
     bench/switch.py --mirror 127.0.0.1:6666 "target/release/densor-server"
+    bench/switch.py --takeover 127.0.0.1:6666 "target/release/densor-server"
 
 The arguments are commands. A third one is a server that takes over from Densor, instead of the way back. Each server gets a
 port and an empty folder of its own, and all end with this script.
@@ -22,6 +23,10 @@ data back. Nobody tells the clients: they go where MOVED sends them.
 
 With --mirror the data is in Densor first. The old server follows nobody and gets every change: 18,000 commands of 30 kinds.
 Then it gets the data back. An address instead of a command is that of an empty server that runs already.
+
+With --takeover the old server lets nobody follow it, as Garnet and Kvrocks do. What it says about each key is kept. Densor
+starts with its address, the clients go there, and every key is asked for while the data still comes. From then on the old
+server gets every change, and at the end the data. Garnet cannot keep writes waiting, so there the clients stop first.
 
 It ends with 1 when a write was lost or a key differs."""
 import binascii, random, re, shlex, shutil, socket, subprocess, sys, tempfile, threading, time
@@ -64,6 +69,20 @@ class Client:
 
     def info(self, part):
         return dict(re.findall(r"^(\w+):([^\r\n]*)", self("INFO", part).decode(), re.M))
+
+
+class Kept(Client):
+    """Remembers what a server answered, so that it can be compared with another one later."""
+
+    def __init__(self, port):
+        super().__init__(port)
+        self.known = {}
+
+    def __call__(self, *words):
+        if words not in self.known:
+            self.known[words] = super().__call__(*words), time.time()
+        answer, when = self.known[words]
+        return answer - int((time.time() - when) * 1000) if words[0] == "PTTL" and answer > 0 else answer
 
 
 class Cluster:
@@ -124,6 +143,16 @@ def start(command, port, folder, *more):
     return process
 
 
+def able(c):
+    """Goes on when the server does not know a command."""
+    def ask(*words):
+        try:
+            return c(*words)
+        except Refused:
+            pass
+    return ask
+
+
 def fill(c):
     for i in range(300):
         c("SET", f"string:{i}", "v" * i)
@@ -161,10 +190,7 @@ def changes(c, rounds):
             ("ZUNIONSTORE", f"sum:{a}", 2, f"scores:{a}", f"scores:{b}"), ("GEOADD", "places", 13.3 + a / 100, 38.1, f"p{b}"),
             ("XADD", f"stream:{a % 10}", "*", "f", b), ("XTRIM", f"stream:{b % 10}", "MAXLEN", 30), ("XDEL", f"stream:{a % 10}", "9-1"),
         ], 6):
-            try:
-                c(*words)
-            except Refused:
-                pass  # there is another type by now
+            able(c)(*words)  # there may be another type by now
 
 
 READ = {
@@ -184,9 +210,15 @@ def kind(c, key):
     return b"string" if name in (b"bitmap", b"hyperloglog") else name
 
 
+def places(c, key):
+    """Positions as they were given. Garnet makes other scores of them than the others do."""
+    names = sorted(c("ZRANGE", key, 0, -1))
+    return names, [(round(float(x), 3), round(float(y), 3)) for x, y in c("GEOPOS", key, *names)]
+
+
 def compare(a, b, without=()):
     """How many keys there are, and those that differ."""
-    keys = set()
+    keys, garnet = set(), any(isinstance(c, Client) and "garnet_version" in c.info("server") for c in (a, b))
     for c in [*map(Client, a.primaries()), b] if isinstance(a, Cluster) else (a, b):
         cursor = b"0"
         while True:
@@ -197,8 +229,10 @@ def compare(a, b, without=()):
     keys, wrong = {k for k in keys if not k.startswith(without)}, []
     for key in keys:
         read = READ[kind(a, key)]
-        if b"hyperloglog" in (a("TYPE", key), b("TYPE", key)):
-            read = lambda c, key: c("PFCOUNT", key)  # GET is refused for it there
+        if b"hyperloglog" in (a("TYPE", key), b("TYPE", key)) or garnet and key == b"guess":
+            read = lambda c, key: c("PFCOUNT", key)  # GET is refused for it, or shows a form of its own
+        if garnet and key == b"places":
+            read = places
         if kind(a, key) != kind(b, key) or read(a, key) != read(b, key) or abs(a("PTTL", key) - b("PTTL", key)) > 2000:
             wrong.append(key)
     for key in wrong[:5]:
@@ -210,14 +244,14 @@ def compare(a, b, without=()):
 class Writer(threading.Thread):
     """Appends 0, 1, 2 and so on to its list. After an error it tries the same number at the other address."""
 
-    def __init__(self, name, ports, client=Client):
+    def __init__(self, name, ports, client=Client, count=0):
         super().__init__(daemon=True)
-        self.key, self.ports, self.count, self.longest, self.errors, self.done = name, list(ports), 0, 0.0, set(), False
+        self.key, self.ports, self.count, self.longest, self.errors, self.done = name, list(ports), count, 0.0, set(), False
         self.client, self.open = client, None
 
     def move(self, port):
         """The program starts again with another address. An answer it still waits for never comes."""
-        self.ports, c = [[port]], self.open
+        self.ports, c = [port if self.client is Client else [port]], self.open
         c.close()
 
     def run(self):
@@ -433,11 +467,61 @@ def by_file(a, new, folder):
     return process, not (wrong or again)
 
 
+def own(old, folder, processes):
+    """The port of the old server. It runs already, or it starts now."""
+    if re.fullmatch(r"[\w.]+:\d+", old):
+        return int(old.rsplit(":")[-1])
+    processes.append(start(old, OLD, folder / "old", *(["--dbfilename="] if "dragonfly" in old else ["--save", ""])))
+    return OLD
+
+
+def by_asking(old, new, folder, processes):
+    """The old server lets nobody follow it. Densor asks for its keys, and gives it every change from then on."""
+    port = own(old, folder, processes)
+    a = Client(port)
+    about = a.info("server")
+    garnet = "garnet_version" in about
+    fill(able(a))
+    changes(a, 3000)
+    list(pipe(a, [("SET", f"many:{i}", f"08{i}") for i in range(KEYS // 10)]))
+    if "kvrocks_version" in about:
+        a("DEL", "guess")  # it gives nobody the contents of a HyperLogLog
+    time.sleep(0.2)  # some keys end soon
+    kept = Kept(port)
+    compare(kept, kept)
+    writers = [Writer(f"over:{k}", [port]) for k in range(8)]
+    [w.start() for w in writers]
+    time.sleep(1)
+    if garnet:
+        for w in writers:
+            w.done = True
+        [w.join() for w in writers]
+        writers = [Writer(w.key, [NEW], count=w.count) for w in writers]
+        [w.start() for w in writers]
+    begin, there, at = time.time(), sum(w.count for w in writers), f"127.0.0.1:{port}"
+    more = ["--garnet-geo-keys", "places"] if garnet else ["--takeover-pause-writes", "yes"]
+    processes.append(start(new, NEW, folder / "new", "--save", "", "--takeover", at, "--mirror", at, *more))
+    b = Client(NEW)
+    if not garnet:
+        for w in writers:
+            w.move(NEW)
+    first = b("DBSIZE")
+    keys, wrong = compare(kept, b, (b"over:",))
+    wait("all data is there", lambda: role(b)["takeover_state"] == "done", 300)
+    wait("the old server gets the changes", lambda: role(b)["mirror_state"] == "following", 300)
+    for w in writers:
+        w.done = True
+    [w.join() for w in writers]
+    missing, twice = lost(writers, b)
+    print(f"over  {there:,} writes acknowledged by the old server and {sum(w.count for w in writers) - there:,} by Densor, lost "
+          f"{missing}, twice or out of order {twice}. {keys:,} keys compared from the moment when Densor had {first:,} of them, "
+          f"different {len(wrong)}. Longest wait {max(w.longest for w in writers) * 1000:.0f} ms")
+    return trial("back", b, a, (NEW, port), give_back) and not (wrong or missing or twice)
+
+
 def by_mirror(old, new, folder, processes):
     """The old server follows nobody. It is a target like any other."""
-    port = int(old.rsplit(":")[-1]) if re.fullmatch(r"[\w.]+:\d+", old) else OLD
-    if port == OLD:
-        processes.append(start(old, OLD, folder / "old", *(["--dbfilename="] if "dragonfly" in old else ["--save", ""])))
+    port = own(old, folder, processes)
     a = Client(port)
     processes.append(start(new, NEW, folder / "new", "--save", "", "--mirror", f"127.0.0.1:{port}"))
     b = Client(NEW)
@@ -461,9 +545,12 @@ def main(old, new, last=None, mode=None):
             print(f"Densor with a mirror ({old.split()[0]})")
             good = by_mirror(old, new, folder, processes)
             return 0 if good else 1
+        if mode == "--takeover":
+            print(f"A server that nobody can follow, to Densor and back ({old.split()[0]})")
+            good = by_asking(old, new, folder, processes)
+            return 0 if good else 1
         dragonfly = "dragonfly" in old
-        processes.append(start(old, OLD, folder / "old", *(["--dbfilename="] if dragonfly else ["--save", ""])))
-        a = Client(OLD)
+        a = Client(own(old, folder, processes))
         fill(a)
         about = a.info("server")
         name = next((f"{n} {about[k]}" for k, n in (("dragonfly_version", "Dragonfly"), ("valkey_version", "Valkey"), ("redis_version", "Redis or KeyDB")) if k in about))
@@ -492,7 +579,8 @@ def main(old, new, last=None, mode=None):
 
 
 if __name__ == "__main__":
-    modes, words = [[w for w in sys.argv[1:] if (w in ("--cluster", "--mirror")) == is_mode] for is_mode in (True, False)]
+    is_mode = lambda w: w in ("--cluster", "--mirror", "--takeover")
+    modes, words = [w for w in sys.argv[1:] if is_mode(w)], [w for w in sys.argv[1:] if not is_mode(w)]
     if len(modes) > 1 or len(words) not in ((2,) if modes else (2, 3)):
         sys.exit(__doc__)
     sys.exit(main(*words, mode=modes[0] if modes else None))

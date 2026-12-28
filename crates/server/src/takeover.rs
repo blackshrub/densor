@@ -15,7 +15,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{Error, ErrorKind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Condvar, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Keys that clients wait for and that are asked for together.
 const BATCH: usize = 128;
@@ -360,16 +360,21 @@ fn hold() {
     let mut last: Vec<Address> = vec![];
     let go_on = |l: &mut Vec<Address>| {
         for x in l.drain(..) {
-            let _ = open_one(&x).and_then(|mut w| ask(&mut w, &[b"CLIENT", b"UNPAUSE"]));
+            let _ = open_one(&x).and_then(|mut w| {
+                if complete() {
+                    let _ = send_away(&mut w);
+                }
+                ask(&mut w, &[b"CLIENT", b"UNPAUSE"])
+            });
         }
     };
+    let mut next = Instant::now();
     while let Ok(Some(s)) = source() {
-        let mut next = Duration::from_millis(100);
         let c = &srv().config;
         if !srv().has(gate::TAKEOVER) && crate::mirror::is_source(&c.text("mirror")) {
             // From now on they get the changes of this server.
             go_on(&mut last);
-        } else if c.on(PAUSE_WRITES) {
+        } else if c.on(PAUSE_WRITES) && Instant::now() >= next {
             let pause = |x: &Address| ask(&mut open_one(x)?, &[b"CLIENT", b"PAUSE", b"30000", b"WRITE"]);
             let all = reach(&s.all, &KNOWN).map(|(_, p)| p.map_or(s.all, |p| p.all));
             last = all.as_ref().map_or(last, |l| l.clone());
@@ -387,12 +392,47 @@ fn hold() {
                 r => *held = r,
             }
             if held.is_ok() {
-                next = Duration::from_secs(2);
+                next = Instant::now() + Duration::from_secs(2);
             }
         }
-        std::thread::sleep(next);
+        std::thread::sleep(Duration::from_millis(100));
     }
     go_on(&mut last);
+}
+/// What CLIENT LIST tells about a connection.
+pub fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    line.split(' ').find_map(|x| x.strip_prefix(name))
+}
+/// Ends the connections that wait there with a command. When the pause ends, their writes would run after what came here,
+/// and in Kvrocks also those of clients that have gone long ago.
+fn send_away(w: &mut Wire) -> Result<(), Error> {
+    let Answer::Int(own) = ask(w, &[b"CLIENT", b"ID"])? else { return Err(ErrorKind::InvalidData.into()) };
+    let list = |w: &mut Wire| match ask(w, &[b"CLIENT", b"LIST"])? {
+        Answer::Bulk(l) => Ok(text::lossy(&l)),
+        _ => Err(Error::from(ErrorKind::InvalidData)),
+    };
+    let waits = |l: &&str| {
+        // The marks of Redis and of Kvrocks. Dragonfly has one for all that are not done with a command.
+        let there = field(l, "flags=").is_some_and(|f| f.contains(['b', 'z'])) || field(l, "phase=") == Some("process");
+        there && !field(l, "name=").is_some_and(|n| n.starts_with(crate::mirror::CALLED))
+    };
+    let id = |l: &str| field(l, "id=").and_then(|n| n.parse::<i64>().ok());
+    let ids: Vec<_> = list(w)?.lines().filter(waits).filter_map(id).filter(|n| *n != own).collect();
+    for n in &ids {
+        match ask(w, &[b"CLIENT", b"KILL", b"ID", n.to_string().as_bytes()]) {
+            Err(e) if e.kind() != ErrorKind::Other => return Err(e),
+            _ => {}
+        }
+    }
+    let until = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < until && list(w)?.lines().filter_map(id).any(|n| ids.contains(&n)) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    if !ids.is_empty() {
+        let (n, s) = (ids.len(), if ids.len() == 1 { "" } else { "s" });
+        log::note(&format!("The other server ended {n} connection{s} that still waited there, and takes writes again"));
+    }
+    Ok(())
 }
 /// Nothing is read before the writes there wait, if they shall.
 fn held() -> Result<(), Error> {
