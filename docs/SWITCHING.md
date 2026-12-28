@@ -156,8 +156,9 @@ redis-cli -h 10.0.0.5 config set min-replicas-to-write 0         # or what it wa
 nothing about it, they leave and ask again. Densor notices and writes the next copy in the older form. With much data set
 `rdb-save-version 9` (Redis 5.0 to 6.2) or `10` (Redis 7.0) before, and the first copy fits.
 
-**Redis and Valkey have grown apart.** Redis 8.12 does not start with a file of Valkey 9.2. Valkey 9.2 does not start with a
-file of Redis 8.12, and cannot follow it either. Densor reads the files of both, and both can follow it.
+**Redis and Valkey have grown apart.** Redis 8.12 does not start with a file of Valkey 9.2. Valkey 9.2 reads what Redis 8.12
+writes only with `rdb-version-check relaxed`, and then neither streams nor hash fields that expire. Densor reads the files of
+both, and both can follow it: [three ways from Redis 8 to Valkey](https://densor.io/guides/redis-to-valkey/).
 
 **Sentinel** goes on as it is. Densor answers as Redis does, and Sentinels of Valkey 7.2 put a replica in the place of a
 dead primary in all 221 checks of their own test suite. A [group of three](GROUP.md) needs no Sentinels: its servers answer
