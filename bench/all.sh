@@ -57,7 +57,9 @@ facts() {
     echo "kernel options: $(sed 's/root=[^ ]*//' /proc/cmdline)"; grep . /sys/devices/system/cpu/vulnerabilities/*
     echo "speed: $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)"
     echo "large pages: $(cat /sys/kernel/mm/transparent_hugepage/enabled)"
-    echo "server on $(cores first 8), its load on $(cores rest 8)"; } > "$OUT/facts.txt" 2>&1
+    echo "server on $(cores first 8), its load on $(cores rest 8)"
+    # It uses epoll where the system has no io_uring or refuses it, and is slower then.
+    timeout 2 "$SERVERS/densor-server" --port 0 --unixsocket "$DATA/look" --save '' --dir "$DATA" | grep -o '[^*]*served with.*'; } > "$OUT/facts.txt" 2>&1
   (cd "$SERVERS" && for f in densor-server redis-server valkey-server redict-server dragonfly memcached pogocache keydb-server garnet-server kvrocks; do
     [ -e "$f" ] && echo "$(sha256sum "$f" | cut -c1-64)  $f: $(timeout 20 "./$f" --version 2>&1 | head -n 1)"; done
    echo "images and archives: get-servers.sh"

@@ -4,6 +4,7 @@ use crate::{log, server::srv, text};
 use io_uring::types::{BufRingEntry, Fd, SubmitArgs, Timespec};
 use io_uring::{IoUring, cqueue, opcode, squeue};
 use std::collections::VecDeque;
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 
 /// So many requests are kept for one call at most.
@@ -113,15 +114,16 @@ pub fn open(bell: i32) -> Option<Ring> {
     if want == "epoll" {
         return None;
     }
+    static ONE: std::sync::Once = std::sync::Once::new();
     match Ring::new(bell) {
         Ok(r) => {
             WORKERS.fetch_add(1, Relaxed);
+            ONE.call_once(|| log::note("Connections are served with io_uring."));
             Some(r)
         }
         Err(e) => {
-            static ONE: std::sync::Once = std::sync::Once::new();
             let s = format!("io_uring is not available here ({}). Connections are served with epoll.", text::os(&e));
-            ONE.call_once(|| if want == "io_uring" { log::warn(&s) } else { log::verbose(&s) });
+            ONE.call_once(|| if want == "io_uring" { log::warn(&s) } else { log::note(&s) });
             None
         }
     }
@@ -176,15 +178,38 @@ impl Ring {
     }
     fn register(&mut self) -> std::io::Result<()> {
         // SAFETY: the memory stays for as long as the ring. The system has none of the buffers now.
-        unsafe {
-            BufRingEntry::publish_tail(self.pool.places, 0);
-            self.io.submitter().register_buf_ring_with_flags(self.pool.places as u64, PLACES as u16, GROUP, 0)?;
-        }
+        unsafe { BufRingEntry::publish_tail(self.pool.places, 0) };
+        // The fields for later versions have to be empty. Ubuntu's 6.8.0-139 has this test the wrong way round: it
+        // refuses empty ones, and takes the others. A system without that fault says no to both.
+        self.show_places(0).or_else(|e| match e.raw_os_error() {
+            Some(libc::EINVAL) => self.show_places(1),
+            _ => Err(e),
+        })?;
         self.pool.tail = 0;
         self.pool.free = (0..PLACES as u16).rev().collect();
         self.pool.all = Vec::new();
         self.pool.all.resize_with(PLACES, Vec::new);
         Ok(())
+    }
+    /// Tells the system where the places for buffers are.
+    fn show_places(&self, later: u64) -> std::io::Result<()> {
+        #[repr(C)]
+        struct Places {
+            at: u64,
+            count: u32,
+            group: u16,
+            flags: u16,
+            later: [u64; 3],
+        }
+        const REGISTER_PLACES: libc::c_uint = 22;
+        let p =
+            Places { at: self.pool.places as u64, count: PLACES as u32, group: GROUP, flags: 0, later: [0, 0, later] };
+        let fd = self.io.as_raw_fd();
+        // SAFETY: the system only reads `p`, and the places stay for as long as the ring.
+        match unsafe { libc::syscall(libc::SYS_io_uring_register, fd, REGISTER_PLACES, &p, 1) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
     }
 
     // ---- calls
