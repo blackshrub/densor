@@ -21,6 +21,8 @@ mod flows;
 mod group;
 #[path = "server/http.rs"]
 mod http;
+#[path = "server/idle.rs"]
+mod idle;
 #[path = "server/load.rs"]
 mod load;
 #[path = "server/memcached.rs"]
@@ -154,10 +156,12 @@ impl<S: Read + Write> Client<S> {
     fn try_ask(&mut self, words: &[&str]) -> Option<String> {
         if self.send(words) { self.answer() } else { None }
     }
+    #[track_caller]
     fn ask(&mut self, words: &[&str]) -> String {
         self.try_ask(words).expect("an answer")
     }
 }
+#[track_caller]
 fn until(what: &str, mut f: impl FnMut() -> bool) {
     let start = Instant::now();
     while !f() {

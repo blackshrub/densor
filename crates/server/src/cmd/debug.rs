@@ -247,7 +247,7 @@ fn debug(c: &mut Ctx, a: Args) -> Res {
         ("protect-client", 3) => {
             // Nothing here points to a client that is gone.
             let id = number(2)?;
-            if c.sv.client(id as u64).is_none() {
+            if c.sv.any_client(id as u64).is_none() {
                 return Err("ERR No such client".into());
             }
         }

@@ -235,7 +235,8 @@ fn tracking(c: &mut Ctx, a: Args) -> Res {
                     return Err("ERR A client can only redirect to a single other client".into());
                 }
                 let id = text::int(a[i]).ok_or(NOT_INT)?;
-                let there = c.sv.client(id as u64).ok_or("ERR The client ID you want redirect to does not exist")?;
+                let there =
+                    c.sv.any_client(id as u64).ok_or("ERR The client ID you want redirect to does not exist")?;
                 to = Some(there);
             }
             _ if is(a[i], "bcast") => new |= state::BCAST,
@@ -645,7 +646,7 @@ pub fn end(t: &mut Thread, i: &Info) {
         srv().link.ended.store(i.id, SeqCst);
     }
     i.hang_up();
-    srv().clients[i.thread()].lock().unwrap().remove(&i.id);
+    srv().clients[i.thread()].lock().unwrap().awake.remove(&i.id);
     if let Some(w) = i.waiter.lock().unwrap().clone() {
         w.cancel();
     }

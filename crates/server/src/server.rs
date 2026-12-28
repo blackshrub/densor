@@ -4,7 +4,7 @@ use crate::command::{Command, Table, flag};
 use crate::config::Config;
 use crate::exec::{Args, Thread};
 use crate::interest::Interest;
-use crate::{acl, aof, clock, config, feed, latency, link, net, repl, save, script, tracking};
+use crate::{acl, aof, clock, config, feed, idle, latency, link, net, repl, save, script, tracking};
 use densor_store::db::Store;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*};
@@ -37,6 +37,11 @@ pub mod gate {
 /// A counter that one thread changes and all may read.
 #[derive(Default)]
 pub struct Count(AtomicU64);
+impl From<u64> for Count {
+    fn from(n: u64) -> Count {
+        Count(n.into())
+    }
+}
 impl Count {
     #[inline(always)]
     pub fn add(&self, n: u64) {
@@ -355,7 +360,7 @@ pub struct Server {
     pub started: u64,
     pub run_id: String,
     pub mail: Box<[net::Mailbox]>,
-    pub clients: Box<[Mutex<BTreeMap<u64, Arc<Info>>>]>,
+    pub clients: Box<[Mutex<idle::Clients>]>,
     pub client_count: AtomicU32,
     /// How many of them each thread has, also those that it was not told about yet.
     pub clients_of: Box<[AtomicU32]>,
@@ -595,14 +600,27 @@ impl Server {
     pub fn sum(&self, f: impl Fn(&Stats) -> &Count) -> u64 {
         self.stats.iter().map(|s| f(s).get()).sum()
     }
-    /// A connected client by its number.
+    /// A connected client by its number, if it did something in the last second.
     pub fn client(&self, id: u64) -> Option<Arc<Info>> {
-        self.clients.iter().find_map(|m| m.lock().unwrap().get(&id).cloned())
+        self.clients.iter().find_map(|m| m.lock().unwrap().awake.get(&id).cloned())
+    }
+    /// The same, however long it is silent. What the answer points to stays right.
+    pub fn any_client(&self, id: u64) -> Option<Arc<Info>> {
+        self.client(id).or_else(|| (0..self.clients.len()).find_map(|t| idle::find(t, id)))
+    }
+    /// Those that do something, or did a moment ago. Nobody of the others waits, listens, or has output.
+    pub fn awake(&self) -> Vec<Arc<Info>> {
+        self.clients.iter().flat_map(|m| m.lock().unwrap().awake.values().cloned().collect::<Vec<_>>()).collect()
+    }
+    /// How many are silent.
+    pub fn idle(&self) -> usize {
+        self.clients.iter().map(|m| m.lock().unwrap().idle()).sum()
     }
     pub fn all_clients(&self) -> Vec<Arc<Info>> {
-        let mut v: Vec<_> =
-            self.clients.iter().flat_map(|m| m.lock().unwrap().values().cloned().collect::<Vec<_>>()).collect();
+        let mut v = vec![];
+        (0..self.clients.len()).for_each(|t| idle::all(t, &mut v));
         v.sort_by_key(|i| i.id);
+        v.dedup_by_key(|i| i.id);
         v
     }
 }

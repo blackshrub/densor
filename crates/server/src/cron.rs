@@ -60,7 +60,7 @@ fn stay() {
     sv.log.go_on();
     sv.group.reopen();
     let mine = |i: &Info| i.waiter.lock().unwrap().clone().filter(|w| w.why == Why::End);
-    for i in sv.all_clients() {
+    for i in sv.awake() {
         if let Some(w) = mine(&i).filter(|w| w.cancel()) {
             let b = w.answer(Some("ERR Errors trying to SHUTDOWN. Check logs."));
             sv.mail[i.thread()].put(Mail::Woken { id: i.id, b, sent: 0 });
@@ -164,6 +164,7 @@ fn work() {
     sv.log.cron();
     repl::cron();
     sv.tracking.rest();
+    memory::purge_loose();
 }
 /// Takes new connections. Waits for them, or for a call to look around, at most this long.
 fn look(ms: i32) {

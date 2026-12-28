@@ -10,7 +10,7 @@ use crate::ring::{self, Event, Ring, Wait};
 use crate::server::{gate, helper, srv};
 use crate::tls::{PIECE, Session};
 use crate::tracking::letter;
-use crate::{clock, config, feed, log, memcached_binary, memory, repl, text};
+use crate::{clock, config, feed, idle, log, memcached_binary, memory, repl, text};
 use densor_store::db::give_back;
 use densor_store::epoch::{self, Pause};
 use densor_store::index::{Bucket, prefetch};
@@ -178,6 +178,8 @@ struct Request {
 struct Slot {
     c: Option<Box<Client>>,
     age: u32,
+    /// Its client is silent, and only a record stands for it, see `idle`.
+    idle: bool,
     /// For io_uring: what the client sends is reported.
     hears: bool,
     /// It got bytes before there was no buffer left for it.
@@ -193,6 +195,10 @@ impl Slot {
     fn keep(&mut self, m: Mail) {
         self.mail.get_or_insert_default().push_back(m);
     }
+    /// One of its requests runs right now.
+    fn at_work(&self) -> bool {
+        self.c.is_none() && !self.idle
+    }
 }
 #[derive(Default)]
 struct Late {
@@ -204,6 +210,8 @@ struct Late {
 /// The clients of a thread.
 #[derive(Default)]
 struct Conns {
+    /// The thread.
+    me: usize,
     ring: Option<Ring>,
     slots: Vec<Slot>,
     free: Vec<u32>,
@@ -231,17 +239,21 @@ struct Conns {
 impl Conns {
     /// A client is not in its place while its requests run.
     fn take(&mut self, s: u32) -> Option<Box<Client>> {
-        self.slots[s as usize].c.take()
+        let x = &mut self.slots[s as usize];
+        if std::mem::take(&mut x.idle) {
+            return Some(idle::wake(self.me, s));
+        }
+        x.c.take()
     }
     /// The client that something was noted for is still there.
     fn fits(&self, s: u32, age: u32) -> bool {
         let x = &self.slots[s as usize];
-        x.age == age && x.c.is_some()
+        x.age == age && !x.at_work()
     }
     /// It is still there, but one of its requests runs right now.
     fn at_work(&self, s: u32, age: u32) -> bool {
         let x = &self.slots[s as usize];
-        x.age == age && x.c.is_none()
+        x.age == age && x.at_work()
     }
     fn put_back(&mut self, s: u32, c: Box<Client>) {
         let x = &mut self.slots[s as usize];
@@ -257,7 +269,7 @@ impl Conns {
     /// The place of a client that is at work, or for which older mail still waits.
     fn busy(&mut self, id: u64) -> Option<&mut Slot> {
         let s = *self.ids.get(&id)?;
-        Some(&mut self.slots[s as usize]).filter(|x| x.c.is_none() || x.mail.is_some())
+        Some(&mut self.slots[s as usize]).filter(|x| x.at_work() || x.mail.is_some())
     }
     /// The next one of these for a client that is back. The others wait until this one is delivered.
     fn next_mail(&mut self) -> Option<Mail> {
@@ -305,6 +317,11 @@ pub struct Worker {
     kept: usize,
     spare: usize,
     checked: u64,
+    /// The place of the client that it looks after next, or `usize::MAX` when all had their turn in this second.
+    next: usize,
+    kinds: idle::Kinds,
+    /// So many clients left only a record since memory went back for that.
+    shelved: usize,
     turns: u64,
     /// When the turn began, in ticks, and how many of them a reply may wait.
     began: u64,
@@ -483,7 +500,8 @@ impl Worker {
             assert!(poll >= 0, "epoll_create1 failed");
             ctl(poll, libc::EPOLL_CTL_ADD, bell, libc::EPOLLIN as u32, BELL);
         }
-        Worker::with(id, ring.is_some(), poll, Rc::new(RefCell::new(Conns { ring, ..Default::default() })))
+        let conns = Conns { me: id, ring, ..Default::default() };
+        Worker::with(id, conns.ring.is_some(), poll, Rc::new(RefCell::new(conns)))
     }
     fn with(id: usize, rings: bool, poll: i32, conns: Rc<RefCell<Conns>>) -> Worker {
         let events = if rings { 0 } else { EVENTS };
@@ -501,6 +519,9 @@ impl Worker {
             kept: 0,
             spare: 0,
             checked: 0,
+            next: usize::MAX,
+            kinds: Default::default(),
+            shelved: 0,
             turns: 0,
             began: 0,
             patience: (clock::rate() * PATIENCE) as u64,
@@ -669,6 +690,9 @@ impl Worker {
         if due || !self.t.open && now >= self.checked + 1000 {
             self.turn(|w| w.clock());
         }
+        if self.next != usize::MAX {
+            self.turn(|w| w.look_after(n == 0));
+        }
         steps::mark();
         if !self.conns().held.is_empty() {
             self.release();
@@ -817,7 +841,8 @@ impl Worker {
         };
         mb.sleeps.store(true, SeqCst);
         let news = || self.more || repl::is_hungry() && srv().feed.done() != self.passed;
-        let news = mb.full.load(SeqCst) || self.cleans || parked || (self.copies && news());
+        let looks = self.next != usize::MAX;
+        let news = mb.full.load(SeqCst) || self.cleans || parked || looks || (self.copies && news());
         let most = if news { 0 } else { most };
         steps::look();
         // Requests often come close behind each other. When nothing is to happen for longer, the processor goes so deep
@@ -1004,7 +1029,7 @@ impl Worker {
         let mails = if self.t.aside {
             // New clients and the end of others cannot wait. The rest stays, in its order.
             let conns = self.conns();
-            let here = |id: &u64| conns.ids.get(id).is_some_and(|s| conns.slots[*s as usize].c.is_some());
+            let here = |id: &u64| conns.ids.get(id).is_some_and(|s| !conns.slots[*s as usize].at_work());
             let urgent = |m: &mut Mail| match m {
                 Mail::Accept(_) | Mail::Adopt(_) => true,
                 Mail::Kill { id } => here(id),
@@ -1213,10 +1238,10 @@ impl Worker {
         drop(l);
         (c.net.polls_write, c.net.queued) = (false, false);
         c.net.hold = Default::default();
-        sv.clients[to].lock().unwrap().insert(c.id, c.info.clone());
+        sv.clients[to].lock().unwrap().awake.insert(c.id, c.info.clone());
         c.info.count(0);
         c.info.thread.store(to, SeqCst);
-        sv.clients[self.t.id].lock().unwrap().remove(&c.id);
+        sv.clients[self.t.id].lock().unwrap().awake.remove(&c.id);
         sv.clients_of[to].fetch_add(1, Relaxed);
         sv.clients_of[self.t.id].fetch_sub(1, Relaxed);
         repl::start_worker();
@@ -1260,9 +1285,7 @@ impl Worker {
     fn accept(&mut self, info: Info) {
         let sv = srv();
         let mut c = Box::new(Client::new(info));
-        if c.info.addr.starts_with('/') {
-            c.flags |= state::UNIX;
-        }
+        c.flags |= c.info.flags.load(Relaxed) & state::UNIX;
         if c.info.tls {
             c.net.tls = Session::accept().map(Box::new);
             if c.net.tls.is_none() {
@@ -1270,7 +1293,7 @@ impl Worker {
             }
         }
         let s = self.place(&c);
-        sv.clients[self.t.id].lock().unwrap().insert(c.id, c.info.clone());
+        sv.clients[self.t.id].lock().unwrap().awake.insert(c.id, c.info.clone());
         self.keep(s, c);
     }
     /// Gives a client a place, and listens to it from now on.
@@ -1315,7 +1338,7 @@ impl Worker {
         self.conns().ids.remove(&c.id);
         c.info.dead.store(true, SeqCst);
         c.info.count(0);
-        sv.clients[self.t.id].lock().unwrap().remove(&c.id);
+        sv.clients[self.t.id].lock().unwrap().awake.remove(&c.id);
         sv.clients_of[self.t.id].fetch_sub(1, Relaxed);
         sv.client_count.fetch_sub(1, SeqCst);
         *c.info.given_back.lock().unwrap() = true;
@@ -1398,8 +1421,7 @@ impl Worker {
                 return r.give(b);
             }
             x.hears = more;
-            if x.c.is_none() {
-                // One of its requests runs right now.
+            if x.at_work() {
                 let y = x.late.get_or_insert_default();
                 y.over |= over;
                 let before = y.b.len();
@@ -1424,6 +1446,10 @@ impl Worker {
         {
             let mut l = self.conns();
             let l = &mut *l;
+            if l.slots[s as usize].idle && l.fits(s, age) {
+                let c = l.take(s);
+                l.slots[s as usize].c = c;
+            }
             let (x, r) = (&mut l.slots[s as usize], l.ring.as_mut().unwrap());
             let Some(c) = x.c.as_mut().filter(|_| x.age == age) else { return };
             if over {
@@ -1484,7 +1510,7 @@ impl Worker {
             let f = r.flight(i);
             let (s, age) = (f.slot, f.age);
             let x = &mut l.slots[s as usize];
-            if x.age == age && x.c.is_none() {
+            if x.age == age && x.at_work() {
                 x.late.get_or_insert_default().sent = Some((i, n));
                 return;
             }
@@ -2505,24 +2531,65 @@ impl Worker {
             let n = l.ids.len();
             l.ring().adjust(now, n);
         }
-        let limit = config::TIMEOUT.get().max(0) as u64 * 1000;
-        for id in self.clients() {
-            self.client(id, |w, s, c| {
-                let special = state::REPLICA | state::PRIMARY | state::BLOCKED;
-                if limit != 0
-                    && c.flags & special == 0
-                    && c.subscriptions() == 0
-                    && now.saturating_sub(c.info.last.load(Relaxed)) > limit
-                {
-                    crate::log::verbose("Closing idle client");
-                    c.flags |= state::CLOSING;
-                }
-                if w.copies && repl::keep_alive(c) {
-                    w.say(s, c);
-                }
-                w.limit(c);
-            });
+        // The last look at all clients may still go on.
+        if self.next == usize::MAX {
+            self.next = 0;
         }
+    }
+    /// Looks after the next of the clients. Each of them has its turn once a second, however many there are, and those
+    /// that send something never wait for that. `quiet`: nothing else is to do.
+    fn look_after(&mut self, quiet: bool) {
+        const STEP: usize = 64;
+        let now = self.t.now;
+        let limit = config::TIMEOUT.get().max(0) as u64 * 1000;
+        let over = |last: u64| limit != 0 && now.saturating_sub(last) > limit;
+        let all = self.conns().slots.len();
+        let to = all.min(self.next + STEP);
+        for s in self.next.min(all) as u32..to as u32 {
+            let c = {
+                let mut l = self.conns();
+                let x = &l.slots[s as usize];
+                let old = |s| over(srv().clients[l.me].lock().unwrap().last(s));
+                if x.c.is_some() || x.idle && limit != 0 && old(s) { l.take(s) } else { None }
+            };
+            let Some(mut c) = c else { continue };
+            self.look_at_flight(&mut c);
+            let special = state::REPLICA | state::PRIMARY | state::BLOCKED;
+            if c.flags & special == 0 && c.subscriptions() == 0 && over(c.info.last.load(Relaxed)) {
+                crate::log::verbose("Closing idle client");
+                c.flags |= state::CLOSING;
+            }
+            if self.copies && repl::keep_alive(&mut c) {
+                self.say(s, &mut c);
+            }
+            self.limit(&mut c);
+            if let Some(c) = self.shelve(s, c) {
+                self.keep(s, c);
+            }
+        }
+        self.next = if to == all { usize::MAX } else { to };
+        // Many of them left room behind.
+        if to == all && quiet && self.shelved >= 64 {
+            self.shelved = 0;
+            self.kinds.forget();
+            memory::loosen();
+        }
+    }
+    /// Leaves only a record of a client that is silent, or gives it back.
+    fn shelve(&mut self, s: u32, c: Box<Client>) -> Option<Box<Client>> {
+        let hears = {
+            let x = &self.conns().slots[s as usize];
+            x.hears == self.rings && !x.leaves && x.late.is_none() && x.mail.is_none()
+        };
+        if !hears || self.t.aside || self.copies {
+            return Some(c);
+        }
+        let c = idle::shelve(self.t.id, s, c, self.t.now, &mut self.kinds);
+        if c.is_none() {
+            self.shelved += 1;
+            self.conns().slots[s as usize].idle = true;
+        }
+        c
     }
 }
 /// The client says that nothing more comes from it, or it is gone. A long reply still goes out to its end.
@@ -2936,6 +3003,7 @@ pub fn take_new(l: &Listener) {
             redir: (-1).into(),
             tls: l.tls,
             mc: l.mc,
+            flags: if l.unix { state::UNIX } else { 0 }.into(),
             ..Default::default()
         };
         sv.mail[thread].put(Mail::Accept(Box::new(info)));

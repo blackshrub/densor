@@ -293,7 +293,7 @@ fn goes_away(n: Note) {
     wake();
     // Who listens would never hear anything more.
     let listens = |i: &&Arc<crate::client::Info>| i.flags.load(Relaxed) & state::PUBSUB != 0;
-    sv.all_clients().iter().filter(listens).for_each(|i| repl::end(i));
+    sv.awake().iter().filter(listens).for_each(|i| repl::end(i));
 }
 /// The others have newer data, so an old permission to overwrite it ends.
 fn comes_home() {

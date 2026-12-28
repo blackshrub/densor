@@ -418,7 +418,7 @@ fn about_server(p: &mut Page) {
 }
 fn about_clients(p: &mut Page) {
     let sv = srv();
-    let all = sv.all_clients();
+    let (all, idle) = (sv.awake(), sv.idle());
     let (mut most_in, mut most_out, mut timed) = (0, 0, 0);
     for i in &all {
         most_in = most_in.max(i.unread.load(Relaxed) + i.unread_room.load(Relaxed));
@@ -427,7 +427,8 @@ fn about_clients(p: &mut Page) {
     }
     let count = |f: u32| all.iter().filter(|i| i.flags.load(Relaxed) & f != 0).count();
     let (keys, special) = sv.interest.waiting_keys();
-    p.put("connected_clients", all.len() - count(state::REPLICA).min(all.len()));
+    p.put("connected_clients", all.len() - count(state::REPLICA).min(all.len()) + idle);
+    p.put("idle_clients", idle);
     p.put("cluster_connections", 0);
     p.put("maxclients", config::MAX_CLIENTS.get());
     p.put("client_recent_max_input_buffer", most_in);

@@ -213,10 +213,11 @@ pub fn report() -> Report {
     let (used, work) = sum();
     let start = START.load(Relaxed);
     let (mut clients, mut replicas) = (0, 0);
-    for i in sv.all_clients() {
+    for i in sv.awake() {
         let copy = i.flags.load(Relaxed) & (crate::client::state::REPLICA | crate::client::state::MONITOR);
         *(if copy == crate::client::state::REPLICA { &mut replicas } else { &mut clients }) += i.memory();
     }
+    clients += (sv.idle() * crate::idle::COST) as u64;
     let log = sv.log.bytes();
     let backlog = sv.feed.bytes().saturating_sub(log);
     let scripts = script::memory().iter().sum::<u64>();
@@ -342,6 +343,22 @@ impl Gather {
 pub fn purge() {
     // SAFETY: a command to the allocator without arguments. 4096 stands for all of its arenas.
     unsafe { je::mallctl(b"arena.4096.purge\0".as_ptr() as *const _, null_mut(), null_mut(), null_mut(), 0) };
+}
+/// Arenas with much that nobody uses since a moment ago.
+static LOOSE: Mutex<Vec<u32>> = Mutex::new(vec![]);
+/// The calling thread has just freed much that it will not need soon. Giving pages back takes a while, so the main
+/// thread does that.
+pub fn loosen() {
+    // SAFETY: a command without arguments.
+    unsafe { je::mallctl(b"thread.tcache.flush\0".as_ptr() as *const _, null_mut(), null_mut(), null_mut(), 0) };
+    LOOSE.lock().unwrap().push(ask(b"thread.arena\0", 4096));
+}
+pub fn purge_loose() {
+    for i in std::mem::take(&mut *LOOSE.lock().unwrap()) {
+        let name = format!("arena.{i}.purge\0");
+        // SAFETY: as above, and the name ends with a zero.
+        unsafe { je::mallctl(name.as_ptr() as *const _, null_mut(), null_mut(), null_mut(), 0) };
+    }
 }
 /// The numbers of the allocator in the form it prints them.
 pub fn allocator_text() -> Vec<u8> {

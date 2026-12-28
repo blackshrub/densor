@@ -323,7 +323,7 @@ fn changed(setting: &str) {
 /// Clients that wait would wait for changes that others make now.
 pub fn unblock(t: &mut Thread) {
     let e = "UNBLOCKED force unblock from blocking operation, instance state changed (master -> replica?)";
-    for i in srv().all_clients() {
+    for i in srv().awake() {
         let w = i.waiter.lock().unwrap().clone();
         if let Some(w) = w.filter(|w| w.why != Why::End)
             && w.cancel()
@@ -506,7 +506,7 @@ fn work() {
         };
         let stop = attempt(&mut r, version, &host, port);
         let i = std::mem::replace(&mut r.me, Client::inner(state::PRIMARY)).info.clone();
-        sv.clients[me].lock().unwrap().remove(&i.id);
+        sv.clients[me].lock().unwrap().awake.remove(&i.id);
         r.cut();
         r.past = None;
         let was = link.state.load(SeqCst);
@@ -722,7 +722,7 @@ impl Wire {
         // The descriptor belongs to this link.
         r.me.net.fd = -1;
         r.me.show();
-        sv.clients[me].lock().unwrap().insert(id, r.me.info.clone());
+        sv.clients[me].lock().unwrap().awake.insert(id, r.me.info.clone());
         sv.link.heard.store(now, SeqCst);
         sv.link.id.store(id, SeqCst);
         let info = r.me.info.clone();

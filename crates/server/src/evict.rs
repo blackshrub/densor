@@ -508,7 +508,7 @@ pub fn look_at_clients() {
 /// After a change of the limit.
 pub fn limit_clients(t: &mut Thread) {
     if client_limit() != 0 {
-        srv().all_clients().iter().for_each(|i| i.count(cost(i)));
+        srv().awake().iter().for_each(|i| i.count(cost(i)));
         look_at_clients();
         end_clients(t);
     }
@@ -517,7 +517,9 @@ fn end_clients(t: &mut Thread) {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap();
     let limit = client_limit();
-    let mut sum: i64 = srv().stats.iter().map(|s| s.clients.load(Relaxed)).sum();
+    let idle = || (srv().idle() * crate::idle::COST) as i64;
+    let mut sum =
+        srv().stats.iter().map(|s| s.clients.load(Relaxed)).sum::<i64>() + if limit == 0 { 0 } else { idle() };
     if limit != 0 && sum > limit {
         let mut all = srv().all_clients();
         // The client of a script that takes long can only be ended when the script is over. No other goes for it.
@@ -534,7 +536,7 @@ fn end_clients(t: &mut Thread) {
             }
             log::note(&format!("Evicting client: {}", client::line(&i, t.now)));
             net::EVICTED.fetch_add(1, Relaxed);
-            if !*i.given_back.lock().unwrap() {
+            if i.shelf.is_none() && !*i.given_back.lock().unwrap() {
                 let n = i.counted.load(Relaxed);
                 i.leaving.store(n, Relaxed);
                 LEAVING.fetch_add(n, Relaxed);

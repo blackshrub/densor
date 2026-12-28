@@ -83,7 +83,7 @@ pub struct Watch {
     pub stale: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq)]
 pub struct Names {
     pub name: Vec<u8>,
     pub lib_name: Vec<u8>,
@@ -141,6 +141,8 @@ pub struct Info {
     pub net_out: Count,
     /// What the client waits for, so that others can end it.
     pub waiter: Mutex<Option<Arc<Waiter>>>,
+    /// This was only made for somebody who looks at all clients: the place of a silent one, see `idle`.
+    pub shelf: Option<u32>,
 }
 
 impl Info {
@@ -149,6 +151,9 @@ impl Info {
     }
     /// The other side hears at once that this connection is over, also when the thread that serves it is held up.
     pub fn hang_up(&self) {
+        if let Some(s) = self.shelf {
+            return crate::idle::hang_up(self, s);
+        }
         let gone = self.given_back.lock().unwrap();
         if self.fd >= 0 && !*gone {
             // SAFETY: the descriptor stays ours while we hold the lock.
@@ -157,6 +162,9 @@ impl Info {
     }
     /// Bytes this client costs.
     pub fn memory(&self) -> u64 {
+        if self.shelf.is_some() {
+            return crate::idle::COST as u64;
+        }
         let own = size_of::<Client>() + size_of::<Info>() + self.watched.load(Relaxed) as usize * 120;
         let topics = self.channels.load(Relaxed) + self.patterns.load(Relaxed) + self.shards.load(Relaxed);
         let read = self.unread.load(Relaxed) + self.unread_room.load(Relaxed) + self.args.load(Relaxed);
@@ -169,6 +177,9 @@ impl Info {
     }
     /// Changes what the sum of its thread has for it.
     pub fn count(&self, bytes: i64) {
+        if self.shelf.is_some() {
+            return;
+        }
         let before = self.counted.swap(bytes, Relaxed);
         if before != bytes {
             crate::server::srv().stats[self.thread()].clients.fetch_add(bytes - before, Relaxed);
@@ -272,6 +283,17 @@ pub struct Hold {
     era: u64,
 }
 impl Hold {
+    /// For a client that comes back from `idle`.
+    pub fn of(era: u64) -> Hold {
+        Hold { era, ..Default::default() }
+    }
+    pub fn era(&self) -> u64 {
+        self.era
+    }
+    /// There is nothing to know but the era.
+    pub fn rests(&self) -> bool {
+        !self.listed && !self.touched && self.needs == 0 && self.void == 0 && self.news == 0 && self.fresh == 0
+    }
     /// The client learns something about the data. The node of a cluster says itself that it does not lead any more, and
     /// a leader (`leads`) has everything that anybody was told. With any other server a client that goes on would not
     /// notice that the data is older now, so its connection ends.
@@ -346,10 +368,17 @@ impl Client {
         let rules = sv.acl.version.load(SeqCst);
         let user = sv.acl.default_user();
         let authed = user.logs_in_alone();
-        let mut c = Client {
+        let mut c = Client::of_user(Arc::new(info), user, rules, authed, crate::config::DEFAULT_RESP.get() == 3);
+        c.belong();
+        c.regate();
+        c
+    }
+    /// Nothing goes on with it yet.
+    pub fn of_user(info: Arc<Info>, user: Arc<User>, rules: u64, authed: bool, v3: bool) -> Client {
+        Client {
             id: info.id,
             db: 0,
-            out: Out::new(crate::config::DEFAULT_RESP.get() == 3),
+            out: Out::new(v3),
             flags: 0,
             cmd: 0,
             gate: Gate::default(),
@@ -367,14 +396,11 @@ impl Client {
             shards: BTreeSet::new(),
             prefixes: vec![],
             cache: None,
-            info: Arc::new(info),
+            info,
             waiter: None,
             sent: 0,
             copy: None,
-        };
-        c.belong();
-        c.regate();
-        c
+        }
     }
     /// Lets others see whose client this is.
     fn belong(&self) {

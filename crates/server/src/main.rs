@@ -25,6 +25,7 @@ mod gate;
 mod group;
 mod homes;
 mod http;
+mod idle;
 mod interest;
 mod json;
 mod latency;
