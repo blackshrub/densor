@@ -496,7 +496,11 @@ impl Node {
             self.bytes += size;
         }
     }
-    fn again(&mut self) {
+    /// All its data goes there again, and why.
+    fn again(&mut self, why: &str) {
+        if self.copy != Copy::Wanted {
+            log::note(&format!("{} needs all data: {why}", self.name()));
+        }
         self.copy = Copy::Wanted;
         self.noted.clear();
         self.bytes = 0;
@@ -732,7 +736,7 @@ impl<'a> Mirror<'a> {
             if !takeover::complete() {
                 // They have keys that never came here.
                 self.owned = false;
-                self.all_again();
+                self.all_again("the move was not complete");
             }
         }
         if !self.owned && !self.nodes.is_empty() && self.nodes.iter().all(|n| n.up) {
@@ -771,7 +775,7 @@ impl<'a> Mirror<'a> {
             Some(n) => {
                 self.nodes[n].note(name);
                 if self.nodes[n].bytes > NAMES {
-                    self.nodes[n].again();
+                    self.nodes[n].again("too many keys wait for it");
                 }
             }
             // All keys are still to come.
@@ -786,7 +790,7 @@ impl<'a> Mirror<'a> {
         self.waits += (why != Odd::Refused) as usize;
         self.odd.insert(name, why);
         if self.waits > NAMES / NAME / 2 {
-            self.all_again();
+            self.all_again("too many keys have no server");
         }
     }
     fn forget(&mut self, name: &Name) {
@@ -796,8 +800,8 @@ impl<'a> Mirror<'a> {
             self.waits -= (why != Odd::Refused) as usize;
         }
     }
-    fn all_again(&mut self) {
-        self.nodes.iter_mut().for_each(Node::again);
+    fn all_again(&mut self, why: &str) {
+        self.nodes.iter_mut().for_each(|x| x.again(why));
         self.odd.clear();
         (self.waits, self.complete) = (0, false);
     }
@@ -863,7 +867,7 @@ impl<'a> Mirror<'a> {
                 let run = if run.is_empty() { "?".into() } else { run };
                 if !x.run.is_empty() && x.run != run {
                     // It started again, and may have lost what it had answered.
-                    x.again();
+                    x.again("it started again");
                     x.doubt = keys > 0;
                 }
                 (x.up, x.turn, x.dbs, x.keys, x.db, x.heard, x.run) = (true, turn, dbs, keys, 0, 0, run);
@@ -873,7 +877,7 @@ impl<'a> Mirror<'a> {
             News::Down(why, lost) => {
                 x.up = false;
                 if lost.all {
-                    x.again();
+                    x.again("it was cut off while a database was emptied");
                 }
                 lost.names.into_iter().for_each(|k| self.note(k));
                 if !why.is_empty() {
@@ -894,7 +898,7 @@ impl<'a> Mirror<'a> {
             News::Seen(r) => {
                 (x.seen, x.doubt) = (None, false);
                 if let Err(e) = r {
-                    x.again();
+                    x.again("nobody knows which keys it has");
                     self.trouble(format!("{host}: {e}"));
                 }
             }
@@ -919,7 +923,7 @@ impl<'a> Mirror<'a> {
                 self.owned = srv().config.on("mirror-overwrite");
                 if !self.owned {
                     self.trouble(e);
-                    self.all_again();
+                    self.all_again("it has other data than before");
                 }
             }
         }
@@ -949,12 +953,12 @@ impl<'a> Mirror<'a> {
                 self.old |= self.slots.is_some();
                 self.trouble(format!("{host}: {why}"));
                 if sent.names.is_empty() {
-                    self.nodes[n].again();
+                    self.nodes[n].again("it did not empty a database");
                 }
             }
             _ if sent.names.is_empty() => {
                 if form.is_some_and(|f| f.name.starts_with("flush")) {
-                    x.again();
+                    x.again("it did not empty a database");
                 }
                 self.trouble(format!("{host}: {why}"));
             }
@@ -1003,7 +1007,7 @@ impl<'a> Mirror<'a> {
         // A primary that is gone may not have told its replica about the last changes that it had answered.
         for (from, to, n) in self.slots.clone().unwrap_or_default() {
             if had.iter().any(|x| x.0 <= to && from <= x.1 && !all.contains(&x.2)) {
-                self.nodes[n].again();
+                self.nodes[n].again("another server lost its slots");
             }
         }
         let homeless = self.odd.iter().filter(|x| *x.1 == Odd::Homeless).map(|x| x.0.clone());
@@ -1050,6 +1054,7 @@ impl<'a> Mirror<'a> {
         let same = self.reader.at() == self.read;
         let done = sv.feed.done();
         if same {
+            // What is on its way into the stream lies between its end and the place where all of it is there.
             let to = done.clamp(self.read, self.read + CHUNK as u64);
             sv.feed.pieces(self.read, to).for_each(|p| self.b.extend_from_slice(p));
             self.read = to;
@@ -1058,7 +1063,7 @@ impl<'a> Mirror<'a> {
         if !same {
             return None;
         }
-        if done - self.read > FAR {
+        if done.saturating_sub(self.read) > FAR {
             self.jump();
             return Some(true);
         }
@@ -1083,7 +1088,7 @@ impl<'a> Mirror<'a> {
                 self.fresh.remove(&name);
             }
         }
-        if self.read == done && self.b.is_empty() {
+        if self.read >= done && self.b.is_empty() {
             self.since = now;
         }
         self.no_longer_ending();
@@ -1100,7 +1105,8 @@ impl<'a> Mirror<'a> {
         self.b.clear();
         self.fresh.clear();
         self.order.clear();
-        self.all_again();
+        COMING.lock().unwrap().clear();
+        self.all_again("more changed than it can take");
     }
     /// Forgets keys whose time is over, when all commands were read that ran before that.
     fn no_longer_ending(&mut self) {
@@ -1129,7 +1135,7 @@ impl<'a> Mirror<'a> {
             "select" => self.db = a.get(1).and_then(|n| text::int(n)).unwrap_or(0) as usize,
             "flushall" => self.flushed(None, name, a.len(), raw),
             "flushdb" => self.flushed(Some(self.db), name, a.len(), raw),
-            "swapdb" => self.all_again(),
+            "swapdb" => self.all_again("databases changed their places"),
             "function" => {
                 let form = Form { name, args: a.len(), careful: false };
                 for x in self.nodes.iter_mut().filter(|x| self.open && x.ready(now)) {
@@ -1224,7 +1230,7 @@ impl<'a> Mirror<'a> {
                 let sent = Sent { names: vec![], writes: 0, answers: 1, form: Some(form) };
                 x.put(db.unwrap_or(0), sent, raw, &[raw.len()], self.since);
             } else {
-                x.again();
+                x.again("a database was emptied");
             }
         }
         again.into_iter().for_each(|k| self.note(k));
@@ -1403,7 +1409,7 @@ impl<'a> Mirror<'a> {
                 drop(w);
                 let lost = out.lost();
                 if lost.all {
-                    x.again();
+                    x.again("it was cut off while a database was emptied");
                 }
                 lost.names.into_iter().for_each(|k| self.note(k));
             }

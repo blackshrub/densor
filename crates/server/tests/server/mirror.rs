@@ -1,5 +1,7 @@
 //! Another server that gets every change, as the servers do that the data came from.
+use super::takeover::{Doors, cluster, digest, ended, takes};
 use super::*;
+use densor_store::db::slot;
 
 /// It has everything, and nothing is on its way.
 fn arrived(s: &Server) {
@@ -15,7 +17,6 @@ fn equal(s: &Server, there: &Server) {
     // Some keys may still go by themselves, at a time that differs a little.
     sleep(Duration::from_millis(150));
     arrived(s);
-    let digest = |s: &Server| s.client().ask(&["debug", "digest"]);
     let (a, b) = (digest(s), digest(there));
     if a != b {
         let l = differences(s, there);
@@ -85,6 +86,10 @@ fn place(s: &Server) -> String {
 
 /// Clients that change keys of all types in every way, each in keys of its own and some in keys of all.
 fn changes(s: &Server, steps: usize, f: impl FnOnce()) {
+    changes_in(s, false, steps, f);
+}
+/// `one`: all in the first database, and some of them in the same slot of a cluster.
+fn changes_in(s: &Server, one: bool, steps: usize, f: impl FnOnce()) {
     let work = |n: u64| {
         let (mut c, mut seed) = (s.client(), n + 77);
         let mut below = |m: u64| {
@@ -93,9 +98,12 @@ fn changes(s: &Server, steps: usize, f: impl FnOnce()) {
             seed ^= seed << 17;
             seed % m
         };
-        c.ask(&["select", ["0", "0", "3", "0"][n as usize % 4]]);
+        c.ask(&["select", ["0", "0", "3", "0"][n as usize % 4 * !one as usize]]);
         for i in 0..steps {
-            let mut key = |t: &str| format!("{t}{}", below(60));
+            let mut key = |t: &str| match one {
+                true => format!("{t}{}{{{}}}", below(12), below(5)),
+                false => format!("{t}{}", below(60)),
+            };
             let l: [String; 14] = std::array::from_fn(|i| {
                 key(["s", "s", "l", "l", "h", "h", "S", "S", "z", "z", "x", "n", "any", "any"][i])
             });
@@ -142,8 +150,8 @@ fn changes(s: &Server, steps: usize, f: impl FnOnce()) {
                 34 => vec!["xtrim", x1, "maxlen", "5"],
                 35 => vec!["rename", any1, any2],
                 36 => vec!["copy", s1, any1, "replace"],
-                37 => vec!["copy", h1, any1, "db", "5", "replace"],
-                38 => vec!["move", any1, "7"],
+                37 if !one => vec!["copy", h1, any1, "db", "5", "replace"],
+                38 if !one => vec!["move", any1, "7"],
                 39 => vec!["pexpire", any1, &end],
                 40 => vec!["pexpire", l1, "900000"],
                 41 => vec!["persist", any1],
@@ -293,4 +301,129 @@ fn a_full_mirror_gets_the_rest_later() {
     until("it says why", || s.info("mirror_last_error").contains("OOM"));
     there.client().ask(&["config", "set", "maxmemory", "0"]);
     equal(&s, &there);
+}
+
+// ---- a cluster
+
+/// All servers of the cluster together have what the server has.
+fn equal_to_all(s: &Server, servers: &[Server]) {
+    sleep(Duration::from_millis(150));
+    arrived(s);
+    // Digests are sums of those of the keys, and of one for the database.
+    let one = |s: &Server| {
+        let d = digest(s);
+        assert!(d.bytes().any(|c| c != b'0'), "a server without keys");
+        (0..20).map(|i| u8::from_str_radix(&d[2 * i..2 * i + 2], 16).unwrap()).collect::<Vec<_>>()
+    };
+    let all = servers.iter().map(one).reduce(|a, b| a.iter().zip(&b).map(|(x, y)| x ^ y).collect()).unwrap();
+    if one(s) == all {
+        return;
+    }
+    let mut l = vec![];
+    let keys = |s: &Server| s.client().ask(&["keys", "*"]).split(' ').map(String::from).collect::<Vec<_>>();
+    let mut seen = HashMap::<String, usize>::new();
+    servers.iter().flat_map(|s| keys(s)).for_each(|k| *seen.entry(k).or_default() += 1);
+    for k in keys(s) {
+        match seen.remove(&k) {
+            Some(1) => {}
+            n => l.push(format!("{k} is there {} times", n.unwrap_or(0))),
+        }
+    }
+    l.extend(seen.keys().map(|k| format!("{k} is only there")));
+    let one = |s: &Server, k: &str| {
+        let mut c = s.client();
+        [&["debug", "digest-value", k][..], &["type", k], &["pexpiretime", k]].map(|w| c.ask(w))
+    };
+    for k in keys(s) {
+        let l2 = servers.iter().map(|s| one(s, &k)).find(|x| x[1] != "none");
+        if l2.as_ref() != Some(&one(s, &k)) {
+            l.push(format!("{k} (slot {}): {:?} here, {l2:?} there", slot(k.as_bytes()), one(s, &k)));
+        }
+    }
+    l.truncate(6);
+    panic!("not the same: {l:#?}, the log says {}", log(s));
+}
+/// Slots of the first server go to the last one, some at once and some slowly.
+fn slots_move(servers: &[Server], doors: &Doors) {
+    let (mut from, to) = (servers[0].client(), servers[2].port.to_string());
+    for slot in (0..8000).step_by(5) {
+        doors.slots.lock().unwrap().1.insert(slot, 2);
+        let l = from.ask(&["cluster", "getkeysinslot", &slot.to_string(), "10000"]);
+        for (i, k) in l.split(' ').filter(|k| !k.is_empty()).enumerate() {
+            let still = doors.slots.lock().unwrap();
+            let a = from.ask(&["migrate", "127.0.0.1", &to, k, "0", "5000"]);
+            assert!(matches!(&a[..], "OK" | "NOKEY"), "{a}");
+            drop(still);
+            if i % 4 == 0 {
+                sleep(Duration::from_millis(1));
+            }
+        }
+        let mut x = doors.slots.lock().unwrap();
+        x.0[slot as usize] = 2;
+        x.1.remove(&slot);
+    }
+}
+fn doors(d: &Doors) -> String {
+    format!("{},{}", d.place(0), d.place(1))
+}
+/// Every key goes to the server that has its slot, also while slots move, and when a server is lost with its last changes.
+#[test]
+fn a_cluster_gets_every_change() {
+    for more in [&[][..], &["--cluster-enabled", "yes"]] {
+        let (servers, d) = cluster();
+        d.hold.store(false, SeqCst);
+        let s = Server::start(&[&["--threads", "2"], more].concat());
+        s.client().ask(&["eval", EVERY_TYPE, "0"]);
+        assert_eq!(s.client().ask(&["config", "set", "mirror", &doors(&d)]), "OK");
+        until("it is refused", || s.info("mirror_state") == "refused");
+        assert_eq!(s.client().ask(&["config", "set", "mirror-overwrite", "yes"]), "OK");
+        changes_in(&s, true, 6000, || slots_move(&servers, &d));
+        equal_to_all(&s, &servers);
+        // Its replica takes its place, and lacks something.
+        changes_in(&s, true, 6000, || {
+            d.gone[0].store(true, SeqCst);
+            sleep(Duration::from_millis(300));
+            servers[0].client().ask(&["eval", "for i = 1, 500 do redis.call('del', redis.call('randomkey')) end", "0"]);
+            d.slots.lock().unwrap().0.iter_mut().filter(|n| **n == 0).for_each(|n| *n = 3);
+        });
+        equal_to_all(&s, &servers);
+        assert_eq!(s.info("mirror_keys_refused"), "0");
+    }
+}
+
+// ---- after a move
+
+/// The old server has everything that was changed since, and nothing goes there that came from there.
+#[test]
+fn the_old_server_stays_up_to_date() {
+    let old = Server::start(&["--threads", "2"]);
+    old.client().ask(&["eval", load::FILL, "0", "0", "150000"]);
+    old.client().ask(&["eval", EVERY_TYPE, "0"]);
+    let calls = |s: &Server| s.info("total_commands_processed").parse::<u64>().unwrap();
+    let new = takes(&old, &["--mirror", &place(&old)]);
+    let mut early = false;
+    changes(&new, 3000, || {
+        sleep(Duration::from_millis(50));
+        early = new.info("takeover_state") != "done";
+    });
+    ended(&new);
+    equal(&new, &old);
+    let before = calls(&old);
+    changes(&new, 3000, || ());
+    equal(&new, &old);
+    assert!(calls(&old) > before + 3000, "commands go on as they are");
+    assert!(early, "all data was there before the first changes");
+    assert!(!log(&new).contains("All data goes"), "{}", log(&new));
+}
+#[test]
+fn the_old_cluster_stays_up_to_date() {
+    let (servers, d) = cluster();
+    d.hold.store(false, SeqCst);
+    let new = Server::start(&["--threads", "2", "--cluster-enabled", "yes", "--takeover", &doors(&d), "--mirror", &doors(&d)]);
+    changes_in(&new, true, 3000, || ());
+    ended(&new);
+    equal_to_all(&new, &servers);
+    changes_in(&new, true, 6000, || slots_move(&servers, &d));
+    equal_to_all(&new, &servers);
+    assert!(!log(&new).contains("All data goes"), "{}", log(&new));
 }

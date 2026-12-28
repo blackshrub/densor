@@ -1,7 +1,7 @@
 //! Takes over the data of another server that lets nobody follow it, of a cluster, or of Memcached servers. Clients come here at once: a key that is not here yet
 //! is fetched when a command needs it, and all others come in the background. A key is settled when it is here, expired
 //! or not, or when a mark says that there is nothing to fetch: it does not exist there, or it was here and left.
-use crate::client::Client;
+use crate::client::{Client, state};
 use crate::command::{Command, Place, flag};
 use crate::exec::{self, Args, Thread};
 use crate::memcached_pool::{self, Listed, Pool};
@@ -219,6 +219,20 @@ fn settled(db: usize, key: &[u8], held: bool) -> bool {
     let s = &srv().store;
     db >= s.dbs() || s.db(db).head(s, &s.key(key), 0, held).is_some() || s.marks.has(db, key)
 }
+/// The same for a request that runs in the middle of another one, whose locks it must not wait for. None: nobody can
+/// tell now.
+fn settled_now(t: &Thread, db: usize, key: &[u8]) -> Option<bool> {
+    let s = &srv().store;
+    if !t.open || db >= s.dbs() {
+        return Some(settled(db, key, false));
+    }
+    let g = s.db(db).seg(s.key(key).h);
+    g.try_lock_shared().then(|| {
+        let r = settled(db, key, true);
+        g.unlock_shared();
+        r
+    })
+}
 /// The keys whose old value a command needs.
 fn needs(c: &Command, a: Args, db: usize, l: &mut Vec<Name>) -> Result<(), String> {
     let (is, name) = (cmd::is, c.name.as_str());
@@ -251,8 +265,8 @@ fn needs(c: &Command, a: Args, db: usize, l: &mut Vec<Name>) -> Result<(), Strin
     }
     Ok(())
 }
-/// Whether a command can run now. False: this worker is told when it is worth another try.
-pub fn ready(t: &Thread, me: &Client, c: &Command, a: Args) -> Result<bool, String> {
+/// Whether a command can run now. False: this worker is told when it is worth another try, or sees that itself.
+pub fn ready(t: &Thread, me: &mut Client, c: &Command, a: Args) -> Result<bool, String> {
     let (mut l, mut db, mut script) = (vec![], me.db, c.has(flag::SCRIPT));
     needs(c, a, db, &mut l)?;
     if c.has(flag::EXEC) {
@@ -267,8 +281,18 @@ pub fn ready(t: &Thread, me: &Client, c: &Command, a: Args) -> Result<bool, Stri
     }
     let marks = &srv().store.marks;
     // One look at each key: between two looks another thread may bring it.
-    let (here, l): (Vec<Name>, Vec<Name>) = l.into_iter().partition(|(db, k)| settled(*db, k, false));
-    if l.is_empty() {
+    let (mut here, mut there): (Vec<Name>, Vec<Name>) = Default::default();
+    for x in l {
+        match settled_now(t, x.0, &x.1) {
+            Some(true) => here.push(x),
+            Some(false) => there.push(x),
+            None => {
+                me.flags |= state::LATER;
+                return Ok(false);
+            }
+        }
+    }
+    if there.is_empty() {
         if script {
             // The script itself looks only at the marks.
             here.iter().filter(|x| x.0 < srv().store.dbs()).for_each(|(db, k)| marks.add(*db, k));
@@ -280,7 +304,7 @@ pub fn ready(t: &Thread, me: &Client, c: &Command, a: Args) -> Result<bool, Stri
     if !marks.on() {
         return Ok(true);
     }
-    for k in l {
+    for k in there {
         let new = || Order { since: now, open: false, workers: vec![], error: None };
         let x = o.all.entry(k.clone()).or_insert_with(new);
         if let Some(e) = &x.error
@@ -297,6 +321,7 @@ pub fn ready(t: &Thread, me: &Client, c: &Command, a: Args) -> Result<bool, Stri
         }
     }
     BELL.notify_all();
+    me.flags |= state::PAUSED;
     Ok(false)
 }
 /// The same for a command of a script, which cannot wait any more.

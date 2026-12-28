@@ -88,7 +88,10 @@ impl Server {
         self.dir.join("socket")
     }
     fn client(&self) -> Client {
-        Client(BufReader::new(UnixStream::connect(self.socket()).unwrap()))
+        let c = UnixStream::connect(self.socket()).unwrap();
+        // Who waits longer than this waits for ever.
+        c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        Client(BufReader::new(c))
     }
     fn info(&self, field: &str) -> String {
         let all = self.client().ask(&["info", "all"]);

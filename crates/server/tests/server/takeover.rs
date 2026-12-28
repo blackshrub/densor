@@ -9,14 +9,14 @@ use std::sync::{Arc, Mutex};
 const SMALL: &str = "for i = 1, tonumber(ARGV[1]) do redis.call('set', 'n' .. i, i) end";
 
 /// A server that takes over the data of another one.
-fn takes(old: &Server, more: &[&str]) -> Server {
+pub fn takes(old: &Server, more: &[&str]) -> Server {
     let from = format!("127.0.0.1:{}", old.port);
     Server::start(&[&["--threads", "2", "--takeover", &from], more].concat())
 }
-fn ended(new: &Server) {
+pub fn ended(new: &Server) {
     until("all data is there", || new.info("takeover_state") == "done");
 }
-fn digest(s: &Server) -> String {
+pub fn digest(s: &Server) -> String {
     s.client().ask(&["debug", "digest"])
 }
 /// Some commands while the data comes, and the same on the old server afterwards: the answers and all data are equal.
@@ -124,6 +124,32 @@ fn commands_go_on_without_the_other_server() {
     assert_eq!(c.ask(&["flushall"]), "OK");
     assert_eq!(new.info("takeover_state"), "cut_off");
     assert!(!c.ask(&["get", "there"]).contains("answer"));
+}
+/// A long command serves other clients in between. What they ask for may be a key that it keeps locked itself.
+#[test]
+fn nobody_waits_for_the_request_below() {
+    let old = TcpListener::bind("127.0.0.1:0").unwrap();
+    let from = old.local_addr().unwrap().to_string();
+    let new = Server::start(&["--threads", "1", "--takeover", &from]);
+    for k in ["to", "a", "b"] {
+        assert_eq!(new.client().ask(&["set", k, &"x".repeat(4 << 20)]), "OK");
+    }
+    let between = AtomicUsize::new(0);
+    let again = |i: usize, c: &mut Client| {
+        if i > 0 {
+            assert_eq!(c.ask(&["exists", "to"]), "1");
+            between.fetch_add(1, SeqCst);
+        } else {
+            sleep(Duration::from_millis(1));
+            c.ask(&["get", "a"]);
+        }
+    };
+    meanwhile(&new, again, || {
+        let mut c = new.client();
+        (0..60).for_each(|_| assert_eq!(c.ask(&["bitop", "or", "to", "a", "b"]), (4 << 20).to_string()));
+    });
+    assert!(between.into_inner() > 60);
+    assert_ne!(new.info("takeover_state"), "done");
 }
 /// Every connection of the old server is cut several times.
 #[test]
@@ -386,17 +412,17 @@ fn a_smaller_server_takes_what_fits() {
 }
 
 /// What the doors of a cluster know: which of them has each slot, and where some are on their way to.
-struct Doors {
-    slots: Mutex<(Vec<usize>, BTreeMap<u16, usize>)>,
+pub struct Doors {
+    pub slots: Mutex<(Vec<usize>, BTreeMap<u16, usize>)>,
     ports: Vec<u16>,
     /// The sockets of the servers behind them. Two doors may lead to the same one, as to a primary and its replica.
     behind: Vec<PathBuf>,
-    gone: Vec<AtomicBool>,
+    pub gone: Vec<AtomicBool>,
     /// Nobody gets more than the first part of their lists.
-    hold: AtomicBool,
+    pub hold: AtomicBool,
 }
 impl Doors {
-    fn place(&self, n: usize) -> String {
+    pub fn place(&self, n: usize) -> String {
         format!("127.0.0.1:{}", self.ports[n])
     }
     /// First and last slot of each part, and the door.
@@ -410,17 +436,27 @@ impl Doors {
         }
         parts
     }
-    /// The answer to one command, as a server of a cluster gives it.
-    fn answer(&self, me: usize, asking: bool, w: &[&str], back: &mut Client) -> Option<Vec<u8>> {
+    /// The answer to one command, as a server of a cluster gives it. `l` is the command as it came.
+    fn answer(&self, me: usize, asking: bool, w: &[&str], l: &[u8], back: &mut Client) -> Option<Vec<u8>> {
         let bulk = |s: &str| format!("${}\r\n{s}\r\n", s.len());
+        let keys = match w[0] {
+            "PTTL" | "DUMP" | "MEMORY" => w[w.len() - 1].to_string(),
+            "ASKING" | "SELECT" | "CLUSTER" | "SCAN" | "INFO" | "CLIENT" | "TIME" | "PING" => String::new(),
+            _ => back.ask(&[&["command", "getkeys"], w].concat()),
+        };
+        let keys: Vec<&str> = keys.split(' ').filter(|k| !k.is_empty() && !keys.starts_with("ERR ")).collect();
         // Nothing moves while this looks for a key and then for its value.
-        let slots = if matches!(w[0], "PTTL" | "DUMP" | "MEMORY") { Some(self.slots.lock().unwrap()) } else { None };
+        let slots = if keys.is_empty() { None } else { Some(self.slots.lock().unwrap()) };
         if let Some((has, goes)) = slots.as_deref() {
-            let key = w[w.len() - 1];
-            let (slot, exists) = (slot(key.as_bytes()), back.ask(&["exists", key]) == "1");
+            let slot = slot(keys[0].as_bytes());
+            if keys.iter().any(|k| densor_store::db::slot(k.as_bytes()) != slot) {
+                return Some(b"-CROSSSLOT Keys in request don't hash to the same slot\r\n".into());
+            }
+            let there = keys.iter().filter(|k| back.ask(&["exists", k]) == "1").count();
             let (first, next) = (has[slot as usize], goes.get(&slot).copied());
             match (first == me, next) {
-                (true, Some(n)) if !exists => return Some(format!("-ASK {slot} {}\r\n", self.place(n)).into()),
+                (true, Some(n)) if there == 0 => return Some(format!("-ASK {slot} {}\r\n", self.place(n)).into()),
+                (true, Some(_)) if there < keys.len() => return Some(b"-TRYAGAIN Some keys are gone\r\n".into()),
                 (true, _) => {}
                 (false, Some(n)) if n == me && asking => {}
                 _ => return Some(format!("-MOVED {slot} {}\r\n", self.place(first)).into()),
@@ -455,7 +491,7 @@ impl Doors {
                     sleep(Duration::from_millis(1));
                 }
                 let mut o = vec![];
-                return (back.send(w) && raw(&mut back.0, &mut o).is_some()).then_some(o);
+                return (back.0.get_mut().write_all(l).is_ok() && raw(&mut back.0, &mut o).is_some()).then_some(o);
             }
         };
         Some(text.into())
@@ -463,15 +499,35 @@ impl Doors {
     fn serve(&self, me: usize, c: TcpStream) {
         let (mut c, mut out, mut asking) = (Client(BufReader::with_capacity(1 << 20, c)), vec![], false);
         let mut back = Client(BufReader::new(UnixStream::connect(&self.behind[me]).unwrap()));
-        while let Some(l) = c.answer().filter(|_| !self.gone[me].load(SeqCst)) {
-            let w: Vec<&str> = l.split(' ').collect();
-            let Some(b) = self.answer(me, asking, &w, &mut back) else { return };
+        loop {
+            let mut l = vec![];
+            if raw(&mut c.0, &mut l).is_none() || self.gone[me].load(SeqCst) {
+                return;
+            }
+            let words = Client(BufReader::new(Words(&l))).answer().unwrap();
+            let w: Vec<&str> = words.split(' ').collect();
+            let Some(b) = self.answer(me, asking, &w, &l, &mut back) else { return };
             asking = w == ["ASKING"];
             out.extend(b);
             if c.0.buffer().is_empty() && c.0.get_mut().write_all(&std::mem::take(&mut out)).is_err() {
                 return;
             }
         }
+    }
+}
+/// Bytes that are read as if they came from a server.
+struct Words<'a>(&'a [u8]);
+impl Read for Words<'_> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(b)
+    }
+}
+impl Write for Words<'_> {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        unreachable!("nobody asks here")
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 /// Passes on one answer as it is.
@@ -490,7 +546,7 @@ fn raw(r: &mut impl BufRead, o: &mut Vec<u8>) -> Option<()> {
     }
 }
 /// Three servers with a part of the slots each. The last door leads to the first server too, and has no slots yet.
-fn cluster() -> (Vec<Server>, Arc<Doors>) {
+pub fn cluster() -> (Vec<Server>, Arc<Doors>) {
     let servers: Vec<Server> = (0..3).map(|_| Server::start(&["--threads", "2", "--cluster-enabled", "yes"])).collect();
     let l: Vec<TcpListener> = (0..4).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
     // The last one has few, so its list is read long before those of the others.
@@ -525,7 +581,7 @@ fn cluster() -> (Vec<Server>, Arc<Doors>) {
     }
     (servers, doors)
 }
-const KEYS: &str = "24000";
+pub const KEYS: &str = "24000";
 /// Clients work at one server while the data of a whole cluster comes there, and something happens to the cluster.
 fn one_from_many(f: impl FnOnce(&[Server], &Doors, &Server)) {
     let ((servers, doors), whole) = (cluster(), Server::start(&["--threads", "2"]));

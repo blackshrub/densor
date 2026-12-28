@@ -235,10 +235,7 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     if gates & gate::TAKEOVER != 0 && me.id != 0 && (me.multi.is_none() || cmd.has(flag::EXEC)) {
         match crate::takeover::ready(t, me, cmd, a) {
             Ok(true) => {}
-            Ok(false) => {
-                me.flags |= state::PAUSED;
-                return false;
-            }
+            Ok(false) => return false,
             Err(e) => {
                 reject(t, me, Some(cmd), &e);
                 return false;
