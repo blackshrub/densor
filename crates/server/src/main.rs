@@ -18,6 +18,7 @@ mod evict;
 mod exec;
 mod failover;
 mod feed;
+mod flow;
 mod garnet;
 mod gate;
 mod group;

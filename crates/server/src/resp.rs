@@ -1,4 +1,5 @@
 //! The wire protocol, versions 2 and 3.
+use crate::flow::Source;
 use crate::text;
 use densor_store::bytes::{IntText, Item};
 
@@ -27,14 +28,73 @@ pub fn head(o: &mut Vec<u8>, c: u8, n: i64) {
     }
 }
 /// A reply that is being written.
-#[derive(Default)]
 pub struct Out {
+    /// The end of it, or all of it.
     pub b: Vec<u8>,
     pub v3: bool,
+    /// The rest of the reply may be made while its begin is sent, see `flow`.
+    pub flows: bool,
+    /// When `b` would get longer than this, the reply goes on in another page. `usize::MAX`: it stays in one piece.
+    pub turn: usize,
+    /// What was written before `b`, and what follows it.
+    pub more: Option<Box<More>>,
+}
+#[derive(Default)]
+pub struct More {
+    /// Pages that are full. The first one also has what was there before the reply began.
+    pub pages: Vec<Vec<u8>>,
+    /// Bytes in them.
+    pub len: usize,
+    /// Makes the rest.
+    pub source: Option<Box<dyn Source>>,
+}
+/// Room of a page. The last bytes are for what follows a text.
+pub const PAGE: usize = 64 << 10;
+pub const TURN: usize = PAGE - 64;
+/// A page that is made while others wait is over after so many bytes.
+pub const FULL: usize = PAGE / 2;
+/// A text of up to this length stays in one piece: that costs nobody more time than several pages would.
+pub const PIECE: usize = 256 << 10;
+impl Default for Out {
+    fn default() -> Out {
+        Out::new(false)
+    }
 }
 impl Out {
     pub fn new(v3: bool) -> Out {
-        Out { b: vec![], v3 }
+        Out { b: vec![], v3, flows: false, turn: usize::MAX, more: None }
+    }
+    /// The page is full: the reply goes on in a new one with this much room.
+    #[cold]
+    fn turn_page(&mut self, room: usize) {
+        let full = std::mem::replace(&mut self.b, Vec::with_capacity(room));
+        let x = self.more.get_or_insert_default();
+        x.len += full.len();
+        x.pages.push(full);
+    }
+    /// A text that does not fit into this page.
+    #[cold]
+    fn long(&mut self, b: &[u8]) {
+        let whole = b.len() <= PIECE;
+        let room = if whole { PAGE.max(b.len() + 64) } else { PAGE };
+        if self.b.len() > FULL {
+            self.turn_page(room);
+        } else {
+            self.b.reserve(room);
+        }
+        self.head(b'$', b.len() as i64);
+        let mut rest = b;
+        while !rest.is_empty() {
+            let room = if whole { b.len() } else { self.turn.saturating_sub(self.b.len()) };
+            if room == 0 {
+                self.turn_page(PAGE);
+                continue;
+            }
+            let (now, later) = rest.split_at(room.min(rest.len()));
+            self.raw(now);
+            rest = later;
+        }
+        self.raw(b"\r\n")
     }
     #[inline]
     fn head(&mut self, c: u8, n: i64) {
@@ -66,6 +126,9 @@ impl Out {
     }
     #[inline]
     pub fn bulk(&mut self, b: &[u8]) {
+        if self.b.len() + b.len() > self.turn {
+            return self.long(b);
+        }
         self.b.reserve(b.len() + 16);
         self.head(b'$', b.len() as i64);
         self.raw(b);
@@ -149,19 +212,48 @@ impl Out {
         self.array(v.len());
         v.iter().for_each(|s| self.bulk(s.as_ref()))
     }
+    /// Bytes so far, also those of what was there before.
     pub fn at(&self) -> usize {
-        self.b.len()
+        self.b.len() + self.more.as_ref().map_or(0, |x| x.len)
     }
     /// Puts the head of a list in front of what was written since `at`, for replies whose length is known at the end.
     pub fn close(&mut self, at: usize, f: impl FnOnce(&mut Out)) {
         let mut h = Out::new(self.v3);
         f(&mut h);
+        let Some(x) = &mut self.more else {
+            self.b.splice(at..at, h.b);
+            return;
+        };
+        let mut at = at;
+        for p in &mut x.pages {
+            if at <= p.len() {
+                x.len += h.b.len();
+                p.splice(at..at, h.b);
+                return;
+            }
+            at -= p.len();
+        }
         self.b.splice(at..at, h.b);
+    }
+    /// Takes back what was written since `at`.
+    pub fn truncate(&mut self, at: usize) {
+        while let Some(x) = &mut self.more {
+            x.source = None;
+            if at >= x.len {
+                return self.b.truncate(at - x.len);
+            }
+            self.b = x.pages.pop().unwrap();
+            x.len -= self.b.len();
+            if x.pages.is_empty() {
+                self.more = None;
+            }
+        }
+        self.b.truncate(at)
     }
 }
 /// A command in the form in which it goes into the log and to replicas.
 pub fn encode(o: &mut Vec<u8>, args: &[&[u8]]) {
-    let mut w = Out { b: std::mem::take(o), v3: false };
+    let mut w = Out { b: std::mem::take(o), ..Out::new(false) };
     w.array(args.len());
     args.iter().for_each(|a| w.bulk(a));
     *o = w.b;

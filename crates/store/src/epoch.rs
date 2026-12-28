@@ -2,6 +2,7 @@
 //! is used again only when every thread has started a newer turn. The same marks allow one thread to stop all others.
 //!
 //! A thread that waits for others, or works for long, may do something else in between, see `Pause`.
+use crate::steps;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*, fence};
 use std::sync::{Mutex, MutexGuard, TryLockError};
@@ -237,14 +238,17 @@ impl Epochs {
     }
     /// Waits until every other thread is between two turns or waits for a lock, and keeps them there until the guard
     /// is dropped. The caller may be inside a turn, but holds no lock.
+    #[cfg_attr(feature = "steps", track_caller)]
     pub fn stop_world(&self, me: usize) -> Stopped<'_> {
         self.stop_all(me, false)
     }
     /// The same for a thread that holds locks of segments, in the middle of its work. No other thread that is about
     /// to stop the world goes first. Only one thread may do this at a time.
+    #[cfg_attr(feature = "steps", track_caller)]
     pub fn stop_world_holding(&self, me: usize) -> Stopped<'_> {
         self.stop_all(me, true)
     }
+    #[cfg_attr(feature = "steps", track_caller)]
     fn stop_all(&self, me: usize, urgent: bool) -> Stopped<'_> {
         debug_assert!(!NESTED.get(), "another request may hold locks");
         let mine = self.marks[me].0.load(Relaxed);
@@ -296,6 +300,7 @@ impl Epochs {
                 if urgent {
                     self.urgent.store(false, SeqCst);
                 }
+                steps::stopped();
                 return Stopped { e: self, _g: g };
             }
             drop(g);
@@ -306,6 +311,7 @@ impl Epochs {
 impl Drop for Stopped<'_> {
     fn drop(&mut self) {
         self.e.stop.store(false, SeqCst);
+        steps::goes_on();
     }
 }
 

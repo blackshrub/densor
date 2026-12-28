@@ -15,6 +15,8 @@ mod audit;
 mod check;
 #[path = "server/cluster.rs"]
 mod cluster;
+#[path = "server/flows.rs"]
+mod flows;
 #[path = "server/group.rs"]
 mod group;
 #[path = "server/http.rs"]

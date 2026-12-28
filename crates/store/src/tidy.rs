@@ -722,6 +722,7 @@ impl Store {
         l.now = now;
         // The background thread plans much earlier, unless it gets no core.
         self.plan(l.id, now, 2 * PLAN);
+        crate::steps::mark();
         let mut t = match l.task.take() {
             Some(t) => t,
             None => {

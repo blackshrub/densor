@@ -7,6 +7,8 @@ publish.workspace = true
 
 [features]
 jemalloc = ["dep:tikv-jemallocator"]
+# Tells of everything that keeps others waiting, see src/steps.rs.
+steps = []
 
 [dependencies]
 tikv-jemallocator = { version = "0.6", optional = true, features = ["unprefixed_malloc_on_supported_platforms"] }

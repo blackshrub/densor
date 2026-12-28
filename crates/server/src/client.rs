@@ -183,6 +183,8 @@ pub struct Client {
     /// Number of the last command, plus one.
     pub cmd: u32,
     pub gate: Gate,
+    /// The long reply that it gets right now.
+    pub flow: Option<Box<crate::flow::Flow>>,
     pub user: Arc<User>,
     /// The version of the rules that `user` is from.
     pub rules: u64,
@@ -312,6 +314,10 @@ impl Hold {
         }
         self.free
     }
+    /// What the output has up to `end` may go, whatever comes after it.
+    pub fn passes(&mut self, end: usize) {
+        (self.free, self.mid, self.seen) = (end, end, end);
+    }
     /// The stream ends at `head`. Places behind it are those of an earlier history, whose log is gone.
     pub fn no_later(&mut self, head: u64) {
         (self.first, self.last) = (self.first.min(head), self.last.min(head));
@@ -347,6 +353,7 @@ impl Client {
             flags: 0,
             cmd: 0,
             gate: Gate::default(),
+            flow: None,
             net: Net { fd: info.fd, ..Default::default() },
             user,
             rules,
@@ -425,6 +432,15 @@ impl Client {
         }
         self.spoiled.store(false, Relaxed);
     }
+    /// Its requests do not run for now.
+    #[inline(always)]
+    pub fn stopped(&self) -> bool {
+        self.flags & state::STOPPED != 0 || self.flow.is_some()
+    }
+    /// Bytes of its output that wait because it does not take them.
+    pub fn waits(&self) -> usize {
+        self.net.waits(self.out.b.len()) + self.flow.as_ref().map_or(0, |f| f.waits())
+    }
     /// Writes what others may see about this client.
     pub fn show(&self) {
         let i = &self.info;
@@ -455,7 +471,8 @@ impl Client {
     pub fn show_output(&self) {
         // What the connection takes at once is gone before anybody can count it.
         let flies = if self.net.polls_write { self.net.fly_room } else { 0 };
-        self.info.out_room.store((self.out.b.capacity() + flies) as u64, Relaxed);
-        self.info.waiting.store(self.net.waits(self.out.b.len()) as u64, Relaxed);
+        let flow = self.flow.as_ref().map_or(0, |f| f.waits());
+        self.info.out_room.store((self.out.b.capacity() + flies + flow) as u64, Relaxed);
+        self.info.waiting.store(self.waits() as u64, Relaxed);
     }
 }

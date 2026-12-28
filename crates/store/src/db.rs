@@ -59,6 +59,14 @@ pub fn let_go() {
     }
     r.hold.set(hold);
 }
+/// A hold of one's own on the large value that this thread reads right now, if it is this one, to go on with it after the
+/// read. `let_loose` takes it back.
+pub fn keep(v: &View) -> Option<Value> {
+    // SAFETY: as above. The value is there until the read is over.
+    let r = unsafe { READS.get().as_ref() }?;
+    let x = std::mem::ManuallyDrop::new(unsafe { Value::large(r.kind, r.heap) });
+    if x.view().is(v) { x.hold() } else { None }
+}
 
 #[repr(align(64))]
 #[derive(Default)]

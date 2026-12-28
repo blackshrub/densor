@@ -16,6 +16,7 @@ pub mod pack;
 pub mod record;
 pub mod seq;
 pub mod snap;
+pub mod steps;
 pub mod stream;
 pub mod tidy;
 pub mod value;

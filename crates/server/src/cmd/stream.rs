@@ -599,7 +599,7 @@ fn section(o: &mut Out, key: &[u8], f: impl FnOnce(&mut Out) -> Option<usize>) -
     let at = o.at();
     match f(o) {
         Some(n) => o.close(at, |o| o.array(n)),
-        None => o.b.truncate(start),
+        None => o.truncate(start),
     }
     o.at() > start
 }

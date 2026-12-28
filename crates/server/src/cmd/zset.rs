@@ -2,6 +2,7 @@
 use super::{List, is, pick, sample_size};
 use crate::config;
 use crate::exec::{Args, Ctx, NOT_FLOAT, NOT_INT, Nil, Opened, Res, SYNTAX, WRONG_TYPE, Why};
+use crate::flow;
 use crate::notify::{GENERIC, ZSET as CLASS};
 use crate::resp::Out;
 use crate::text;
@@ -470,7 +471,7 @@ fn parse<'a>(a: &'a [&'a [u8]], at: usize, form: Form) -> Res<Query<'a>> {
     Ok(Query { range, rev, skip, most, with })
 }
 /// One entry of a reply, with its score where that was asked for.
-fn show(o: &mut Out, m: Item, s: f64, with: bool) {
+pub fn show(o: &mut Out, m: Item, s: f64, with: bool) {
     if with && o.v3 {
         o.array(2);
     }
@@ -482,9 +483,11 @@ fn show(o: &mut Out, m: Item, s: f64, with: bool) {
 fn show_range(c: &mut Ctx, key: &[u8], q: Query) -> Res {
     c.zset(key, |o, z| {
         let Some(z) = z else { return o.array(0) };
-        let (_, n) = q.span(z);
+        let (from, n) = q.span(z);
         o.array(if q.with && !o.v3 { n * 2 } else { n });
-        q.walk(z, |m, s| show(o, m, s, q.with));
+        if n > 0 {
+            flow::range(o, View::ZSet(z), from, n, q.rev, q.with);
+        }
     })
 }
 fn remove_range(c: &mut Ctx, key: &[u8], r: Range) -> Res {

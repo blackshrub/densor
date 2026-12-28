@@ -108,6 +108,8 @@ fn exec(c: &mut Ctx, a: Args) -> Res {
     let flags = c.me.flags;
     c.me.flags |= state::NO_BLOCK;
     c.t.depth += 1;
+    // Other replies follow each of them.
+    c.out.flows = false;
     std::mem::swap(&mut c.out, &mut c.me.out);
     for q in &m.queue {
         let a: Vec<&[u8]> = q.args.iter().map(|x| &x[..]).collect();

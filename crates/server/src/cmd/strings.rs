@@ -280,7 +280,7 @@ fn bulk_head(o: &mut Vec<u8>, n: usize) {
 }
 fn reply_get(c: &mut Ctx, key: &[u8]) -> Res {
     c.text(key, |o, v| match v {
-        Some(v) => o.bulk(v),
+        Some(v) => crate::flow::text(o, v),
         None => o.nil(),
     })
 }

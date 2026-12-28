@@ -2,6 +2,7 @@
 use super::{List, is, pick, sample_size};
 use crate::config;
 use crate::exec::{Args, Ctx, Opened, Res, SYNTAX, WRONG_TYPE};
+use crate::flow;
 use crate::notify::{GENERIC, SET};
 use crate::resp::Out;
 use crate::text;
@@ -45,10 +46,9 @@ pub const LIST: List = &[
     ("smembers", |c, a| {
         c.members(a[1], |o, s| {
             o.set(s.map_or(0, |s| s.len()));
-            each(s, |m| {
-                o.item(m);
-                true
-            });
+            if let Some(s) = s {
+                flow::entries(o, View::Set(s), true, false);
+            }
         })
     }),
     ("smove", smove),

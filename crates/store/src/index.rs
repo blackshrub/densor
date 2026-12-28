@@ -4,6 +4,7 @@
 use crate::arena::{Arena, Zero};
 use crate::epoch::{wait, wait_aside};
 use crate::record::Rec;
+use crate::steps;
 use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering::*, fence};
@@ -292,14 +293,16 @@ impl Hit<'_> {
 
 impl Segment {
     #[inline(always)]
+    #[cfg_attr(feature = "steps", track_caller)]
     pub fn lock(&self, hide: bool) {
         let w = self.word.load(Relaxed);
         let add = WRITER + if hide { HIDDEN } else { 0 };
-        if w & (READERS | WRITER | WAITING) == 0 && self.word.compare_exchange_weak(w, w + add, SeqCst, Relaxed).is_ok()
+        if w & (READERS | WRITER | WAITING) != 0
+            || self.word.compare_exchange_weak(w, w + add, SeqCst, Relaxed).is_err()
         {
-            return;
+            self.lock_slow(add);
         }
-        self.lock_slow(add)
+        steps::locked();
     }
     #[cold]
     fn lock_slow(&self, add: u64) {
@@ -319,6 +322,7 @@ impl Segment {
     /// For threads that hold other locks already, and must not wait for this one without a plan. With `again` the
     /// caller will come back until it has the lock, and new readers wait.
     #[inline(always)]
+    #[cfg_attr(feature = "steps", track_caller)]
     pub fn try_lock(&self, hide: bool, again: bool) -> bool {
         let w = self.word.load(Relaxed);
         if w & (READERS | WRITER) != 0 {
@@ -328,7 +332,11 @@ impl Segment {
             return false;
         }
         let add = WRITER + if hide { HIDDEN } else { 0 };
-        self.word.compare_exchange(w, (w & !WAITING) + add, SeqCst, Relaxed).is_ok()
+        let mine = self.word.compare_exchange(w, (w & !WAITING) + add, SeqCst, Relaxed).is_ok();
+        if mine {
+            steps::locked();
+        }
+        mine
     }
     /// Who gives up after `try_lock` with `again` lets new readers in. Others that wait for the lock say so once more.
     pub fn waits_no_more(&self) {
@@ -342,6 +350,7 @@ impl Segment {
     #[inline(always)]
     pub fn unlock(&self, hidden: bool) {
         self.word.fetch_add(if hidden { HIDDEN } else { 0 }.wrapping_sub(WRITER), Release);
+        steps::unlocked();
     }
     /// Hides what follows from readers without a lock. The writer lock is held.
     pub fn hide(&self) {

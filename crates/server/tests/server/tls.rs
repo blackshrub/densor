@@ -43,7 +43,7 @@ impl Signer {
         all.into_iter().flat_map(one).collect()
     }
     /// A certificate that ends with this year.
-    fn signs(&self, name: &str, year: i32) -> Pair {
+    pub(super) fn signs(&self, name: &str, year: i32) -> Pair {
         let mut p = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
         p.distinguished_name.push(DnType::CommonName, name);
         p.not_after = date_time_ymd(year, 12, 31);

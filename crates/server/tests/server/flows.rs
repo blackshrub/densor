@@ -1,0 +1,251 @@
+//! Long replies are made while they are sent.
+use super::*;
+use std::net::Shutdown;
+
+/// Fills a server with values of every kind and of many sizes.
+const FILL: &str = "
+    local function pad(i, n) return string.rep(tostring(i) .. ':', n) end
+    for _, n in ipairs({3, 600, 5000, 120000}) do
+        for i = 1, n do
+            redis.call('SADD', 'set:' .. n, 'member:' .. i)
+            redis.call('HSET', 'hash:' .. n, 'field:' .. i, 'value ' .. pad(i, i % 9))
+            redis.call('ZADD', 'zset:' .. n, i % 1000 + i / 7, 'member:' .. i)
+            redis.call('RPUSH', 'list:' .. n, pad(i, i % 7))
+        end
+    end
+    for i = 1, 100000 do redis.call('SADD', 'ints', i * 7) end
+    for i = 1, 3000 do redis.call('XADD', 'stream', i .. '-1', 'field', pad(i, 20)) end
+    for i, n in ipairs({10, 40000, 70000, 100000, 250000, 300000, 2000000, 5}) do
+        local v = pad(i, n)
+        redis.call('SET', 'text:' .. i, v)
+        redis.call('RPUSH', 'texts', v, 'short', v)
+        redis.call('HSET', 'fields', 'f' .. i, v)
+    end
+    redis.call('HSET', 'ends', 'a', '1', 'b', '2')
+    redis.call('HEXPIRE', 'ends', 1000, 'FIELDS', 1, 'a')";
+const ASK: &[&str] = &[
+    "smembers set:3",
+    "smembers set:600",
+    "smembers set:5000",
+    "smembers set:120000",
+    "smembers ints",
+    "smembers nothing",
+    "hgetall hash:3",
+    "hgetall hash:600",
+    "hgetall hash:5000",
+    "hgetall hash:120000",
+    "hgetall fields",
+    "hgetall ends",
+    "hkeys hash:120000",
+    "hvals hash:120000",
+    "hmget fields f1 f2 none f3 f4 f5 f6 f7 f8",
+    "lrange list:120000 0 -1",
+    "lrange list:120000 777 90000",
+    "lrange list:120000 -30000 -3",
+    "lrange list:5000 1 0",
+    "lrange texts 0 -1",
+    "zrange zset:120000 0 -1",
+    "zrange zset:120000 0 -1 withscores",
+    "zrange zset:120000 0 -1 rev withscores",
+    "zrange zset:120000 0 0 rev",
+    "zrangebyscore zset:120000 20 60000 withscores limit 500 60000",
+    "zrevrangebyscore zset:120000 60000 20 limit 11 40000",
+    "zrange zset:3 5 9",
+    "xrange stream - +",
+    "sunion set:5000 set:120000",
+    "sort ints limit 100 50000",
+    "keys *",
+    "get text:2",
+    "get text:4",
+    "get text:6",
+    "get text:7",
+    "strlen text:7",
+    "mget text:1 text:2 text:3 text:4 none text:5 text:6 text:7 text:8 text:7",
+    "ping",
+];
+/// The bytes of one reply.
+fn raw<S: Read + Write>(c: &mut Client<S>, to: &mut Vec<u8>) {
+    let start = to.len();
+    assert!(c.0.read_until(b'\n', to).unwrap() > 0, "the connection ended");
+    let line = std::str::from_utf8(&to[start..]).unwrap().trim_end().to_string();
+    let n: i64 = line[1..].parse().unwrap_or(-1);
+    match line.as_bytes()[0] {
+        b'$' if n >= 0 => {
+            let at = to.len();
+            to.resize(at + n as usize + 2, 0);
+            c.0.read_exact(&mut to[at..]).unwrap();
+        }
+        k @ (b'*' | b'~' | b'%' | b'>') => (0..n * if k == b'%' { 2 } else { 1 }).for_each(|_| raw(c, to)),
+        _ => {}
+    }
+}
+fn asks<S: Read + Write>(c: &mut Client<S>, words: &str) -> Vec<u8> {
+    let mut b = vec![];
+    assert!(c.send(&words.split(' ').collect::<Vec<_>>()));
+    raw(c, &mut b);
+    b
+}
+/// Every reply is the same as in a transaction, which makes it in one go, alone and in a long line of requests.
+fn compare<S: Read + Write>(c: &mut Client<S>) {
+    for v in ["2", "3"] {
+        c.ask(&["hello", v]);
+        let mut all = vec![];
+        for q in ASK {
+            asks(c, "multi");
+            asks(c, q);
+            let whole = asks(c, "exec");
+            let whole = whole.strip_prefix(b"*1\r\n").unwrap();
+            assert!(whole[0] != b'-', "{q}: {}", String::from_utf8_lossy(whole));
+            assert!(asks(c, q) == whole, "{q} with version {v}");
+            all.extend_from_slice(whole);
+        }
+        ASK.iter().for_each(|q| assert!(c.send(&q.split(' ').collect::<Vec<_>>())));
+        let mut b = vec![];
+        ASK.iter().for_each(|_| raw(c, &mut b));
+        assert!(b == all, "all at once with version {v}");
+    }
+}
+#[test]
+fn a_long_reply_is_the_same_in_pages() {
+    let loops = [&["--event-loop", "auto"][..], &["--event-loop", "epoll"]];
+    let more = [&[][..], &["--appendonly", "yes", "--appendfsync", "always"]];
+    scope(|s| {
+        for (l, m) in loops.iter().flat_map(|l| more.iter().map(move |m| (l, m))) {
+            s.spawn(|| {
+                let s = Server::start(&[*l, *m].concat());
+                s.client().ask(&["eval", FILL, "0"]);
+                compare(&mut s.client());
+            });
+        }
+        s.spawn(|| {
+            let ca = tls::Signer::new();
+            let s = Server::encrypted(&ca);
+            s.client().ask(&["eval", FILL, "0"]);
+            compare(&mut s.secret(&rustls::version::TLS13, &ca, Some(&ca.signs("reader", 2099))));
+        });
+    });
+}
+/// Whoever asked before a change gets what was there, however long it takes to read it.
+#[test]
+fn a_long_reply_shows_one_moment() {
+    let s = Server::start(&[]);
+    let mut o = s.client();
+    let changes: &[(&str, &[&str])] = &[
+        (
+            "smembers set:120000",
+            &["srem set:120000 member:1 member:2 member:77777", "sadd set:120000 a b c", "del set:120000"],
+        ),
+        (
+            "hgetall hash:120000",
+            &["hset hash:120000 field:5 new field:x new", "hdel hash:120000 field:9", "unlink hash:120000"],
+        ),
+        ("lrange list:120000 0 -1", &["lpush list:120000 a b", "ltrim list:120000 500 600", "flushall"]),
+        (
+            "zrange zset:120000 0 -1 withscores",
+            &["zadd zset:120000 5 member:9", "zrem zset:120000 member:5", "set zset:120000 x"],
+        ),
+        ("get text:7", &["append text:7 more", "setrange text:7 5 new", "flushdb async"]),
+    ];
+    for round in 0..3 {
+        for (q, l) in changes {
+            o.ask(&["flushall"]);
+            o.ask(&["eval", FILL, "0"]);
+            let mut c = s.client();
+            let before = asks(&mut c, q);
+            assert!(before.len() > 2_000_000, "{q}: {}", before.len());
+            assert!(c.send(&q.split(' ').collect::<Vec<_>>()));
+            // The first page is there, and there is no room for all.
+            c.0.fill_buf().unwrap();
+            l[round..].iter().for_each(|x| assert!(asks(&mut o, x)[0] != b'-', "{x}"));
+            let mut b = vec![];
+            raw(&mut c, &mut b);
+            assert!(b == before, "{q} and {:?}", &l[round..]);
+        }
+    }
+}
+/// News wait for the end of a long reply, and nothing waits for the memory of it.
+#[test]
+fn news_follow_a_long_reply() {
+    let s = Server::start(&["--client-output-buffer-limit", "pubsub 3mb 3mb 0"]);
+    let mut o = s.client();
+    o.ask(&["eval", FILL, "0"]);
+    for (size, stays) in [(1000, true), (100_000, false)] {
+        let mut c = s.client();
+        c.ask(&["hello", "3"]);
+        c.ask(&["client", "tracking", "on"]);
+        c.ask(&["subscribe", "news"]);
+        c.ask(&["get", "text:1"]);
+        let whole = asks(&mut c, "smembers set:120000");
+        assert!(c.send(&["smembers", "set:120000"]) && c.send(&["echo", "end"]));
+        c.0.fill_buf().unwrap();
+        o.ask(&["set", "text:1", "new"]);
+        let m = "x".repeat(size);
+        (0..50).for_each(|_| drop(o.ask(&["publish", "news", &m])));
+        let mut list = || o.ask(&["client", "list", "type", "pubsub"]);
+        if !stays {
+            until("it gets more news than may wait", || list().is_empty());
+            continue;
+        }
+        until("the news wait", || {
+            let list = list();
+            let waits: usize = list.split(" omem=").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+            assert!(waits < 50 * size + 1_000_000, "{list}");
+            waits >= 50 * size
+        });
+        let mut b = vec![];
+        raw(&mut c, &mut b);
+        assert!(b == whole);
+        assert_eq!(c.answer().unwrap(), "invalidate text:1");
+        (0..50).for_each(|_| assert_eq!(c.answer().unwrap(), format!("message news {m}")));
+        assert_eq!(c.answer().unwrap(), "end");
+    }
+}
+/// A client that says that it has no more requests still gets every reply. One that is ended leaves nothing behind.
+#[test]
+fn who_leaves_during_a_long_reply() {
+    let leave = |l: &str| {
+        let s = Server::start(&["--event-loop", l]);
+        let used = |s: &Server| s.info("used_memory").parse::<u64>().unwrap();
+        let (mut o, start) = (s.client(), used(&s));
+        o.ask(&["eval", FILL, "0"]);
+        let list = ["smembers set:120000", "ping", "hgetall hash:120000", "get text:7", "ping"];
+        let mut c = s.client();
+        let whole: Vec<u8> = list.iter().flat_map(|q| asks(&mut c, q)).collect();
+        list.iter().for_each(|q| assert!(c.send(&q.split(' ').collect::<Vec<_>>())));
+        c.0.get_ref().shutdown(Shutdown::Write).unwrap();
+        let mut b = vec![];
+        c.0.read_to_end(&mut b).unwrap();
+        assert!(b == whole, "{l}: {} of {} bytes", b.len(), whole.len());
+        o.ask(&["flushall"]);
+        // What it learned about packing stays.
+        let empty = start + 10_000_000;
+        until("all is freed", || used(&s) < empty);
+        for i in 0..6 {
+            o.ask(&["eval", "for i = 1, 500000 do redis.call('SADD', 'names', redis.sha1hex(i)) end", "0"]);
+            let mut full = 0;
+            until("the memory is known", || {
+                full = used(&s);
+                full > empty + 1_000_000
+            });
+            let mut c = s.client();
+            let id = c.ask(&["client", "id"]);
+            assert!(c.send(&["smembers", "names"]));
+            c.0.fill_buf().unwrap();
+            match i % 3 {
+                0 => assert_eq!(o.ask(&["client", "kill", "id", &id]), "1"),
+                1 => drop(c),
+                _ => {
+                    o.ask(&["del", "names"]);
+                    drop(c)
+                }
+            }
+            o.ask(&["del", "names"]);
+            until("the memory comes back", || used(&s) < empty);
+        }
+    };
+    scope(|s| {
+        for way in ["io_uring", "epoll"] {
+            s.spawn(move || leave(way));
+        }
+    });
+}

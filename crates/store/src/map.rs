@@ -121,6 +121,26 @@ impl<'a, S: Shape> MapRef<'a, S> {
             MapRef::Large(d) => d.each(|b, x, timed| f(entry(b, x.at, x.end, timed))),
         }
     }
+    /// The entries of bucket `i`, in the order of `each`. A small one has a single bucket. False when no other follows.
+    /// `tmp` is room to unpack them.
+    pub fn bucket(&self, i: usize, tmp: &mut Vec<u8>, mut f: impl FnMut(Entry)) -> bool {
+        let MapRef::Large(d) = self else {
+            self.each(|e| {
+                f(e);
+                true
+            });
+            return false;
+        };
+        if let Some(c) = d.piece(i) {
+            let (b, timed, mut at) = (c.open(tmp), c.has(TIMED), 0);
+            while at < b.len() {
+                let end = S::end(b, at, timed);
+                f(entry(b, at, end, timed));
+                at = end;
+            }
+        }
+        i + 1 < d.pieces()
+    }
     pub fn scan(&self, cursor: u64, want: usize, mut f: impl FnMut(Entry)) -> u64 {
         match self {
             MapRef::Small(_) => {

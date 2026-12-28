@@ -1026,6 +1026,7 @@ fn run<const ONE: bool>(t: &mut Thread, me: &mut Client, cmd: &'static Command, 
     if held && at != 0 && cmd.has(flag::WRITE) && db.timed_ever() && !sv.has(gate::PAUSED | gate::LOADING) {
         purge_all(t, cmd, a, db, at);
     }
+    densor_store::steps::runs(&cmd.name);
     let v3 = me.out.v3;
     let out = std::mem::replace(&mut me.out, Out { v3, ..Out::default() });
     let mark = out.at();
@@ -1047,7 +1048,7 @@ fn run<const ONE: bool>(t: &mut Thread, me: &mut Client, cmd: &'static Command, 
         db.head(&sv.store, &sv.store.key(a[i]), 0, held).inspect(|r| r.set_reads(n));
     }
     if let Err(e) = &r {
-        out.b.truncate(mark);
+        out.truncate(mark);
         out.error(&e.0);
         sv.failed(&e.0);
     }

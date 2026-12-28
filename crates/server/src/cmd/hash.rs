@@ -2,12 +2,14 @@
 use super::{List, Time, is, pick, sample_size};
 use crate::config;
 use crate::exec::{Args, Ctx, Fail, NOT_FLOAT, NOT_INT, Res, SYNTAX};
+use crate::flow;
 use crate::notify::{GENERIC, HASH};
 use crate::resp::Out;
 use crate::text;
 use densor_store::bytes::{IntText, Item};
 use densor_store::db::Edit;
 use densor_store::map::{Entry, Hash, HashRef};
+use densor_store::value::View;
 use std::sync::atomic::Ordering::Relaxed;
 
 pub const LIST: List = &[
@@ -163,9 +165,10 @@ fn all(c: &mut Ctx, a: Args, keys: bool, vals: bool) -> Res {
         let (at, mut n) = (o.at(), 0);
         if all_live {
             head(o, h.len());
+            return flow::entries(o, View::Hash(h), keys, vals);
         }
         h.each(|e| {
-            if all_live || live(&e, now) {
+            if live(&e, now) {
                 n += 1;
                 if keys {
                     o.item(e.key);
@@ -176,9 +179,7 @@ fn all(c: &mut Ctx, a: Args, keys: bool, vals: bool) -> Res {
             }
             true
         });
-        if !all_live {
-            o.close(at, |o| head(o, n));
-        }
+        o.close(at, |o| head(o, n));
     })
 }
 fn hincrby(c: &mut Ctx, a: Args) -> Res {

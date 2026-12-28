@@ -2,12 +2,14 @@
 use super::{List, is};
 use crate::config;
 use crate::exec::{Args, Ctx, NO_KEY, NOT_INT, Nil, Res, SYNTAX, Why};
+use crate::flow;
 use crate::notify::{GENERIC, LIST as CLASS};
 use crate::resp::Out;
 use crate::text;
 use densor_store::bytes::{IntText, Item};
 use densor_store::list::List as Items;
 use densor_store::record::Kind;
+use densor_store::value::View;
 
 pub const LIST: List = &[
     ("lpush", |c, a| push(c, a, true, false)),
@@ -94,10 +96,7 @@ pub const LIST: List = &[
                 return o.array(0);
             };
             o.array(t - f + 1);
-            l.range(f, t - f + 1, |x| {
-                o.item(x);
-                true
-            });
+            flow::range(o, View::List(l), f, t - f + 1, false, false);
         })
     }),
     ("ltrim", |c, a| {

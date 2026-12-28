@@ -108,6 +108,18 @@ impl View<'_> {
     pub fn min_exp(&self) -> u64 {
         if let View::Hash(h) = self { h.min_exp() } else { u64::MAX }
     }
+    /// Both show the same large value, without a copy in between.
+    pub fn is(&self, o: &View) -> bool {
+        use std::ptr::eq;
+        match (self, o) {
+            (View::Str(a), View::Str(b)) => eq(*a, *b),
+            (View::List(ListRef::Large(a)), View::List(ListRef::Large(b))) => eq(*a, *b),
+            (View::Set(MapRef::Large(a)), View::Set(MapRef::Large(b))) => eq(*a, *b),
+            (View::ZSet(ZSetRef::Large(a)), View::ZSet(ZSetRef::Large(b))) => eq(*a, *b),
+            (View::Hash(MapRef::Large(a)), View::Hash(MapRef::Large(b))) => eq(*a, *b),
+            _ => false,
+        }
+    }
 }
 impl Rec {
     /// The value of a record that is not large, unpacked into `tmp` when needed.
