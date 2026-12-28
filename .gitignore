@@ -1,6 +1,7 @@
 /target
 *.rdb
 *.aof
+__pycache__
 /bench/servers
 /bench/records
 /site/packer/target

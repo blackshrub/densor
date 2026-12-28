@@ -1057,7 +1057,7 @@ fn a_long_request_delays_only_its_sender() {
         (&["zunionstore", "sum", "2", "a", "b"], "400001"),
         (&["zunionstore", "sum", "2", "b", "a", "aggregate", "max"], "400001"),
         (&["sort", "b", "alpha", "limit", "0", "200000", "store", "sorted"], "200000"),
-        (&["eval", "for i = 1, 3000000 do end return 'done'", "0"], "done"),
+        (&["eval", "for i = 1, 30000000 do end return 'done'", "0"], "done"),
         (&["eval", "for i = 1, 100000 do redis.call('incr', 'm') end return redis.call('getdel', 'm')", "0"], "100000"),
     ];
     for (words, reply) in long {

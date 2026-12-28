@@ -40,9 +40,8 @@ redis-cli -h 10.0.0.6 -p 6380 failover to 10.0.0.5 6379 timeout 5000
 | You run | The way over |
 |---|---|
 | Redis, Valkey, KeyDB, Redict | **one command, while it runs** |
-| A cluster, Dragonfly, Memcached | **change the address, the data follows** |
+| A cluster, Dragonfly, Kvrocks, Garnet, Memcached | **change the address, the data follows** |
 | ElastiCache, Redis Cloud | with an exported file |
-| Garnet, Kvrocks | next |
 
 `densor-server --check 10.0.0.5:6379` says first what fits, and changes nothing. [All steps](docs/SWITCHING.md)
 
