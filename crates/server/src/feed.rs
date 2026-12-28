@@ -6,9 +6,10 @@
 use crate::exec::Effects;
 use densor_store::arena::Zeros;
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
+use std::collections::VecDeque;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering::*, fence};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The stream lies in blocks of this many bytes.
 const BLOCK: usize = 1 << 20;
@@ -25,8 +26,10 @@ pub const LOG: u8 = 1;
 pub const COPY: u8 = 2;
 /// Passes every change on to the servers this one came from.
 pub const MIRROR: u8 = 4;
+/// Clients read the changes, see `changes.rs`.
+pub const STREAM: u8 = 8;
 /// The stream comes from another server as it is, so changes of this one do not belong in it.
-pub const RAW: u8 = 8;
+pub const RAW: u8 = 16;
 
 /// A value that shares its cache line with nothing.
 #[repr(align(128))]
@@ -41,6 +44,64 @@ impl Reader {
     }
     pub fn go_to(&self, at: u64) {
         self.0.store(at, Release)
+    }
+}
+
+/// A place where a command begins, and what was said before it: the time, and the database of what follows.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Point {
+    pub at: u64,
+    pub ms: u64,
+    pub db: u32,
+}
+/// `Point::db` when the next change says it.
+pub const UNKNOWN: u32 = NO_DB as u32;
+/// Bytes between two points at least.
+pub const GAP: u64 = 64 << 10;
+/// A mark in the stream that says when the changes behind it were made. For all others it is a `PING`.
+pub const TIME: &[u8] = b"densor-time ";
+const MARK: usize = 46;
+fn mark(ms: u64) -> [u8; MARK] {
+    let mut b = *b"*2\r\n$4\r\nPING\r\n$25\r\ndensor-time 0000000000000\r\n";
+    let mut n = ms;
+    for x in b[MARK - 15..MARK - 2].iter_mut().rev() {
+        *x += (n % 10) as u8;
+        n /= 10;
+    }
+    b
+}
+/// The marks so far. Their times never go back, because whoever adds one holds the list.
+#[derive(Default)]
+pub struct Times {
+    ms: AtomicU64,
+    at: AtomicU64,
+    /// Bytes between two points in the list, if that is more than `GAP`.
+    gap: AtomicU64,
+    list: Mutex<VecDeque<Point>>,
+}
+impl Times {
+    pub fn last(&self) -> u64 {
+        self.ms.load(SeqCst)
+    }
+    /// For so much history the list has about 16,000 points.
+    pub fn space(&self, history: u64) {
+        self.gap.store((history >> 14).max(GAP), Relaxed);
+    }
+    pub fn points(&self) -> MutexGuard<'_, VecDeque<Point>> {
+        self.list.lock().unwrap()
+    }
+    /// Notes a mark that is in the stream.
+    pub fn note(&self, l: &mut VecDeque<Point>, p: Point) {
+        self.ms.fetch_max(p.ms, SeqCst);
+        self.at.store(p.at, Relaxed);
+        if l.back().is_none_or(|b| p.at >= b.at + self.gap.load(Relaxed).max(GAP)) {
+            l.push_back(p);
+        }
+    }
+    /// Whether a mark is due before the next change, which comes at about this place.
+    #[inline]
+    fn due(&self, now: u64, at: u64) -> bool {
+        now > self.ms.load(Relaxed) || at.saturating_sub(self.at.load(Relaxed)) >= GAP
     }
 }
 pub struct Feed {
@@ -59,6 +120,7 @@ pub struct Feed {
     rested: AtomicU64,
     /// Who wants changes. Threads look at the start of each turn.
     on: AtomicU8,
+    pub times: Times,
 }
 struct Ptr(*mut u8);
 // SAFETY: memory that belongs to who holds the pointer.
@@ -93,6 +155,7 @@ impl Feed {
             keep: AtomicU64::new(0),
             rested: AtomicU64::new(0),
             on: AtomicU8::new(0),
+            times: Times::default(),
         }
     }
     /// Changes of this server belong in the stream.
@@ -128,6 +191,8 @@ impl Feed {
         }
         self.head.0.store(at << 8 | NO_DB, SeqCst);
         self.tail.store(at, SeqCst);
+        self.times.points().clear();
+        self.times.at.store(at, Relaxed);
         for r in self.readers.lock().unwrap().iter() {
             r.go_to(at);
         }
@@ -136,9 +201,15 @@ impl Feed {
     // ---- adding
 
     /// Adds changes that belong together. The locks of their keys are held. Returns the place behind them.
-    pub fn push(&self, id: usize, fx: &Effects) -> u64 {
+    pub fn push(&self, id: usize, fx: &Effects, now: u64) -> u64 {
         let several = fx.parts.len() > 1;
-        let fixed = fx.buf.len() + if several { MULTI.len() + EXEC.len() } else { 0 };
+        // Whoever comes while another one adds a mark does without.
+        let due = || self.times.due(now, self.head.0.load(Relaxed) >> 8);
+        let mut times = (self.on.load(Relaxed) & STREAM != 0 && due())
+            .then(|| self.times.list.try_lock().ok().filter(|_| due()))
+            .flatten();
+        let fixed =
+            fx.buf.len() + if several { MULTI.len() + EXEC.len() } else { 0 } + if times.is_some() { MARK } else { 0 };
         let start = self.reserve(id, |mut db| {
             let mut size = fixed;
             for (n, _) in &fx.parts {
@@ -150,6 +221,12 @@ impl Feed {
             (size, db)
         });
         let (mut at, mut db, mut from) = (start.0, start.1, 0);
+        if let Some(mut l) = times.take() {
+            let ms = now.max(self.times.last());
+            self.times.note(&mut l, Point { at, ms, db: db as u32 });
+            drop(l);
+            at = self.copy(at, &mark(ms));
+        }
         if several {
             at = self.copy(at, MULTI);
         }
@@ -166,6 +243,15 @@ impl Feed {
         }
         self.marks[id].0.store(u64::MAX, Release);
         at
+    }
+    /// Adds a mark with the time by itself. All other threads are stopped.
+    pub fn mark(&self, id: usize, now: u64) {
+        let mut l = self.times.points();
+        let ms = now.max(self.times.last());
+        let start = self.reserve(id, |db| (MARK, db));
+        self.times.note(&mut l, Point { at: start.0, ms, db: start.1 as u32 });
+        self.copy(start.0, &mark(ms));
+        self.marks[id].0.store(u64::MAX, Release);
     }
     /// Adds bytes as they are. Returns the place behind them.
     pub fn push_raw(&self, id: usize, b: &[u8]) -> u64 {
@@ -406,7 +492,7 @@ mod tests {
         let one = |db: usize, a: &[&[u8]]| {
             let mut fx = Effects::default();
             fx.add(db, a);
-            f.push(0, &fx)
+            f.push(0, &fx, 0)
         };
         one(9, &[b"SET", b"a", b"1"]);
         one(9, &[b"DEL", b"a"]);
@@ -415,7 +501,7 @@ mod tests {
         let mut fx = Effects::default();
         fx.add(0, &[b"INCR", b"x"]);
         fx.add(3, &[b"INCR", b"y"]);
-        assert_eq!(f.push(1, &fx), f.position());
+        assert_eq!(f.push(1, &fx, 0), f.position());
         one(3, &[b"DEL", b"y"]);
         f.push_plain(0, b"*1\r\n$4\r\nPING\r\n");
         one(3, &[b"DEL", b"y"]);
@@ -455,6 +541,8 @@ mod tests {
         const THREADS: usize = 4;
         const EACH: usize = 60_000;
         let f = Feed::new(THREADS);
+        f.want(STREAM, true);
+        f.mark(0, 1_790_000_000_000);
         let r = f.reader(Some(0)).unwrap();
         let ended = AtomicU64::new(0);
         let bytes = std::thread::scope(|s| {
@@ -466,7 +554,8 @@ mod tests {
                         let (key, val) = (id.to_string(), i.to_string());
                         let pad = vec![b'x'; i % 97];
                         fx.add(id % 2, &[b"SET", key.as_bytes(), val.as_bytes(), &pad]);
-                        f.push(id, &fx);
+                        // The clocks of the threads are a little apart, and one goes back at times.
+                        f.push(id, &fx, 1_790_000_000_000 + (i / 50 + id) as u64 - (i % 1000 == 7) as u64 * 9);
                         fx.clear();
                     }
                     ended.fetch_add(1, SeqCst);
@@ -483,7 +572,9 @@ mod tests {
             b
         });
         let mut next = [0; THREADS];
-        let (mut at, mut places, mut db) = (0, vec![], 99);
+        let (mut at, mut places, mut db, mut ms) = (0, vec![], 99, 0);
+        let mut points = f.times.points().clone();
+        assert!(points.len() > 20 && points[0] == Point { at: 0, ms: 1_790_000_000_000, db: UNKNOWN });
         let lim = crate::resp::Limits { bulk: 1 << 20, line: 1 << 16, trusted: true };
         while at < bytes.len() {
             places.clear();
@@ -492,6 +583,16 @@ mod tests {
                 places.iter().map(|p| std::str::from_utf8(&bytes[p.0 as usize..p.1 as usize]).unwrap()).collect();
             if a[0] == "SELECT" {
                 db = a[1].parse().unwrap();
+            } else if a[0] == "PING" {
+                // Times never go back, and the list knows some of the marks and what holds there.
+                let new = a[1].strip_prefix("densor-time ").unwrap().parse().unwrap();
+                assert!(new >= ms, "{new} after {ms}");
+                ms = new;
+                if points[0].at == at as u64 {
+                    let p = points.pop_front().unwrap();
+                    assert!(p.ms == ms && (p.db == db as u32 || p.db == UNKNOWN), "{p:?} {ms} {db}");
+                    points.push_back(p);
+                }
             } else {
                 let (id, n): (usize, usize) = (a[1].parse().unwrap(), a[2].parse().unwrap());
                 assert_eq!((n, db), (next[id], id % 2));
@@ -500,6 +601,8 @@ mod tests {
             at = end;
         }
         assert_eq!(next, [EACH; THREADS]);
+        // Each of them was met once.
+        assert_eq!(points[0].at, 0);
         assert_eq!(f.tail(), f.position());
         assert!(f.bytes() < 64 << 20);
         assert!(f.reader(Some(5)).is_none());

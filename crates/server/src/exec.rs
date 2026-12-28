@@ -790,7 +790,7 @@ pub fn commit(t: &mut Thread) -> u64 {
     if t.depth > 0 || t.fx.is_empty() {
         return 0;
     }
-    let at = srv().feed.push(t.id, &t.fx);
+    let at = srv().feed.push(t.id, &t.fx, t.now);
     t.fx.clear();
     t.pushed = true;
     at
