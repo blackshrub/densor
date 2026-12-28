@@ -405,7 +405,9 @@ pub mod helper {
     pub const BRING: usize = 8;
     /// Decides with other servers who leads.
     pub const GROUP: usize = 12;
-    pub const ALL: usize = 13;
+    /// Passes changes on to the servers this one came from.
+    pub const MIRROR: usize = 13;
+    pub const ALL: usize = 14;
 }
 impl Server {
     /// Makes the one server of this process.

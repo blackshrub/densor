@@ -23,8 +23,10 @@ const NO_DB: u64 = 255;
 /// Who wants changes: the log on disk, and replicas.
 pub const LOG: u8 = 1;
 pub const COPY: u8 = 2;
+/// Passes every change on to the servers this one came from.
+pub const MIRROR: u8 = 4;
 /// The stream comes from another server as it is, so changes of this one do not belong in it.
-pub const RAW: u8 = 4;
+pub const RAW: u8 = 8;
 
 /// A value that shares its cache line with nothing.
 #[repr(align(128))]
@@ -377,7 +379,7 @@ impl Bell {
     }
     /// Sleeps until somebody rings or the time is over, unless there is something to do already.
     pub fn sleep(&self, most: std::time::Duration, ready: impl Fn() -> bool) {
-        self.who.lock().unwrap().get_or_insert_with(std::thread::current);
+        *self.who.lock().unwrap() = Some(std::thread::current());
         self.sleeps.store(true, SeqCst);
         fence(SeqCst);
         if !ready() {

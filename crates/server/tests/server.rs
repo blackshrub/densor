@@ -23,6 +23,8 @@ mod http;
 mod load;
 #[path = "server/memcached.rs"]
 mod memcached;
+#[path = "server/mirror.rs"]
+mod mirror;
 #[path = "server/takeover.rs"]
 mod takeover;
 #[path = "server/tls.rs"]

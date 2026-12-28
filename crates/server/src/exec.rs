@@ -1126,17 +1126,26 @@ fn reads(t: &mut Thread, cmd: &'static Command, a: Args, db: &'static Db, held: 
 /// Removes the expired keys among those a command is about to change.
 fn purge_all(t: &mut Thread, cmd: &'static Command, a: Args, db: &'static Db, now: u64) {
     let s = &srv().store;
-    if cmd.span == (1, 1, 1) {
+    let last = crate::mirror::on() && crate::mirror::careful(cmd);
+    let one = |t: &mut Thread, k: &Key| {
+        if !purge(t, db, k, now)
+            && last
+            && let Some(h) = db.find(s, k)
+        {
+            crate::mirror::last_seconds(db.number.load(Relaxed) as usize, k.b, h.rec.exp, now);
+        }
+    };
+    if cmd.span == (1, 1, 1) && !last {
         if a.len() > 1 {
             let k = t.key(s, a[1]);
-            purge(t, db, &k, now);
+            one(t, &k);
         }
         return;
     }
     let mut places = std::mem::take(&mut t.places);
     if cmd.keys(a, &mut places).is_ok() {
         for p in &places {
-            purge(t, db, &s.key(a[p.at]), now);
+            one(t, &s.key(a[p.at]));
         }
     }
     t.places = places;

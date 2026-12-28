@@ -246,6 +246,7 @@ fn apply(c: &mut Ctx, name: &str) -> Result<(), String> {
             crate::takeover::emptied(None);
             Ok(())
         }
+        "mirror" => crate::mirror::adjust(),
         n if n.starts_with("tls-") => {
             if !crate::tls::configure() {
                 return Err("Unable to update TLS configuration. Check server logs.".into());

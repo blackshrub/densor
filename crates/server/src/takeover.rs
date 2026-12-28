@@ -72,7 +72,7 @@ struct Rest {
 static REST: LazyLock<Mutex<Rest>> = LazyLock::new(Default::default);
 static MOVED: Condvar = Condvar::new();
 
-type Address = (String, u16);
+pub type Address = (String, u16);
 struct Source {
     /// Memcached servers. Otherwise more than one are parts of the same cluster.
     pool: bool,
@@ -85,10 +85,11 @@ enum Link {
     Pool(Pool),
 }
 /// The servers of a cluster and the slots of each, as one of them tells it.
-struct Parts {
+pub struct Parts {
     /// First and last slot, and the place of their primary in `all`.
-    slots: Vec<(u16, u16, usize)>,
-    all: Vec<Address>,
+    pub slots: Vec<(u16, u16, usize)>,
+    pub all: Vec<Address>,
+    known: Known,
     wires: Vec<Option<Wire>>,
     /// They have no other database than 0.
     one: bool,
@@ -97,6 +98,7 @@ struct Parts {
 }
 /// The servers of the cluster, the one that answered last first. Any of them can tell the way to the others.
 static KNOWN: Mutex<Vec<Address>> = Mutex::new(vec![]);
+type Known = &'static Mutex<Vec<Address>>;
 const PAUSE_WRITES: &str = "takeover-pause-writes";
 /// Whether the writes there wait, or why not.
 static HELD: Mutex<Result<(), String>> = Mutex::new(Err(String::new()));
@@ -108,20 +110,27 @@ fn source() -> Result<Option<Source>, String> {
         return Ok(None);
     }
     let pool = v.strip_prefix("memcached://");
-    let one = |x: &str| {
-        let (host, port) = x.trim().rsplit_once(':')?;
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        let port = port.parse().ok().filter(|p| *p != 0)?;
-        (!host.is_empty()).then(|| (host.to_string(), port))
-    };
-    let all: Option<Vec<_>> = pool.unwrap_or(&v).trim_end_matches('/').split(',').map(one).collect();
-    match (pool.is_some(), all) {
+    match (pool.is_some(), addresses(pool.unwrap_or(&v).trim_end_matches('/'))) {
         (pool, Some(all)) => Ok(Some(Source { pool, all })),
         _ => {
             Err("it has the form HOST:PORT, HOST:PORT,HOST:PORT for a cluster or memcached://HOST:PORT,HOST:PORT"
                 .into())
         }
     }
+}
+/// HOST:PORT, one or several with a comma in between.
+pub fn addresses(v: &str) -> Option<Vec<Address>> {
+    let one = |x: &str| {
+        let (host, port) = x.trim().rsplit_once(':')?;
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let port = port.parse().ok().filter(|p| *p != 0)?;
+        (!host.is_empty()).then(|| (host.to_string(), port))
+    };
+    v.split(',').map(one).collect()
+}
+/// Everything came.
+pub fn complete() -> bool {
+    *STATE.lock().unwrap() == "done"
 }
 pub fn at_start() -> Result<(), String> {
     let c = &srv().config;
@@ -306,7 +315,7 @@ pub fn inside(db: usize, c: &Command, a: Args) -> Result<(), String> {
 
 // ---- the other server
 
-fn wait() -> Duration {
+pub fn wait() -> Duration {
     Duration::from_secs(srv().config.num("repl-timeout").max(1) as u64)
 }
 fn refused(e: String) -> Error {
@@ -315,11 +324,22 @@ fn refused(e: String) -> Error {
 /// Keeps the writes of the old servers waiting as long as this one runs with the setting: what they took after a key was
 /// read would be lost. Each pause is short and made longer all the time, so without this server it ends by itself.
 fn hold() {
+    let mut last: Vec<Address> = vec![];
+    let go_on = |l: &mut Vec<Address>| {
+        for x in l.drain(..) {
+            let _ = open_one(&x).and_then(|mut w| ask(&mut w, &[b"CLIENT", b"UNPAUSE"]));
+        }
+    };
     while let Ok(Some(s)) = source() {
         let mut next = Duration::from_millis(100);
-        if srv().config.on(PAUSE_WRITES) {
+        let c = &srv().config;
+        if !srv().has(gate::TAKEOVER) && c.text("mirror") == c.text("takeover") {
+            // From now on they get the changes of this server.
+            go_on(&mut last);
+        } else if c.on(PAUSE_WRITES) {
             let pause = |x: &Address| ask(&mut open_one(x)?, &[b"CLIENT", b"PAUSE", b"30000", b"WRITE"]);
-            let all = reach(&s.all).map(|(_, p)| p.map_or(s.all, |p| p.all));
+            let all = reach(&s.all, &KNOWN).map(|(_, p)| p.map_or(s.all, |p| p.all));
+            last = all.as_ref().map_or(last, |l| l.clone());
             // One that does not answer is no reason to leave the others alone.
             let r = all.and_then(|l| l.iter().map(|x| pause(x).map(drop)).fold(Ok(()), |a, b| a.and(b)));
             let r = r.map_err(|e| format!("its writes do not wait there: {e}"));
@@ -334,6 +354,7 @@ fn hold() {
         }
         std::thread::sleep(next);
     }
+    go_on(&mut last);
 }
 /// Nothing is read before the writes there wait, if they shall.
 fn held() -> Result<(), Error> {
@@ -346,13 +367,13 @@ fn open() -> Result<Link, Error> {
     if s.pool {
         return Ok(Link::Pool(Pool::new(s.all)));
     }
-    reach(&s.all).map(|(w, p)| p.map_or(Link::One(w), Link::Cluster))
+    reach(&s.all, &KNOWN).map(|(w, p)| p.map_or(Link::One(w), Link::Cluster))
 }
 /// The first server that answers, and its cluster when it belongs to one.
-fn reach(all: &[Address]) -> Result<(Wire, Option<Parts>), Error> {
-    let (known, mut why) = (KNOWN.lock().unwrap().clone(), None);
-    for from in known.iter().chain(all) {
-        match open_one(from).and_then(|mut w| Parts::of(&mut w, from).map(|p| (w, p))) {
+pub fn reach(all: &[Address], known: Known) -> Result<(Wire, Option<Parts>), Error> {
+    let (first, mut why) = (known.lock().unwrap().clone(), None);
+    for from in first.iter().chain(all) {
+        match open_one(from).and_then(|mut w| Parts::of(&mut w, from, known).map(|p| (w, p))) {
             Ok((_, None)) if all.len() > 1 => {
                 return Err(refused(format!(
                     "{}:{} belongs to no cluster, so it has to be named alone",
@@ -365,7 +386,7 @@ fn reach(all: &[Address]) -> Result<(Wire, Option<Parts>), Error> {
     }
     Err(why.unwrap_or(ErrorKind::InvalidInput.into()))
 }
-fn open_one((host, port): &Address) -> Result<Wire, Error> {
+pub fn open_one((host, port): &Address) -> Result<Wire, Error> {
     let c = &srv().config;
     let mut w = Wire::to(host, *port, wait().min(Duration::from_secs(5)), c.on("tls-replication"))?;
     let (user, password) = (c.text("primaryuser"), c.text("primaryauth"));
@@ -376,7 +397,7 @@ fn open_one((host, port): &Address) -> Result<Wire, Error> {
     }
     Ok(w)
 }
-fn ask(w: &mut Wire, l: &[&[u8]]) -> Result<Answer, Error> {
+pub fn ask(w: &mut Wire, l: &[&[u8]]) -> Result<Answer, Error> {
     let mut b = vec![];
     encode(&mut b, l);
     w.send(&b, wait())?;
@@ -487,7 +508,7 @@ fn receive(
 }
 impl Parts {
     /// None: this server belongs to no cluster.
-    fn of(w: &mut Wire, from: &Address) -> Result<Option<Parts>, Error> {
+    fn of(w: &mut Wire, from: &Address, known: Known) -> Result<Option<Parts>, Error> {
         let l = match ask(w, &[b"CLUSTER", b"SLOTS"]) {
             Ok(Answer::List(l)) => l,
             Ok(_) => return Err(ErrorKind::InvalidData.into()),
@@ -505,7 +526,8 @@ impl Parts {
             };
             Some((host, u16::try_from(*port).ok()?))
         };
-        let (mut p, mut others) = (Parts { slots: vec![], all: vec![], wires: vec![], one: true, old: false }, vec![]);
+        let (mut p, mut others) =
+            (Parts { slots: vec![], all: vec![], known, wires: vec![], one: true, old: false }, vec![]);
         for x in &l {
             let Answer::List(x) = x else { return Err(ErrorKind::InvalidData.into()) };
             let [Answer::Int(first), Answer::Int(last), primary, replicas @ ..] = &x[..] else {
@@ -525,18 +547,18 @@ impl Parts {
             Err(e) if e.kind() == ErrorKind::Other => true,
             r => ask(w, &[b"SELECT", b"0"]).and(r).map(|_| false)?,
         };
-        let mut known = vec![from.clone()];
+        let mut l = vec![from.clone()];
         for x in p.all.iter().cloned().chain(others) {
-            if !known.contains(&x) {
-                known.push(x);
+            if !l.contains(&x) {
+                l.push(x);
             }
         }
-        *KNOWN.lock().unwrap() = known;
+        *known.lock().unwrap() = l;
         Ok(Some(p))
     }
     /// Asks again who has which slot. Connections that work stay.
     fn renew(&mut self) -> Result<(), Error> {
-        let mut now = reach(&self.all)?.1.ok_or(ErrorKind::InvalidData)?;
+        let mut now = reach(&self.all, self.known)?.1.ok_or(ErrorKind::InvalidData)?;
         for (a, w) in self.all.iter().zip(&mut self.wires) {
             if let Some(n) = now.all.iter().position(|x| x == a) {
                 now.wires[n] = w.take();
@@ -632,7 +654,7 @@ impl Parts {
             let Answer::Bulk(b) = ask(&mut w, &[b"CLUSTER", b"NODES"])? else {
                 return Err(ErrorKind::InvalidData.into());
             };
-            let (nodes, now) = (text::lossy(&b), Parts::of(&mut w, from)?);
+            let (nodes, now) = (text::lossy(&b), Parts::of(&mut w, from, self.known)?);
             let open = |l: &str| l.contains("myself") && (l.contains("->-") || l.contains("-<-"));
             if nodes.lines().any(open) || now.is_none_or(|p| map(&p) != map(self)) {
                 return Ok(true);
@@ -665,6 +687,7 @@ fn install(t: &mut Thread, (db, key): &Name, got: Option<(Vec<u8>, u64)>) -> Res
                 KEYS.fetch_add(1, Relaxed);
                 t.st.dirty.add(1);
                 if t.feeding {
+                    crate::mirror::comes(*db, key);
                     t.fx.add(*db, &[b"RESTORE", key, end.to_string().as_bytes(), &b, b"ABSTTL"]);
                 }
                 exec::commit(t);
@@ -872,7 +895,7 @@ fn find(t: &mut Thread) {
     while sv.store.marks.on() {
         let r = match source() {
             Ok(Some(s)) if s.pool => all_of_pool(t, &s.all, &mut seen),
-            Ok(Some(s)) => held().and_then(|()| reach(&s.all)).and_then(|(w, p)| all(t, w, p)),
+            Ok(Some(s)) => held().and_then(|()| reach(&s.all, &KNOWN)).and_then(|(w, p)| all(t, w, p)),
             _ => return,
         };
         if !sv.store.marks.on() {

@@ -17,6 +17,8 @@ pub struct Commands {
     o: Out,
     db: Option<usize>,
     key: Vec<u8>,
+    /// Only commands that older servers know as well.
+    old: bool,
 }
 /// Makes several commands out of many items.
 struct Split<'a> {
@@ -101,7 +103,21 @@ impl Form for Commands {
         }
         self.key.clear();
         r.put_key(&mut self.key);
-        let (o, key) = (&mut self.o, &self.key[..]);
+        self.value(r.exp, v);
+        Ok(())
+    }
+    fn bytes(&self) -> &[u8] {
+        &self.o.b
+    }
+    fn clear(&mut self) {
+        self.db = None;
+        self.o.b.clear();
+        self.o.b.shrink_to(4 << 20);
+    }
+}
+impl Commands {
+    fn value(&mut self, exp: u64, v: View) {
+        let (o, key, old) = (&mut self.o, &self.key[..], self.old);
         match &v {
             View::Str(b) => o.texts(&[b"SET", key, b]),
             View::List(l) => {
@@ -143,7 +159,12 @@ impl Form for Commands {
                         let at = number(e.exp);
                         e.key.with(|k| {
                             e.val.with(|v| {
-                                o.texts::<&[u8]>(&[b"HSETEX", key, b"PXAT", &at, b"FIELDS", b"1", k, v]);
+                                if old {
+                                    o.texts::<&[u8]>(&[b"HSET", key, k, v]);
+                                    o.texts::<&[u8]>(&[b"HPEXPIREAT", key, &at, b"FIELDS", b"1", k]);
+                                } else {
+                                    o.texts::<&[u8]>(&[b"HSETEX", key, b"PXAT", &at, b"FIELDS", b"1", k, v]);
+                                }
                             })
                         });
                     }
@@ -152,19 +173,19 @@ impl Form for Commands {
             }
             View::Stream(s) => self.stream(s),
         }
-        if r.exp != 0 {
-            self.o.texts(&[b"PEXPIREAT", &self.key[..], &number(r.exp)]);
+        if exp != 0 {
+            self.o.texts(&[b"PEXPIREAT", &self.key[..], &number(exp)]);
         }
-        Ok(())
     }
-    fn bytes(&self) -> &[u8] {
-        &self.o.b
+}
+/// Commands that give a key this value at another server, whatever it is there.
+pub fn whole(key: &[u8], exp: u64, v: View) -> Vec<u8> {
+    let mut c = Commands { key: key.to_vec(), old: true, ..Commands::default() };
+    if !matches!(v, View::Str(_)) {
+        c.o.texts(&[b"UNLINK", key]);
     }
-    fn clear(&mut self) {
-        self.db = None;
-        self.o.b.clear();
-        self.o.b.shrink_to(4 << 20);
-    }
+    c.value(exp, v);
+    c.o.b
 }
 /// Writes a snapshot as commands.
 pub fn write(snap: &Snapshot, libs: &[Vec<u8>], stop: &AtomicBool, to: &NewFile) -> Result<(), String> {

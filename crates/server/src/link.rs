@@ -177,7 +177,7 @@ pub fn follow(t: &mut Thread, host: &str, port: u16) {
     {
         let _alone = (!t.alone()).then(|| sv.store.epochs.stop_world(t.id));
         if !sv.has(gate::REPLICA) {
-            let known = sv.feed.wanted(feed::LOG | feed::COPY);
+            let known = sv.feed.wanted(feed::LOG | feed::COPY | feed::MIRROR);
             if known {
                 log::note(
                     "Before turning into a replica, using my own master parameters to synthesize a cached master: I may \

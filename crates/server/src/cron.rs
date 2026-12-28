@@ -3,7 +3,7 @@ use crate::client::Info;
 use crate::exec::Why;
 use crate::net::Mail;
 use crate::server::{Pause, gate, helper, srv};
-use crate::{clock, cmd, config, log, memory, net, repl, save, text};
+use crate::{clock, cmd, config, log, memory, mirror, net, repl, save, text};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering::*};
 
@@ -260,8 +260,11 @@ fn try_to_end(e: Ending) {
             repl::ask_all(me);
             log::note("Waiting for replicas before shutting down.");
         }
+        if !e.now && secs > 0 && mirror::behind() {
+            log::note("Waiting for the mirror before shutting down.");
+        }
     }
-    if !e.now && now < UNTIL.load(Relaxed) && (repl::behind() > 0 || sv.failover.runs()) {
+    if !e.now && now < UNTIL.load(Relaxed) && (repl::behind() > 0 || mirror::behind() || sv.failover.runs()) {
         return;
     }
     // Nobody can call it off any more.

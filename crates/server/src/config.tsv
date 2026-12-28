@@ -153,6 +153,8 @@ min-replicas-max-lag/min-slaves-max-lag	i	10	0..2147483647
 min-replicas-to-write/min-slaves-to-write	i	0	0..2147483647
 min-string-size-avoid-copy-reply	i	16384	0..2147483647	H
 min-string-size-avoid-copy-reply-threaded	i	65536	0..2147483647	H
+mirror	s
+mirror-overwrite	b	no
 mptcp	b	no		I
 no-appendfsync-on-rewrite	b	no
 notify-keyspace-events	s

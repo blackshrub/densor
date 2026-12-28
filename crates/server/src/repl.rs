@@ -337,7 +337,7 @@ pub fn count() -> usize {
 /// not counted, so the history gets a new name.
 pub fn want(who: u8) {
     let sv = srv();
-    if !sv.feed.wanted(feed::LOG | feed::COPY) {
+    if !sv.feed.wanted(feed::LOG | feed::COPY | feed::MIRROR) {
         *sv.repl.names.lock().unwrap() = Names::new();
     }
     let new = who == feed::COPY && !sv.feed.wanted(feed::COPY);
@@ -417,7 +417,7 @@ pub fn begin(t: &mut Thread, past: Option<&Past>) {
 }
 /// Nobody names the history while nobody counts the changes.
 fn forget_past() {
-    if !srv().feed.wanted(feed::LOG | feed::COPY) {
+    if !srv().feed.wanted(feed::LOG | feed::COPY | feed::MIRROR) {
         *srv().repl.names.lock().unwrap() = Names::new();
     }
 }
@@ -490,6 +490,7 @@ pub fn needed() -> u64 {
 pub fn wake() {
     let sv = srv();
     fence(SeqCst);
+    crate::mirror::wake();
     if sv.repl.hungry.load(Relaxed) {
         sv.mail[sv.workers + helper::COPY].nudge();
     }
@@ -904,7 +905,7 @@ fn start(asked: bool) {
 fn copy(list: &[Arc<Copy>], direct: bool) -> Result<(), String> {
     let (sv, me) = (srv(), srv().workers + helper::SAVE);
     let begin = || {
-        let new = !sv.feed.wanted(feed::LOG | feed::COPY);
+        let new = !sv.feed.wanted(feed::LOG | feed::COPY | feed::MIRROR);
         want(feed::COPY);
         let (at, n) = (sv.feed.position(), sv.repl.names.lock().unwrap().clone());
         for r in list.iter().filter(|r| !r.copy_only && r.there()) {
@@ -1246,6 +1247,12 @@ pub fn info(f: &mut dyn FnMut(&str, String)) {
         f("takeover_state", state.into());
         f("takeover_keys", keys.to_string());
         f("takeover_last_error", trouble);
+    }
+    if let Some((state, waiting, refused, trouble)) = crate::mirror::info() {
+        f("mirror_state", state.into());
+        f("mirror_keys_waiting", waiting.to_string());
+        f("mirror_keys_refused", refused.to_string());
+        f("mirror_last_error", trouble);
     }
     f("master_failover_state", sv.failover.word().into());
     let n = sv.repl.names.lock().unwrap().clone();

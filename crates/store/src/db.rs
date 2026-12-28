@@ -1059,6 +1059,10 @@ impl Db {
         }
         0
     }
+    /// Whether a walk that has come to this place has seen the whole segment of a key.
+    pub fn passed(&self, cursor: u64, h: u64) -> bool {
+        self.seg_of(h) < (cursor >> (31 - self.bits)) as usize
+    }
     /// All records of some segments. Each segment is locked while it is walked.
     pub fn each(&self, s: &Store, segs: std::ops::Range<usize>, mut f: impl FnMut(&Rec)) {
         let mut at = segs.start;

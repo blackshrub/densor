@@ -35,6 +35,7 @@ mod memcached_pool;
 mod memory;
 mod metrics;
 mod migrate;
+mod mirror;
 mod net;
 mod notify;
 mod repl;
@@ -372,6 +373,9 @@ fn run(c: config::Config) {
             stop(&format!("takeover: {e}"));
         }
         group::start();
+        if let Err(e) = mirror::start() {
+            stop(&format!("mirror: {e}"));
+        }
         sv.gate(server::gate::LOADING, false);
         if sv.has(server::gate::REPLICA) {
             link::start();
