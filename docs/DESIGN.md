@@ -269,3 +269,18 @@ one message that says to forget everything, instead of a queue without end.
 
 A thread that fails writes a report with registers, stack, clients and the command it ran, and the process ends. It
 does not go on without that thread, because others would wait for it.
+
+## Where the code is
+
+| Crate | Job |
+|---|---|
+| `densor-store` | Index, records, packing, large collections, snapshots without a second process |
+| `densor-server` | Network, commands, transactions, replication, settings |
+| `densor-group` | The rules of a group of servers |
+| `densor-rdb` | Reads and writes the files and `DUMP` payloads of Redis and Valkey |
+| `densor-crc64` | The checksum of those files |
+| `densor-lua` | Lua 5.1 with the libraries that scripts expect |
+
+All of it is Rust. The parsers for foreign files and the script engine forbid `unsafe` code. The index, the network and the
+checksum use it in about 240 places, each marked, and nobody from outside has audited them yet. For comparison: 12 of the
+[17 advisories](https://github.com/valkey-io/valkey/security/advisories) that Valkey published in 2026 are about memory.

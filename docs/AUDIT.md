@@ -1,4 +1,4 @@
-# The audit record
+# Signed Audit Log
 
 Densor can write down who logged in, who was refused, who ran administrative commands and who touched certain keys. Each line stands in the file before the client gets its answer, and a check finds every line that somebody changed, removed or added later.
 

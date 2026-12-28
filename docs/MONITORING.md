@@ -1,4 +1,4 @@
-# Monitoring
+# Built-in Metrics
 
 Densor answers monitoring tools over HTTP by itself. This is off until a port is set:
 

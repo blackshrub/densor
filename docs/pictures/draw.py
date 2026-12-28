@@ -6,6 +6,8 @@ import io
 import json
 import math
 import pathlib
+import random
+import statistics
 import subprocess
 import sys
 
@@ -95,17 +97,26 @@ class Picture:
         self.add(f'<g transform="matrix({k:.5f} 0 0 {-k:.5f} {x:.1f} {y:.1f})" fill="{fill or self.c["ink"]}"{more}>{"".join(uses)}</g>')
         return total * k
 
-    def lines(self, x, y, text, size, most, step, **how):
-        """Text over several lines, none wider than `most`. Returns the place of the last one."""
-        line = ""
-        for word in text.split():
-            if line and self.width(f"{line} {word}", size, how.get("weight", 440)) > most:
-                self.text(x, y, line, size, **how)
-                y, line = y + step, word
-            else:
-                line = f"{line} {word}".strip()
-        self.text(x, y, line, size, **how)
-        return y
+    def lines(self, x, y, text, size, most, step, even=False, **how):
+        """Text over several lines, none wider than `most`, or all about as long. Returns the place of the last one."""
+
+        def broken(most):
+            lines = [""]
+            for word in text.split():
+                longer = f"{lines[-1]} {word}".strip()
+                if lines[-1] and self.width(longer, size, how.get("weight", 440)) > most:
+                    lines.append(word)
+                else:
+                    lines[-1] = longer
+            return lines
+
+        lines = broken(most)
+        while even and most > 0 and len(broken(most - 4)) == len(lines):
+            most -= 4
+            lines = broken(most)
+        for n, line in enumerate(lines):
+            self.text(x, y + n * step, line, size, **how)
+        return y + (len(lines) - 1) * step
 
     def logo(self, x, y, height, fill):
         k = height / 100
@@ -266,6 +277,197 @@ def one_key(d, phone, theme):
             p.text(x0 + w + 12, y, f"million with {names[cut[-1]]}", 23, c["soft"])
             p.text(x0, y + 38, " and ".join(f"{short(rate[s])} with {names[s]}" for s in reversed(cut[:-1])) + ".", 21, c["soft"])
     p.save(f"one-key{'-phone' if phone else ''}-{theme}.svg")
+
+
+# ---------------------------------------------------------------- the names, each with the same two strips
+#
+# Above what the others do, below what Densor does. A strip is a list of shapes with a role instead of a colour, so the
+# page draws the same ones: main() writes them to site/src/data/features.json.
+W, H = 300, 44
+
+
+def box(x, y, w, h, role):
+    return dict(k="r", x=round(x, 1), y=round(y, 1), w=round(w, 1), h=round(h, 1), c=role)
+
+
+def path(d, role):
+    return dict(k="p", d=d, c=role)
+
+
+def shards():
+    one = (W - 7 * 6) / 8
+    at = [i * (one + 6) for i in range(8)]
+    marks = lambda role: [box(x + 7, 29, 8, 8, role) for x in at]
+    return [box(x, 0, one, H, "them") for x in at] + marks("on-them"), [box(0, 0, W, H, "ours")] + marks("on-ours")
+
+
+def record(part):
+    """Dark is what only this record has. Below, nothing else is left."""
+    r = random.Random(11)
+    alone = [r.uniform(0.6, 1.6) for _ in range(12)]
+    alone = [w * part * W / sum(alone) for w in alone]
+    same = [r.uniform(0.5, 1.7) for _ in range(12)]
+    same = [w * (1 - part) * W / sum(same) for w in same]
+    above, below, x, to = [], [], 0, 0
+    for s, a in zip(same, alone):
+        above += [box(x, 0, s - 1, H, "them"), box(x + s, 0, a - 1, H, "deep")]
+        below.append(box(to, 0, a - 0.8, H, "ours") | dict(m=round(x + s - to, 1)))
+        x, to = x + s + a, to + a
+    return above, below + [box(to + 1, 0, W - to - 1, H, "back")]
+
+
+def hot():
+    one, gap = (W - 7 * 6) / 8, 6
+    at = [i * (one + gap) for i in range(8)]
+    clients = [W * (i + 0.5) / 16 for i in range(16)]
+    aim = at[2] + one / 2
+    lines = lambda role, to: [path(f"M{x:.1f} 0C{x:.1f} 12 {to(i, x):.1f} 8 {to(i, x):.1f} 21", role) for i, x in enumerate(clients)]
+    above = lines("line-them", lambda i, x: aim + (i - 7.5) * 1.1)
+    above += [box(x, 23, one, 21, "deep" if i == 2 else "faint") for i, x in enumerate(at)] + [box(aim - 4, 30, 8, 8, "on-deep")]
+    return above, lines("line-ours", lambda i, x: x) + [box(0, 23, W, 21, "ours"), box(W / 2 - 4, 30, 8, 8, "on-ours")]
+
+
+def stall():
+    beat = lambda role, xs: [box(x, 4, 2.4, 34, role) for x in xs] + [box(0, 38, W, 2, role)]
+    every = [i * 7.6 for i in range(40)]
+    return beat("them", [x for x in every if x < 62 or x > 252]), beat("ours", every)
+
+
+def minutes(folder, server):
+    """Five bad minutes, a block for each. Where answered numbers were gone afterwards, that part of it is missing. And the
+    share that was gone in all of them."""
+    out, given, lost, wide, gap = [], 0, 0, 4.6, 6
+    for seed in range(1, 6):
+        bins = {}
+        for line in (folder / f"{server}-{seed}.tsv").read_text().splitlines()[1:]:
+            what, start, _, answered, gone = line.split("\t")
+            if what == "answers":
+                b = bins.setdefault(min(int(start) // 5000, 11), [0, 0])
+                b[0], b[1] = b[0] + int(answered), b[1] + int(gone)
+        out.append([bins[i] for i in range(12)])
+        given, lost = given + sum(b[0] for b in out[-1]), lost + sum(b[1] for b in out[-1])
+    solid, shapes = "ours" if server == "densor" else "them", []
+    for day, bars in enumerate(out):
+        left = day * (12 * wide + gap)
+        shapes.append(box(left, 0, 12 * wide, H, "faint"))
+        edge = [(left + i * wide, gone / answered * H if answered else 0) for i, (answered, gone) in enumerate(bars)]
+        d = f"M{left:.1f} {H}" + "".join(f"V{y:.1f}H{x + wide:.1f}" for x, y in edge) + f"V{H}Z"
+        shapes.append(path(d, solid))
+    return shapes, lost / given
+
+
+# Server, how it was set up, and the name of its files in bench/results/2026-12-28.
+DAYS = [
+    ("densor", "a group of three", "densor"),
+    ("redis", "as it comes, with Sentinels", "redis"),
+    ("redis", "min-replicas-to-write 1", "redis-min"),
+    ("redis", "the same, and WAIT 1 after each write", "redis-wait"),
+    ("valkey", "as it comes, with Sentinels", "valkey"),
+    ("valkey", "min-replicas-to-write 1", "valkey-min"),
+    ("valkey", "the same, and WAIT 1 after each write", "valkey-wait"),
+]
+
+
+def silence(folder, setup):
+    """The longest time without an answer in such a minute, the middle of five."""
+    rows = [l.split() for l in (folder.parent / "days.tsv").read_text().splitlines()]
+    return statistics.median(int(dict(zip(rows[0], r))["longest_gap_ms"]) for r in rows[1:] if r[0] == setup)
+
+
+def moves():
+    def way(back):
+        dots = [box(104 + i * 13, 18.5, 7, 7, "deep") for i in range(1 if back else 0, 7 if back else 6)]
+        head = "M103 11V33L89 22Z" if back else "M197 11V33L211 22Z"
+        return [box(0, 0, 82, H, "them"), box(218, 0, 82, H, "ours"), box(8, 29, 8, 8, "on-them")] + [box(226 + i * 12, 29, 8, 8, "on-ours") for i in range(6)] + dots + [path(head, "deep")]
+
+    return way(False), way(True)
+
+
+def secret():
+    r, cell = random.Random(5), 5.5
+    rain = lambda role, first, last: [box(x * cell, y * cell, cell - 1, cell - 1, role) for x in range(first, last) for y in range(8) if r.random() < 0.52]
+    return rain("them", 0, 27) + [dict(k="t", x=158, y=27, s=13.5, t="card 5105 1051", c="deep")], rain("ours", 0, 54)
+
+
+def locks(built, more, total):
+    one = (W - (total - 1) * 6) / total
+    at = [i * (one + 6) for i in range(total)]
+    mid = lambda x: x + one / 2
+    shut = [path(f"M{mid(x) - 5:.1f} 21V17a5 5 0 0 1 10 0V21", "lock") for x in at] + [box(mid(x) - 6.5, 21, 13, 10, "on-them") for x in at]
+    tick = lambda x: path(f"M{mid(x) - 5:.1f} 22.5l3.6 3.8 6.4 -8", "tick")
+    open_ = [box(x, 0, one, H, "ours") for x in at[:built]] + [tick(x) for x in at[:built]]
+    open_ += [box(x + 0.75, 0.75, one - 1.5, H - 1.5, "plan") for x in at[built:]] + [box(x, H / 2, one, H / 2, "ours") for x in at[built : built + more]]
+    return [box(x, 0, one, H, "them") for x in at] + shut, open_
+
+
+def names(d, cluster, days):
+    def rate(server, test):
+        rows = [l.split("\t") for l in cluster.read_text().splitlines()]
+        return statistics.median(float(r[3]) for r in rows if r[1] == server and r[2] == test)
+
+    mio = lambda v: f"{v / 1e6:.1f}M"
+    event, key = d["value"]("JSON event", "Bytes"), d["value"]("16 at once, all read one key")
+    wait = d["value"]("a Lua script that counts to 100 million")
+    (theirs, share), (ours, none) = minutes(days, "redis"), minutes(days, "densor")
+    assert none == 0
+    # id, name, strips, what the others are called and reach, what Densor reaches, what was measured
+    return [
+        ("shardless", "Shardless", shards(), ("Redis, 8 shards", mio(rate("redis", "p16"))), mio(rate("densor", "p16")), "requests a second on 8 cores"),
+        ("learned-compression", "Learned Compression", record(event["densor"] / event["redis"]), ("Redis", f"{event['redis']:.0f} bytes"), f"{event['densor']:.0f} bytes", "for the same JSON event"),
+        ("hot-key-proof", "Hot-Key Proof", hot(), ("Redis", mio(key["redis"])), mio(key["densor"]), "reads a second of one key"),
+        ("stall-free", "Stall-Free", stall(), ("Redis", f"{wait['redis']:,.0f} ms"), f"{wait['densor']:.1f} ms", "longest wait beside a slow script"),
+        ("zero-loss-failover", "Zero-Loss Failover", (theirs, ours), ("Redis", f"{share * 100:.0f}% lost"), "0 lost", "answered writes, when servers die"),
+        ("reversible-migration", "Reversible Migration", moves(), ("There", "1 command"), "1 command", "420,321 writes meanwhile, 0 lost"),
+        ("quantum-safe-tls", "Quantum-Safe TLS", secret(), ("Classic keys", "opened"), "closed", "when quantum computers arrive"),
+        ("no-paywall", "No Paywall", locks(6, 1, 12), ("Elsewhere", "paid"), "$0", "12 paid features: 6 open, 6 coming"),
+    ]
+
+
+def features(tiles, phone, theme):
+    label = "What Densor does better. " + " ".join(f"{n}: {them[0]} {them[1]}, {'Back' if them[0] == 'There' else 'Densor'} {us}, {what}." for _, n, _, them, us, what in tiles)
+    columns, wide = (2, 600) if phone else (4, 1200)
+    side, gap = (24, 32) if phone else (34, 36)
+    one = (wide - 2 * side - (columns - 1) * gap) / columns
+    name, small, big, foot, step = (27, 21, 29, 20.5, 292) if phone else (26, 17, 27, 16.5, 250)
+    p = Picture(wide, 24 + step * (len(tiles) // columns) + (6 if phone else 0), theme, label)
+    c = p.c
+    p.panel()
+    paint = {"them": c["dim"], "deep": c["soft"], "faint": c["faint"], "ours": c["ink"], "on-them": c["ground"], "on-deep": c["ground"], "on-ours": c["ground"], "back": BACK}
+    stroke = {"line-them": c["dim"], "line-ours": c["ink"], "hole": c["soft"], "plan": c["soft"], "lock": c["ground"], "tick": c["ground"]}
+    k = one / W
+
+    def strip(x, y, shapes):
+        p.add(f'<g transform="translate({x:.1f} {y:.1f}) scale({k:.4f})">')
+        for s in shapes:
+            if s["k"] == "r":
+                if s["c"] in stroke:
+                    p.rect(s["x"], s["y"], s["w"], s["h"], "none", 0, f' stroke="{stroke[s["c"]]}" stroke-width="{1.5 if s["c"] == "plan" else 1}"{" stroke-dasharray=" + chr(34) + "3 3" + chr(34) if s["c"] == "plan" else ""}')
+                else:
+                    p.rect(s["x"], s["y"], s["w"], s["h"], paint[s["c"]])
+            elif s["k"] == "p":
+                if s["c"] in stroke:
+                    p.add(f'<path d="{s["d"]}" fill="none" stroke="{stroke[s["c"]]}" stroke-width="{1.2 if s["c"].startswith("line") else 2.4}"/>')
+                else:
+                    p.add(f'<path d="{s["d"]}" fill="{paint[s["c"]]}"/>')
+            else:
+                p.text(s["x"], s["y"], s["t"], s["s"], paint[s["c"]], weight=600, face=CODE)
+        p.add("</g>")
+
+    for i, (_, title, (above, below), them, us, what) in enumerate(tiles):
+        x, y = side + (i % columns) * (one + gap), 24 + (i // columns) * step
+        p.text(x, y + 30, title, name, weight=720, width=88)
+        y += 48
+        strip(x, y, above)
+        y += H * k + small + 4
+        p.text(x, y, them[0], small, c["soft"])
+        p.text(x + one, y, them[1], small, c["soft"], weight=600, at="end")
+        y += 12
+        strip(x, y, below)
+        y += H * k + big
+        p.text(x, y, "Back" if them[0] == "There" else "Densor", small, weight=640)
+        p.text(x + one, y, us, big, weight=760, width=92, at="end")
+        p.lines(x, y + foot + 8, what, foot, one, foot + 4, even=True, fill=c["soft"])
+    p.save(f"features{'-phone' if phone else ''}-{theme}.svg")
 
 
 # ---------------------------------------------------------------- memory for each kind of data
@@ -445,9 +647,27 @@ def read(folder):
 LOGO = json.loads((HERE / "logo.json").read_text())
 if __name__ == "__main__":
     data = read(sys.argv[1])
+    results = ROOT / "bench/results"
+    folder = results / "2026-12-28/days"
+    tiles = names(data, results / "2026-12-27-2/cluster.tsv", folder)
+    (ROOT / "site/src/data/features.json").write_text(
+        json.dumps(
+            dict(
+                tiles=[dict(id=i, name=n, above=s[0], below=s[1], them=t, ours=o, what=w) for i, n, s, t, o, w in tiles],
+                days=[
+                    dict(server=s, setup=how, shapes=shapes, gone=round(share, 5), silence=silence(folder, file))
+                    for s, how, file in DAYS
+                    for shapes, share in [minutes(folder, file)]
+                ],
+            ),
+            separators=(",", ":"),
+        )
+        + "\n"
+    )
     for phone in (False, True):
         pieces(data, phone)
         for theme in THEMES:
+            features(tiles, phone, theme)
             one_key(data, phone, theme)
             memory(data, phone, theme)
             speed(data, phone, theme)

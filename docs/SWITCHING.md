@@ -1,6 +1,6 @@
 # Switching to Densor
 
-Your client library, your commands, your settings file and your data stay. The address in your configuration changes.
+This is Reversible Migration, step by step. Your client library, your commands, your settings file and your data stay. The address in your configuration changes.
 
 Everything called "works" on this page was tried on 27 and 28 December 2026 with the real program of the other side: all types
 of data, copied while it ran, and every key compared, on the way over and on the way back. You can repeat it with the server
@@ -28,25 +28,28 @@ The list of commands and the differences are in [COMPATIBILITY.md](COMPATIBILITY
 | [Garnet, Kvrocks](#garnet-and-kvrocks) | next | | |
 | [Hazelcast, Ignite, Aerospike, ScyllaDB](#products-with-a-protocol-of-their-own) | planned, and the application changes | | |
 
-## Look before you decide
+## Preflight Check
 
 ```sh
 densor-server --check 10.0.0.5:6379                # --user NAME, --pass and --tls as your server needs them
 ```
 
-This connects to the server you have, reads for some seconds and changes nothing there. From a trial with Valkey 9.2.2:
+This connects to the server you have, reads for some seconds and changes nothing there. For a Valkey with a million JSON events
+it took [1.2 seconds](../bench/results/2026-12-28/check.txt):
 
 ```
-Valkey 9.2.2 at 10.0.0.5:6379, 315,501 keys
+Valkey 9.2.2 at 10.0.0.5:6379, 1,000,000 keys
 
-Commands   18 different ones used since its start, 1 missing
-           here: hotkeys|get (1 call)
-Data       string 79%, hash 15%, list 1%, set 1%, zset 1%,
-           stream under 1%, all of the 20,001 tried can move
-Memory     …
-Functions  1 library, it loads
-Settings   2 without effect here: rdma-completion-vector,
-           rdma-rx-size
+Commands   4 different ones used since its start, all of
+           them work here
+Data       string 100%, all of the 20,001 tried can move
+Memory     556 bytes a key there, 158 here
+           531 MB there becomes 151 MB
+           (estimated from 20,001 of your 1,000,000 keys,
+           repeated with other names. In use there with
+           everything: 548 MB)
+Settings   3 without effect here: rdma-completion-vector,
+           rdma-port, rdma-rx-size
 
 Next: densor-server --port 6380 --replicaof 10.0.0.5 6379
 ```
@@ -169,7 +172,7 @@ in the same form.
 Dragonfly does not serve replicas of other makers, and follows them itself. So there are two ways to Densor, and the way back
 is the same for both.
 
-**While it runs:** Densor takes its place and fetches the data, as [described below](#change-the-address-first-the-data-follows).
+**While it runs:** Densor takes its place and fetches the data, as [described below](#warm-takeover).
 Nobody waits longer than it takes to fetch a key.
 
 **With a file,** when you want to compare everything before the first client comes:
@@ -279,9 +282,9 @@ valkey-cli -h 10.0.0.6 -p 6380 dbsize                            # must fit the 
 ```
 
 We have not tried it with a file from these two services yet. What changed between the export and the switch is missing,
-which is fine for a cache. For everything else see [the next part](#change-the-address-first-the-data-follows).
+which is fine for a cache. For everything else see [the next part](#warm-takeover).
 
-## Change the address first, the data follows
+## Warm Takeover
 
 For a server that lets nobody follow it. This needs only its normal commands, such as `SCAN`, `DUMP` and `PTTL`:
 
