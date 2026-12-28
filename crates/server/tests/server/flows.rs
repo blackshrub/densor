@@ -189,7 +189,9 @@ fn news_follow_a_long_reply() {
         }
         until("the news wait", || {
             let list = list();
-            let waits: usize = list.split(" omem=").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+            // The first 16 KB of what waits stand in a field of their own.
+            let of = |k| list.split(k).nth(1).unwrap().split(' ').next().unwrap().parse::<usize>().unwrap();
+            let waits = of(" obl=") + of(" omem=");
             assert!(waits < 50 * size + 1_000_000, "{list}");
             waits >= 50 * size
         });
