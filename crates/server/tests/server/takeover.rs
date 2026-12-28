@@ -703,12 +703,13 @@ fn without_the_pause_no_key_comes() {
     c.ask(&["set", "k", "v"]);
     assert_eq!(c.ask(&["acl", "setuser", "reader", "on", ">pw", "~*", "&*", "+@all", "-client|pause"]), "OK");
     let new = takes(&old, &["--takeover-pause-writes", "yes", "--masteruser", "reader", "--masterauth", "pw"]);
-    let mut c = new.client();
+    let (mut c, start) = (new.client(), Instant::now());
     for _ in 0..40 {
         let e = c.ask(&["get", "k"]);
-        assert!(e.contains("its writes do not wait there"), "{e}");
+        assert!(e.contains("refuses: its writes do not wait there: NOPERM"), "{e}");
         sleep(Duration::from_millis(10));
     }
+    assert!(start.elapsed().as_secs() < 30, "nobody has to wait for an answer that is known");
     assert_ne!(new.info("takeover_state"), "done");
 }
 /// Two servers that have nothing to do with each other.

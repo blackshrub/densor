@@ -101,7 +101,7 @@ static KNOWN: Mutex<Vec<Address>> = Mutex::new(vec![]);
 type Known = &'static Mutex<Vec<Address>>;
 const PAUSE_WRITES: &str = "takeover-pause-writes";
 /// Whether the writes there wait, or why not.
-static HELD: Mutex<Result<(), String>> = Mutex::new(Err(String::new()));
+static HELD: Mutex<Result<(), (ErrorKind, String)>> = Mutex::new(Err((ErrorKind::TimedOut, String::new())));
 /// Gets the place of a key in the list, what was wrong with it, and whether more is here already.
 type Done<'a> = &'a mut dyn FnMut(usize, Option<String>, bool);
 fn source() -> Result<Option<Source>, String> {
@@ -367,10 +367,15 @@ fn hold() {
             last = all.as_ref().map_or(last, |l| l.clone());
             // One that does not answer is no reason to leave the others alone.
             let r = all.and_then(|l| l.iter().map(|x| pause(x).map(drop)).fold(Ok(()), |a, b| a.and(b)));
-            let r = r.map_err(|e| format!("its writes do not wait there: {e}"));
+            let r = r.map_err(|e| {
+                let (kind, why) = (e.kind(), e.to_string());
+                // Whoever waits for a key hears of it at once when waiting does not help.
+                let kind = if passes(&why) { ErrorKind::TimedOut } else { kind };
+                (kind, format!("its writes do not wait there: {why}"))
+            });
             let mut held = HELD.lock().unwrap();
             match r {
-                Err(e) if held.is_ok() => trouble("The other server may take writes again", e),
+                Err((_, e)) if held.is_ok() => trouble("The other server may take writes again", e),
                 r => *held = r,
             }
             if held.is_ok() {
@@ -384,7 +389,7 @@ fn hold() {
 /// Nothing is read before the writes there wait, if they shall.
 fn held() -> Result<(), Error> {
     let on = srv().config.on(PAUSE_WRITES);
-    if on { HELD.lock().unwrap().clone().map_err(|e| Error::new(ErrorKind::TimedOut, e)) } else { Ok(()) }
+    if on { HELD.lock().unwrap().clone().map_err(|(kind, e)| Error::new(kind, e)) } else { Ok(()) }
 }
 fn open() -> Result<Link, Error> {
     held()?;
