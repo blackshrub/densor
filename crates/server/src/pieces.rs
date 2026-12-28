@@ -14,7 +14,7 @@ use std::time::Duration;
 const WINDOW: usize = 32 << 10;
 /// So many fields are asked for at once.
 const FIELDS: usize = 1000;
-/// So many times keys are read again that changed meanwhile, before each of them comes alone.
+/// So many times keys are read again that changed meanwhile: all of them, and then each alone.
 const TRIES: usize = 3;
 
 /// The value and its end, 0 for never. None: there is no such key. Or why it cannot come.
@@ -86,13 +86,26 @@ impl Way {
 /// Reads these keys of the database that is selected there.
 pub fn read(w: &mut Wire, keys: &[&[u8]], way: Way) -> Result<Vec<Got>, Error> {
     for _ in 0..TRIES {
-        if let Some(l) = attempt(w, keys, way)? {
-            return Ok(l);
+        if w.alone {
+            break;
+        }
+        match attempt(w, keys, way) {
+            // In a cluster Garnet watches keys of one slot only.
+            Err(e) if e.to_string().starts_with("CROSSSLOT") => w.alone = true,
+            r => {
+                if let Some(l) = r? {
+                    return Ok(l);
+                }
+            }
         }
     }
     let one = |k: &&[u8]| {
-        let got = attempt(w, &[*k], way)?.and_then(|mut l| l.pop());
-        Ok(got.unwrap_or_else(|| Err("it changes again and again".into())))
+        for _ in 0..TRIES {
+            if let Some(got) = attempt(w, &[*k], way)?.and_then(|mut l| l.pop()) {
+                return Ok(got);
+            }
+        }
+        Ok(Err("it changes again and again".into()))
     };
     keys.iter().map(one).collect()
 }
@@ -147,6 +160,13 @@ fn attempt(
         parts.iter().for_each(|p| q.add(p));
         all.push((kind, end, parts.len()));
     }
+    // The end of the transaction goes with them when nothing else has to be asked.
+    let asks = |kind: &str| kind == "stream" || kind == "hash" && may_end || kind == "zset" && members;
+    let early = !still && !all.iter().any(|x| asks(&x.0));
+    let end = |q: &mut Batch| [b"MULTI", &b"EXEC"[..]].iter().for_each(|c| q.add(&[c]));
+    if early {
+        end(&mut q);
+    }
     let mut l = q.run(w, wait)?;
     let mut got: Vec<Got> = vec![];
     for (kind, end, n) in all {
@@ -188,11 +208,12 @@ fn attempt(
             _ => {}
         }
     }
-    if !still {
-        q.add(&[b"MULTI"]);
-        q.add(&[b"EXEC"]);
+    if !early {
+        if !still {
+            end(&mut q);
+        }
+        l = q.run(w, wait)?;
     }
-    let mut l = q.run(w, wait)?;
     for m in more {
         let a = l.next().ok_or(ErrorKind::InvalidData)?;
         let (More::Ends(i, ..) | More::Members(i) | More::Consumers(i, _) | More::Pending(i, _)) = m;

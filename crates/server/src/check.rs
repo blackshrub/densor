@@ -690,9 +690,10 @@ fn look(w: &Wish) -> Result<(String, i32), String> {
         p.say("", &format!("{} keys above 1 MB not tried, so that the server does not have to wait", count(large)));
     }
     if s.places > 0 {
-        let some =
-            format!("{} sorted sets look like those of GEOADD, which Garnet keeps in another way.", count(s.places));
-        p.say("Positions", &format!("{some} Give patterns for their names, or a name that does not exist"));
+        let some = if s.places == 1 { "1 sorted set looks".into() } else { count(s.places) + " sorted sets look" };
+        let what = "like those of GEOADD, which Garnet keeps in another way. Name them in garnet-geo-keys, or a key that \
+                    does not exist if none of them is one";
+        p.say("Positions", &format!("{some} {what}"));
     }
     let numbers = one && used.iter().any(|x| x.0 == "select");
     if one {
@@ -701,7 +702,7 @@ fn look(w: &Wish) -> Result<(String, i32), String> {
     }
 
     // ---- memory
-    let n = s.moved();
+    let (n, disk) = (s.moved(), product == "Kvrocks");
     if n < FEW {
         p.say("Memory", &format!("too few keys for a number: {}", count(n)));
     } else {
@@ -712,7 +713,8 @@ fn look(w: &Wish) -> Result<(String, i32), String> {
             format!("{} of your {} keys", count(n), if counted { count(total) } else { "unknown number of".into() });
         match (!s.untold).then_some(s.there as f64 / n as f64).or(all) {
             Some(there) => {
-                let each = format!("{there:.0} bytes a key there, {here:.0} here");
+                let (on, within) = if disk { (" on its disk", " in memory") } else { ("", "") };
+                let each = format!("{there:.0} bytes a key there{on}, {here:.0} here{within}");
                 let (a, b) = (size(there * total as f64), size(here * total as f64));
                 p.say("Memory", &each);
                 if counted {
@@ -721,12 +723,20 @@ fn look(w: &Wish) -> Result<(String, i32), String> {
             }
             None => p.say("Memory", &format!("{here:.0} bytes a key here, not visible there")),
         }
+        if disk {
+            // It does not count what was not written to a file yet.
+            let all = space.iter().flatten().find(|x| x.0 == "used_db_size").and_then(|x| x.1.parse().ok());
+            let all = all.filter(|b| *b >= 1e6).map(|b| format!(", {} of it with everything", size(b)));
+            let all = all.unwrap_or_default();
+            p.say("", &format!("Kvrocks keeps its data on disk{all}. Here all of it has to fit into memory"));
+        }
         let how = match fact("used_memory").parse::<f64>() {
+            _ if disk => String::new(),
             Ok(_) if s.untold => ". There: all memory divided by all keys".into(),
             Ok(b) => format!(". In use there with everything: {}", size(b)),
             Err(_) => String::new(),
         };
-        let first = if product == "Kvrocks" { ", the first in its order" } else { "" };
+        let first = if disk { ", the first in its order" } else { "" };
         let often = if full > n { ", repeated with other names" } else { "" };
         p.say("", &format!("(estimated from {sample}{first}{often}{how})"));
     }

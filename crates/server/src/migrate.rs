@@ -88,6 +88,8 @@ pub(crate) struct Wire {
     s: Stream,
     /// The database that is selected there.
     pub db: Option<i64>,
+    /// It watches keys of one slot only, see `pieces`.
+    pub alone: bool,
     b: Vec<u8>,
     at: usize,
     used: u64,
@@ -112,7 +114,7 @@ impl Wire {
         Ok(Wire::over(Stream::new(s, tls.then(|| host.to_string()).as_ref())?))
     }
     pub(crate) fn over(s: Stream) -> Wire {
-        Wire { s, db: None, b: vec![], at: 0, used: 0 }
+        Wire { s, db: None, alone: false, b: vec![], at: 0, used: 0 }
     }
     /// Sends commands. Their answers are read one by one.
     pub(crate) fn send(&mut self, b: &[u8], wait: Duration) -> Result<(), Error> {

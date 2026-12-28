@@ -163,6 +163,7 @@ fn kvrocks_has_one_database_for_all_numbers() {
         "1 of 1 hyperloglog keys: this server gives nobody the contents",
         "1 of 1 ReJSON-RL keys: its type is ReJSON-RL, which does not exist here",
         "Databases Kvrocks has one for all numbers of SELECT",
+        "Here all of it has to fit into memory",
         "docs/SWITCHING.md, for what cannot move",
     ] {
         assert!(code == 1 && t.contains(part), "{part} is missing: {t}");
