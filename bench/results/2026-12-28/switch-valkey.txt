@@ -1,0 +1,3 @@
+Valkey 9.2.2 to Densor and back (/root/densor/bench/servers/valkey-server)
+over  105,228 answered writes, lost 0, twice or out of order 0. 1,824 keys compared, different 0. Longest wait 49 ms, errors: READONLY
+back  107,261 answered writes, lost 0, twice or out of order 0. 1,832 keys compared, different 0. Longest wait 3 ms, errors: READONLY

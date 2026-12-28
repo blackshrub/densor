@@ -179,6 +179,41 @@ Less is better.
 
 <!-- /measured -->
 
+## Measured on 28 December
+
+`bench/days.sh` repeats it. Three servers each, and [five minutes](../bench/results/2026-12-28) in which one of them is killed,
+stops or loses its network about eleven times a minute. Of these 9 lines Densor is ahead in 8 and level in 1.
+
+### Servers are killed, stand still, are cut off: answered writes that are gone, for each million
+
+Less is better.
+
+| | Against the best | Densor | Redis | Valkey | KeyDB | Redict |
+|---|---|--:|--:|--:|--:|--:|
+| settings as they come | **ahead** | **0** | 189,550 | 86,116 | 52,234 | 46,891 |
+| `min-replicas-to-write 1` | **ahead** | **0** | 21,660 | 66,930 |  |  |
+| the same, and `WAIT 1` after each change | tie | 0 | 0 | 0 |  |  |
+
+### The same days: answers that are older than one before, for each million
+
+Less is better.
+
+| | Against the best | Densor | Redis | Valkey | KeyDB | Redict |
+|---|---|--:|--:|--:|--:|--:|
+| settings as they come | **ahead** | **0** | 207,349 | 257,959 | 156,136 | 139,989 |
+| `min-replicas-to-write 1` | **ahead** | **0** | 64,354 | 200,110 |  |  |
+| the same, and `WAIT 1` after each change | **ahead** | **0** | 116 | 163 |  |  |
+
+### The same days: longest time without an answer, milliseconds
+
+Less is better.
+
+| | Against the best | Densor | Redis | Valkey | KeyDB | Redict |
+|---|---|--:|--:|--:|--:|--:|
+| settings as they come | **ahead** 2.09x | **1,510** | 3,153 | 3,752 | 3,749 | 3,214 |
+| `min-replicas-to-write 1` | **ahead** 10x | **1,510** | 21,492 | 15,460 |  |  |
+| the same, and `WAIT 1` after each change | **ahead** 10x | **1,510** | 15,791 | 21,499 |  |  |
+
 ## Shown by a test in this repository
 
 `cargo test --release -p densor-server --test server NAME` runs one of them.
@@ -218,8 +253,8 @@ In this order. These have no test for both sides yet, or no result that may be c
 - Cluster: joining a cluster of Redis or Valkey, and leaving it again.
 - Speed, memory and behaviour against Aerospike, Hazelcast, Apache Ignite and ScyllaDB.
 - Hit rate with the requests of real caches and the same limit for memory.
-- Time until another server takes over when the leader dies, and writes that are lost then. The test is there for Densor,
-  Valkey and Redis (`bench/faults.sh`), its numbers come with the next run on the rented machine.
+- Speed of writes that a second server confirms, with every number of threads for Redis and `WAIT`.
+- 500 million records in one server on a machine with 128 GB, with the memory guard.
 - Scripts that run on many cores at once.
 - The load on another machine, over a real network.
 - 72 hours of load with failures on purpose.

@@ -1,0 +1,15 @@
+keys=1000000 secs=1.23
+Valkey 9.2.2 at 127.0.0.1:7001, 1,000,000 keys
+
+Commands   4 different ones used since its start, all of
+           them work here
+Data       string 100%, all of the 20,001 tried can move
+Memory     556 bytes a key there, 158 here
+           531 MB there becomes 151 MB
+           (estimated from 20,001 of your 1,000,000 keys,
+           repeated with other names. In use there with
+           everything: 548 MB)
+Settings   3 without effect here: rdma-completion-vector,
+           rdma-port, rdma-rx-size
+
+Next: densor-server --port 6380 --replicaof 127.0.0.1 7001

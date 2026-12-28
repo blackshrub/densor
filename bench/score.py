@@ -126,10 +126,15 @@ def bad(value):
     return [(words, {s: value(mine) for s in NAMES if (mine := of(s, end))}) for end, words in SETUPS.items()]
 
 
-share = lambda what, of: lambda mine: sum(number(r[c]) for r in mine for c in what) * 1e6 / sum(number(r[of]) for r in mine)
-group("Servers are killed, stand still, are cut off: answered changes that are gone, for each million", "less", "gone",
-      bad(share(["lost", "counter_lost"], "answered")))
-group("The same days: answers that are older than one before, for each million", "less", "gone", bad(share(["old_answers"], "reads")))
+def vanished(mine):
+    """Every answered write added a number of its own. The timelines say how many of these were there at the end."""
+    seen = [r for d in mine for r in rows(f"days/{d['setup']}-{d['seed']}.tsv") if r["what"] == "answers"]
+    return sum(number(r["gone"]) for r in seen) * 1e6 / sum(number(r["answered"]) for r in seen)
+
+
+group("Servers are killed, stand still, are cut off: answered writes that are gone, for each million", "less", "gone", bad(vanished))
+group("The same days: answers that are older than one before, for each million", "less", "gone",
+      bad(lambda mine: sum(number(r["old_answers"]) for r in mine) * 1e6 / sum(number(r["reads"]) for r in mine)))
 group("The same days: longest time without an answer, milliseconds", "less", "ms",
       bad(lambda mine: statistics.median(number(r["longest_gap_ms"]) for r in mine)))
 
