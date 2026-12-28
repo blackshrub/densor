@@ -1101,6 +1101,31 @@ fn a_key_that_comes_during_a_long_request_keeps_its_end() {
     assert_eq!(slow.answer().unwrap(), "done");
     assert_eq!(c.ask(&["exists", "k"]), "1");
 }
+/// A command may give the lock of its keys back before it ends. Whoever reads them then, without a lock, must not wait.
+#[test]
+fn a_key_can_be_read_after_every_long_command() {
+    // Nobody sees a change here that the disk does not have.
+    let s = Server::start(&["--appendonly", "yes", "--appendfsync", "always"]);
+    let mut c = s.client();
+    let fill = "for i = 1, 20 do redis.call('sadd', 'few', i) end
+    for i = 1, 12000 do redis.call('sadd', 'many', i) redis.call('zadd', 'ranks', i, i) end";
+    c.ask(&["eval", fill, "0"]);
+    let more = "for i = 1, 12000 do redis.call('sadd', 'few', i) end";
+    for l in [
+        &["sort", "few"][..],
+        &["sort", "many"],
+        &["sort", "ranks", "alpha", "desc"],
+        &["sort", "many", "store", "many"],
+        &["eval", more, "0"],
+        &["sunionstore", "few", "few"],
+        &["zunionstore", "ranks", "1", "ranks"],
+    ] {
+        c.ask(l);
+        for k in ["few", "many", "ranks"] {
+            assert_eq!(c.ask(&["ttl", k]), "-1", "after {l:?}");
+        }
+    }
+}
 /// Whoever has seen the reply to QUIT can count on it that nobody finds that client any more.
 #[test]
 fn nobody_finds_a_client_after_quit() {

@@ -99,6 +99,8 @@ pub struct Thread {
     locks: Vec<(u32, u32)>,
     held: Held,
     writes: bool,
+    /// Whoever reads without a lock waits until they are given back.
+    hides: bool,
     pub places: Vec<Place>,
     /// Keys that changed and that a client waits for.
     pub ready: VecDeque<(u32, Vec<u8>)>,
@@ -171,6 +173,7 @@ impl Thread {
             locks: vec![],
             held: Held::default(),
             writes: false,
+            hides: false,
             places: vec![],
             ready: VecDeque::new(),
             serving: false,
@@ -403,7 +406,7 @@ impl Ctx<'_> {
     pub fn release(&mut self) {
         let t = &mut *self.t;
         if self.held && t.depth == 0 && !t.open && !t.alone() {
-            self.s.unlock_all(&t.locks, t.writes, t.locks.len() > 1);
+            self.s.unlock_all(&t.locks, t.writes, t.hides);
             t.locks.clear();
             self.held = false;
         }
@@ -425,7 +428,7 @@ impl Ctx<'_> {
         let seen = self.traces(keys);
         let one = |k: &&[u8]| self.db.hold(&self.db.head(self.s, &self.key(k), self.at, true)?);
         let held = keys.iter().filter_map(one).collect();
-        self.s.unlock_all(&t.locks, t.writes, t.locks.len() > 1);
+        self.s.unlock_all(&t.locks, t.writes, t.hides);
         self.held = false;
         Some(Apart { seen, held })
     }
@@ -437,7 +440,7 @@ impl Ctx<'_> {
         if !t.writes {
             t.locks.clear();
         } else {
-            self.s.lock_all(t.id, &t.locks, true, t.locks.len() > 1);
+            self.s.lock_all(t.id, &t.locks, true, t.hides);
             t.look_at_feed();
             // Another database may have this number now.
             self.db = self.s.db(self.me.db);
@@ -1007,7 +1010,7 @@ fn run<const ONE: bool>(t: &mut Thread, me: &mut Client, cmd: &'static Command, 
         Need::Nothing => {}
         Need::World => t.world = Some(sv.store.epochs.stop_world(t.id)),
         _ => {
-            t.writes = need == Need::Writer;
+            (t.writes, t.hides) = (need == Need::Writer, hide);
             if ONE || !t.open {
                 sv.store.lock_all(t.id, &t.locks, t.writes, hide);
             }
