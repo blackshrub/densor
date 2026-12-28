@@ -153,9 +153,10 @@ Names as in the suite, with what the test expected to see.
 | | replica can handle EINTR if use diskless load | the software watchdog |
 | | diskless loading short read | passes on most runs |
 | | BLMOVE (right, right) replication, when blocking against empty list, and the same with a list that exists | a counter that the replica raises a moment after the change. Passes on most runs |
+| | Diskless load swapdb (async_loading), and the end of the file after it | a replica that `EXEC` disconnects comes back only when `EXEC` is over. Here it can be back sooner, and then gets only what it missed. Passes on most runs |
 | `integration/corrupt-dump` | valid zipped hash header, dup records; hash empty zipmap; string length overflows the allocation size; LZF string length overflows the allocation size | other words in the log. The damaged data is refused |
 | | Can't start src/valkey-server | a start with a damaged file, which Densor refuses |
-| `integration/shutdown` | Shutting down master waits for replica then aborted | an order between three connections. Passes on most runs |
+| `integration/shutdown` | Shutting down master waits for replica then aborted, and then fails | an order between three connections. Passes on most runs |
 | `integration/rdb` | Test child sending info | a child process that reports |
 | `integration/logging` | Server is able to generate a stack trace on selected systems | the name of a C function |
 | `integration/valkey-cli` | Test command-line hinting, latest server | the options of 7.2 for `ZRANGE`. `XX` came with Valkey 9.2 |
