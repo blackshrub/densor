@@ -705,3 +705,49 @@ fn hidden_databases() {
     }
     assert!(there(seen, "new", 5000) && s.db_if(hidden).is_none());
 }
+
+/// Who waits for the lock of a segment in order to write keeps new readers out of it. When the databases change their
+/// places meanwhile it goes to another segment, and nobody would ever let readers into this one again.
+#[test]
+fn a_writer_that_goes_elsewhere_keeps_nobody_out() {
+    let s = Store::new(3, 2, 1 << 30, false);
+    let seg = 5;
+    let held = AtomicBool::new(false);
+    std::thread::scope(|x| {
+        x.spawn(|| {
+            s.epochs.enter(0);
+            let g = &s.db(0).segments()[seg];
+            g.lock_shared();
+            held.store(true, SeqCst);
+            while !s.epochs.stopping() {
+                std::thread::yield_now();
+            }
+            // The writer sees it too, and gives up its place.
+            std::thread::sleep(Duration::from_millis(50));
+            g.unlock_shared();
+            s.epochs.leave(0);
+        });
+        x.spawn(|| {
+            while !held.load(SeqCst) {
+                std::thread::yield_now();
+            }
+            s.epochs.enter(1);
+            let one = [(0, seg as u32)];
+            s.lock_all(1, &one, true, true);
+            s.unlock_all(&one, true, true);
+            s.epochs.leave(1);
+        });
+        while !held.load(SeqCst) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let world = s.epochs.stop_world(2);
+        s.swap(0, 1);
+        drop(world);
+    });
+    for n in 0..2 {
+        let g = &s.db(n).segments()[seg];
+        assert!(g.try_lock_shared(), "nobody can read in database {n} any more");
+        g.unlock_shared();
+    }
+}

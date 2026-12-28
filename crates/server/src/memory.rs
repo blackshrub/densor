@@ -220,8 +220,8 @@ pub fn report() -> Report {
     let log = sv.log.bytes();
     let backlog = sv.feed.bytes().saturating_sub(log);
     let scripts = script::memory().iter().sum::<u64>();
-    let index: usize = (0..sv.store.dbs()).filter_map(|n| sv.store.db_if(n)).map(index).sum();
-    let overhead = start + clients + replicas + backlog + log + scripts + index as u64;
+    let index = sv.store.sum(|d| index(d) as u64);
+    let overhead = start + clients + replicas + backlog + log + scripts + index;
     Report {
         used,
         work,

@@ -152,7 +152,7 @@ pub fn start() -> Result<(), String> {
     if source()?.is_none() {
         return Ok(());
     }
-    if (0..sv.store.dbs()).any(|n| sv.store.db_if(n).is_some_and(|d| d.len() > 0)) {
+    if sv.store.keys() > 0 {
         // Keys that were removed here would come back.
         return Err("there is data here already. Remove the setting when all data has moved, or start with an empty \
                     folder"

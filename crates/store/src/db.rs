@@ -11,7 +11,7 @@ use crate::snap::Snapshots;
 use crate::value::{Form, Text, Typed, Value, View};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Longest key.
 pub const KEY_MOST: usize = 1 << 20;
@@ -104,6 +104,19 @@ pub struct Store {
     pub evict: crate::evict::State,
 }
 
+/// Held by a thread that adds something up over all databases, for which it needs no turn.
+static SUMS: RwLock<()> = RwLock::new(());
+impl Drop for Db {
+    /// It is in no list any more. Whoever found it there before is still in the middle of a sum.
+    fn drop(&mut self) {
+        drop(SUMS.write());
+    }
+}
+fn sum(l: &[AtomicPtr<Db>], f: impl Fn(&Db) -> u64) -> u64 {
+    let _g = SUMS.read();
+    // SAFETY: see `Drop`.
+    l.iter().filter_map(|p| unsafe { p.load(Acquire).as_ref() }).map(f).sum()
+}
 /// A database that was emptied. Threads free it next to each other, a few segments at a time.
 pub(crate) struct Dead {
     /// Counts them.
@@ -235,12 +248,14 @@ impl Store {
     }
     #[inline(always)]
     pub fn db(&self, n: usize) -> &Db {
+        debug_assert!(self.epochs.may_look(), "a database outside of a turn");
         let p = self.dbs[n].load(Acquire);
         // SAFETY: a database is freed only after every thread has started a newer turn.
         if p.is_null() { self.make_db(n) } else { unsafe { &*p } }
     }
     /// The database if anything was ever stored in it.
     pub fn db_if(&self, n: usize) -> Option<&Db> {
+        debug_assert!(self.epochs.may_look(), "a database outside of a turn");
         // SAFETY: as above.
         unsafe { self.dbs[n].load(Acquire).as_ref() }
     }
@@ -284,6 +299,7 @@ impl Store {
         }
     }
     pub fn owner(&self, id: u32) -> Option<&Db> {
+        debug_assert!(self.epochs.may_look(), "a database outside of a turn");
         // SAFETY: as in `db`.
         unsafe { self.owners[id as usize % OWNERS].load(Acquire).as_ref() }.filter(|d| d.id == id)
     }
@@ -334,10 +350,30 @@ impl Store {
     }
     /// Bytes of the segments of all databases, which the allocator does not know.
     pub fn touched(&self) -> u64 {
-        (0..self.dbs.len()).filter_map(|n| self.db_if(n)).map(|d| d.touched() as u64).sum()
+        sum(&self.dbs, |d| d.touched() as u64)
     }
     pub fn live(&self) -> u64 {
-        self.owners.iter().filter_map(|o| unsafe { o.load(Acquire).as_ref() }).map(|d| d.live()).sum()
+        sum(&self.owners, Db::live)
+    }
+    /// The sum over the databases that clients see. Who asks needs no turn.
+    pub fn sum(&self, f: impl Fn(&Db) -> u64) -> u64 {
+        sum(&self.dbs[..self.dbs()], f)
+    }
+    pub fn keys(&self) -> u64 {
+        self.sum(|d| d.len() as u64)
+    }
+    /// Keys of each database, and how many of them end by themselves. Who asks needs no turn.
+    pub fn sizes(&self) -> Vec<[u64; 2]> {
+        (0..self.dbs())
+            .map(|n| {
+                let one = &self.dbs[n..=n];
+                [sum(one, |d| d.len() as u64), sum(one, |d| d.timed() as u64)]
+            })
+            .collect()
+    }
+    /// Whether a walk through a database that has come to this place has seen the whole segment of a key.
+    pub fn passed(&self, cursor: u64, h: u64) -> bool {
+        h >> (64 - self.bits) < cursor >> (31 - self.bits)
     }
 
     // ---- locks
@@ -351,6 +387,10 @@ impl Store {
                 let (db, seg) = (self.db(db as usize), seg as usize);
                 while !if write { db.try_lock(self, seg, hide, true) } else { db.segs[seg].try_lock_shared() } {
                     if self.epochs.stopping() {
+                        // The databases may change their places now, and then nobody comes for this lock again.
+                        if write {
+                            db.segs[seg].waits_no_more();
+                        }
                         self.unlock_all(&locks[..i], write, hide);
                         self.epochs.step_aside(me);
                         continue 'again;
@@ -1058,10 +1098,6 @@ impl Db {
             worked(8);
         }
         0
-    }
-    /// Whether a walk that has come to this place has seen the whole segment of a key.
-    pub fn passed(&self, cursor: u64, h: u64) -> bool {
-        self.seg_of(h) < (cursor >> (31 - self.bits)) as usize
     }
     /// All records of some segments. Each segment is locked while it is walked.
     pub fn each(&self, s: &Store, segs: std::ops::Range<usize>, mut f: impl FnMut(&Rec)) {

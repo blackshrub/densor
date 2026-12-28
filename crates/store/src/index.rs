@@ -330,6 +330,10 @@ impl Segment {
         let add = WRITER + if hide { HIDDEN } else { 0 };
         self.word.compare_exchange(w, (w & !WAITING) + add, SeqCst, Relaxed).is_ok()
     }
+    /// Who gives up after `try_lock` with `again` lets new readers in. Others that wait for the lock say so once more.
+    pub fn waits_no_more(&self) {
+        self.word.fetch_and(!WAITING, Relaxed);
+    }
     #[inline(always)]
     pub fn try_lock_shared(&self) -> bool {
         let w = self.word.load(Relaxed);

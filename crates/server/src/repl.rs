@@ -390,7 +390,7 @@ pub fn begin(t: &mut Thread, past: Option<&Past>) {
     let follows = sv.has(gate::REPLICA);
     // Nobody heard which keys had to go while the data was loaded: who has them still gets everything again.
     let past = past.filter(|_| follows || sv.sum(|s| &s.evicted) == 0);
-    if sv.group.on() && (0..sv.store.dbs()).any(|n| sv.store.db(n).len() > 0) {
+    if sv.group.on() && sv.store.keys() > 0 {
         sv.group.brings(past.map(|p| &p.id[..]));
     }
     if let Some(p) = past {
@@ -406,7 +406,7 @@ pub fn begin(t: &mut Thread, past: Option<&Past>) {
     } else {
         // What was told while the data was loaded is of no use to anybody.
         no_more(feed::COPY);
-        if sv.group.on() && sv.feed.position() == 0 && (0..sv.store.dbs()).any(|n| sv.store.db(n).len() > 0) {
+        if sv.group.on() && sv.feed.position() == 0 && sv.store.keys() > 0 {
             // Whoever has nothing yet stands at the start of the stream. It has to see that this is another place.
             sv.feed.restart(1);
         }

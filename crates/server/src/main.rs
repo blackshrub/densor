@@ -376,6 +376,7 @@ fn run(c: config::Config) {
         if let Err(e) = mirror::start() {
             stop(&format!("mirror: {e}"));
         }
+        sv.store.epochs.watch();
         sv.gate(server::gate::LOADING, false);
         if sv.has(server::gate::REPLICA) {
             link::start();

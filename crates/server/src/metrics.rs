@@ -309,8 +309,7 @@ fn group<'a>(o: &mut Out, get: &dyn Fn(&str) -> &'a str) {
     }
 }
 fn keys(o: &mut Out) {
-    let s = &srv().store;
-    let all: Vec<_> = (0..s.dbs()).map(|n| s.db_if(n).map_or([0, 0], |d| [d.len() as u64, d.timed() as u64])).collect();
+    let all = srv().store.sizes();
     let help = ["Keys of each database.", "Keys of each database that end by themselves."];
     for (i, name) in ["redis_db_keys", "redis_db_keys_expiring"].into_iter().enumerate() {
         o.metric(name, false, help[i]);

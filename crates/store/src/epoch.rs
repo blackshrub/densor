@@ -27,6 +27,8 @@ pub struct Epochs {
     stopper: Mutex<()>,
     /// Threads in the middle of a command that takes long.
     long: AtomicU32,
+    /// See `watch`.
+    watched: AtomicBool,
 }
 /// Why a thread has time for something else, and what that may be.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -112,7 +114,16 @@ impl Epochs {
             urgent: AtomicBool::new(false),
             stopper: Mutex::new(()),
             long: AtomicU32::new(0),
+            watched: AtomicBool::new(false),
         }
+    }
+    /// From now on several threads work here. Builds for tests end when one of them looks at something that others may
+    /// free without being in a turn.
+    pub fn watch(&self) {
+        self.watched.store(true, SeqCst);
+    }
+    pub(crate) fn may_look(&self) -> bool {
+        !self.watched.load(Relaxed) || !TURN.get().0.is_null() || self.stop.load(SeqCst)
     }
     pub fn threads(&self) -> usize {
         self.marks.len()

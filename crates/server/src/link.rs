@@ -1097,7 +1097,7 @@ impl Wire {
         let how = sv.config.text("repl-diskless-load");
         let aside = how == "swapdb";
         let direct = match &how[..] {
-            "on-empty-db" => (0..sv.store.dbs()).all(|n| sv.store.db_if(n).is_none_or(|d| d.len() == 0)),
+            "on-empty-db" => sv.store.keys() == 0,
             "flush-before-load" | "swapdb" => true,
             _ => false,
         };
