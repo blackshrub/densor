@@ -60,6 +60,15 @@ fn other_primary(me: &Client, cmd: &Command, a: Args) -> Option<bool> {
         _ => None,
     }
 }
+/// Whether a command has to do with the server or the connection only. PING is none of them: who asks with it whether to
+/// come here shall hear that the data is somewhere else.
+fn serves_no_data(me: &Client, cmd: &Command) -> bool {
+    let one = |c: &Command| c.has(flag::ADMIN | flag::LOADING) && c.acl & category::PUBSUB == 0;
+    match &me.multi {
+        Some(m) if cmd.has(flag::EXEC) => m.queue.iter().all(|q| one(q.cmd)),
+        _ => one(cmd),
+    }
+}
 /// False: the command was answered, put aside or queued.
 pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> bool {
     let sv = srv();
@@ -108,6 +117,16 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     {
         let e = acl::denied(t.now, me, cmd, a, e, if me.multi.is_some() { "multi" } else { "toplevel" });
         reject(t, me, Some(cmd), &e);
+        return false;
+    }
+    if gates & gate::AWAY != 0 && me.id != 0 && !serves_no_data(me, cmd) {
+        let e = crate::mirror::elsewhere(me, cmd, a);
+        if cmd.has(flag::EXEC) {
+            me.end_multi();
+        }
+        // The first word of this error is for the client, also after EXEC.
+        t.st.per(cmd.id).rejected.add(1);
+        reject(t, me, None, &e);
         return false;
     }
     // A primary has all slots. What the server loads from its own disk is not for others.

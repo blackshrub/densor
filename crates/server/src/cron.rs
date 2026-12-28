@@ -318,6 +318,9 @@ fn finish(e: Ending, me: usize) -> bool {
     if sv.group.on() && closed && kept {
         sv.group.ended(sv.feed.position());
     }
+    if kept {
+        mirror::ended();
+    }
     crate::audit::end();
     remove_files();
     true

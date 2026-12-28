@@ -504,9 +504,16 @@ fn a_replica_says_soon_that_it_has_everything() {
     // A replica that tells it once a second would need ten.
     assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
 }
-/// Sends a signal to a server.
+/// Sends a signal to a server. After a stop nothing runs in it any more when this returns.
 fn signal(s: &Server, name: &str) {
-    assert!(Command::new("kill").args([name, &s.p.id().to_string()]).status().unwrap().success());
+    let id = s.p.id().to_string();
+    assert!(Command::new("kill").args([name, &id]).status().unwrap().success());
+    let state = |t: std::fs::DirEntry| std::fs::read_to_string(t.path().join("stat")).unwrap_or_default();
+    let still = |t: std::fs::DirEntry| state(t).rsplit(") ").next().is_some_and(|x| x.starts_with('T'));
+    let all_still = || std::fs::read_dir(format!("/proc/{id}/task")).unwrap().all(|t| still(t.unwrap()));
+    if name == "-STOP" {
+        until("it stands still", all_still);
+    }
 }
 /// Ending a server while its log gets the first base would lose data, so it refuses that once. Whoever insists is obeyed.
 #[test]

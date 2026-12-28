@@ -291,6 +291,7 @@ pub fn error(e: &[u8]) -> Vec<u8> {
         b"-NOAUTH" => b"CLIENT_ERROR unauthenticated\r\n".to_vec(),
         b"-WRONGPASS" => b"CLIENT_ERROR authentication failure\r\n".to_vec(),
         b"-OOM" => b"SERVER_ERROR out of memory storing object\r\n".to_vec(),
+        b"-MOVED" => b"SERVER_ERROR another server has the data\r\n".to_vec(),
         _ => [b"SERVER_ERROR ", &e[at + 1..]].concat(),
     }
 }

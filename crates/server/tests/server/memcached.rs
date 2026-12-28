@@ -4,7 +4,7 @@ use super::*;
 use std::net::TcpStream;
 
 /// Sends the pieces one after the other, then `quit`, and gives all that comes back until the server closes.
-fn talk(port: &str, pieces: &[&str]) -> String {
+pub fn talk(port: &str, pieces: &[&str]) -> String {
     let mut c = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
     for (i, p) in pieces.iter().enumerate() {
         if i > 0 {

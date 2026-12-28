@@ -358,7 +358,7 @@ fn hold() {
     while let Ok(Some(s)) = source() {
         let mut next = Duration::from_millis(100);
         let c = &srv().config;
-        if !srv().has(gate::TAKEOVER) && c.text("mirror") == c.text("takeover") {
+        if !srv().has(gate::TAKEOVER) && crate::mirror::is_source(&c.text("mirror")) {
             // From now on they get the changes of this server.
             go_on(&mut last);
         } else if c.on(PAUSE_WRITES) {

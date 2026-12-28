@@ -4,7 +4,7 @@
 use crate::exec::{Ctx, Res, Thread};
 use crate::repl::Replica;
 use crate::server::{Pause, gate, srv};
-use crate::{clock, cron, link, log, repl};
+use crate::{clock, cron, link, log, mirror, repl};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering::*};
 
@@ -24,6 +24,8 @@ pub enum To {
     At(String, u16),
     /// A member of the group, by its number.
     Member(usize),
+    /// The servers that get every change, by the address that was given for them.
+    Mirror(String),
 }
 impl To {
     fn is(&self, r: &Replica) -> bool {
@@ -33,6 +35,7 @@ impl To {
             To::Any => true,
             To::At(host, port) => at(host, *port) || r.member.is_some_and(|i| g.is_at(i, host, *port)),
             To::Member(i) => r.member == Some(*i),
+            To::Mirror(_) => false,
         }
     }
     fn name(&self) -> String {
@@ -40,6 +43,7 @@ impl To {
             To::Any => "any replica".into(),
             To::At(host, port) => format!("{host}:{port}"),
             To::Member(i) => srv().group.name_of(*i),
+            To::Mirror(name) => name.clone(),
         }
     }
 }
@@ -58,6 +62,8 @@ struct Plan {
     /// Since when no replica is here that could take over (0: one is), and how long to wait for one.
     gone: u64,
     wait: u64,
+    /// So many keys had not arrived at the mirror when somebody looked last.
+    left: u64,
 }
 /// How long to wait for a replica that is not connected any more. Writes wait all that time.
 const GONE: u64 = 5000;
@@ -94,26 +100,36 @@ impl Failover {
             if c.sv.has(gate::REPLICA) {
                 return Err("ERR FAILOVER is not valid when server is a replica.".into());
             }
+            if c.sv.has(gate::AWAY) {
+                return Err("ERR This server gave its data back already".into());
+            }
+            let back = matches!(to, To::Mirror(_));
+            if back {
+                mirror::may_end(force)?;
+            }
             let l = candidates();
-            if l.is_empty() {
+            if l.is_empty() && !back {
                 return Err("ERR FAILOVER requires connected replicas.".into());
             }
-            if force && c.sv.group.on() {
+            if force && !back && c.sv.group.on() {
                 return Err(
                     "ERR FORCE is not possible in a group: when its leader is gone the others choose one".into()
                 );
             }
-            if force && (ms == 0 || matches!(to, To::Any)) {
+            if force && !back && (ms == 0 || matches!(to, To::Any)) {
                 return Err("ERR FAILOVER with force option requires both a timeout and target HOST and IP.".into());
             }
-            if !matches!(to, To::Any) {
+            if !back && !matches!(to, To::Any) {
                 let r = l.iter().find(|r| to.is(r)).ok_or("ERR FAILOVER target HOST and PORT is not a replica.")?;
                 if !r.online {
                     return Err("ERR FAILOVER target replica is not online.".into());
                 }
             }
             log::note(&format!("FAILOVER requested to {}.", to.name()));
-            *p = Plan { to, until: if ms == 0 { 0 } else { c.now + ms }, force, gone: 0, wait: GONE };
+            *p = Plan { to, until: if ms == 0 { 0 } else { c.now + ms }, force, gone: 0, wait: GONE, left: 0 };
+            if back {
+                mirror::ask();
+            }
             self.stage.store(STARTS, SeqCst);
         }
         // Nothing changes any more when this returns, so what the replicas need is certain.
@@ -149,10 +165,52 @@ impl Failover {
         if srv().group.on() {
             srv().group.call();
         }
+        mirror::wake();
+    }
+    /// The same for the mirror. True when this is not about it.
+    pub fn others(&self, t: &mut Thread) -> bool {
+        if self.stage.load(Relaxed) != WAITS {
+            return true;
+        }
+        let mut p = self.plan.lock().unwrap();
+        if self.stage.load(SeqCst) != WAITS || !matches!(p.to, To::Mirror(_)) {
+            return true;
+        }
+        let (now, ready, all) = (clock::now_ms(), mirror::may_end(true).is_ok(), mirror::all_there());
+        let left = mirror::info().map_or(0, |x| x.1);
+        // Without a limit writes wait only as long as something still arrives there.
+        let goes_on = p.until != 0 || left < std::mem::replace(&mut p.left, left);
+        p.gone = match p.gone {
+            _ if ready && goes_on => 0,
+            0 => now,
+            since => since,
+        };
+        let late = p.until != 0 && p.until <= now;
+        let why = match () {
+            _ if all || late && p.force => {
+                mirror::leave();
+                *p = Plan::default();
+                self.stage.store(NONE, SeqCst);
+                drop(p);
+                link::unblock(t);
+                srv().pause.end(now, Some(Pause::FAILOVER));
+                cron::wake();
+                return false;
+            }
+            _ if late => "The mirror never caught up before timeout",
+            _ if p.gone != 0 && now >= p.gone + p.wait => "The mirror does not answer",
+            _ => return false,
+        };
+        drop(p);
+        self.stop(t, why);
+        false
     }
     /// Goes on when a replica has everything, or the time is over. The thread holds no lock.
     pub fn look(&self, t: &mut Thread) {
         if self.stage.load(Relaxed) != WAITS {
+            return;
+        }
+        if !self.others(t) {
             return;
         }
         let g = &srv().group;

@@ -1,6 +1,6 @@
 //! Cluster mode: one server with all slots and its replicas, told in the words that clients of a cluster know. There are
 //! no pieces, so everything comes from what replication or the group knows anyway.
-use crate::client::{Client, Info, state};
+use crate::client::{Client, Info, Queued, state};
 use crate::command::{Command, category, flag};
 use crate::exec::Args;
 use crate::group::Seat;
@@ -241,21 +241,27 @@ fn slot_of(cmd: &Command, a: Args) -> Option<u16> {
     cmd.keys(a, &mut l).ok()?;
     l.first().map(|p| slot(a[p.at]))
 }
+/// What EXEC is about to run.
+fn queue<'a>(me: &'a Client, cmd: &Command) -> impl Iterator<Item = &'a Queued> + use<'a> {
+    let runs = cmd.has(flag::EXEC);
+    me.multi.iter().filter(move |_| runs).flat_map(|m| &m.queue)
+}
+/// The slot of a request, or the first one that is known of a transaction.
+pub fn slot_for(me: &Client, cmd: &Command, a: Args) -> Option<u16> {
+    let queued = |q: &Queued| {
+        let a: Vec<&[u8]> = q.args.iter().map(|x| &x[..]).collect();
+        slot_of(q.cmd, &a)
+    };
+    slot_of(cmd, a).or_else(|| queue(me, cmd).find_map(queued))
+}
 /// The slot of a request that a replica cannot answer.
 pub fn for_primary(me: &Client, cmd: &Command, a: Args, write: bool) -> Option<u16> {
     // This server can have been the primary when the commands of a transaction came.
-    let queue = || me.multi.iter().filter(|_| cmd.has(flag::EXEC)).flat_map(|m| &m.queue);
-    let send = sends(cmd) || queue().any(|q| sends(q.cmd));
+    let send = sends(cmd) || queue(me, cmd).any(|q| sends(q.cmd));
     if !send && (me.flags & state::READONLY != 0 && !write || cmd.acl & category::PUBSUB != 0) {
         return None;
     }
-    let queued = || {
-        queue().find_map(|q| {
-            let a: Vec<&[u8]> = q.args.iter().map(|x| &x[..]).collect();
-            slot_of(q.cmd, &a)
-        })
-    };
-    slot_of(cmd, a).or_else(queued)
+    slot_for(me, cmd, a)
 }
 /// Asked on a replica only. Err: the primary has to answer this.
 pub fn route(me: &Client, cmd: &Command, a: Args, write: bool) -> Result<(), String> {

@@ -275,6 +275,7 @@ fn run(c: config::Config) {
     if let Err(e) = takeover::at_start() {
         end(format!("takeover: {e}"));
     }
+    mirror::at_start();
     if let Err(e) = group::at_start() {
         end(e);
     }

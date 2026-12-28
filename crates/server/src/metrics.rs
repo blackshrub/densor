@@ -237,6 +237,16 @@ pub fn page(open: bool) -> String {
     o.gauge("densor_build_info", "The version of Densor.", &[("version", get("densor_version"))], 1);
     o.gauge("densor_ready", "Whether /ready says yes.", &[], (http::state() == "ready") as u8);
     o.gauge("densor_threads", "Threads that answer requests.", &[], sv.workers);
+    if !get("mirror_state").is_empty() {
+        let follows = (get("mirror_state") == "following") as u8;
+        o.gauge("densor_mirror_following", "Whether the servers of the mirror get every change.", &[], follows);
+        for (k, help) in [
+            ("waiting", "Keys whose last change is not there yet."),
+            ("refused", "Keys that the servers of the mirror do not take."),
+        ] {
+            o.gauge(&format!("densor_mirror_keys_{k}"), help, &[], get(&format!("mirror_keys_{k}")));
+        }
+    }
     if crate::audit::on() {
         for (k, what) in [
             ("lines", "The number of the last line in the audit file. When it goes down, somebody changed the file."),

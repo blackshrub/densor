@@ -5,7 +5,7 @@ use crate::cluster::Address;
 use crate::exec::{Args, Ctx, NOT_INT, Res, SYNTAX};
 use crate::failover::To;
 use crate::server::gate;
-use crate::{acl, clock, link, log, repl, text};
+use crate::{acl, clock, link, log, mirror, repl, text};
 
 pub const LIST: List = &[
     ("failover", failover),
@@ -82,6 +82,11 @@ fn failover(c: &mut Ctx, a: Args) -> Res {
             return Err(SYNTAX);
         }
     }
+    if let To::At(host, port) = &to
+        && mirror::is_there(host, *port)
+    {
+        to = To::Mirror(format!("{host}:{port}"));
+    }
     c.sv.failover.begin(c, to, ms as u64, force)?;
     c.out.ok();
     Ok(())
@@ -149,6 +154,9 @@ fn replicaof(c: &mut Ctx, a: Args) -> Res {
             link::lead(c.t);
             log::note(&format!("MASTER MODE enabled (user request from '{by}')"));
         }
+        if mirror::stay() {
+            log::note(&format!("This server takes requests again (user request from '{by}')"));
+        }
         c.out.ok();
         return Ok(());
     }
@@ -165,6 +173,7 @@ fn replicaof(c: &mut Ctx, a: Args) -> Res {
         return Ok(());
     }
     link::follow(c.t, &host, port);
+    mirror::stay();
     log::note(&format!("REPLICAOF {host}:{port} enabled (user request from '{by}')"));
     c.out.ok();
     Ok(())

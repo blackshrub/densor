@@ -5,6 +5,8 @@
     bench/switch.py "dragonfly --proactor_threads=4 --maxmemory=4gb" "target/release/densor-server"
     bench/switch.py "redis-server" "target/release/densor-server" "valkey-server"
     bench/switch.py --cluster "valkey-server" "target/release/densor-server"
+    bench/switch.py --mirror "keydb-server" "target/release/densor-server"
+    bench/switch.py --mirror 127.0.0.1:6666 "target/release/densor-server"
 
 The arguments are commands. A third one is a server that takes over from Densor, instead of the way back. Each server gets a
 port and an empty folder of its own, and all end with this script.
@@ -15,10 +17,14 @@ so a number that is missing, twice or out of order shows. At the end every key o
 
 With --cluster there are three primaries with a replica each. Densor starts with two of their addresses, takes all their data
 and keeps their writes waiting. The clients get its address one after the other, and one primary is killed while the data still
-comes. The way back is the import of the tool that belongs to the old server, such as valkey-cli.
+comes. From then on the old cluster gets every change. Keys are deleted, another primary is killed, and FAILOVER TO gives the
+data back. Nobody tells the clients: they go where MOVED sends them.
+
+With --mirror the data is in Densor first. The old server follows nobody and gets every change: 18,000 commands of 30 kinds.
+Then it gets the data back. An address instead of a command is that of an empty server that runs already.
 
 It ends with 1 when a write was lost or a key differs."""
-import binascii, re, shlex, shutil, socket, subprocess, sys, tempfile, threading, time
+import binascii, random, re, shlex, shutil, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 OLD, NEW, LAST, KEYS = 6500, 6600, 6700, 200_000
@@ -137,6 +143,30 @@ def fill(c):
     c("XREADGROUP", "GROUP", "group", "reader", "COUNT", 3, "STREAMS", "stream:1", ">")
 
 
+def changes(c, rounds):
+    """Commands that change one key, or make one out of others."""
+    random.seed(5)
+    for _ in range(rounds):
+        a, b = random.randrange(300), random.randrange(300)
+        for words in random.sample([
+            ("INCRBY", f"n:{a}", b), ("RENAME", f"n:{a}", f"n:{b}"), ("GETDEL", f"n:{b}"), ("SET", f"short:{a}", b, "PX", 40),
+            ("SETRANGE", f"string:{a}", 3, "abc"), ("APPEND", f"string:{b}", "z"), ("DEL", f"string:{a}"),
+            ("SETBIT", "bits", a * 7, b % 2), ("BITOP", "OR", "bits:2", "bits", f"string:{a}"), ("PFADD", "guess", b),
+            ("HINCRBY", f"hash:{a}", "a", b), ("HDEL", f"hash:{b}", "b"), ("EXPIRE", f"hash:{a}", 5000 + b), ("PERSIST", f"hash:{b}"),
+            ("LPOP", f"list:{a}"), ("RPUSH", f"list:{b}", a, b), ("LMOVE", f"list:{a}", f"list:{b}", "LEFT", "RIGHT"),
+            ("COPY", f"list:{a}", f"copy:{b}", "REPLACE"), ("SORT", f"numbers:{a}", "STORE", f"sorted:{a}"),
+            ("SPOP", f"names:{a}", 2), ("SMOVE", f"numbers:{a}", f"numbers:{b}", "1"),
+            ("SINTERSTORE", f"both:{a}", f"numbers:{a}", f"numbers:{b}"), ("ZADD", f"scores:{b}", "GT", 3, "d"),
+            ("ZINCRBY", f"scores:{a}", 0.25, "a"), ("ZREMRANGEBYRANK", f"scores:{a}", 0, 0),
+            ("ZUNIONSTORE", f"sum:{a}", 2, f"scores:{a}", f"scores:{b}"), ("GEOADD", "places", 13.3 + a / 100, 38.1, f"p{b}"),
+            ("XADD", f"stream:{a % 10}", "*", "f", b), ("XTRIM", f"stream:{b % 10}", "MAXLEN", 30), ("XDEL", f"stream:{a % 10}", "9-1"),
+        ], 6):
+            try:
+                c(*words)
+            except Refused:
+                pass  # there is another type by now
+
+
 READ = {
     b"string": lambda c, k: c("GET", k),
     b"hash": lambda c, k: sorted(zip(*[iter(c("HGETALL", k))] * 2)),
@@ -146,6 +176,12 @@ READ = {
     b"zset": lambda c, k: [(m, float(s)) for m, s in zip(*[iter(c("ZRANGE", k, 0, -1, "WITHSCORES"))] * 2)],
     b"stream": lambda c, k: (c("XRANGE", k, "-", "+"), c("XPENDING", k, "group") if k == b"stream:1" else 0),
 }
+
+
+def kind(c, key):
+    """Kvrocks has a name of its own for a string whose bits were set, and one for a HyperLogLog."""
+    name = c("TYPE", key)
+    return b"string" if name in (b"bitmap", b"hyperloglog") else name
 
 
 def compare(a, b, without=()):
@@ -160,11 +196,14 @@ def compare(a, b, without=()):
                 break
     keys, wrong = {k for k in keys if not k.startswith(without)}, []
     for key in keys:
-        kind = a("TYPE", key)
-        if b("TYPE", key) != kind or READ[kind](a, key) != READ[kind](b, key) or abs(a("PTTL", key) - b("PTTL", key)) > 2000:
+        read = READ[kind(a, key)]
+        if b"hyperloglog" in (a("TYPE", key), b("TYPE", key)):
+            read = lambda c, key: c("PFCOUNT", key)  # GET is refused for it there
+        if kind(a, key) != kind(b, key) or read(a, key) != read(b, key) or abs(a("PTTL", key) - b("PTTL", key)) > 2000:
             wrong.append(key)
     for key in wrong[:5]:
-        print(f"differs: {key.decode()} {str(READ[a('TYPE', key)](a, key))[:150]} | {str(READ[a('TYPE', key)](b, key))[:150]}")
+        shown = [f"{k.decode()} {READ[k](c, key) if k in READ else ''}"[:150] for c in (a, b) for k in [kind(c, key)]]
+        print(f"differs: {key.decode()}: {' | '.join(shown)}")
     return len(keys), wrong
 
 
@@ -178,7 +217,7 @@ class Writer(threading.Thread):
 
     def move(self, port):
         """The program starts again with another address. An answer it still waits for never comes."""
-        self.ports, self.client, c = [port], Client, self.open
+        self.ports, c = [[port]], self.open
         c.close()
 
     def run(self):
@@ -219,20 +258,31 @@ def move(a, b, port):
     wait("the roles have changed", lambda: follows(a, b))
 
 
-def trial(title, a, b, ports):
+def give_back(a, b, port):
+    """The server a is Densor, and b got all changes from it."""
+    a("FAILOVER", "TO", "127.0.0.1", port, "TIMEOUT", 5000)
+    wait("the data is back", lambda: role(a)["mirror_state"] == "handed-back")
+
+
+def trial(title, a, b, ports, way=move):
     """Moves the writes from a to b while clients write. True when nothing is missing."""
     writers = [Writer(f"{title}:{k}", ports) for k in range(8)]
     for w in writers:
         w.start()
     time.sleep(1)
-    move(a, b, ports[1])
+    way(a, b, ports[1])
     time.sleep(1)
     for w in writers:
         w.done = True
     for w in writers:
         w.join()
     time.sleep(0.5)
-    (missing, more), (keys, wrong) = lost(writers, b), compare(a, b)
+    without = ()
+    if way is give_back:
+        # It answers again, and does not know what was written to the other one since.
+        a("REPLICAOF", "NO", "ONE")
+        without = title.encode()
+    (missing, more), (keys, wrong) = lost(writers, b), compare(a, b, without)
     print(f"{title:5} {sum(w.count for w in writers):7,} acknowledged writes, lost {missing}, twice or out of order {more}. "
           f"{keys:,} keys compared, different {len(wrong)}. "
           f"Longest wait {max(w.longest for w in writers) * 1000:.0f} ms, errors: {', '.join(sorted(set().union(*(w.errors for w in writers)))) or 'none'}")
@@ -297,9 +347,15 @@ def many(place):
     return [(Client(port), l) for port, l in some.items()]
 
 
+def values(place):
+    """The small values as they are now."""
+    l = {i: v for c, l in many(place) for i, v in zip(l, pipe(c, [("GET", f"many:{i}") for i in l]))}
+    return [l[i] for i in range(KEYS)]
+
+
 def changed(place):
-    """How many of the small values are not what they were."""
-    return sum(v != b"value %d" % i for c, l in many(place) for i, v in zip(l, pipe(c, [("GET", f"many:{i}") for i in l])))
+    """How many of them are not what they were."""
+    return sum(v != b"value %d" % i for i, v in enumerate(values(place)))
 
 
 def by_takeover(old, new, folder, processes):
@@ -313,48 +369,48 @@ def by_takeover(old, new, folder, processes):
     [w.start() for w in writers]
     time.sleep(1)
     begin, seeds = time.time(), f"127.0.0.1:{ports[1]},127.0.0.1:{ports[0]}"
-    more = ["--save", "", "--appendonly", "yes"]
-    processes.append(start(new, NEW, folder / "new", *more, "--takeover", seeds, "--takeover-pause-writes", "yes"))
-    b, state = Client(NEW), lambda: b.info("replication")["takeover_state"]
-    before = sum(w.count for w in writers)
+    more = ["--save", "", "--cluster-enabled", "yes", "--takeover", seeds, "--takeover-pause-writes", "yes", "--mirror", seeds]
+    processes.append(start(new, NEW, folder / "new", *more))
+    b = Client(NEW)
+    state, count = lambda: b.info("replication"), lambda: sum(w.count for w in writers)
+    before = count()
     for w in writers:
         time.sleep(0.03)
         w.move(NEW)
     processes[2].kill()
-    early = state()
-    wait("all data is there", lambda: state() == "done", 300)
+    early = state()["takeover_state"]
+    wait("all data is there", lambda: state()["takeover_state"] == "done", 300)
+    took, over = time.time() - begin, max(w.longest for w in writers)
+    small = changed(b)
+    print(f"over  {before:,} writes acknowledged by the cluster and {count() - before:,} by Densor so far, small values that "
+          f"changed {small}. Longest wait {over * 1000:.0f} ms, all data there after {took:.1f} s, a primary killed "
+          f"{'while it came' if early != 'done' else 'too late'}")
+    # From now on the old cluster gets every change. Some keys are deleted here, and another primary fails there.
+    ready = lambda: state()["mirror_state"] == "following"
+    wait("the old cluster gets the changes", ready, 300)
+    list(pipe(b, [("DEL", f"many:{i}") for i in range(0, KEYS, 10)]))
+    time.sleep(1)
+    processes[1].kill()
+    time.sleep(1)
+    wait("the old cluster has everything again", ready, 300)
+    begin, here = time.time(), count()
+    b("FAILOVER", "TO", "127.0.0.1", ports[0], "TIMEOUT", 10000)
+    wait("the data is back", lambda: state()["mirror_state"] == "handed-back")
     took = time.time() - begin
+    time.sleep(1)
     for w in writers:
         w.done = True
     [w.join() for w in writers]
-    ports.remove(OLD + 2)
-    a, (missing, twice) = Cluster(ports), lost(writers, b)
+    del ports[1:3]
+    a, (missing, twice) = Cluster(ports), lost(writers, Cluster(ports))
+    b("REPLICAOF", "NO", "ONE")  # to read what is here
     keys, wrong = compare(a, b, (b"over:", b"many:"))
-    small = changed(b)
-    # Some are deleted here before the way back. The old cluster still has them.
-    gone = [f"many:{i}" for i in range(0, KEYS, 10)]
-    list(pipe(b, [("DEL", k) for k in gone]))
-    print(f"over  {before:,} writes acknowledged by the cluster and {sum(w.count for w in writers) - before:,} by Densor, lost "
-          f"{missing}, twice or out of order {twice}. {keys + KEYS:,} keys compared, different {len(wrong) + small}. "
-          f"Longest wait {max(w.longest for w in writers) * 1000:.0f} ms, all data there after {took:.1f} s, a primary killed "
-          f"{'while it came' if early != 'done' else 'too late'}")
-    # An import takes a source that is no cluster. The writes have ended. The old cluster is emptied before it, so nothing
-    # comes back that was deleted meanwhile.
-    processes[-1].terminate()
-    processes[-1].wait()
-    processes.append(start(new, NEW, folder / "new", *more))
-    wait("the old cluster takes writes again", lambda: a("SET", "ends", "x") == b"OK")
-    tool = shlex.split(old)[0].replace("-server", "-cli")
-    who = "primaries" if "valkey" in tool else "masters"
-    subprocess.run([tool, "--cluster", "call", f"127.0.0.1:{ports[0]}", "flushall", f"--cluster-only-{who}"], check=True, stdout=subprocess.DEVNULL)
-    words = [tool, "--cluster", "import", f"127.0.0.1:{ports[0]}", "--cluster-from", f"127.0.0.1:{NEW}", "--cluster-copy", "--cluster-replace"]
-    begin, r = time.time(), subprocess.run(words, stdout=open(folder / "import", "wb"), stderr=subprocess.STDOUT)
-    b = Client(NEW)
-    took = time.time() - begin
-    (again, bad), late = compare(a, b, (b"many:",)), changed(a) - len(gone)
-    print(f"back  {again + KEYS:,} keys compared, different {len(bad) + late}, {len(gone):,} of them deleted meanwhile. "
-          f"The import took {took:.1f} s and ended with {r.returncode}")
-    return not (missing or twice or wrong or small or bad or late or r.returncode)
+    late = sum(x != y for x, y in zip(values(a), values(b)))
+    print(f"back  {here - before:,} writes acknowledged by Densor in all, another primary killed there, one command that took "
+          f"{took * 1000:.0f} ms, and {count() - here:,} writes acknowledged by the cluster since. Of all {count():,} lost {missing}, "
+          f"twice or out of order {twice}. {keys + KEYS:,} keys compared, different {len(wrong) + late}. "
+          f"Longest wait {max(w.longest for w in writers) * 1000:.0f} ms")
+    return not (missing or twice or wrong or small or late)
 
 
 def by_file(a, new, folder):
@@ -377,12 +433,33 @@ def by_file(a, new, folder):
     return process, not (wrong or again)
 
 
-def main(old, new, last=None, cluster=False):
+def by_mirror(old, new, folder, processes):
+    """The old server follows nobody. It is a target like any other."""
+    port = int(old.rsplit(":")[-1]) if re.fullmatch(r"[\w.]+:\d+", old) else OLD
+    if port == OLD:
+        processes.append(start(old, OLD, folder / "old", *(["--dbfilename="] if "dragonfly" in old else ["--save", ""])))
+    a = Client(port)
+    processes.append(start(new, NEW, folder / "new", "--save", "", "--mirror", f"127.0.0.1:{port}"))
+    b = Client(NEW)
+    fill(b)
+    changes(b, 3000)
+    time.sleep(0.2)  # some keys end soon
+    wait("it has everything", lambda: (role(b)["mirror_state"], role(b)["mirror_keys_waiting"]) == ("following", "0"))
+    keys, wrong = compare(b, a)
+    print(f"over  {keys:,} keys compared, different {len(wrong)}, refused there {role(b)['mirror_keys_refused']}")
+    return trial("back", b, a, (NEW, port), give_back) and not wrong
+
+
+def main(old, new, last=None, mode=None):
     folder, processes, good = Path(tempfile.mkdtemp(prefix="switch-")), [], False
     try:
-        if cluster:
+        if mode == "--cluster":
             print(f"A cluster to Densor and back ({old.split()[0]})")
             good = by_takeover(old, new, folder, processes)
+            return 0 if good else 1
+        if mode == "--mirror":
+            print(f"Densor with a mirror ({old.split()[0]})")
+            good = by_mirror(old, new, folder, processes)
             return 0 if good else 1
         dragonfly = "dragonfly" in old
         processes.append(start(old, OLD, folder / "old", *(["--dbfilename="] if dragonfly else ["--save", ""])))
@@ -415,8 +492,7 @@ def main(old, new, last=None, cluster=False):
 
 
 if __name__ == "__main__":
-    words = [w for w in sys.argv[1:] if w != "--cluster"]
-    cluster = len(words) + 1 < len(sys.argv)
-    if len(words) not in ((2,) if cluster else (2, 3)):
+    modes, words = [[w for w in sys.argv[1:] if (w in ("--cluster", "--mirror")) == is_mode] for is_mode in (True, False)]
+    if len(modes) > 1 or len(words) not in ((2,) if modes else (2, 3)):
         sys.exit(__doc__)
-    sys.exit(main(*words, cluster=cluster))
+    sys.exit(main(*words, mode=modes[0] if modes else None))

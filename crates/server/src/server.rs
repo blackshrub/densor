@@ -30,6 +30,8 @@ pub mod gate {
     pub const TAKEOVER: u32 = 1 << 10;
     /// `audit-keys` names keys, and who touches one stands in the audit file.
     pub const AUDIT: u32 = 1 << 11;
+    /// The data went back to the servers that it came from: see `mirror::leave`.
+    pub const AWAY: u32 = 1 << 12;
 }
 
 /// A counter that one thread changes and all may read.

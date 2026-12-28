@@ -6,7 +6,8 @@ use crate::exec::{Args, Ctx, NOT_INT, Res, SYNTAX};
 use crate::failover::To;
 use crate::group::LED;
 use crate::server::gate;
-use crate::{client::state, clock, config, link, log, repl, text};
+use crate::takeover::Address;
+use crate::{client::state, clock, config, link, log, mirror, repl, text};
 
 const OFF: &str = "ERR This instance has cluster support disabled";
 const FIXED: &str = "ERR This server holds all slots by itself: slots and nodes cannot be changed";
@@ -123,8 +124,11 @@ pub const LIST: List = &[
         Ok(())
     }),
     ("cluster|nodes", |c, _| {
-        let (l, tls) = (nodes(c)?, c.me.info.tls);
-        let s: String = l.iter().map(|n| n.line(tls, primary(&l)) + "\n").collect();
+        let (l, tls, other) = (nodes(c)?, c.me.info.tls, elsewhere(c));
+        let s: String = match &other[..] {
+            [] => l.iter().map(|n| n.line(tls, primary(&l)) + "\n").collect(),
+            other => others_in_lines(&l[0], tls, other),
+        };
         c.out.verbatim("txt", s.as_bytes());
         Ok(())
     }),
@@ -257,8 +261,46 @@ fn replicate(c: &mut Ctx, a: Args) -> Res {
     c.out.ok();
     Ok(())
 }
+/// The servers of the cluster that has the data instead of this one, and first and last slot of all their parts.
+fn elsewhere(c: &Ctx) -> Vec<(Address, Vec<(u16, u16)>)> {
+    let mut l: Vec<(Address, Vec<_>)> = vec![];
+    for (from, to, at) in if c.sv.has(gate::AWAY) { mirror::parts() } else { vec![] } {
+        match l.iter_mut().find(|x| x.0 == at) {
+            Some(x) => x.1.push((from, to)),
+            None => l.push((at, vec![(from, to)])),
+        }
+    }
+    l
+}
+/// The lines of CLUSTER NODES about them. This server is one without slots.
+fn others_in_lines(me: &Node, tls: bool, l: &[(Address, Vec<(u16, u16)>)]) -> String {
+    let mut s = me.line(tls, "-").trim_end_matches(" 0-16383").to_string() + "\n";
+    for ((host, port), parts) in l {
+        let (id, now, epoch) = (cluster::id_of(host, *port), clock::now_ms(), cluster::epoch());
+        let bus = port.checked_add(10000).unwrap_or(0);
+        s += &format!("{id} {host}:{port}@{bus} master - 0 {now} {epoch} connected");
+        parts.iter().for_each(|(a, b)| s += &if a == b { format!(" {a}") } else { format!(" {a}-{b}") });
+        s.push('\n');
+    }
+    s
+}
 fn slots(c: &mut Ctx, _: Args) -> Res {
     let (mut l, tls) = (nodes(c)?, c.me.info.tls);
+    let other = elsewhere(c);
+    if !other.is_empty() {
+        c.out.array(other.iter().map(|x| x.1.len()).sum());
+        for ((host, port), (from, to)) in other.iter().flat_map(|x| x.1.iter().map(|p| (&x.0, p))) {
+            c.out.array(3);
+            c.out.int(*from as i64);
+            c.out.int(*to as i64);
+            c.out.array(4);
+            c.out.text(host);
+            c.out.int(*port as i64);
+            c.out.text(&cluster::id_of(host, *port));
+            c.out.map(0);
+        }
+        return Ok(());
+    }
     let kind = c.sv.config.text("cluster-preferred-endpoint-type");
     if !l[0].primary {
         c.out.array(0);
@@ -290,6 +332,31 @@ fn slots(c: &mut Ctx, _: Args) -> Res {
 }
 fn shards(c: &mut Ctx, _: Args) -> Res {
     let l = nodes(c)?;
+    let other = elsewhere(c);
+    if !other.is_empty() {
+        c.out.array(other.len());
+        let port = if c.sv.config.on("tls-replication") { "tls-port" } else { "port" };
+        for ((host, n), parts) in &other {
+            let id = cluster::id_of(host, *n);
+            c.out.map(3);
+            c.out.text("slots");
+            c.out.array(2 * parts.len());
+            parts.iter().flat_map(|p| [p.0, p.1]).for_each(|n| c.out.int(n as i64));
+            c.out.text("nodes");
+            c.out.array(1);
+            c.out.map(7);
+            c.out.text(port);
+            c.out.int(*n as i64);
+            c.out.text("replication-offset");
+            c.out.int(0);
+            [("id", &id[..]), ("ip", host), ("endpoint", host), ("role", "master"), ("health", "online")]
+                .iter()
+                .for_each(|x| [x.0, x.1].iter().for_each(|s| c.out.text(s)));
+            c.out.text("id");
+            c.out.text(&id);
+        }
+        return Ok(());
+    }
     c.out.array(1);
     c.out.map(3);
     c.out.text("slots");

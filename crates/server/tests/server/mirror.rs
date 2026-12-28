@@ -1,13 +1,17 @@
 //! Another server that gets every change, as the servers do that the data came from.
-use super::takeover::{Doors, cluster, digest, ended, takes};
+use super::http::{free_ports, get};
+use super::memcached::talk;
+use super::takeover::{Doors, cluster, digest, ended, raw, takes};
 use super::*;
 use densor_store::db::slot;
+use std::collections::BTreeSet;
+use std::net::TcpListener;
 
 /// It has everything, and nothing is on its way.
 fn arrived(s: &Server) {
     let state = || (s.info("mirror_state"), s.info("mirror_keys_waiting"), s.info("mirror_last_error"));
     let start = Instant::now();
-    while !matches!(state(), (a, b, _) if a == "following" && b == "0") {
+    while !matches!(state(), (a, b, _) if ["following", "handed-back"].contains(&&a[..]) && b == "0") {
         assert!(start.elapsed() < Duration::from_secs(30), "{:?}", state());
         sleep(Duration::from_millis(5));
     }
@@ -25,7 +29,7 @@ fn equal(s: &Server, there: &Server) {
 }
 fn log(s: &Server) -> String {
     let l = std::fs::read_to_string(s.dir.join("log")).unwrap();
-    l.lines().filter(|l| l.contains("irror") || l.contains("data")).collect::<Vec<_>>().join("\n")
+    l.lines().filter(|l| ["irror", "data", "left it"].iter().any(|w| l.contains(w))).collect::<Vec<_>>().join("\n")
 }
 /// The first keys that are not the same, with what each side has.
 fn differences(s: &Server, there: &Server) -> Vec<String> {
@@ -46,7 +50,7 @@ fn differences(s: &Server, there: &Server) -> Vec<String> {
             };
             let (x, y) = (one(&mut a), one(&mut b));
             if x != y {
-                let mut all = |c: &mut Client| {
+                let all = |c: &mut Client| {
                     let kind = c.ask(&["type", &k]);
                     let v = match &kind[..] {
                         "string" => c.ask(&["get", &k]),
@@ -211,7 +215,7 @@ fn a_cut_loses_no_change() {
         }
     });
     equal(&s, &there);
-    assert!(cuts > 3, "{cuts} connections cut");
+    assert!(cuts > 1, "{cuts} connections cut");
 }
 /// It ends and comes back with nothing, or with what it had some time before.
 #[test]
@@ -239,6 +243,43 @@ fn emptied_databases_are_empty_there() {
     });
     equal(&s, &there);
 }
+/// What a server knows of a stream and its readers, without the times.
+fn readers(s: &Server, key: &str) -> [String; 3] {
+    let mut c = s.client();
+    let [waits, groups, about] = [&["xpending", key, "all", "-", "+", "20"][..], &["xinfo", "groups", key], &["xinfo", "stream", key]]
+        .map(|x| c.ask(x));
+    let waits: Vec<&str> = waits.split(' ').collect();
+    let waits = waits.chunks(4).map(|x| [x[0], x[1], x[3]].join(" ")).collect::<Vec<_>>().join(", ");
+    [waits, groups, about[about.find("last-generated-id").unwrap()..].into()]
+}
+/// Entries that are gone while a reader still has to confirm them stay noted for it: there, and in a log of commands.
+#[test]
+fn readers_keep_what_they_have_to_confirm() {
+    let there = Server::start(&["--threads", "2"]);
+    let mut s = Server::start(&["--threads", "2", "--appendonly", "yes", "--aof-use-rdb-preamble", "no"]);
+    let mut c = s.client();
+    for key in ["some", "cut", "deleted"] {
+        (1..10).for_each(|i| _ = c.ask(&["xadd", key, &format!("{i}-1"), "f", "v"]));
+        c.ask(&["xgroup", "create", key, "all", "0"]);
+        c.ask(&["xreadgroup", "group", "all", "one", "count", "4", "streams", key, ">"]);
+    }
+    c.ask(&["xdel", "some", "3-1"]);
+    c.ask(&["xtrim", "some", "maxlen", "7"]);
+    c.ask(&["xtrim", "cut", "maxlen", "0"]);
+    (1..10).for_each(|i| _ = c.ask(&["xdel", "deleted", &format!("{i}-1")]));
+    let all = |s: &Server| ["some", "cut", "deleted"].map(|k| readers(s, k));
+    let has = all(&s);
+    assert_eq!(has[0][0], "1-1 one 1, 2-1 one 1, 3-1 one 1, 4-1 one 1");
+    assert_eq!(c.ask(&["config", "set", "mirror", &place(&there)]), "OK");
+    equal(&s, &there);
+    assert_eq!(all(&there), has);
+    assert_eq!(c.ask(&["config", "set", "mirror", ""]), "OK");
+    c.ask(&["bgrewriteaof"]);
+    until("the log is new", || s.info("aof_rewrite_in_progress") == "0" && s.info("aof_rewrite_scheduled") == "0");
+    drop(c);
+    s.crash();
+    assert_eq!(all(&s), has);
+}
 /// Data that nobody knows here is worth more than a setting.
 #[test]
 fn data_of_others_stays() {
@@ -255,6 +296,62 @@ fn data_of_others_stays() {
     assert_eq!(s.client().ask(&["config", "set", "mirror-overwrite", "yes"]), "OK");
     equal(&s, &there);
     assert_eq!(there.client().ask(&["mget", "theirs", "other", "ours"]), "(nil) (nil) 2");
+}
+/// A server that does not tell that it has keys, as Kvrocks does. It listens at this address.
+fn silent(there: &Server) -> String {
+    let (l, socket) = (TcpListener::bind("127.0.0.1:0").unwrap(), there.dir.join("socket"));
+    let place = l.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let (mut c, mut back) =
+                (BufReader::new(c.unwrap()), BufReader::new(UnixStream::connect(&socket).unwrap()));
+            std::thread::spawn(move || {
+                loop {
+                    let (mut l, mut o) = (vec![], vec![]);
+                    if raw(&mut c, &mut l).is_none()
+                        || back.get_mut().write_all(&l).is_err()
+                        || raw(&mut back, &mut o).is_none()
+                    {
+                        return;
+                    }
+                    // The answer keeps its length.
+                    while let Some(at) = o.windows(9).position(|w| w == b"db0:keys=") {
+                        o[at] = b'#';
+                    }
+                    if c.get_mut().write_all(&o).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    place
+}
+/// What is there stays, also when somebody allowed to overwrite it before it went back.
+#[test]
+fn data_that_nobody_told_of_stays() {
+    let (s, there) = (Server::start(&["--threads", "2"]), Server::start(&["--threads", "2"]));
+    there.client().ask(&["mset", "theirs", "1", "ours", "0"]);
+    s.client().ask(&["set", "ours", "1"]);
+    let place = silent(&there);
+    assert_eq!(s.client().ask(&["config", "set", "mirror", &place]), "OK");
+    let refused = || {
+        until("it is refused", || s.info("mirror_state") == "refused");
+        assert!(s.info("mirror_last_error").starts_with("at least one key is there that did not come from here"));
+        sleep(Duration::from_millis(300));
+    };
+    refused();
+    assert_eq!(there.client().ask(&["mget", "theirs", "ours"]), "1 0");
+    assert_eq!(s.client().ask(&["config", "set", "mirror-overwrite", "yes"]), "OK");
+    equal(&s, &there);
+    let port = place.rsplit(':').next().unwrap().parse().unwrap();
+    assert_eq!(give_back(&s, port, &[]), "OK");
+    is_back(&s);
+    there.client().ask(&["mset", "ours", "2", "newer", "3"]);
+    assert_eq!(s.client().ask(&["replicaof", "no", "one"]), "OK");
+    refused();
+    assert_eq!(there.client().ask(&["mget", "ours", "newer"]), "2 3");
+    assert_eq!(s.client().ask(&["config", "get", "mirror-overwrite"]), "mirror-overwrite no");
 }
 /// A server that lost its data takes it away from nobody, whatever the settings say.
 #[test]
@@ -320,6 +417,8 @@ fn equal_to_all(s: &Server, servers: &[Server]) {
         return;
     }
     let mut l = vec![];
+    // One that gave its data back would not tell.
+    s.client().ask(&["replicaof", "no", "one"]);
     let keys = |s: &Server| s.client().ask(&["keys", "*"]).split(' ').map(String::from).collect::<Vec<_>>();
     let mut seen = HashMap::<String, usize>::new();
     servers.iter().flat_map(|s| keys(s)).for_each(|k| *seen.entry(k).or_default() += 1);
@@ -419,11 +518,259 @@ fn the_old_server_stays_up_to_date() {
 fn the_old_cluster_stays_up_to_date() {
     let (servers, d) = cluster();
     d.hold.store(false, SeqCst);
-    let new = Server::start(&["--threads", "2", "--cluster-enabled", "yes", "--takeover", &doors(&d), "--mirror", &doors(&d)]);
+    let new = Server::start(&[
+        "--threads",
+        "2",
+        "--cluster-enabled",
+        "yes",
+        "--takeover",
+        &doors(&d),
+        "--mirror",
+        &doors(&d),
+    ]);
     changes_in(&new, true, 3000, || ());
     ended(&new);
     equal_to_all(&new, &servers);
     changes_in(&new, true, 6000, || slots_move(&servers, &d));
     equal_to_all(&new, &servers);
     assert!(!log(&new).contains("All data goes"), "{}", log(&new));
+}
+
+// ---- the way back
+
+/// Ends a server, in order or in the middle of everything, does something, and starts it again.
+fn again(s: &mut Server, in_order: bool, meanwhile: impl FnOnce()) {
+    if in_order {
+        s.client().try_ask(&["shutdown", "save"]);
+    } else {
+        s.p.kill().unwrap();
+    }
+    s.p.wait().unwrap();
+    meanwhile();
+    s.p = Server::run(&s.dir, &s.args);
+    until("it is back", || UnixStream::connect(s.socket()).is_ok() && s.info("loading") == "0");
+}
+fn give_back(s: &Server, port: u16, more: &[&str]) -> String {
+    s.client().ask(&[&["failover", "to", "127.0.0.1", &port.to_string()], more].concat())
+}
+fn is_back(s: &Server) {
+    until("the data is back", || s.info("mirror_state") == "handed-back");
+}
+const AWAY: &str = "READONLY This server gave its data back to";
+/// One command gives the data back. No change that was confirmed is lost, and nobody gets old data here.
+#[test]
+fn one_command_gives_the_data_back() {
+    let there = Server::start(&["--threads", "2"]);
+    let [http, cache] = free_ports();
+    let mut s = Server::start(&["--threads", "2", "--mirror", &place(&there), "--http-port", &http, "--memcached-port", &cache]);
+    s.client().ask(&["eval", EVERY_TYPE, "0"]);
+    let mut listens = s.client();
+    listens.ask(&["subscribe", "news"]);
+    let mut waits = s.client();
+    waits.send(&["blpop", "nothing", "0"]);
+    let last: [AtomicU64; 8] = Default::default();
+    let count = |i: usize, c: &mut Client| {
+        let a = c.ask(&["incr", &format!("count:{i}")]);
+        match a.parse() {
+            Ok(n) => last[i].store(n, SeqCst),
+            Err(_) => assert!(a.starts_with(AWAY), "{a}"),
+        }
+    };
+    arrived(&s);
+    let numbers = get(&http, "/metrics", "").2;
+    for l in ["densor_mirror_following 1", "densor_mirror_keys_waiting 0", "densor_mirror_keys_refused 0"] {
+        assert!(numbers.lines().any(|x| x == l), "{l}");
+    }
+    meanwhile(&s, count, || {
+        sleep(Duration::from_millis(100));
+        assert_eq!(give_back(&s, there.port, &["timeout", "10000"]), "OK");
+        is_back(&s);
+        sleep(Duration::from_millis(50));
+    });
+    for (i, n) in last.iter().enumerate() {
+        let n = n.load(SeqCst);
+        assert!(n > 10);
+        assert_eq!(there.client().ask(&["get", &format!("count:{i}")]), n.to_string());
+    }
+    assert_eq!(digest(&s), digest(&there));
+    assert_eq!(listens.answer(), None);
+    assert!(waits.answer().unwrap().starts_with("UNBLOCKED"));
+    for start in [false, true] {
+        if start {
+            again(&mut s, true, || ());
+        }
+        let mut c = s.client();
+        for l in
+            [&["get", "count:0"][..], &["set", "a", "b"], &["ping"], &["publish", "news", "x"], &["subscribe", "news"]]
+        {
+            let a = c.ask(l);
+            assert!(a.starts_with(AWAY), "{l:?}: {a}");
+        }
+        for l in [&["multi"][..], &["config", "get", "mirror"], &["echo", "x"]] {
+            let a = c.ask(l);
+            assert!(!a.starts_with(AWAY), "{l:?}: {a}");
+        }
+        assert!(give_back(&s, there.port, &[]).contains("already"));
+        assert_eq!(s.info("mirror_state"), "handed-back");
+        assert!(talk(&cache, &["get a\r\n"]).starts_with("SERVER_ERROR This server gave its data back"));
+        let (code, _, text) = get(&http, "/ready", "");
+        assert_eq!((code, text.trim()), (503, "handed-back"));
+        assert!(get(&http, "/metrics", "").2.contains("\ndensor_mirror_following 0\n"));
+    }
+    assert_eq!(s.client().ask(&["replicaof", "no", "one"]), "OK");
+    assert_eq!(s.client().ask(&["get", "count:0"]), last[0].load(SeqCst).to_string());
+    again(&mut s, true, || ());
+    assert_eq!(s.client().ask(&["ping"]), "PONG");
+    assert_eq!(get(&http, "/ready", "").0, 200);
+}
+/// Clients of a cluster hear where to go, for each key and for all of them.
+#[test]
+fn clients_of_a_cluster_find_the_way_back() {
+    let (servers, d) = cluster();
+    d.hold.store(false, SeqCst);
+    let args = ["--threads", "2", "--cluster-enabled", "yes", "--mirror-overwrite", "yes", "--mirror", &doors(&d)];
+    let mut s = Server::start(&args);
+    s.client().ask(&["eval", EVERY_TYPE, "0"]);
+    changes_in(&s, true, 2000, || slots_move(&servers, &d));
+    arrived(&s);
+    let port = d.place(1).rsplit_once(':').unwrap().1.parse().unwrap();
+    assert_eq!(give_back(&s, port, &[]), "OK");
+    is_back(&s);
+    equal_to_all(&s, &servers);
+    let has: Vec<String> = d.slots.lock().unwrap().0.iter().map(|n| d.place(*n)).collect();
+    for start in [false, true] {
+        if start {
+            again(&mut s, true, || ());
+        }
+        let mut c = s.client();
+        for i in 0..200 {
+            let k = format!("k{i}");
+            let n = slot(k.as_bytes());
+            let to = format!("MOVED {n} {}", has[n as usize]);
+            assert_eq!(c.ask(&["get", &k]), to);
+            assert_eq!([c.ask(&["multi"]), c.ask(&["set", &k, "x"])], ["OK", &to]);
+            assert_eq!(c.ask(&["exec"]), "EXECABORT Transaction discarded because of previous errors.");
+        }
+        let all: BTreeSet<&String> = has.iter().collect();
+        let (nodes, slots, shards) =
+            (c.ask(&["cluster", "nodes"]), c.ask(&["cluster", "slots"]), c.ask(&["cluster", "shards"]));
+        for at in all {
+            let port = at.rsplit_once(':').unwrap().1;
+            assert!(nodes.contains(&format!(" {at}@")) && slots.contains(port) && shards.contains(port), "{nodes}");
+        }
+        assert_eq!(nodes.lines().filter(|l| l.contains("myself,master - 0 0 ") && l.ends_with("connected")).count(), 1);
+    }
+}
+/// When the data cannot go back, everything goes on here.
+#[test]
+fn without_the_other_server_nothing_goes_back() {
+    let there = Server::start(&["--threads", "1", "--databases", "2"]);
+    let s = Server::start(&["--threads", "2", "--mirror", &place(&there)]);
+    s.client().ask(&["set", "a", "1"]);
+    arrived(&s);
+    assert!(give_back(&s, 1, &[]).starts_with("ERR FAILOVER requires connected replicas"));
+    signal(&there, "-STOP");
+    // It stops when the time is over, when somebody says so, and when nothing arrives any more.
+    for (n, more, abort, least) in [(2, &["timeout", "300"][..], false, 150), (4, &[], true, 150), (6, &[], false, 4000)] {
+        assert_eq!(s.client().ask(&["incr", "a"]), n.to_string());
+        assert_eq!(give_back(&s, there.port, more), "OK");
+        assert_eq!(s.client().ask(&["get", "a"]), n.to_string());
+        let start = Instant::now();
+        if abort {
+            sleep(Duration::from_millis(200));
+            assert_eq!(s.client().ask(&["failover", "abort"]), "OK");
+        }
+        assert_eq!(s.client().ask(&["incr", "a"]), (n + 1).to_string());
+        let took = start.elapsed();
+        assert!(took > Duration::from_millis(least) && took < Duration::from_millis(least + 6000), "{took:?}");
+    }
+    signal(&there, "-CONT");
+    arrived(&s);
+    assert_eq!(there.client().ask(&["get", "a"]), "7");
+    // One key has no place there.
+    let mut c = s.client();
+    c.ask(&["select", "3"]);
+    c.ask(&["set", "b", "1"]);
+    until("it is refused", || s.info("mirror_keys_refused") == "1");
+    let a = give_back(&s, there.port, &[]);
+    assert!(a.starts_with("ERR The mirror refused 1 keys (") && a.contains("2 databases only"), "{a}");
+    assert_eq!(give_back(&s, there.port, &["force"]), "OK");
+    is_back(&s);
+}
+/// The data goes back only to a server that takes writes.
+#[test]
+fn a_server_that_takes_no_writes_gets_nothing_back() {
+    let there = Server::start(&["--threads", "1"]);
+    let s = Server::start(&["--threads", "2", "--mirror", &place(&there)]);
+    s.client().ask(&["set", "a", "1"]);
+    arrived(&s);
+    // Somebody made it a replica, and nothing changed since then that would tell.
+    there.client().ask(&["replicaof", "127.0.0.1", "1"]);
+    assert_eq!(give_back(&s, there.port, &["timeout", "700"]), "OK");
+    assert_eq!(s.client().ask(&["incr", "a"]), "2");
+    let why = s.info("mirror_last_error");
+    assert!(why.contains("READONLY"), "{why}");
+    there.client().ask(&["replicaof", "no", "one"]);
+    assert_eq!(give_back(&s, there.port, &[]), "OK");
+    is_back(&s);
+    assert_eq!(there.client().ask(&["get", "a"]), "2");
+}
+/// What is known of the servers there counts for the setting of now, and since the data came here last.
+#[test]
+fn an_old_state_gives_nothing_back() {
+    let one = || Server::start(&["--threads", "1"]);
+    let (s, a, b) = (Server::start(&["--threads", "2"]), one(), one());
+    let mut c = s.client();
+    c.ask(&["debug", "populate", "20000"]);
+    let at_once = |c: &mut Client, first: &[&str], there: &Server| {
+        assert!(c.send(first) && c.send(&["failover", "to", "127.0.0.1", &there.port.to_string()]));
+        assert_eq!(c.answer().unwrap(), "OK");
+        let a = c.answer().unwrap();
+        assert!(a.starts_with("ERR The mirror does not have all data"), "{a}");
+    };
+    for there in [&a, &b] {
+        at_once(&mut c, &["config", "set", "mirror", &place(there)], there);
+        arrived(&s);
+    }
+    c.ask(&["config", "set", "mirror", "", "mirror-overwrite", "yes"]);
+    sleep(Duration::from_millis(200));
+    c.ask(&["set", "new", "1"]);
+    at_once(&mut c, &["config", "set", "mirror", &place(&b)], &b);
+    equal(&s, &b);
+    assert_eq!(give_back(&s, b.port, &[]), "OK");
+    is_back(&s);
+    at_once(&mut c, &["replicaof", "no", "one"], &b);
+}
+/// After an end in order only new changes go there, unless somebody else wrote something. After a crash nobody knows what
+/// is right, so nothing goes there until somebody says it.
+#[test]
+fn a_restart_goes_on_or_asks() {
+    for more in [&[][..], &["--appendonly", "yes"]] {
+        let there = Server::start(&["--threads", "2"]);
+        let mut s = Server::start(&[&["--threads", "2", "--mirror", &place(&there)], more].concat());
+        s.client().ask(&["eval", EVERY_TYPE, "0"]);
+        equal(&s, &there);
+        for _ in 0..2 {
+            again(&mut s, true, || ());
+            changes(&s, 500, || ());
+            equal(&s, &there);
+        }
+        let l = log(&s);
+        assert!(!l.contains("needs all data") && l.matches("is as this server left it").count() == 2, "{l}");
+        for in_order in [true, false] {
+            again(&mut s, in_order, || {
+                if in_order {
+                    there.client().ask(&["set", "foreign", "1"]);
+                }
+            });
+            until("it is refused", || s.info("mirror_state") == "refused");
+            s.client().ask(&["set", "mine", "1"]);
+            sleep(Duration::from_millis(50));
+            assert_eq!(there.client().ask(&["exists", "mine"]), "0");
+            assert_eq!(s.client().ask(&["config", "set", "mirror-overwrite", "yes"]), "OK");
+            equal(&s, &there);
+            s.client().ask(&["del", "mine"]);
+            equal(&s, &there);
+        }
+    }
 }

@@ -61,6 +61,8 @@ pub fn state() -> &'static str {
         "loading"
     } else if cmd::admin::ending().is_some() {
         "stopping"
+    } else if sv.has(gate::AWAY) {
+        "handed-back"
     } else if sv.has(gate::REPLICA) && !link::is_up() {
         "disconnected"
     } else {

@@ -85,6 +85,8 @@ done twice or out of order shows. Then it compares every key of both.
 
     bench/switch.py "valkey-server" "target/release/densor-server"
     bench/switch.py "redis-server" "target/release/densor-server" "valkey-server"    # and on to a third one
+    bench/switch.py --cluster "valkey-server" "target/release/densor-server"         # a cluster of three, there and back
+    bench/switch.py --mirror "keydb-server" "target/release/densor-server"           # one that gets every change of Densor
 
 `switch-memcached.py` does it with a pool of Memcached servers: Densor takes their place, fetches a key when somebody asks
 for it and brings all others in the background. Every answer is compared with what the old servers had, and so is every key at

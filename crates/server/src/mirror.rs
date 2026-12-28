@@ -3,6 +3,9 @@
 //! Whenever that could go wrong (a connection that broke, an error for an answer, keys in two slots, a server that is too
 //! slow) it only notes the names of the keys, and sends later what they are then: the whole value, or UNLINK. So nothing
 //! is lost and nothing counts twice.
+//!
+//! On the way back the writes wait until everything is there, and from then on this server sends its clients there.
+use crate::client::{Client, state};
 use crate::command::{Command, Place, flag};
 use crate::exec::{Args, Thread};
 use crate::feed::{self, Bell, Reader};
@@ -10,12 +13,13 @@ use crate::migrate::{Answer, Wire};
 use crate::resp::{Limits, Parsed, encode, parse};
 use crate::server::{gate, helper, srv};
 use crate::takeover::{self, Address, Parts};
-use crate::{clock, cmd, log, memory, repl, rewrite, script, text};
+use crate::{clock, cluster, cmd, config, log, memory, repl, rewrite, save, script, text};
 use densor_store::db::slot;
 use densor_store::value::View;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Error, ErrorKind};
 use std::ops::Bound::{Excluded, Unbounded};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
@@ -51,6 +55,13 @@ static NEWS: AtomicBool = AtomicBool::new(false);
 static RUNS: AtomicBool = AtomicBool::new(false);
 /// The servers of the cluster, for the case that those of the setting are gone.
 static KNOWN: Mutex<Vec<Address>> = Mutex::new(vec![]);
+/// First and last slot of each part of the cluster, and who has it.
+static MAP: Mutex<Vec<(u16, u16, Address)>> = Mutex::new(vec![]);
+/// What the last end left for this start, and who has the data when this server gave it back.
+static LEFT: Mutex<Option<Note>> = Mutex::new(None);
+static AWAY: Mutex<Option<Arc<Note>>> = Mutex::new(None);
+/// So often this server took requests again after that. What wrote there before has lost the right to.
+static STAYS: AtomicU64 = AtomicU64::new(0);
 /// Keys that the take-over brings right now: they are there already.
 static COMING: LazyLock<Mutex<HashSet<Name>>> = LazyLock::new(Default::default);
 /// Keys in their last seconds, when they end, and how many these are.
@@ -58,22 +69,51 @@ static ENDING: LazyLock<Mutex<HashMap<Name, u64>>> = LazyLock::new(Default::defa
 static ENDINGS: AtomicUsize = AtomicUsize::new(0);
 /// By how much the clock of a server there is ahead of this one.
 static CLOCK: AtomicU64 = AtomicU64::new(0);
-static SHOWN: Mutex<Shown> =
-    Mutex::new(Shown { state: "connecting", waiting: 0, refused: 0, trouble: String::new(), reader: None });
+/// So often somebody wanted to give the data back.
+static ASKED: AtomicU64 = AtomicU64::new(0);
+static SHOWN: Mutex<Shown> = Mutex::new(NOTHING);
+const NOTHING: Shown = Shown {
+    to: String::new(),
+    stays: 0,
+    state: "connecting",
+    waiting: 0,
+    refused: 0,
+    trouble: String::new(),
+    at: None,
+    asked: 0,
+};
 
 /// What INFO tells.
 struct Shown {
+    /// The setting that all this is about, and `STAYS` then.
+    to: String,
+    stays: u64,
     state: &'static str,
     waiting: u64,
     refused: u64,
     trouble: String,
-    reader: Option<Arc<Reader>>,
+    /// It is true for the stream up to here.
+    at: Option<u64>,
+    /// See `Mirror::prove`.
+    asked: u64,
 }
 
 // ---- what the others call
 
 pub fn addresses(v: &str) -> Result<Vec<Address>, String> {
     takeover::addresses(v).ok_or_else(|| "it has the form HOST:PORT, or HOST:PORT,HOST:PORT for a cluster".into())
+}
+/// Whether these are the servers that the data comes from: one of them is enough, since all named belong to one cluster.
+pub fn is_source(to: &str) -> bool {
+    let (Ok(to), Ok(from)) = (addresses(to), addresses(&srv().config.text("takeover"))) else { return false };
+    to.iter().any(|a| from.iter().any(|b| a.1 == b.1 && a.0.eq_ignore_ascii_case(&b.0)))
+}
+fn usable(to: &str) -> Result<(), String> {
+    if srv().group.on() {
+        // Its next leader does not know yet what the last one has sent.
+        return Err("it cannot be used in a group yet".into());
+    }
+    addresses(to).map(drop)
 }
 /// The data is loaded, and no client was served yet: whatever changes from here on is in the stream.
 pub fn start() -> Result<(), String> {
@@ -82,9 +122,9 @@ pub fn start() -> Result<(), String> {
     if to.is_empty() {
         return Ok(());
     }
-    addresses(&to)?;
+    usable(&to)?;
     RUNS.store(true, SeqCst);
-    let first = (!sv.has(gate::REPLICA)).then(|| reader(sv.workers + helper::MIRROR));
+    let first = (!sv.has(gate::REPLICA | gate::AWAY)).then(|| reader(sv.workers + helper::MIRROR));
     drop(memory::thread("mirror", || run(first)));
     Ok(())
 }
@@ -92,7 +132,7 @@ pub fn start() -> Result<(), String> {
 pub fn adjust() -> Result<(), String> {
     let to = srv().config.text("mirror");
     if !to.is_empty() {
-        addresses(&to)?;
+        usable(&to)?;
         if !RUNS.swap(true, SeqCst) {
             drop(memory::thread("mirror", || run(None)));
         }
@@ -134,17 +174,226 @@ pub fn last_seconds(db: usize, key: &[u8], end: u64, now: u64) {
 }
 /// State, keys that did not arrive yet, keys that were refused, and what was last in the way.
 pub fn info() -> Option<(&'static str, u64, u64, String)> {
-    if srv().config.text("mirror").is_empty() {
+    let sv = srv();
+    if sv.has(gate::AWAY) {
+        return Some(("handed-back", 0, 0, String::new()));
+    }
+    let to = sv.config.text("mirror");
+    if to.is_empty() {
         return None;
     }
     let s = SHOWN.lock().unwrap();
-    // The place of the reader moves after the number of keys was written down.
-    let behind = s.reader.as_ref().is_some_and(|r| r.at() < srv().feed.position());
+    if s.to != to || s.stays != STAYS.load(SeqCst) {
+        // That is about other servers, or from before the data came home.
+        return Some(("connecting", 0, 0, String::new()));
+    }
+    let behind = s.at.is_some_and(|at| at != sv.feed.position() || s.asked != ASKED.load(SeqCst));
     Some((s.state, s.waiting + behind as u64, s.refused, s.trouble.clone()))
 }
 /// Changes are on their way, and will arrive soon.
 pub fn behind() -> bool {
     info().is_some_and(|x| x.0 == "following" && x.1 > 0)
+}
+
+// ---- the way back
+
+/// Whether FAILOVER TO this address means the servers of the mirror.
+pub fn is_there(host: &str, port: u16) -> bool {
+    let same = |a: &Address| a.1 == port && a.0.eq_ignore_ascii_case(host);
+    let named = addresses(&srv().config.text("mirror")).is_ok_and(|l| l.iter().any(same));
+    named || on() && KNOWN.lock().unwrap().iter().any(same)
+}
+/// Whether the data could go back now, or why not. `force`: what was refused there may stay behind.
+pub fn may_end(force: bool) -> Result<(), String> {
+    let (state, waiting, refused, why) = info().ok_or("ERR There is no mirror")?;
+    let why = if why.is_empty() { why } else { format!(" ({why})") };
+    match state {
+        "following" if refused == 0 || force => Ok(()),
+        "following" => Err(format!("ERR The mirror refused {refused} keys{why}. With FORCE they stay behind")),
+        _ => Err(format!("ERR The mirror does not have all data: it is {state}, {waiting} keys wait{why}")),
+    }
+}
+/// Somebody wants to give the data back, so the servers there have to show that they take writes.
+pub fn ask() {
+    ASKED.fetch_add(1, SeqCst);
+    wake();
+}
+/// They have everything.
+pub fn all_there() -> bool {
+    info().is_some_and(|x| x.0 == "following" && x.1 == 0)
+}
+/// The data belongs to the servers there from now on. Nobody changes anything at the moment.
+pub fn leave() {
+    let (sv, to) = (srv(), srv().config.text("mirror"));
+    let left = info().map_or(0, |x| x.1 + x.2);
+    let n = Note { away: clock::now_ms(), slots: MAP.lock().unwrap().clone(), to, ..Default::default() };
+    if let Err(e) = n.save() {
+        log::warn(&format!(
+            "Cannot write the file {FILE}, so after a restart this server would take requests again: {e}"
+        ));
+    }
+    if left > 0 {
+        log::warn(&format!("{left} keys stay behind here"));
+    }
+    log::note(&format!("The data is with {} again. This server refuses requests for it until REPLICAOF NO ONE", n.to));
+    *AWAY.lock().unwrap() = Some(Arc::new(n));
+    sv.gate(gate::AWAY, true);
+    wake();
+    // Who listens would never hear anything more.
+    let listens = |i: &&Arc<crate::client::Info>| i.flags.load(Relaxed) & state::PUBSUB != 0;
+    sv.all_clients().iter().filter(listens).for_each(|i| repl::end(i));
+}
+/// This server is on its own again. False: it was. The others have newer data, so an old permission to overwrite it ends.
+pub fn stay() -> bool {
+    if !srv().has(gate::AWAY) {
+        return false;
+    }
+    if let Err(e) = std::fs::remove_file(FILE)
+        && e.kind() != ErrorKind::NotFound
+    {
+        log::warn(&format!("Cannot remove the file {FILE}, so after a restart this server would refuse requests: {e}"));
+    }
+    srv().config.find("mirror-overwrite").unwrap().put("no");
+    *AWAY.lock().unwrap() = None;
+    STAYS.fetch_add(1, SeqCst);
+    srv().gate(gate::AWAY, false);
+    wake();
+    true
+}
+/// The parts of the cluster that has the data now.
+pub fn parts() -> Vec<(u16, u16, Address)> {
+    AWAY.lock().unwrap().as_ref().map_or(vec![], |n| n.slots.clone())
+}
+/// What a client hears that wants something of the data. Clients of a cluster go there by themselves.
+pub fn elsewhere(me: &Client, c: &Command, a: Args) -> String {
+    let n = AWAY.lock().unwrap().clone().unwrap_or_default();
+    if config::CLUSTER.on()
+        && let Some(slot) = cluster::slot_for(me, c, a)
+        && let Some((.., (host, port))) = n.slots.iter().find(|x| (x.0..=x.1).contains(&slot))
+    {
+        return format!("MOVED {slot} {host}:{port}");
+    }
+    format!("READONLY This server gave its data back to {}. REPLICAOF NO ONE lets it take requests again.", n.to)
+}
+
+// ---- what outlives the server
+
+/// Next to the files with the data.
+const FILE: &str = "densor-mirror";
+#[derive(Default)]
+struct Note {
+    /// The setting of that time.
+    to: String,
+    /// When the data went back there, in milliseconds since 1970. 0: it did not.
+    away: u64,
+    /// First and last slot of each part of a cluster, and who has it.
+    slots: Vec<(u16, u16, Address)>,
+    /// The files with the data when this server ended in order, and what `stamp` told about each server there.
+    files: String,
+    servers: Vec<(Address, (String, u64))>,
+}
+impl Note {
+    fn save(&self) -> Result<(), String> {
+        let mut l = vec![format!("to {}", self.to), format!("away {}", self.away), format!("files {}", self.files)];
+        l.extend(self.slots.iter().map(|(from, to, (host, port))| format!("slots {from} {to} {port} {host}")));
+        l.extend(self.servers.iter().map(|((host, port), (run, n))| format!("server {run} {n} {port} {host}")));
+        let b = l.join("\n") + "\n";
+        let (to, tmp) = (PathBuf::from(FILE), PathBuf::from(format!("temp-{FILE}")));
+        save::replace(&to, &tmp, |f| f.add(b.as_bytes()).map_err(|e| text::os(&e)))
+    }
+    fn load() -> Option<Note> {
+        let mut n = Note::default();
+        for l in std::fs::read_to_string(FILE).ok()?.lines() {
+            let (what, rest) = l.split_once(' ')?;
+            let mut four = rest.splitn(4, ' ');
+            let mut four = || four.next();
+            match what {
+                "to" => n.to = rest.into(),
+                "away" => n.away = rest.parse().ok()?,
+                "files" => n.files = rest.into(),
+                "slots" => {
+                    let (from, to, port) = (four()?.parse().ok()?, four()?.parse().ok()?, four()?.parse().ok()?);
+                    n.slots.push((from, to, (four()?.into(), port)));
+                }
+                "server" => {
+                    let (run, writes, port) = (four()?.into(), four()?.parse().ok()?, four()?.parse().ok()?);
+                    n.servers.push(((four()?.into(), port), (run, writes)));
+                }
+                _ => {}
+            }
+        }
+        Some(n)
+    }
+}
+/// Names, sizes and times of the files with the data. They stay the same only while nobody writes to them.
+fn files() -> String {
+    let one = |p: &Path| {
+        let m = std::fs::metadata(p).ok()?;
+        let at = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some(format!("{}:{}:{}", p.display(), m.len(), at.as_nanos()))
+    };
+    let mut l = if config::APPEND_ONLY.on() {
+        let all = std::fs::read_dir(srv().config.text("appenddirname")).into_iter().flatten().flatten();
+        all.filter_map(|f| one(&f.path())).collect()
+    } else {
+        Vec::from_iter(one(&save::paths().0))
+    };
+    l.sort();
+    l.join(" ")
+}
+/// Which run of a server this is, and how many commands that write it has done. Both stay the same only while nobody
+/// changes anything there.
+fn stamp(to: &Address) -> Result<(String, u64), Error> {
+    let mut w = takeover::open_one(to)?;
+    let mut info = |part: &[u8]| match takeover::ask(&mut w, &[b"INFO", part])? {
+        Answer::Bulk(b) => Ok(text::lossy(&b)),
+        _ => Err(Error::from(ErrorKind::InvalidData)),
+    };
+    let run = info(b"server")?.lines().find_map(|l| Some(l.strip_prefix("run_id:")?.trim().to_string()));
+    let mut n = 0;
+    for l in info(b"commandstats")?.lines() {
+        let Some((name, rest)) = l.strip_prefix("cmdstat_").and_then(|l| l.split_once(":calls=")) else { continue };
+        if srv().table.original(name.as_bytes()).is_none_or(|c| c.has(flag::WRITE)) {
+            n += rest.split(',').next().and_then(|n| n.parse::<u64>().ok()).ok_or(ErrorKind::InvalidData)?;
+        }
+    }
+    let run = run.filter(|r| !r.is_empty() && !r.contains(' ')).ok_or(ErrorKind::InvalidData)?;
+    Ok((run, n))
+}
+/// This server starts. Nothing is loaded yet.
+pub fn at_start() {
+    let Some(n) = Note::load() else { return };
+    if n.away != 0 {
+        log::warn(&format!(
+            "The data went back to {}. This server refuses requests for it until REPLICAOF NO ONE",
+            n.to
+        ));
+        *AWAY.lock().unwrap() = Some(Arc::new(n));
+        srv().gate(gate::AWAY, true);
+    } else if std::fs::remove_file(FILE).is_ok() && n.files == files() {
+        // It counts for this start only.
+        *LEFT.lock().unwrap() = Some(n);
+    }
+}
+/// This server ends, and the files have everything. The next start can go on from here, as long as nobody changes
+/// something here or there.
+pub fn ended() {
+    let sv = srv();
+    if sv.has(gate::AWAY) || !all_there() {
+        return;
+    }
+    let to = sv.config.text("mirror");
+    let mut l: Vec<Address> = MAP.lock().unwrap().iter().map(|x| x.2.clone()).collect();
+    if l.is_empty() {
+        l = addresses(&to).unwrap_or_default();
+    }
+    l.sort();
+    l.dedup();
+    let servers: Result<Vec<_>, Error> = l.into_iter().map(|a| stamp(&a).map(|s| (a, s))).collect();
+    let r = servers.map_err(|e| e.to_string());
+    if let Err(e) = r.and_then(|servers| Note { to, files: files(), servers, ..Default::default() }.save()) {
+        log::warn(&format!("The mirror cannot go on after the next start without a new copy: {e}"));
+    }
 }
 
 // ---- one server
@@ -165,6 +414,8 @@ struct Form {
     /// It reads one key for another one, or makes a key live longer: it has to be in time, and come after all others.
     careful: bool,
 }
+/// A write that changes nothing.
+const PROOF: Form = Form { name: "proof", args: 0, careful: false };
 impl Sent {
     fn changed(mut self) -> Vec<Name> {
         self.names.truncate(self.writes);
@@ -214,7 +465,7 @@ impl FromIterator<Sent> for Lost {
     fn from_iter<T: IntoIterator<Item = Sent>>(l: T) -> Lost {
         let mut o = Lost::default();
         for s in l {
-            o.all |= s.names.is_empty();
+            o.all |= s.names.is_empty() && s.form != Some(PROOF);
             o.names.extend(s.changed());
         }
         o
@@ -238,6 +489,8 @@ enum News {
         dbs: usize,
         run: String,
         keys: u64,
+        /// See `rewrite::whole`.
+        few: bool,
     },
     /// It does not any more, and why.
     Down(String, Lost),
@@ -342,6 +595,9 @@ impl Line {
                 Err(e) => return Err(e),
             }
         }
+        if keys == 0 {
+            keys = any(&mut w, dbs)? as u64;
+        }
         takeover::ask(&mut w, &[b"SELECT", b"0"])?;
         if let Ok(Answer::List(l)) = takeover::ask(&mut w, &[b"TIME"])
             && let Some(Answer::Bulk(s)) = l.first()
@@ -349,8 +605,16 @@ impl Line {
             let there = text::int(s).unwrap_or(0) as u64 * 1000 + 1000;
             CLOCK.fetch_max(there.saturating_sub(clock::now_ms()), Relaxed);
         }
+        // Servers before 7.0 have an XSETID with one form only.
+        let few = match takeover::ask(&mut w, &[b"COMMAND", b"INFO", b"XSETID"]) {
+            Ok(Answer::List(l)) => {
+                matches!(l.first(), Some(Answer::List(x)) if matches!(x.get(1), Some(Answer::Int(3))))
+            }
+            Err(e) if e.kind() != ErrorKind::Other => return Err(e),
+            _ => false,
+        };
         let turn = self.work.lock().unwrap().turn;
-        Ok((w, News::Up { turn, dbs, run, keys }))
+        Ok((w, News::Up { turn, dbs, run, keys, few }))
     }
     /// Sends what comes, one batch after the other. Returns why it ended, and the keys nobody knows about.
     fn serve(&self, mut w: Wire) -> (String, Lost) {
@@ -424,12 +688,7 @@ impl Line {
             takeover::ask(&mut w, &[b"SELECT", db.to_string().as_bytes()])?;
             let mut cursor = b"0".to_vec();
             loop {
-                let Answer::List(mut l) = takeover::ask(&mut w, &[b"SCAN", &cursor, b"COUNT", b"1000"])? else {
-                    return Err(ErrorKind::InvalidData.into());
-                };
-                let (Some(Answer::List(keys)), Some(Answer::Bulk(next))) = (l.pop(), l.pop()) else {
-                    return Err(ErrorKind::InvalidData.into());
-                };
+                let (keys, next) = scan(&mut w, &cursor)?;
                 let name = |k| if let Answer::Bulk(k) = k { Some((db, k)) } else { None };
                 unread.fetch_add(1, SeqCst);
                 self.news(News::There(keys.into_iter().filter_map(name).collect()));
@@ -444,6 +703,35 @@ impl Line {
         }
         Ok(())
     }
+}
+
+/// The next keys of the database in use, and the cursor for those after them.
+fn scan(w: &mut Wire, cursor: &[u8]) -> Result<(Vec<Answer>, Vec<u8>), Error> {
+    let Answer::List(mut l) = takeover::ask(w, &[b"SCAN", cursor, b"COUNT", b"1000"])? else {
+        return Err(ErrorKind::InvalidData.into());
+    };
+    match (l.pop(), l.pop()) {
+        (Some(Answer::List(keys)), Some(Answer::Bulk(next))) => Ok((keys, next)),
+        _ => Err(ErrorKind::InvalidData.into()),
+    }
+}
+/// Whether a server has any key. Kvrocks tells of none before somebody had them counted.
+fn any(w: &mut Wire, dbs: usize) -> Result<bool, Error> {
+    for db in 0..dbs {
+        takeover::ask(w, &[b"SELECT", db.to_string().as_bytes()])?;
+        let mut at = b"0".to_vec();
+        loop {
+            let (keys, next) = scan(w, &at)?;
+            if !keys.is_empty() {
+                return Ok(true);
+            }
+            if next == b"0" {
+                break;
+            }
+            at = next;
+        }
+    }
+    Ok(false)
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -467,6 +755,8 @@ struct Node {
     copy: Copy,
     /// It started again, or something else did at its address: that shows in the names of its keys.
     doubt: bool,
+    /// It knows less about streams.
+    few: bool,
     /// Keys that go whole, in the order of their names: everyone has its turn.
     noted: BTreeSet<Name>,
     last: Option<Name>,
@@ -513,6 +803,14 @@ impl Node {
         self.last = Some(x.clone());
         Some(x)
     }
+    /// It tells which keys it has, see `Mirror::there`.
+    fn tells(&mut self) {
+        let unread = Arc::new(AtomicUsize::new(0));
+        self.seen = Some(unread.clone());
+        let (l, dbs) = (self.line.clone(), self.dbs);
+        let list = move || l.news(News::Seen(l.list(dbs, &unread).map_err(|e| e.to_string())));
+        drop(memory::thread("mirror-list", list));
+    }
     /// Whether it takes commands now.
     fn ready(&self, now: u64) -> bool {
         self.up && self.copy != Copy::Wanted && now >= self.rest
@@ -553,7 +851,7 @@ fn reader(me: usize) -> Arc<Reader> {
 }
 fn end_reader(me: usize, r: &Arc<Reader>) {
     let sv = srv();
-    SHOWN.lock().unwrap().reader = None;
+    *SHOWN.lock().unwrap() = NOTHING;
     sv.feed.end_reader(r);
     let _alone = sv.store.epochs.stop_world(me);
     repl::no_more(feed::MIRROR);
@@ -566,8 +864,8 @@ fn run(mut first: Option<Arc<Reader>>) {
     let sv = srv();
     let mut t = Thread::new(sv.workers + helper::MIRROR);
     loop {
-        let to = sv.config.text("mirror");
-        if to.is_empty() || sv.has(gate::REPLICA) {
+        let (to, stays) = (sv.config.text("mirror"), STAYS.load(SeqCst));
+        if to.is_empty() || sv.has(gate::REPLICA | gate::AWAY) {
             if let Some(r) = first.take() {
                 end_reader(t.id, &r);
             }
@@ -578,12 +876,12 @@ fn run(mut first: Option<Arc<Reader>>) {
             if sv.config.text("mirror").is_empty() || RUNS.swap(true, SeqCst) {
                 return;
             }
-        } else if sv.has(gate::REPLICA | gate::LOADING) {
+        } else if sv.has(gate::REPLICA | gate::LOADING | gate::AWAY) {
             // Another server has the changes, or there are none yet.
-            SHOWN.lock().unwrap().state = "waiting";
+            *SHOWN.lock().unwrap() = Shown { to, stays, state: "waiting", ..NOTHING };
             std::thread::sleep(Duration::from_millis(10));
         } else if let Ok(l) = addresses(&to) {
-            Mirror::begin(&mut t, to, l, first.take()).run();
+            Mirror::begin(&mut t, to, l, first.take(), stays).run();
         }
     }
 }
@@ -613,6 +911,8 @@ struct Mirror<'a> {
     /// The setting, and its servers.
     to: String,
     first: Vec<Address>,
+    /// `STAYS` when it began.
+    stays: u64,
     reader: Arc<Reader>,
     /// The stream was read up to here. `b` holds what of it is not passed on, and `at` is where a command begins.
     read: u64,
@@ -645,11 +945,18 @@ struct Mirror<'a> {
     owned: bool,
     /// They had the same data when the stream began, so nothing but what follows has to go there.
     complete: bool,
+    /// The same is true if they are still as this note says.
+    left: Option<Note>,
     /// Changes may go there.
     open: bool,
     walk: Option<Walk>,
+    /// Servers of a cluster tell once more what they have when all of them were copied to: a key that moved from one to
+    /// another meanwhile may have been in no list.
+    twice: bool,
     /// Keys in their last seconds go away from the list once the stream was read up to a place.
     ending: Option<(u64, u64)>,
+    /// `ASKED` when each server was asked last to show that it takes writes. 0: one has not.
+    asked: u64,
     /// What is in the way, and what the log knows of that.
     trouble: String,
     logged: String,
@@ -661,20 +968,28 @@ impl Drop for Mirror<'_> {
     }
 }
 impl<'a> Mirror<'a> {
-    fn begin(t: &'a mut Thread, to: String, first: Vec<Address>, from: Option<Arc<Reader>>) -> Mirror<'a> {
+    fn begin(
+        t: &'a mut Thread,
+        to: String,
+        first: Vec<Address>,
+        from: Option<Arc<Reader>>,
+        stays: u64,
+    ) -> Mirror<'a> {
         let sv = srv();
-        let moves = sv.has(gate::TAKEOVER) && sv.config.text("takeover") == to;
-        let complete = moves && from.is_some();
+        let moves = sv.has(gate::TAKEOVER) && is_source(&to);
+        let left = LEFT.lock().unwrap().take().filter(|n| n.to == to && from.is_some() && !moves);
+        let complete = moves && from.is_some() || left.is_some();
         let reader = from.unwrap_or_else(|| reader(t.id));
         let (at, (tell, news)) = (reader.at(), channel());
-        *SHOWN.lock().unwrap() =
-            Shown { state: "connecting", waiting: 0, refused: 0, trouble: String::new(), reader: Some(reader.clone()) };
+        *SHOWN.lock().unwrap() = Shown { to: to.clone(), stays, at: Some(at), ..NOTHING };
         KNOWN.lock().unwrap().clear();
+        MAP.lock().unwrap().clear();
         log::note(&format!("Every change goes to {to} as well"));
         Mirror {
             t,
             to,
             first,
+            stays,
             reader,
             read: at,
             b: vec![],
@@ -697,16 +1012,19 @@ impl<'a> Mirror<'a> {
             moves,
             owned: moves,
             complete,
+            left,
             open: false,
             walk: None,
+            twice: false,
             ending: None,
+            asked: 0,
             trouble: String::new(),
             logged: String::new(),
         }
     }
     fn run(&mut self) {
         let sv = srv();
-        while sv.config.text("mirror") == self.to && !sv.has(gate::REPLICA) {
+        while sv.config.text("mirror") == self.to && !sv.has(gate::REPLICA | gate::AWAY) && self.may_still() {
             let now = clock::mono_ms();
             self.look(now);
             let mut did = self.news(now);
@@ -716,17 +1034,27 @@ impl<'a> Mirror<'a> {
                 // The data is another one: everything begins again.
                 None => return,
             }
+            // What was read may be newer than the way back.
+            if !self.may_still() {
+                return;
+            }
             for n in 0..self.nodes.len() {
                 did |= self.open && self.send(n, now);
             }
             did |= self.open && self.walk();
+            self.prove(now);
             self.hand_over();
             self.show();
             self.reader.go_to(self.read);
+            // Somebody may wait until everything is there.
+            sv.failover.others(self.t);
             if !did {
                 BELL.sleep(Duration::from_millis(50), || NEWS.load(SeqCst) || sv.feed.done() > self.read);
             }
         }
+    }
+    fn may_still(&self) -> bool {
+        STAYS.load(SeqCst) == self.stays
     }
     /// Whether the servers may get something now.
     fn may(&mut self) -> bool {
@@ -739,14 +1067,28 @@ impl<'a> Mirror<'a> {
                 self.all_again("the move was not complete");
             }
         }
-        if !self.owned && !self.nodes.is_empty() && self.nodes.iter().all(|n| n.up) {
+        let up = !self.nodes.is_empty() && self.nodes.iter().all(|n| n.up);
+        if up && let Some(left) = self.left.take() {
+            let same = |x: &Node| {
+                let was = left.servers.iter().find(|s| s.0 == x.line.to);
+                was.is_some_and(|s| stamp(&s.0).is_ok_and(|now| now == s.1))
+            };
+            self.owned = left.servers.len() == self.nodes.len() && self.nodes.iter().all(same);
+            if self.owned {
+                log::note(&format!("{} is as this server left it, so only new changes go there", self.to));
+            } else {
+                self.all_again("somebody else may have changed something there");
+            }
+        }
+        if !self.owned && up {
             let there: u64 = self.nodes.iter().map(|n| n.keys).sum();
             // A server that lost its data must not take that of others away as well.
-            let empty = keys() == 0;
+            let empty = sv.store.keys() == 0;
             self.owned = there == 0 || sv.config.on("mirror-overwrite") && !empty;
             if !self.owned {
                 let what = if empty { "this server is empty" } else { "set mirror-overwrite if they may go" };
-                self.trouble(format!("{there} keys are there that did not come from here: {what}"));
+                let there = if there == 1 { "at least one key is".into() } else { format!("{there} keys are") };
+                self.trouble(format!("{there} there that did not come from here: {what}"));
             }
         }
         self.owned && !self.moves && !self.nodes.is_empty()
@@ -863,7 +1205,7 @@ impl<'a> Mirror<'a> {
         let x = &mut self.nodes[n];
         let host = x.name();
         match news {
-            News::Up { turn, dbs, run, keys } => {
+            News::Up { turn, dbs, run, keys, few } => {
                 let run = if run.is_empty() { "?".into() } else { run };
                 if !x.run.is_empty() && x.run != run {
                     // It started again, and may have lost what it had answered.
@@ -871,11 +1213,12 @@ impl<'a> Mirror<'a> {
                     x.doubt = keys > 0;
                 }
                 (x.up, x.turn, x.dbs, x.keys, x.db, x.heard, x.run) = (true, turn, dbs, keys, 0, 0, run);
+                x.few = few;
                 x.foreign.clear();
                 self.trouble(String::new());
             }
             News::Down(why, lost) => {
-                x.up = false;
+                (x.up, self.asked) = (false, 0);
                 if lost.all {
                     x.again("it was cut off while a database was emptied");
                 }
@@ -898,7 +1241,11 @@ impl<'a> Mirror<'a> {
             News::Seen(r) => {
                 (x.seen, x.doubt) = (None, false);
                 if let Err(e) = r {
-                    x.again("nobody knows which keys it has");
+                    if x.copy == Copy::No {
+                        (x.rest, self.twice) = (now + 1000, true);
+                    } else {
+                        x.again("nobody knows which keys it has");
+                    }
                     self.trouble(format!("{host}: {e}"));
                 }
             }
@@ -927,13 +1274,24 @@ impl<'a> Mirror<'a> {
                 }
             }
         }
-        if self.nodes[n].copy == Copy::Lists {
+        if matches!(self.nodes[n].copy, Copy::Lists | Copy::No) {
             gone.into_iter().for_each(|k| self.note(k));
         }
     }
     fn refused(&mut self, n: usize, sent: Sent, why: String, now: u64) {
         let (x, word) = (&mut self.nodes[n], why.split(' ').next().unwrap_or(""));
         let (host, form) = (x.name(), sent.form);
+        if form == Some(PROOF) {
+            // Whoever does not know the command, or does not allow it, has answered as well.
+            let no = ["MOVED", "ASK", "TRYAGAIN", "LOADING", "BUSY", "CLUSTERDOWN", "MASTERDOWN", "READONLY", "MISCONF",
+                "NOREPLICAS"];
+            if no.contains(&word) {
+                (x.rest, self.asked) = (now + 100, 0);
+                self.old |= self.slots.is_some();
+                self.trouble(format!("{host}: {why}"));
+            }
+            return;
+        }
         match word {
             "MOVED" => self.old = true,
             // The slot is on its way to another server, and its keys can wait for that.
@@ -1003,7 +1361,9 @@ impl<'a> Mirror<'a> {
             left.extend(std::mem::take(&mut x.noted));
             x.bytes = 0;
         }
-        (self.slots, self.old) = (slots, false);
+        (self.slots, self.old, self.asked) = (slots, false, 0);
+        let parts = self.slots.iter().flatten().map(|x| (x.0, x.1, all[x.2].clone()));
+        *MAP.lock().unwrap() = parts.collect();
         // A primary that is gone may not have told its replica about the last changes that it had answered.
         for (from, to, n) in self.slots.clone().unwrap_or_default() {
             if had.iter().any(|x| x.0 <= to && from <= x.1 && !all.contains(&x.2)) {
@@ -1030,6 +1390,7 @@ impl<'a> Mirror<'a> {
             dbs: 1,
             copy,
             doubt: false,
+            few: false,
             noted: BTreeSet::new(),
             last: None,
             bytes: 0,
@@ -1101,7 +1462,6 @@ impl<'a> Mirror<'a> {
         sv.feed.name_db();
         self.read = sv.feed.position();
         (self.at, self.since) = (self.read, clock::mono_ms());
-        self.reader.go_to(self.read);
         self.b.clear();
         self.fresh.clear();
         self.order.clear();
@@ -1173,7 +1533,7 @@ impl<'a> Mirror<'a> {
         }
         let covered = |k: &Name| self.fresh.get(k).is_some_and(|p| *p > self.at);
         let ahead = !self.fresh.is_empty() && names.iter().any(covered);
-        if !ahead && self.goes(cmd, a, &names, now) {
+        if !ahead && self.goes(cmd, &names, now) {
             let extends = matches!(cmd.real(), "pexpireat" | "persist" | "expire" | "pexpire" | "expireat");
             let careful = extends || names.len() > 1 && places.iter().any(|p| p.read);
             let form = Form { name: &cmd.name, args: a.len(), careful };
@@ -1191,7 +1551,7 @@ impl<'a> Mirror<'a> {
         names.into_iter().for_each(|k| self.note(k));
     }
     /// Whether a command does there what it did here.
-    fn goes(&self, cmd: &Command, a: Args, names: &[Name], now: u64) -> bool {
+    fn goes(&self, cmd: &Command, names: &[Name], now: u64) -> bool {
         let Some(n) = self.place(&names[0]).filter(|_| self.open) else { return false };
         let x = &self.nodes[n];
         let home = slot(&names[0].1);
@@ -1202,7 +1562,8 @@ impl<'a> Mirror<'a> {
             && (self.slots.is_none() || names[1..].iter().all(|k| slot(&k.1) == home))
             && names.iter().all(|k| k.0 < x.dbs && !x.noted.contains(k))
             && (self.odd.is_empty() || !names.iter().any(|k| self.odd.contains_key(k)))
-            && !(cmd.has(flag::SORT) && cmd::sort::looks_elsewhere(a))
+            // Kvrocks adds to the list that is there already.
+            && !cmd.has(flag::SORT)
             // The field may be gone there already.
             && !matches!(cmd.real(), "hpersist" | "hpexpireat")
             && !(ENDINGS.load(SeqCst) > 0 && {
@@ -1258,7 +1619,7 @@ impl<'a> Mirror<'a> {
         did
     }
     fn whole(&mut self, n: usize, name: Name) {
-        let (b, at) = self.value(&name);
+        let (b, at) = self.value(&name, self.nodes[n].few);
         if at > self.at {
             self.fresh.insert(name.clone(), at);
             self.order.push_back((at, name.clone()));
@@ -1269,11 +1630,11 @@ impl<'a> Mirror<'a> {
         self.nodes[n].put(db, sent, &b, &ends, self.since);
     }
     /// The commands that make a key there what it is here, and the place in the stream from which on more follows.
-    fn value(&mut self, (db, key): &Name) -> (Vec<u8>, u64) {
+    fn value(&mut self, (db, key): &Name, few: bool) -> (Vec<u8>, u64) {
         let (sv, ms) = (srv(), clock::now_ms());
-        let (s, d) = (&sv.store, sv.store.db(*db));
+        let s = &sv.store;
         s.epochs.enter(self.t.id);
-        let (k, mut tmp) = (s.key(key), vec![]);
+        let (d, k, mut tmp) = (s.db(*db), s.key(key), vec![]);
         let g = d.seg(k.h);
         g.lock_shared();
         // Whoever changes the key tells the stream before it lets go of the lock.
@@ -1288,7 +1649,7 @@ impl<'a> Mirror<'a> {
                 b
             }
             (Some(r), None) => {
-                let b = rewrite::whole(key, r.exp, r.small(&mut tmp));
+                let b = rewrite::whole(key, r.exp, r.small(&mut tmp), few);
                 g.unlock_shared();
                 b
             }
@@ -1296,7 +1657,7 @@ impl<'a> Mirror<'a> {
                 let (kind, heap, exp) = (r.kind(), r.heap(), r.exp);
                 g.unlock_shared();
                 // SAFETY: the hold keeps the value alive, and nobody changes one that somebody else holds.
-                rewrite::whole(key, exp, unsafe { View::large(kind, heap, &mut tmp) })
+                rewrite::whole(key, exp, unsafe { View::large(kind, heap, &mut tmp) }, few)
             }
         };
         s.epochs.leave(self.t.id);
@@ -1322,18 +1683,19 @@ impl<'a> Mirror<'a> {
                 x.copy = Copy::No;
                 log::note(&format!("{} has all data", x.name()));
             }
+            self.twice = self.nodes.len() > 1;
             return true;
         }
         let (mut l, mut next): (Vec<Name>, _) = (vec![], 0);
+        sv.store.epochs.enter(self.t.id);
         if let Some(d) = sv.store.db_if(db) {
-            sv.store.epochs.enter(self.t.id);
             next = d.scan(&sv.store, cursor, 1000, |r| {
                 let mut k = vec![];
                 r.put_key(&mut k);
                 l.push((db, k));
             });
-            sv.store.epochs.leave(self.t.id);
         }
+        sv.store.epochs.leave(self.t.id);
         w.at = sv.feed.position();
         w.next = (db + (next == 0) as usize, next);
         w.seen += l.len() as u64;
@@ -1350,7 +1712,7 @@ impl<'a> Mirror<'a> {
             _ if x.copy == Copy::No => true,
             Some(w) if x.copy == Copy::Runs && w.ids.contains(&x.line.id) => {
                 let (at, cursor) = w.settled;
-                *db < at || *db == at && s.db_if(at).is_some_and(|d| d.passed(cursor, s.key(key).h))
+                *db < at || *db == at && s.passed(cursor, s.key(key).h)
             }
             _ => false,
         }
@@ -1364,11 +1726,7 @@ impl<'a> Mirror<'a> {
         };
         for x in self.nodes.iter_mut().filter(ready) {
             x.copy = Copy::Lists;
-            let unread = Arc::new(AtomicUsize::new(0));
-            x.seen = Some(unread.clone());
-            let (l, dbs) = (x.line.clone(), x.dbs);
-            let list = move || l.news(News::Seen(l.list(dbs, &unread).map_err(|e| e.to_string())));
-            drop(memory::thread("mirror-list", list));
+            x.tells();
             for code in script::libraries() {
                 let mut b = vec![];
                 encode(&mut b, &[b"FUNCTION", b"LOAD", b"REPLACE", &code]);
@@ -1383,7 +1741,13 @@ impl<'a> Mirror<'a> {
             log::note(&format!("All data goes to {}", x.name()));
         }
         if ids.is_empty() {
-            return false;
+            let quiet = |x: &Node| x.copy == Copy::No && x.up && x.seen.is_none() && now >= x.rest;
+            let again = self.twice && self.nodes.iter().all(quiet);
+            if again {
+                self.twice = false;
+                self.nodes.iter_mut().for_each(Node::tells);
+            }
+            return again;
         }
         self.walk = Some(Walk { ids, next: (0, 0), at: 0, settled: (0, 0), seen: 0 });
         true
@@ -1391,6 +1755,27 @@ impl<'a> Mirror<'a> {
 
     // ---- at the end of each round
 
+    /// The data goes back only to servers that take writes now: one may be gone, be a replica meanwhile, or have a full
+    /// disk. So each one gets a write that changes nothing.
+    fn prove(&mut self, now: u64) {
+        let asked = ASKED.load(SeqCst);
+        if self.asked == asked || !self.open || !self.nodes.iter().all(|x| x.ready(now)) {
+            return;
+        }
+        self.asked = asked;
+        for (n, x) in self.nodes.iter_mut().enumerate() {
+            let its = |k: &String| match &self.slots {
+                None => true,
+                Some(l) => l.iter().any(|p| p.2 == n && (p.0..=p.1).contains(&slot(k.as_bytes()))),
+            };
+            // One without slots has nothing to take.
+            let Some(key) = (0..1 << 20).map(|i| format!("densor:{i}")).find(its) else { continue };
+            let mut b = vec![];
+            encode(&mut b, &[b"LTRIM", key.as_bytes(), b"0", b"-1"]);
+            let sent = Sent { names: vec![], writes: 0, answers: 1, form: Some(PROOF) };
+            x.put(x.db, sent, &b, &[b.len()], self.since);
+        }
+    }
     fn hand_over(&mut self) {
         for n in 0..self.nodes.len() {
             let x = &mut self.nodes[n];
@@ -1417,7 +1802,7 @@ impl<'a> Mirror<'a> {
     }
     fn show(&mut self) {
         let all = |f: fn(&Node) -> bool| self.nodes.iter().all(f);
-        let copied = all(|x| x.copy == Copy::No);
+        let copied = !self.twice && all(|x| x.copy == Copy::No && x.seen.is_none());
         let state = match () {
             _ if self.moves => "waiting",
             _ if self.nodes.is_empty() || !all(|x| x.up) => "connecting",
@@ -1425,21 +1810,21 @@ impl<'a> Mirror<'a> {
             _ if !copied => "copying",
             _ => "following",
         };
-        let seen = self.walk.as_ref().map_or(0, |w| w.seen);
-        let rest = if copied { 0 } else { keys().saturating_sub(seen).max(1) };
+        let rest = match &self.walk {
+            _ if copied => 0,
+            None if all(|x| x.copy == Copy::No) => 1,
+            w => srv().store.keys().saturating_sub(w.as_ref().map_or(0, |w| w.seen)).max(1),
+        };
         let mut s = SHOWN.lock().unwrap();
         s.state = state;
         s.waiting = rest + self.waits as u64 + self.nodes.iter().map(|x| (x.noted.len() + x.open) as u64).sum::<u64>();
         s.refused = (self.odd.len() - self.waits) as u64;
         s.trouble.clone_from(&self.trouble);
+        (s.at, s.asked) = (Some(self.read), self.asked);
         if state == "following" && s.waiting == 0 {
             self.logged.clear();
         }
     }
-}
-fn keys() -> u64 {
-    let s = &srv().store;
-    (0..s.dbs()).filter_map(|n| s.db_if(n)).map(|d| d.len() as u64).sum()
 }
 /// Where each command ends.
 fn ends(b: &[u8]) -> Vec<usize> {

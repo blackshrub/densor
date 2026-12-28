@@ -531,7 +531,7 @@ impl Write for Words<'_> {
     }
 }
 /// Passes on one answer as it is.
-fn raw(r: &mut impl BufRead, o: &mut Vec<u8>) -> Option<()> {
+pub fn raw(r: &mut impl BufRead, o: &mut Vec<u8>) -> Option<()> {
     let from = o.len();
     r.read_until(b'\n', o).ok().filter(|n| *n > 0)?;
     let n = String::from_utf8_lossy(&o[from + 1..]).trim_end().parse::<i64>().unwrap_or(-1);
