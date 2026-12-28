@@ -13,10 +13,11 @@ use crate::{clock, config, files, latency, log, memory, repl, rewrite, save, scr
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::Error;
+use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering::*, fence};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 const OFF: u8 = 0;
@@ -27,6 +28,8 @@ const ON: u8 = 2;
 const FAR: u64 = 64 << 20;
 /// Microseconds to wait before each write, for tests.
 pub static FLUSH_SLEEP: AtomicU64 = AtomicU64::new(0);
+/// The same before the disk is asked to have everything.
+pub static SYNC_SLEEP: AtomicU64 = AtomicU64::new(0);
 
 /// A file that gets changes.
 struct Out {
@@ -35,10 +38,9 @@ struct Out {
     /// The database that the first changes are for. They do not say it when they come from another server.
     db: Option<usize>,
 }
+/// The files that get changes.
 #[derive(Default)]
 struct Files {
-    place: Place,
-    list: Manifest,
     out: Option<Out>,
     /// Files that take over at some place of the stream.
     next: VecDeque<(u64, Out)>,
@@ -50,11 +52,36 @@ struct Files {
     /// The time of the last note about it.
     second: u64,
 }
+/// The files, for one thread at a time. A worker that does not get them goes on with other work, and whoever has them calls
+/// it afterwards. So nobody works on the disk meanwhile, except for adding changes.
+struct Held<'a>(Option<MutexGuard<'a, Files>>, &'a Log);
+impl Deref for Held<'_> {
+    type Target = Files;
+    fn deref(&self) -> &Files {
+        self.0.as_ref().unwrap()
+    }
+}
+impl DerefMut for Held<'_> {
+    fn deref_mut(&mut self) -> &mut Files {
+        self.0.as_mut().unwrap()
+    }
+}
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0 = None;
+        // Where replies wait for the disk, its thread calls.
+        if !self.1.strict() {
+            self.1.call();
+        }
+    }
+}
 pub struct Log {
     state: AtomicU8,
     /// Replies wait until the disk has the changes.
     always: AtomicBool,
     files: Mutex<Files>,
+    /// Where all files are, and the list of them. Taken before `files`.
+    list: Mutex<(Place, Manifest)>,
     /// Replies to changes before this place may go out. All of them, when there is no log.
     safe: Alone<AtomicU64>,
     /// Workers with replies that wait.
@@ -95,6 +122,7 @@ impl Default for Log {
             state: AtomicU8::new(OFF),
             always: Default::default(),
             files: Default::default(),
+            list: Default::default(),
             safe: Alone(AtomicU64::new(u64::MAX)),
             waits: Default::default(),
             written: Default::default(),
@@ -200,6 +228,9 @@ impl Log {
 
     // ---- writing
 
+    fn hold(&self) -> Held<'_> {
+        Held(Some(self.files.lock().unwrap()), self)
+    }
     /// A worker has replies that wait for changes before `at`. Writes them now, unless another thread is at it: that one
     /// calls who waits when it is done.
     pub fn hurry(&self, worker: usize, at: u64) {
@@ -216,18 +247,17 @@ impl Log {
         if self.safe() >= at {
             return;
         }
-        let f = if self.bytes() > FAR { self.files.lock().ok() } else { self.files.try_lock().ok() };
+        let far = self.bytes() > FAR;
+        let f = if far { Some(self.hold()) } else { self.files.try_lock().ok().map(|f| Held(Some(f), self)) };
         if let Some(mut f) = f {
             self.write(&mut f, at);
-            drop(f);
             self.waits.0[worker / 64].fetch_and(!(1 << (worker % 64)), SeqCst);
-            self.call();
         }
     }
     /// The history has another name from this place on. All other threads are stopped.
     pub fn note(&self, at: u64) {
         if self.on() {
-            let mut f = self.files.lock().unwrap();
+            let mut f = self.hold();
             if f.out.is_some() {
                 f.notes.extend(history(at));
             }
@@ -245,8 +275,7 @@ impl Log {
         if self.strict() {
             self.sync_soon(at);
         } else if self.safe() < at && (rest || self.bytes() > FAR) {
-            let mut f = self.files.lock().unwrap();
-            self.write(&mut f, at);
+            self.write(&mut self.hold(), at);
         }
     }
     /// Somebody waits until the disk has everything before a place. It does not wait for the next second then. Only
@@ -377,7 +406,7 @@ impl Log {
     /// Writes what is there, and waits until the disk has it.
     fn flush(&self) {
         let (files, to) = {
-            let mut f = self.files.lock().unwrap();
+            let mut f = self.hold();
             self.write(&mut f, srv().feed.position());
             let mut l = std::mem::take(&mut f.old);
             l.extend(f.out.as_ref().map(|o| o.file.clone()));
@@ -389,6 +418,7 @@ impl Log {
         let skip = !wanted || self.broken.load(Relaxed) || (config::FSYNC_REWRITE.on() && srv().save.busy());
         if to > self.synced() && !skip {
             let start = clock::ticks();
+            std::thread::sleep(Duration::from_micros(SYNC_SLEEP.load(Relaxed)));
             match files.iter().try_for_each(|f| f.sync_data()) {
                 Ok(()) => {
                     self.synced.fetch_max(to, SeqCst);
@@ -406,7 +436,7 @@ impl Log {
             latency::since(if strict { "aof-fsync-always" } else { "aof-fsync" }, start);
         }
         if strict {
-            let f = self.files.lock().unwrap();
+            let f = self.hold();
             if f.out.is_some() {
                 self.safe.0.fetch_max(to, SeqCst);
             }
@@ -453,7 +483,7 @@ impl Log {
             return false;
         }
         log::note("Calling fsync() on the AOF file.");
-        let mut f = self.files.lock().unwrap();
+        let mut f = self.hold();
         let end = srv().feed.position();
         self.write(&mut f, end);
         let mut fine = true;
@@ -548,7 +578,7 @@ impl Log {
         let mut new = self.next_file(state)?;
         let mut moment = || {
             let at = sv.feed.position();
-            let mut f = self.files.lock().unwrap();
+            let mut f = self.hold();
             if self.state() == state
                 && !self.stop.load(SeqCst)
                 && let Some(mut new) = new.take()
@@ -600,21 +630,21 @@ impl Log {
     }
     /// The file for the changes that a new base does not hold. It is in the list before it gets the first one.
     fn next_file(&self, state: u8) -> Result<Option<Out>, String> {
-        let mut f = self.files.lock().unwrap();
-        f.place.make()?;
+        let (p, list) = &mut *self.list.lock().unwrap();
+        p.make()?;
         Ok(match state {
             OFF => None,
             WAIT => {
-                let name = f.place.temp_incr();
+                let name = p.temp_incr();
                 log::note(&format!("Creating AOF incr file {name} on background rewrite"));
-                Some(create(&f.place, &name)?)
+                Some(create(p, &name)?)
             }
             _ => {
-                let mut l = f.list.clone();
-                let name = l.new_incr(&f.place);
-                let out = create(&f.place, &name)?;
-                l.save(&f.place)?;
-                f.list = l;
+                let mut l = list.clone();
+                let name = l.new_incr(p);
+                let out = create(p, &name)?;
+                l.save(p)?;
+                *list = l;
                 log::note(&format!("Creating AOF incr file {name} on background rewrite"));
                 Some(out)
             }
@@ -622,20 +652,24 @@ impl Log {
     }
     /// The base in `tmp` holds all changes before `at`.
     fn put_in_place(&self, state: u8, at: u64, tmp: &PathBuf, rdb: bool) -> Result<(), String> {
-        let mut f = self.files.lock().unwrap();
-        if self.stop.load(SeqCst) {
-            return Err(STOPPED.into());
-        }
-        let on = f.out.is_some();
-        if on {
-            self.write(&mut f, at);
-            if self.written.0.load(SeqCst) < at {
-                // These could not be written, and need not be any more.
-                self.written.0.store(at, SeqCst);
-                f.turn(at);
+        let mut held = self.list.lock().unwrap();
+        let (p, list) = &mut *held;
+        let on = {
+            let mut f = self.hold();
+            if self.stop.load(SeqCst) {
+                return Err(STOPPED.into());
             }
-        }
-        let (p, mut l) = (f.place.clone(), f.list.clone());
+            if f.out.is_some() {
+                self.write(&mut f, at);
+                if self.written.0.load(SeqCst) < at {
+                    // These could not be written, and need not be any more.
+                    self.written.0.store(at, SeqCst);
+                    f.turn(at);
+                }
+            }
+            f.out.is_some()
+        };
+        let mut l = list.clone();
         let mut made: Vec<PathBuf> = vec![];
         let mut name = |from: PathBuf, to: &str, what: &str| {
             let old = from.file_name().unwrap().display().to_string();
@@ -649,31 +683,38 @@ impl Log {
             Ok::<_, String>(())
         };
         let mut all = || {
-            let base = l.new_base(&p, rdb);
+            let base = l.new_base(p, rdb);
             name(tmp.clone(), &base, "base")?;
             if state == WAIT {
-                let incr = l.new_incr(&p);
+                let incr = l.new_incr(p);
                 name(p.file(&p.temp_incr()), &incr, "incr")?;
             }
             l.retire(on);
-            l.save(&p)
+            l.save(p)
         };
         if let Err(e) = all() {
             made.iter().for_each(|m| drop(files::remove(m)));
             return Err(e);
         }
-        f.list = l;
+        *list = l;
+        let base = list.base.as_ref().and_then(|b| fs::metadata(p.file(&b.name)).ok()).map_or(0, |m| m.len());
+        drop(held);
+        let old = {
+            let mut f = self.hold();
+            // It may have been switched off meanwhile.
+            if on == f.out.is_some() {
+                let now = f.out.as_ref().map_or(0, |o| o.size);
+                self.size.store(base + now, SeqCst);
+                self.base_size.store(base + now, SeqCst);
+                if state == WAIT {
+                    self.young.store(true, SeqCst);
+                    self.state.store(ON, SeqCst);
+                }
+            }
+            std::mem::take(&mut f.old)
+        };
         // Whatever these held is in the base.
-        f.old.clear();
-        let now = f.out.as_ref().map_or(0, |o| o.size);
-        let base = f.list.base.as_ref().and_then(|b| fs::metadata(p.file(&b.name)).ok()).map_or(0, |m| m.len());
-        self.size.store(base + now, SeqCst);
-        self.base_size.store(base + now, SeqCst);
-        if state == WAIT {
-            self.young.store(true, SeqCst);
-            self.state.store(ON, SeqCst);
-        }
-        drop(f);
+        drop(old);
         if self.broken.swap(false, SeqCst) {
             log::warn("The AOF is in new files now, and the server can write again.");
             self.solved();
@@ -686,17 +727,16 @@ impl Log {
         let sv = srv();
         {
             let _alone = sv.store.epochs.stop_world(me);
-            let mut f = self.files.lock().unwrap();
+            let mut f = self.hold();
             if self.state() == WAIT && f.out.is_some() {
                 self.end(&mut f);
             }
         }
-        let f = self.files.lock().unwrap();
-        let name = f.place.temp_incr();
-        if files::remove(f.place.file(&name)).is_ok() {
+        let p = &self.list.lock().unwrap().0;
+        let name = p.temp_incr();
+        if files::remove(p.file(&name)).is_ok() {
             log::note(&format!("Removing the temp incr aof file {name} in the background"));
         }
-        drop(f);
         self.call();
     }
     /// Nothing goes to the log any more. All other threads are stopped.
@@ -712,8 +752,8 @@ impl Log {
             return;
         }
         let (p, old) = {
-            let f = self.files.lock().unwrap();
-            (f.place.clone(), f.list.history.clone())
+            let (p, l) = &*self.list.lock().unwrap();
+            (p.clone(), l.history.clone())
         };
         if old.is_empty() {
             return;
@@ -722,9 +762,9 @@ impl Log {
             log::note(&format!("Removing the history file {} in the background", h.name));
             let _ = files::remove(p.file(&h.name));
         }
-        let mut f = self.files.lock().unwrap();
-        f.list.history.retain(|h| !old.contains(h));
-        let _ = f.list.save(&p);
+        let l = &mut self.list.lock().unwrap().1;
+        l.history.retain(|h| !old.contains(h));
+        let _ = l.save(&p);
     }
     /// After several failures the next tries come later and later.
     fn limited(&self) -> bool {
@@ -787,7 +827,7 @@ impl Log {
         }
     }
     pub fn turn_on(&'static self, t: &mut Thread) -> Result<(), String> {
-        self.files.lock().unwrap().place.make().map_err(|e| {
+        self.list.lock().unwrap().0.make().map_err(|e| {
             log::warn(&e);
             "Unable to turn on AOF. Check server logs.".to_string()
         })?;
@@ -823,7 +863,7 @@ impl Log {
         }
         let files = {
             let _alone = (!t.alone()).then(|| srv().store.epochs.stop_world(t.id));
-            let mut f = self.files.lock().unwrap();
+            let mut f = self.hold();
             self.write(&mut f, srv().feed.position());
             let mut l = std::mem::take(&mut f.old);
             l.extend(f.out.as_ref().map(|o| o.file.clone()));
@@ -869,9 +909,7 @@ impl Log {
         let before = list.clone();
         let mut t = Thread::new(sv.workers + helper::SAVE);
         if !config::APPEND_ONLY.on() {
-            let mut f = self.files.lock().unwrap();
-            (f.place, f.list) = (place, list);
-            drop(f);
+            *self.list.lock().unwrap() = (place, list);
             let last = save::load_last(&mut t)?;
             repl::begin(&mut t, last.and_then(|l| l.past).as_ref());
             return Ok(());
@@ -913,8 +951,8 @@ impl Log {
             let _alone = sv.store.epochs.stop_world(t.id);
             repl::want(feed::LOG);
             let at = sv.feed.position();
-            let mut f = self.files.lock().unwrap();
-            (f.place, f.list) = (place, list);
+            *self.list.lock().unwrap() = (place, list);
+            let mut f = self.hold();
             f.reader = sv.feed.reader(Some(at));
             f.out = Some(Out { file: Arc::new(file), size, db: None });
             f.notes.extend(history(at));
@@ -955,14 +993,12 @@ impl Log {
     /// DEBUG LOADAOF: everything again from the files. All other threads are stopped.
     pub fn reload(&'static self, c: &mut Ctx) -> Res {
         let sv = srv();
-        let mut f = self.files.lock().unwrap();
-        self.write(&mut f, sv.feed.position());
+        self.write(&mut self.hold(), sv.feed.position());
         crate::cmd::keys::empty(c, None);
-        let place = f.place.clone();
+        let place = self.list.lock().unwrap().0.clone();
         sv.gate(gate::LOADING, true);
         let r = Manifest::load(&place).and_then(|l| {
-            f.list = l.clone();
-            drop(f);
+            self.list.lock().unwrap().1 = l.clone();
             self.clean();
             // One more level, so that the end of a command does not let the others go.
             c.t.depth += 1;

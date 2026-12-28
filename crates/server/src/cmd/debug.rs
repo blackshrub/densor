@@ -79,6 +79,7 @@ fn debug(c: &mut Ctx, a: Args) -> Res {
         ("loadaof", 2) => c.sv.log.reload(c)?,
         ("kill-child", 2) => save::KILLED.store(c.sv.save.busy(), SeqCst),
         ("aof-flush-sleep", 3) => crate::aof::FLUSH_SLEEP.store(number(2)?.max(0) as u64, SeqCst),
+        ("aof-sync-sleep", 3) => crate::aof::SYNC_SLEEP.store(number(2)?.max(0) as u64, SeqCst),
         ("object", 3) => return object(c, a[2]),
         ("sdslen", 3) => {
             let (key, r) = (a[2], c.look(a[2], |_, v| v.map(|v| matches!(v, View::Str(_)).then(|| size(&v)))));

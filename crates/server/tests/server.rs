@@ -362,6 +362,28 @@ fn answered_writes_survive_a_kill() {
         }
     }
 }
+/// With a log that goes to the disk once a second, replies wait until the file has the change and never for the disk, which
+/// takes three seconds here.
+#[test]
+fn a_slow_disk_delays_no_reply() {
+    let s = Server::start(&["--appendonly", "yes", "--appendfsync", "everysec"]);
+    let mut c = s.client();
+    // Whoever writes has the files so long that all others come meanwhile.
+    assert_eq!(c.ask(&["debug", "aof-flush-sleep", "5000"]), "OK");
+    assert_eq!(c.ask(&["debug", "aof-sync-sleep", "3000000"]), "OK");
+    let (late, all) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let again = |i: usize, c: &mut Client| {
+        let start = Instant::now();
+        c.ask(&["incr", &format!("count:{i}")]);
+        late.fetch_add((start.elapsed() > Duration::from_millis(400)) as usize, Relaxed);
+        all.fetch_add(1, Relaxed);
+    };
+    meanwhile(&s, again, || sleep(Duration::from_secs(10)));
+    let (late, all) = (late.into_inner(), all.into_inner());
+    // Each client would wait once for each of the three times that the disk gets everything.
+    assert!(late < 8, "{late} of {all} replies came late");
+    println!("{late} of {all} replies came late");
+}
 /// Keys of every type, small ones and large ones, some with an end far away.
 const EVERY_TYPE: &str = "
 for i = 1, 3500 do
