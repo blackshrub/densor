@@ -290,9 +290,14 @@ impl Config {
     /// Reads one line of a file or of the command line.
     pub fn line(&self, words: &[String]) -> Result<(), String> {
         let name = words[0].to_ascii_lowercase();
-        if LINES.contains(&&name[..]) {
+        if LINES.contains(&&name[..]) || is_idle(&name) {
             self.extra.write().unwrap().push(words.to_vec());
             return Ok(());
+        }
+        if NEEDED.contains(&&name[..]) {
+            let off = words[1..].iter().all(|w| matches!(&w.to_ascii_lowercase()[..], "" | "no" | "0"));
+            let no = "Densor does not have this. Remove the line if you can do without it";
+            return if off { Ok(()) } else { Err(no.into()) };
         }
         let x = self.find(&name).ok_or("Bad directive or wrong number of arguments")?;
         let value = words[1..].join(" ");
@@ -314,6 +319,40 @@ impl Config {
 }
 /// Lines of a file that are not settings.
 const LINES: [&str; 5] = ["user", "role", "rename-command", "loadmodule", "include"];
+/// Settings of Redis 8, Valkey and KeyDB that mean nothing here, so a file with them works as it is.
+const IDLE: &str = "\
+    active-client-balancing allow-rdb-resize-op allow-write-during-load aof-load-corrupt-tail-max-size \
+    array-slice-size array-sparse-kmax array-sparse-kmin backup-sealed-ttl backupdirname \
+    bitmap-default-roaring cluster-bus-port-protected-mode cluster-compatibility-sample-ratio \
+    cluster-slot-migration-handoff-max-lag-bytes cluster-slot-migration-write-pause-timeout delete-on-evict \
+    enable-async-commands enable-async-rehash enable-keydb-fastsync enable-motd flash-disable-key-cache \
+    force-backlog-disk-reserve force-eviction-percent hash-max-template-entries hash-min-template-entries \
+    hash-rdb-load-max-template-entries hash-rdb-load-min-template-entries \
+    hash-rdb-load-template-disassembly-threshold io-threads-client-types key-memory-histograms \
+    loading-process-events-interval-keys lookahead lua-replicate-commands max-rand-count max-snapshot-slip \
+    maxstorage min-clients-per-thread multi-master-no-forward multithread-load-enabled off-cpu-tracking \
+    overload-protect-percent prefetch-enabled rdma-completion-vector rdma-rx-size repl-backlog-disk-reserve \
+    replica-full-sync-buffer-limit replica-quorum replica-weighting-factor sanitize-dump-payload \
+    scratch-file-path semi-ordered-set-bucket-size server-thread-affinity server-threads \
+    slowlog-entry-max-argc slowlog-entry-max-string-len soft-shutdown storage-cache-mode storage-flush-period \
+    storage-provider-options stream-idmp-duration stream-idmp-maxsize stream-stats testmode \
+    time-thread-priority use-fork vset-force-single-threaded-execution";
+pub fn is_idle(name: &str) -> bool {
+    IDLE.split(' ').any(|x| x.eq_ignore_ascii_case(name))
+}
+/// Others that somebody may count on. A file with one of them is refused unless it says no.
+const NEEDED: [&str; 10] = [
+    "active-replica",
+    "db-s3-object",
+    "multi-master",
+    "preload-file",
+    "rdma-bind",
+    "rdma-port",
+    "storage-provider",
+    "tls-allowlist",
+    "tls-expected-peer-name",
+    "tls-rotation",
+];
 /// Rules that only some settings have.
 fn rules(name: &str, old: &str, v: String) -> Result<String, String> {
     let w: Vec<&str> = v.split_whitespace().collect();

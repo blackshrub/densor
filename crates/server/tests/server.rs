@@ -1121,3 +1121,34 @@ fn who_keeps_a_key_hears_of_every_change() {
     println!("{kept} keys kept, evicted {}, expired {}", s.info("evicted_keys"), s.info("expired_keys"));
     assert!(kept > 0 && s.info("evicted_keys") != "0" && s.info("expired_keys") != "0");
 }
+#[test]
+fn settings_files_of_others_work() {
+    let dir = std::env::temp_dir().join(format!("densor-test-{}-settings", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let start = |file: &str| {
+        std::fs::write(dir.join("server.conf"), file).unwrap();
+        let mut c = Command::new(env!("CARGO_BIN_EXE_densor-server"));
+        c.arg("server.conf").current_dir(&dir).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+    };
+    // Redis 8.12 and KeyDB 6.3 write such lines.
+    let ours =
+        "port 0\nunixsocket socket\nsave \"\"\nbackupdirname \"backupdir\"\nserver-threads 2\nactive-replica no\n";
+    let mut p = start(ours);
+    until("the server answers", || UnixStream::connect(dir.join("socket")).is_ok());
+    let mut c = Client(BufReader::new(UnixStream::connect(dir.join("socket")).unwrap()));
+    assert_eq!(
+        (c.ask(&["config", "set", "maxmemory", "100mb"]), c.ask(&["config", "rewrite"])),
+        ("OK".into(), "OK".into())
+    );
+    let new = std::fs::read_to_string(dir.join("server.conf")).unwrap();
+    assert!(
+        ["backupdirname \"backupdir\"", "active-replica no", "maxmemory 100mb"].iter().all(|l| new.contains(l)),
+        "{new}"
+    );
+    p.kill().unwrap();
+    let said = String::from_utf8(p.wait_with_output().unwrap().stdout).unwrap();
+    assert!(said.contains("These settings have no effect here: backupdirname, server-threads\n"), "{said}");
+    // What somebody may count on is not left out unseen.
+    let said = String::from_utf8(start("active-replica yes\n").wait_with_output().unwrap().stderr).unwrap();
+    assert!(said.contains("active-replica yes") && said.contains("Densor does not have this"), "{said}");
+}

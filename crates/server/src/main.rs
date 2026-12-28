@@ -259,6 +259,11 @@ fn run(c: config::Config) {
     if c.extra.read().unwrap().iter().any(|l| l[0].eq_ignore_ascii_case("loadmodule")) {
         end("Modules cannot be loaded. Remove the loadmodule lines from the settings.".into());
     }
+    let idle =
+        c.extra.read().unwrap().iter().filter(|l| config::is_idle(&l[0])).map(|l| l[0].clone()).collect::<Vec<_>>();
+    if !idle.is_empty() {
+        log::note(&format!("These settings have no effect here: {}", idle.join(", ")));
+    }
     if let Err(e) = audit::start(&c.text("audit-file")) {
         end(format!("audit-file: {e}"));
     }
