@@ -179,6 +179,7 @@ Names as in the suite, with what the test expected to see.
 | `unit/other` | Don't rehash if redis has child process | the hash tables of the original |
 | | Process title set as expected | a title for the process, not built yet |
 | `unit/pause` | CLIENT UNBLOCK is not allow to unblock client blocked by CLIENT PAUSE | a client that is blocked before `CLIENT UNBLOCK` comes. Passes on most runs |
+| `unit/pubsubshard` | SPUBLISH/SSUBSCRIBE after UNSUBSCRIBE without arguments | an order between two connections: the test does not wait for the answer of the first. Passes on most runs |
 | `unit/querybuf` | query buffer resized correctly; the same when not idle; the same with fat argv | the input buffer of the original |
 | `unit/replybufsize` | verify reply buffer limits | the reply buffer of the original |
 | `unit/shutdown` | Temp rdb will be deleted if we use bg_unlink when shutdown; Temp rdb will be deleted in signal handle | a file with the name of a child process |
