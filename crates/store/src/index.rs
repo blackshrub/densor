@@ -584,14 +584,16 @@ impl Segment {
             .for_each(&mut f);
         self.over().into_iter().flat_map(|o| o.values().flatten()).for_each(|s| f(s.load(Relaxed)));
     }
-    /// Entries whose bits lie in a range that starts at `from` and holds about `want` of them. Returns its end, or
-    /// None behind the last one. The lock is held.
-    pub fn walk(&self, from: u32, want: usize, mut f: impl FnMut(u64)) -> Option<u32> {
+    /// Entries whose bits lie in a range that starts at `from` and holds about `want` of them. Returns its end, which is
+    /// a multiple of `grain`, or None behind the last one. The lock is held.
+    pub fn walk(&self, from: u32, want: usize, grain: u32, mut f: impl FnMut(u64)) -> Option<u32> {
         let (t, len) = (self.table(), self.len.load(Relaxed) as usize);
         let step = if len <= want { t.n as usize } else { (t.n as usize * want).div_ceil(len) };
         let (n, start) = (t.n as usize, t.first(from as u64));
-        let end = (start + step).min(n);
-        let to = if end == n { 1u64 << TAG_BITS } else { ((end as u64) << TAG_BITS).div_ceil(n as u64) };
+        // At least one grain, or a walk through small buckets would never go on.
+        let end = (start + step).max(t.first((from + grain) as u64) + 1).min(n);
+        let whole = |x: u64| x - x % grain as u64;
+        let to = if end == n { 1 << TAG_BITS } else { whole(((end as u64) << TAG_BITS).div_ceil(n as u64)) };
         let mut look = |b: usize, alt: u64| {
             for s in &t.bucket(b).slot {
                 let v = s.load(Relaxed);
@@ -680,13 +682,16 @@ mod tests {
                 let mut seen = HashSet::new();
                 s.each(|v| assert!(seen.insert(v & !ALT)));
                 assert!(seen.len() == all.len() && all.iter().all(|v| seen.contains(v)));
-                let (mut from, mut again, mut steps) = (Some(0), HashSet::new(), 0);
-                while let Some(f) = from {
-                    from = s.walk(f, 10, |v| assert!(again.insert(v & !ALT)));
-                    steps += 1;
+                for grain in [1, 128] {
+                    let (mut from, mut again, mut steps) = (Some(0), HashSet::new(), 0);
+                    while let Some(f) = from {
+                        from = s.walk(f, 10, grain, |v| assert!(again.insert(v & !ALT)));
+                        assert!(from.is_none_or(|to| to > f && to % grain == 0));
+                        steps += 1;
+                    }
+                    assert!(again == seen, "{} {}", again.len(), seen.len());
+                    assert!(steps <= i as usize / 3 + 2);
                 }
-                assert!(again == seen, "{} {}", again.len(), seen.len());
-                assert!(steps <= i as usize / 3 + 2);
             }
         }
         let t = s.table();

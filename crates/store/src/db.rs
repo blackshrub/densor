@@ -1032,19 +1032,23 @@ impl Db {
 
     // ---- walking
 
-    /// One step through the keys. The cursor holds the segment and the place in it.
+    /// One step through the keys. The cursor holds the segment and the place in it, in 31 bits: some tools read it as an
+    /// `int`, as `valkey-cli --cluster import` does.
     pub fn scan(&self, s: &Store, cursor: u64, want: usize, mut f: impl FnMut(&Rec)) -> u64 {
-        let (mut seg, mut from, mut seen) = ((cursor >> TAG_BITS) as usize, cursor as u32 & ((1 << TAG_BITS) - 1), 0);
+        let places = 31 - self.bits;
+        let grain = 1 << (TAG_BITS - places);
+        let (mut seg, mut from, mut seen) =
+            ((cursor >> places) as usize, (cursor as u32 & ((1 << places) - 1)) * grain, 0);
         while let Some(next) = self.next_busy(seg) {
             if next != seg {
                 (seg, from) = (next, 0);
             }
             if seen >= want {
-                return (seg as u64) << TAG_BITS | from as u64;
+                return (seg as u64) << places | (from / grain) as u64;
             }
             let g = &self.segs[seg];
             g.lock_shared();
-            let next = g.walk(from, (want - seen).max(1), |v| {
+            let next = g.walk(from, (want - seen).max(1), grain, |v| {
                 seen += 1;
                 // SAFETY: the entry is in the index and the lock is held.
                 f(&unsafe { Rec::read(s.arena.at((v >> 24) as usize * 2)) });

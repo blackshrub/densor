@@ -270,6 +270,7 @@ fn against_model(seed: u64, steps: usize) {
                         *seen.entry(k).or_insert(0) += 1;
                     });
                     s.epochs.leave(0);
+                    assert!(c < 1 << 31);
                     if c == 0 {
                         break;
                     }

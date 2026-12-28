@@ -298,9 +298,10 @@ impl<S: Shape> Dict<S> {
         })
     }
     /// A walk that may be interrupted. The cursor is a place in the space of hashes read from their low end, which
-    /// buckets share out in the same order however many there are, so growing never hides an entry.
+    /// buckets share out in the same order however many there are, so growing never hides an entry. Its lowest bit is
+    /// always 0 and left out, so that it fits into an `int`.
     pub fn scan(&self, cursor: u64, want: usize, mut f: impl FnMut(&[u8], usize, usize, bool)) -> u64 {
-        let (mut cur, mut seen, mut tmp) = (cursor & 0xFFFF_FFFF, 0, vec![]);
+        let (mut cur, mut seen, mut tmp) = (cursor << 1 & 0xFFFF_FFFF, 0, vec![]);
         loop {
             let i = self.index((cur as u32).reverse_bits());
             let whole = self.buckets.next_power_of_two();
@@ -325,7 +326,7 @@ impl<S: Shape> Dict<S> {
                 return 0;
             }
             if seen >= want {
-                return cur;
+                return cur >> 1;
             }
         }
     }

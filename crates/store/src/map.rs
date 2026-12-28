@@ -437,6 +437,7 @@ mod tests {
             let (mut cur, mut seen) = (0, HashSet::new());
             loop {
                 cur = s.view().scan(cur, 10, |e| seen.extend([e.key.to_vec()]));
+                assert!(cur < 1 << 31);
                 if cur == 0 {
                     break;
                 }
