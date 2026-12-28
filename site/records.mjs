@@ -13,7 +13,7 @@ const start = (name) => {
 }
 // Records of projects and their robots: the page shows no private person.
 const shown = {
-  events: (l) => l.includes('"login":"bors"') && l.includes('"rust-lang/rust"') && l.length > 430 && l.length < 560,
+  events: (l) => l.includes('"login":"doris-robot"') && l.includes('"apache/doris"') && l.length > 430 && l.length < 560,
   commits: (l) => l.includes('"R. Ryantm"') && l.length > 130 && l.length < 190,
 }
 const out = {}

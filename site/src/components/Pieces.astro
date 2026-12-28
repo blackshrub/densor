@@ -31,7 +31,7 @@ const freed = bytes(today) - bytes('densor')
             const n = pieces(s, bytes(s))
             const kind = <span class="form num">{`${form(s, n)}, ${room(bytes(s))}`}</span>
             return (
-              <li data-server={s} style={`--part:${((first.weights[s] / most) * 100).toFixed(2)}%;--from:${(most / first.weights[s]).toFixed(3)}`}>
+              <li data-server={s} style={`--part:${((first.weights[s] / most) * 100).toFixed(2)}%`}>
                 {s === 'densor' ? (
                   <p class="who">
                     <b>{names[s]}</b>
@@ -234,8 +234,6 @@ const freed = bytes(today) - bytes('densor')
   }
   [data-server='densor'] i {
     background: var(--ink);
-    transform-origin: 0 0;
-    animation: close-up 1.1s cubic-bezier(0.6, 0, 0.1, 1) 0.5s backwards;
   }
   [data-server='densor'] i::after {
     content: none;
@@ -267,16 +265,18 @@ const freed = bytes(today) - bytes('densor')
     line-height: 1;
     white-space: nowrap;
     overflow: hidden;
-    animation: show 0.4s 1.2s backwards;
+    transform-origin: 0 0;
+    animation: open 0.9s cubic-bezier(0.6, 0, 0.1, 1) 0.4s backwards;
   }
   .back b {
+    animation: show 0.4s 1s backwards;
     font-weight: 740;
     padding-inline: clamp(8px, 1.3vw, 20px);
   }
-  /* At the first look the block of Densor closes up from the full width and sets free what is behind it. */
-  @keyframes close-up {
+  /* At the first look the memory that comes back opens beside the block of Densor. */
+  @keyframes open {
     from {
-      transform: scaleX(var(--from));
+      transform: scaleX(0);
     }
   }
   @keyframes show {

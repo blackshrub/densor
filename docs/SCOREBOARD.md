@@ -118,7 +118,7 @@ Less is better.
 | 16 at once, all read one key | **ahead** 2.21x | **0.426** | 1.11 | 3.57 | 1.56 | 4.56 | 0.943 | 3.93 | 3.19 | 4.10 | 5.11 |
 | 16 at once, one key, half of them writes | behind 1.47x | 1.94 | **1.32** | 5.95 | 1.81 | 5.65 | 2.29 | 4.70 | 6.14 | 5.91 | 8.31 |
 
-### Answered writes that are gone after `kill -9`, for each million, with a log written once a second
+### Acknowledged writes that are gone after `kill -9`, for each million, with a log written once a second
 
 Less is better.
 
@@ -184,7 +184,7 @@ Less is better.
 `bench/days.sh` repeats it. Three servers each, and [five minutes](../bench/results/2026-12-28) in which one of them is killed,
 stops or loses its network about eleven times a minute. Of these 9 lines Densor is ahead in 8 and level in 1.
 
-### Servers are killed, stand still, are cut off: answered writes that are gone, for each million
+### Servers are killed, stand still, are cut off: acknowledged writes that are gone, for each million
 
 Less is better.
 
@@ -242,7 +242,7 @@ Less is better.
 | The tests of Valkey 7.2.17, without those for the cluster and for C modules: 3,310 pass, 68 fail. Most of the failures look at the inside of the original: its child process for saving, its buffers, its encodings | each one with its reason in [COMPATIBILITY.md](COMPATIBILITY.md) |
 | The tests of Sentinel that come with Valkey 7.2.17, with real Sentinels and Densor servers | all 221 pass |
 | 404 of the 425 commands and subcommands of Valkey 9.2.2 | twelve of the missing ones belong to its path hash type |
-| Moving to Densor and back while eight clients write, with Redis 5.0 to 8.12, Valkey 8.1 and 9.2, Redict and KeyDB | no answered write lost or done twice, every key the same: `bench/switch.py` |
+| Moving to Densor and back while eight clients write, with Redis 5.0 to 8.12, Valkey 8.1 and 9.2, Redict and KeyDB | no acknowledged write lost or done twice, every key the same: `bench/switch.py` |
 | Random requests to Memcached 1.6.47 and to Densor, over its text, meta and binary protocol | the same answers: `bench/memcached.py` |
 | Two servers of Memcached give their place to one Densor while four clients work, 500,000 keys | no wrong answer, no differing key: `bench/switch-memcached.py` |
 

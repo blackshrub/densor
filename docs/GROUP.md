@@ -47,7 +47,7 @@ densor-server --group "10.0.0.1:6379 10.0.0.2:6379 10.0.0.3:6379" --save "3600 1
 ```
 
 Writers wait for this one restart. Tried with Valkey 9.2.2 and four clients that wrote all the time, also while the first
-leader was killed afterwards: 145,000 answered writes, none lost, none twice. [SWITCHING.md](SWITCHING.md) has the first two
+leader was killed afterwards: 145,000 acknowledged writes, none lost, none twice. [SWITCHING.md](SWITCHING.md) has the first two
 steps for other servers.
 
 ## What it promises
@@ -148,7 +148,7 @@ bench/faults.sh valkey --seconds 300 --faults kill,stop,cut,mute,deaf
 Five minutes of that on a [rented machine](../bench/results/2026-12-28), each with about eleven faults. All servers had the same
 faults at the same times:
 
-| | Answered writes | Of them lost | Longest silence |
+| | Acknowledged writes | Of them lost | Longest silence |
 |---|--:|--:|--:|
 | **Densor**, a group of three | 3,638,271 | **0** | **1.5 s** |
 | Redis 8.12, as it comes, with Sentinels | 3,831,356 | 19% | 3.2 s |

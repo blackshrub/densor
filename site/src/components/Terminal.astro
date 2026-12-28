@@ -14,6 +14,6 @@ const parts = (w: string) => (w.length > 30 ? w.split(/(?<=\/)/) : [w])
 ---
 
 <div class="with-copy">
-  <pre class="command" tabindex="0" role="region" aria-label={label}><code>{lines.map((l, i) => <Fragment>{i > 0 && '\n'}<span class={l.startsWith('$ ') ? 'in' : 'out'}>{words(l.startsWith('$ ') ? l.slice(2) : l).map((w) => (/\S/.test(w) ? <span class="word">{parts(w).map((p) => <>{p}<wbr /></>)}</span> : w))}</span></Fragment>)}</code></pre>
+  <pre class="command" tabindex="0" role="region" aria-label={label}><code>{lines.map((l) => <Fragment><span class={l.startsWith('$ ') ? 'in' : 'out'}>{words(l.startsWith('$ ') ? l.slice(2) : l).map((w) => (/\S/.test(w) ? <span class="word">{parts(w).map((p) => <>{p}<wbr /></>)}</span> : w))}</span></Fragment>)}</code></pre>
   <button type="button" class="copy needs-js" data-copy={copy}>Copy</button>
 </div>

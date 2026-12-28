@@ -124,7 +124,7 @@ A data store stays for ten or twenty years. This is what keeps it from being the
 | **Dates** | Keys can end in any year up to 19,000. 2038 and 2106, where 32 bits run out, are years like any other | |
 | **Your way out** | Files in the documented formats of Redis. A Redis or Valkey server can follow Densor live and take everything over | |
 | **The licence** | Apache-2.0 without a contributor agreement. Nobody holds the right to close the code later, and that includes us | |
-| **The code** | Rust. The parsers for files and scripts contain no `unsafe` | An audit by somebody else. A list of all parts and builds that anybody can repeat bit by bit |
+| **The code** | The parsers for files and scripts contain no `unsafe` code | An audit by somebody else. A list of all parts and builds that anybody can repeat bit by bit |
 
 ## Later
 

@@ -14,7 +14,7 @@ Each of these lies in the design of the servers people use today, and changing i
 | 1 | A key belongs to one thread, so data is cut into pieces | One index for all threads. No thread owns a key | works, scripts with writes still take turns |
 | 2 | A value is a lump of bytes that is kept in full | The server learns what records have in common and keeps it once | works |
 | 3 | `OK` goes out before a second server has the write | Two of three servers hold it before the answer | next |
-| 4 | Hundreds of thousands of lines of C between a client and the memory of the server | Rust. Parsers and scripts without `unsafe` | works, audit from outside missing |
+| 4 | Hundreds of thousands of lines of C between a client and the memory of the server | Parsers and scripts without `unsafe` code, the rest in few and marked places | works, audit from outside missing |
 | 5 | The parts that a company needs are sold as another edition | One edition. All of it is open | parts of it, see the [roadmap](docs/ROADMAP.md) |
 
 Speed, memory and reliability are the proof of these answers. They stand on the [scoreboard](docs/SCOREBOARD.md), with the lines
@@ -50,9 +50,9 @@ A change that breaks one of them is not merged.
 ## Decisions
 
 - 2026-12-26: The name is Densor, from the Latin *densare*, to make dense.
-- 2026-12-26: Rust. Shared index instead of data divided between threads. Compatible with the protocol, commands and files of Redis 7.2.
+- 2026-12-26: Shared index instead of data divided between threads. Compatible with the protocol, commands and files of Redis 7.2.
 - 2026-12-26: Apache-2.0.
-- 2026-12-26: Lua is our own interpreter in safe Rust. The C interpreter was the way into Redis, Valkey and Dragonfly more than once.
+- 2026-12-26: Lua is our own interpreter, without `unsafe` code. The C interpreter was the way into Redis, Valkey and Dragonfly more than once.
 - 2026-12-27: The project starts from what is wrong in the design of the others. A feature comes first when it removes such a weakness.
 - 2026-12-27: Whatever others sell in a paid edition is part of this one edition.
 - 2026-12-27: Cryptography that withstands quantum computers is on by default, and every algorithm can be changed while the server runs.

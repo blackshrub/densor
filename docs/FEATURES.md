@@ -65,7 +65,7 @@ One key that everybody wants is answered by all cores. Nobody has to find it, sp
 
 ## Stall-Free
 
-A slow command keeps one core busy. The others go on answering. This is the longest wait among 50,000 requests a second
+A slow command keeps one core busy. The others go on answering. Scripts and transactions stay atomic. This is the longest wait among 50,000 requests a second
 from other clients, in milliseconds:
 
 | While one client sends | Densor | Redis | Valkey | Dragonfly |
@@ -86,7 +86,7 @@ densor-server --group "10.0.0.1:6379 10.0.0.2:6379 10.0.0.3:6379"
 
 Five bad minutes, in which one of three servers was killed, stopped or cut off about eleven times a minute:
 
-| | Answered writes lost | Longest silence |
+| | Acknowledged writes lost | Longest silence |
 |---|--:|--:|
 | **Densor**, a group of three | **0** | **1.5 s** |
 | Redis 8.12, as it comes, with Sentinels | 19% | 3.2 s |
@@ -100,7 +100,7 @@ Five bad minutes, in which one of three servers was killed, stopped or cut off a
 
 One command moves you over while everything runs. The same one moves you back, because the old server follows Densor.
 
-| Tried with | Answered writes, there and back | Lost |
+| Tried with | Acknowledged writes, there and back | Lost |
 |---|--:|--:|
 | Redis 6.2, 7.0, 7.4 and 8.12 | 229,672 | 0 |
 | Valkey 8.1 and 9.2 | 92,991 | 0 |

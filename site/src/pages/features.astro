@@ -17,7 +17,7 @@ const say: Record<string, string> = {
   shardless: 'All cores work on all keys, up to 1,024 threads in one server. No slots, no hash tags, and a transaction may touch any key.',
   'learned-compression': 'Densor learns from your own records what they have in common and keeps that once. Commands and answers stay the same.',
   'hot-key-proof': 'One key that everybody wants is answered by all cores. Nobody has to find it, split it or copy it.',
-  'stall-free': 'A slow command keeps one core busy. The others go on answering.',
+  'stall-free': 'A slow command keeps one core busy. The others go on answering. Scripts and transactions stay atomic.',
   'zero-loss-failover': 'Three servers form a group. An answer goes out when two of them have the write, so it is still there when one dies.',
   'quantum-safe-tls': 'Keys are agreed with X25519 and ML-KEM together, and certificates can be signed with ML-DSA. Both can be changed while the server runs.',
   'no-paywall': 'One edition under Apache-2.0. What others keep for paying customers belongs in it.',

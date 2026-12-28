@@ -37,7 +37,7 @@ is in [docs/SCOREBOARD.md](../../../docs/SCOREBOARD.md). [The first run](../2026
 - **`disk` with every write on disk:** Garnet 2.2.15 answers one connection with `--aof --aof-commit-freq 0 --aof-commit-wait`, and none
   any more once eight of them write at once. So it has no number there.
 - **`kill`, `kill -9` with a log once a second:** Densor and KeyDB lost nothing in ten tries each, Redis, Valkey and Redict up to 16
-  answered writes in one or two of ten. Garnet lost about a third, because it writes its log in the background.
+  acknowledged writes in one or two of ten. Garnet lost about a third, because it writes its log in the background.
 - **`cluster`** is not part of the scoreboard: eight processes of Redis and Valkey as a cluster on the same eight cores, against one
   Densor. See [cluster.txt](cluster.txt).
 - Empty cells: Memcached has no hashes, lists or sets, Garnet comes with Lua scripts switched off, and at a million requests a second only

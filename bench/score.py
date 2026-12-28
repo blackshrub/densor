@@ -92,7 +92,7 @@ group("Milliseconds for a request at an even rate", "less", "ms",
 group("Processor time for a request, microseconds", "less", "us",
       [(what, got) for what, got in tests("race.tsv", lambda r: number(r["cpu_ms"]) * 1e6 / (ops(r) * number(r["wall_ms"])) if ops(r) else None)])
 killed = rows("kill.tsv")
-group("Answered writes that are gone after `kill -9`, for each million, with a log written once a second", "less", "gone",
+group("Acknowledged writes that are gone after `kill -9`, for each million, with a log written once a second", "less", "gone",
       [(f"{n} at once", {s: sum(number(r["gone"]) for r in mine) * 1e6 / sum(number(r["answered"]) for r in mine)
         for s in NAMES if (mine := [r for r in killed if r["server"] == s and r["at_once"] == n and r["log"] == "everysec" and r["gone"]])}) for n in ("1", "16")])
 memory = rows("memory-*.tsv")
@@ -127,12 +127,12 @@ def bad(value):
 
 
 def vanished(mine):
-    """Every answered write added a number of its own. The timelines say how many of these were there at the end."""
+    """Every acknowledged write added a number of its own. The timelines say how many of these were there at the end."""
     seen = [r for d in mine for r in rows(f"days/{d['setup']}-{d['seed']}.tsv") if r["what"] == "answers"]
     return sum(number(r["gone"]) for r in seen) * 1e6 / sum(number(r["answered"]) for r in seen)
 
 
-group("Servers are killed, stand still, are cut off: answered writes that are gone, for each million", "less", "gone", bad(vanished))
+group("Servers are killed, stand still, are cut off: acknowledged writes that are gone, for each million", "less", "gone", bad(vanished))
 group("The same days: answers that are older than one before, for each million", "less", "gone",
       bad(lambda mine: sum(number(r["old_answers"]) for r in mine) * 1e6 / sum(number(r["reads"]) for r in mine)))
 group("The same days: longest time without an answer, milliseconds", "less", "ms",

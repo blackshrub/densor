@@ -207,7 +207,7 @@ depends on. The connection holds the answer until then, the thread goes on with 
 A script runs with the locks of the keys it names and sees no change of others in between. A key that it did not name is
 locked when nobody else has it, otherwise all other threads stop until the script ends. Scripts that write run one at a
 time today. When a script takes longer than `lua-time-limit`, a second loop on the same thread serves its other clients,
-so `SCRIPT KILL` always gets through. The interpreter is our own, in safe Rust, with limits on memory and depth.
+so `SCRIPT KILL` always gets through. The interpreter is our own, without `unsafe` code, with limits on memory and depth.
 
 ## Encryption (`tls`, `certs`)
 
@@ -281,6 +281,6 @@ does not go on without that thread, because others would wait for it.
 | `densor-crc64` | The checksum of those files |
 | `densor-lua` | Lua 5.1 with the libraries that scripts expect |
 
-All of it is Rust. The parsers for foreign files and the script engine forbid `unsafe` code. The index, the network and the
+The parsers for foreign files and the script engine forbid `unsafe` code. The index, the network and the
 checksum use it in about 240 places, each marked, and nobody from outside has audited them yet. For comparison: 12 of the
 [17 advisories](https://github.com/valkey-io/valkey/security/advisories) that Valkey published in 2026 are about memory.

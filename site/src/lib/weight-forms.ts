@@ -18,4 +18,4 @@ export const room = (bytes: number) => {
   const gib = bytes / 2 ** 30
   return gib >= 1024 ? `${(gib / 1024).toFixed(1)} TiB` : gib >= 9.95 ? `${Math.round(gib)} GiB` : gib >= 0.95 ? `${gib.toFixed(1)} GiB` : `${Math.round(gib * 1024)} MiB`
 }
-export const form = (s: Shown, n: number) => (n === 1 ? 'one process' : s === 'dragonfly' ? `${n} pieces` : `${n.toLocaleString('en')} processes`)
+export const form = (s: Shown, n: number) => (n === 1 ? 'one process' : s === 'dragonfly' ? `${n} shards` : `${n.toLocaleString('en')} processes`)

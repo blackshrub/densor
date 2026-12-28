@@ -7,7 +7,7 @@ import Terminal from './Terminal.astro'
 const shown = from.map((f) => `#picker:has(#from-${f.id}:checked) [data-from='${f.id}']`).join(',')
 ---
 
-<style is:inline set:html={`#picker [data-from]{display:none}${shown}{display:block}#picker:has(#from-memcached:checked,#from-grids:checked) .look{display:none}`}></style>
+<style is:inline set:html={`#picker [data-from]{display:none}${shown}{display:block}#picker:has(#from-memcached:checked,#from-others:checked) .look{display:none}`}></style>
 <div id="picker">
   <fieldset>
     <legend>What do you run today?</legend>
@@ -16,18 +16,12 @@ const shown = from.map((f) => `#picker:has(#from-${f.id}:checked) [data-from='${
         from.map((f, i) => (
           <label class:list={['pick', f.state]}>
             <input type="radio" name="from" id={`from-${f.id}`} checked={i === 0} />
-            <i aria-hidden="true" />
             {f.name}
-            <span class="hide">, {states[f.state]}</span>
+            {states[f.state] && <span class="how"><span class="hide">, </span>{states[f.state]}</span>}
           </label>
         ))
       }
     </div>
-    <p class="small soft key" aria-hidden="true">
-      <span class="live"><i /> while it runs</span>
-      <span class="file"><i /> with a file</span>
-      <span class="next"><i /> being built or planned</span>
-    </p>
   </fieldset>
   {
     from.map((f) => (
@@ -39,6 +33,7 @@ const shown = from.map((f) => `#picker:has(#from-${f.id}:checked) [data-from='${
               <h3>
                 <span class="num">{i + 1}</span> {s.title}
               </h3>
+              <p class="soft">{s.note}</p>
               {s.run && <Terminal label={`${s.title}, the command`} text={`$ ${s.run}`} />}
             </li>
           ))}
@@ -48,6 +43,12 @@ const shown = from.map((f) => `#picker:has(#from-${f.id}:checked) [data-from='${
             <dt>{f.state === 'live' ? 'Tried' : f.state === 'file' ? 'Tried in part' : 'Not built yet'}</dt>
             <dd>{f.tried}</dd>
           </div>
+          {f.notice && (
+            <div>
+              <dt>Your clients notice</dt>
+              <dd>{f.notice}</dd>
+            </div>
+          )}
           {f.apart && (
             <div>
               <dt>{f.id === 'memcached' ? 'Look after' : 'Stays behind'}</dt>
@@ -101,9 +102,9 @@ const shown = from.map((f) => `#picker:has(#from-${f.id}:checked) [data-from='${
     position: relative;
     display: inline-flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     min-height: 46px;
-    padding: 0 16px 0 14px;
+    padding: 0 16px;
     background: var(--field);
     box-shadow: inset 0 0 0 1px var(--line);
     font-weight: 600;
@@ -132,32 +133,15 @@ const shown = from.map((f) => `#picker:has(#from-${f.id}:checked) [data-from='${
     margin: 0;
     cursor: pointer;
   }
-  i {
-    flex: none;
-    width: 11px;
-    height: 11px;
-    box-shadow: inset 0 0 0 2px currentColor;
+  .how {
+    font-weight: 460;
+    opacity: 0.8;
   }
-  .live > i {
-    background: currentColor;
-  }
-  .file > i {
-    background: linear-gradient(currentColor, currentColor) 0 100% / 100% 50% no-repeat;
-  }
-  .next > i,
-  .planned > i {
-    opacity: 0.75;
-  }
-  .key {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px 20px;
-    margin-top: 12px;
-  }
-  .key span {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
+  /* What does not work yet stands back. */
+  .pick.next:not(:has(input:checked)) {
+    background: none;
+    color: var(--soft);
+    font-weight: 500;
   }
   .way-over {
     margin-top: clamp(24px, 3vw, 40px);
@@ -170,7 +154,7 @@ const shown = from.map((f) => `#picker:has(#from-${f.id}:checked) [data-from='${
   li {
     display: grid;
     /* The parts of the three steps stand in the same lines. */
-    grid-row: span 4;
+    grid-row: span 5;
     grid-template-rows: subgrid;
     row-gap: 0;
   }
@@ -195,7 +179,7 @@ const shown = from.map((f) => `#picker:has(#from-${f.id}:checked) [data-from='${
   }
   .way-over > dl {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
     gap: 18px clamp(28px, 3vw, 48px);
     margin-top: clamp(20px, 2.4vw, 32px);
     padding-top: 16px;

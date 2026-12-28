@@ -22,7 +22,7 @@ const parts = [
         {list.map((p) => (
           <tr class={p.state}>
             <th scope="row">
-              {p.name} <span class="small soft">{p.what}</span>
+              {p.name} {p.what && <span class="small soft">{p.what}</span>}
             </th>
             <td class="who">
               {p.who.map(([name, link, more], i) => (

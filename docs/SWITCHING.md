@@ -124,7 +124,7 @@ writes again and nothing has changed. `failover abort` does the same at once.
 
 Eight clients wrote while that happened, each its own numbers one after the other:
 
-| Server | Answered writes over | and back | Lost, twice or out of order |
+| Server | Acknowledged writes over | and back | Lost, twice or out of order |
 |---|---|---|---|
 | Redis 6.2.24 | 29,746 | 34,358 | 0 |
 | Redis 7.0.15 | 26,837 | 26,868 | 0 |

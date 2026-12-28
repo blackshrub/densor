@@ -143,12 +143,12 @@ def short(n):
 
 MOTION = """
 @keyframes in{from{opacity:0;transform:translateY(8px)}}
-@keyframes close{from{transform:scaleX(var(--from))}}
+@keyframes open{from{transform:scaleX(0)}}
 @keyframes show{from{opacity:0}}
 .p{animation:in .5s cubic-bezier(.2,.8,.2,1) both}
-.d{transform-box:fill-box;transform-origin:0 0;animation:close 1.1s 1s cubic-bezier(.7,0,.2,1) both}
-.b{animation:show .5s 1.7s both}
-@media (prefers-reduced-motion:reduce){.p,.d,.b{animation:none}}
+.o{transform-box:fill-box;transform-origin:0 0;animation:open .9s 1.1s cubic-bezier(.6,0,.1,1) both}
+.b{animation:show .4s 1.7s both}
+@media (prefers-reduced-motion:reduce){.p,.o,.b{animation:none}}
 """
 
 
@@ -157,7 +157,7 @@ def pieces(d, phone):
     order = ["redis", "valkey", "dragonfly", "densor"]
     size = {s: each[s] * RECORDS / GIB for s in order}
     count = {s: 1 if s == "densor" else 8 if s == "dragonfly" else math.ceil(each[s] * RECORDS / PROCESS) for s in order}
-    what = {s: f"{count[s]} pieces" if s == "dragonfly" else "one process" if s == "densor" else f"{count[s]} processes" for s in order}
+    what = {s: f"{count[s]} shards" if s == "dragonfly" else "one process" if s == "densor" else f"{count[s]} processes" for s in order}
     back = size["redis"] - size["densor"]
     label = "Put your cluster back into one server. Memory for 500 million JSON events: " + ", ".join(f"{names[s]} {size[s]:.0f} GiB in {what[s]}" for s in order) + "."
     p = Picture(600, 1040, "dark", label, MOTION) if phone else Picture(1200, 704, "dark", label, MOTION)
@@ -191,22 +191,17 @@ def pieces(d, phone):
         one = (w - gap * (count[s] - 1)) / count[s]
         for j in range(count[s]):
             x = left + j * (one + gap)
-            if ours:
-                p.add(f'<g class="d" style="--from:{size["redis"] / size[s]:.3f}">')
-                p.rect(x, y, one, tall, c["ink"], 3)
-                p.add("</g>")
-            else:
-                p.add(f'<g class="p" style="animation-delay:{n * 22}ms">')
-                p.rect(x, y, one, tall, "#33414e", 3)
-                p.rect(x + 9, y + tall - 17, 8, 8, c["soft"])
-                p.add("</g>")
+            p.add(f'<g class="p" style="animation-delay:{n * 22}ms">')
+            p.rect(x, y, one, tall, c["ink"] if ours else "#33414e", 3)
+            for t in range(8 if ours else 1):
+                p.rect(x + 9 + t * 13, y + tall - 17, 8, 8, "#0e151c" if ours else c["soft"])
+            p.add("</g>")
             n += 1
         if ours:
-            p.add('<g class="b">')
-            for j in range(8):
-                p.rect(left + 11 + j * 13, y + tall - 19, 8, 8, "#0e151c")
             x = left + w + gap
+            p.add('<g class="o">')
             p.rect(x, y, left + wide - x, tall, BACK, 3)
+            p.add('</g><g class="b">')
             p.text(left + wide - 18, y + tall / 2 + (12 if phone else 13), f"{back:.0f} GiB back", 34 if phone else 38, c["on"], weight=720, at="end")
             p.add("</g>")
     note = (
@@ -356,6 +351,15 @@ def minutes(folder, server):
     return shapes, lost / given
 
 
+def failures(folder, setups):
+    """How often a server was killed, stopped or cut off in the five minutes. The same for each of these setups."""
+    rows = [l.split("\t") for l in (folder.parent / "days.tsv").read_text().splitlines()]
+    at = rows[0].index("faults")
+    counts = {s: sum(int(r[at]) for r in rows[1:] if r[0] == s) for s in setups}
+    assert len(set(counts.values())) == 1, counts
+    return counts[setups[0]]
+
+
 # Server, how it was set up, and the name of its files in bench/results/2026-12-28.
 DAYS = [
     ("densor", "a group of three", "densor"),
@@ -383,10 +387,18 @@ def moves():
     return way(False), way(True)
 
 
-def secret():
-    r, cell = random.Random(5), 5.5
-    rain = lambda role, first, last: [box(x * cell, y * cell, cell - 1, cell - 1, role) for x in range(first, last) for y in range(8) if r.random() < 0.52]
-    return rain("them", 0, 27) + [dict(k="t", x=158, y=27, s=13.5, t="card 5105 1051", c="deep")], rain("ours", 0, 54)
+def letters():
+    """Six letters: taken out of their envelopes, and sealed."""
+    wide, gap = 44, 7.2
+    above, below = [], []
+    for i in range(6):
+        x = round(i * (wide + gap), 1)
+        mid, end = round(x + wide / 2, 1), round(x + wide, 1)
+        above += [path(f"M{x} 19L{mid} 5L{end} 19Z", "faint"), box(x + 7, 0, 30, 32, "deep")]
+        above += [box(x + 12, y, w, 2.4, "on-deep") for y, w in ((5, 20), (10, 20), (15, 12))]
+        above.append(path(f"M{x} 19L{mid} 33L{end} 19V{H}H{x}Z", "them"))
+        below += [box(x, 13, wide, H - 13, "ours"), path(f"M{x} 14L{mid} 30L{end} 14", "lock"), box(mid - 4.5, 24.5, 9, 9, "on-ours")]
+    return above, below
 
 
 def locks(built, more, total):
@@ -409,6 +421,7 @@ def names(d, cluster, days):
     event, key = d["value"]("JSON event", "Bytes"), d["value"]("16 at once, all read one key")
     wait = d["value"]("a Lua script that counts to 100 million")
     (theirs, share), (ours, none) = minutes(days, "redis"), minutes(days, "densor")
+    faults = failures(days, ("redis", "densor"))
     assert none == 0
     # id, name, strips, what the others are called and reach, what Densor reaches, what was measured
     return [
@@ -416,10 +429,10 @@ def names(d, cluster, days):
         ("learned-compression", "Learned Compression", record(event["densor"] / event["redis"]), ("Redis", f"{event['redis']:.0f} bytes"), f"{event['densor']:.0f} bytes", "for the same JSON event"),
         ("hot-key-proof", "Hot-Key Proof", hot(), ("Redis", mio(key["redis"])), mio(key["densor"]), "reads a second of one key"),
         ("stall-free", "Stall-Free", stall(), ("Redis", f"{wait['redis']:,.0f} ms"), f"{wait['densor']:.1f} ms", "longest wait beside a slow script"),
-        ("zero-loss-failover", "Zero-Loss Failover", (theirs, ours), ("Redis", f"{share * 100:.0f}% lost"), "0 lost", "answered writes, when servers die"),
+        ("zero-loss-failover", "Zero-Loss Failover", (theirs, ours), ("Redis + Sentinel", f"{share * 100:.0f}%"), "0", f"acknowledged writes lost in {faults} failures"),
         ("reversible-migration", "Reversible Migration", moves(), ("There", "1 command"), "1 command", "420,321 writes meanwhile, 0 lost"),
-        ("quantum-safe-tls", "Quantum-Safe TLS", secret(), ("Classic keys", "opened"), "closed", "when quantum computers arrive"),
-        ("no-paywall", "No Paywall", locks(6, 1, 12), ("Elsewhere", "paid"), "$0", "12 paid features: 6 open, 6 coming"),
+        ("quantum-safe-tls", "Quantum-Safe TLS", letters(), ("Classic keys", "opened"), "closed", "when quantum computers arrive"),
+        ("no-paywall", "No Paywall", locks(6, 0, 6), ("Elsewhere", "paid"), "$0", "6 things others charge for"),
     ]
 
 
@@ -429,7 +442,7 @@ def features(tiles, phone, theme):
     side, gap = (24, 32) if phone else (34, 36)
     one = (wide - 2 * side - (columns - 1) * gap) / columns
     name, small, big, foot, step = (27, 21, 29, 20.5, 292) if phone else (26, 17, 27, 16.5, 250)
-    p = Picture(wide, 24 + step * (len(tiles) // columns) + (6 if phone else 0), theme, label)
+    p = Picture(wide, 24 + step * (len(tiles) // columns) + (6 if phone else 10), theme, label)
     c = p.c
     p.panel()
     paint = {"them": c["dim"], "deep": c["soft"], "faint": c["faint"], "ours": c["ink"], "on-them": c["ground"], "on-deep": c["ground"], "on-ours": c["ground"], "back": BACK}

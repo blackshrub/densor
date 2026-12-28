@@ -42,7 +42,7 @@ if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
         ;(target as HTMLElement).dataset.enter = ''
       }
     },
-    { threshold: 0.3 },
+    { rootMargin: '0px 0px -6% 0px' },
   )
   for (const e of document.querySelectorAll<HTMLElement>('[data-enter]')) {
     // What is in view already stays as it is.

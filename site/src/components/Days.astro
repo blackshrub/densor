@@ -1,5 +1,5 @@
 ---
-// Five bad minutes for every setup: a block for each, with a bite where answered writes were gone.
+// Five bad minutes for every setup: a block for each, with a bite where acknowledged writes were gone.
 import { names, show } from '../lib/numbers'
 import { days } from '../lib/features'
 import Strip from './Strip.astro'
@@ -8,7 +8,7 @@ const share = (v: number) => (v === 0 ? '0' : `${v < 0.1 ? (v * 100).toFixed(1) 
 
 <table>
   <thead class="small soft">
-    <tr><th scope="col">Five bad minutes, a block for each</th><th scope="col"><span class="hide">Setup</span></th><th scope="col">Answered writes lost</th><th scope="col">Longest silence</th></tr>
+    <tr><th scope="col">Five bad minutes, a block for each</th><th scope="col"><span class="hide">Setup</span></th><th scope="col">Acknowledged writes lost</th><th scope="col">Longest silence</th></tr>
   </thead>
   <tbody>
     {

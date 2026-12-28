@@ -732,7 +732,7 @@
    ]
   },
   {
-   "title": "Answered writes that are gone after `kill -9`, for each million, with a log written once a second",
+   "title": "Acknowledged writes that are gone after `kill -9`, for each million, with a log written once a second",
    "better": "less",
    "unit": "gone",
    "lines": [

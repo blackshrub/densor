@@ -183,7 +183,7 @@ def trial(title, a, b, ports):
         lost += len(set(range(w.count)) - set(got))
         more += len(got) - len(set(got)) + (got != sorted(got))
     keys, wrong = compare(a, b)
-    print(f"{title:5} {sum(w.count for w in writers):7,} answered writes, lost {lost}, twice or out of order {more}. "
+    print(f"{title:5} {sum(w.count for w in writers):7,} acknowledged writes, lost {lost}, twice or out of order {more}. "
           f"{keys:,} keys compared, different {len(wrong)}. "
           f"Longest wait {max(w.longest for w in writers) * 1000:.0f} ms, errors: {', '.join(sorted(set().union(*(w.errors for w in writers)))) or 'none'}")
     return not (lost or more or wrong)

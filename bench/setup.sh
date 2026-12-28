@@ -1,6 +1,6 @@
 #!/bin/bash
 # setup.sh: makes a fresh machine with Ubuntu 24.04 ready to measure, as root. It installs what the servers need to be
-# built, a Rust compiler, builds Densor and the load generator from this folder, fetches the other servers
+# built, a compiler, builds Densor and the load generator from this folder, fetches the other servers
 # (get-servers.sh) and the records (data.sh), and sets the processors to full speed. all.sh then runs everything.
 #
 # On a machine with other work it changes more than you may want: read it first.
