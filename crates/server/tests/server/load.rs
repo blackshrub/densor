@@ -85,8 +85,9 @@ fn a_start_loads_all_there_is() {
     let digest = c.ask(&["debug", "digest"]);
     s.crash();
     let mut c = s.client();
-    // The base file still has the keys whose time is over.
-    until("the keys that are over are gone", || c.ask(&["debug", "digest"]) == digest);
+    // The base file still has the keys whose time is over. A digest stops the thread that removes them.
+    until("the keys that are over are gone", || s.info("expired_keys") == "1000");
+    assert_eq!(c.ask(&["debug", "digest"]), digest);
     assert_eq!(c.ask(&["get", "k2"]), "new");
 }
 
@@ -138,7 +139,7 @@ fn a_start_with_little_room_ends() {
     assert_eq!(c.ask(&["save"]), "OK");
     let number = |s: &Server, n: &str| s.info(n).parse::<u64>().unwrap();
     let used = |s: &Server| number(s, "used_memory") - number(s, "mem_not_counted_for_evict");
-    s.args.extend(["--maxmemory", "16mb", "--maxmemory-policy", "allkeys-lru"].map(String::from));
+    s.args.extend(["--maxmemory", "12mb", "--maxmemory-policy", "allkeys-lru"].map(String::from));
     s.crash();
     let (now, peak, keys) = (used(&s), number(&s, "used_memory_peak"), s.client().ask(&["dbsize"]));
     // The most is for all that is in use: also what the threads pack with, which has nothing to do with the limit.
@@ -148,7 +149,8 @@ fn a_start_with_little_room_ends() {
     s.crash();
     let mut c = s.client();
     assert_eq!(c.ask(&["dbsize"]), "200000");
-    assert!(c.ask(&["set", "one", "more"]).starts_with("OOM"));
+    // Before that everything is packed that may get smaller.
+    until("writes are refused", || c.ask(&["set", "one", "more"]).starts_with("OOM"));
 }
 
 /// A key that went while a log is read would come back with nothing but what the log changes.
@@ -165,7 +167,7 @@ fn a_log_finds_all_its_keys() {
     c.ask(&["bgrewriteaof"]);
     until("the log has a new base", || s.info("aof_rewrites") != before && s.info("aof_rewrite_in_progress") == "0");
     c.ask(&["eval", "for i = 1, 20000 do redis.call('incr', 'c' .. i) end", "0"]);
-    s.args.extend(["--maxmemory", "16mb", "--maxmemory-policy", "allkeys-lru"].map(String::from));
+    s.args.extend(["--maxmemory", "12mb", "--maxmemory-policy", "allkeys-lru"].map(String::from));
     s.crash();
     let wrong = "local n = 0
     for i = 1, 20000 do
@@ -200,7 +202,7 @@ fn a_replica_hears_what_its_primary_left_out() {
     s.crash();
     assert_eq!(copies(&s), (never(), once()), "nothing went");
     assert_eq!(s.client().ask(&["save"]), "OK");
-    s.args.extend(["--maxmemory", "16mb", "--maxmemory-policy", "allkeys-lru"].map(String::from));
+    s.args.extend(["--maxmemory", "12mb", "--maxmemory-policy", "allkeys-lru"].map(String::from));
     s.crash();
     assert_ne!(s.info("evicted_keys"), "0");
     assert_eq!(copies(&s), (once(), never()), "keys went");
