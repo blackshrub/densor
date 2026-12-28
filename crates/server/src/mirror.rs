@@ -5,6 +5,10 @@
 //! is lost and nothing counts twice.
 //!
 //! On the way back the writes wait until everything is there, and from then on this server sends its clients there.
+//!
+//! In a group only the leader does this, with changes that most of its servers have. It tells the others up to which place
+//! of the stream every server there has everything, so that the next leader goes on from there. What the last one may have
+//! sent behind that place goes whole. The connections of earlier leaders end before the first command of a new one.
 use crate::client::{Client, state};
 use crate::command::{Command, Place, flag};
 use crate::exec::{Args, Thread};
@@ -34,6 +38,8 @@ const PART: usize = 1 << 20;
 /// Bytes of the stream that are looked at in one round, and how far this may fall behind before it starts afresh.
 const CHUNK: usize = 256 << 10;
 const FAR: u64 = 256 << 20;
+/// So much of the stream a server of a group keeps for the case that it has to go on with this.
+const KEPT: u64 = 64 << 20;
 /// Keys of a copy that wait for one server.
 const LISTED: usize = 4096;
 /// Names that wait for one server, in bytes. When there are more, all its keys go there again. What one takes besides
@@ -62,6 +68,12 @@ static LEFT: Mutex<Option<Note>> = Mutex::new(None);
 static AWAY: Mutex<Option<Arc<Note>>> = Mutex::new(None);
 /// So often this server took requests again after that. What wrote there before has lost the right to.
 static STAYS: AtomicU64 = AtomicU64::new(0);
+/// Where the stream says so for the last time: the place behind that.
+static TURNED: AtomicU64 = AtomicU64::new(0);
+/// The file tells of such a place that this server reads once more, because its data is from before that.
+static AGAIN: AtomicU64 = AtomicU64::new(0);
+/// What the leader of the group told last about its mirror.
+static WORD: Mutex<Option<Word>> = Mutex::new(None);
 /// Keys that the take-over brings right now: they are there already.
 static COMING: LazyLock<Mutex<HashSet<Name>>> = LazyLock::new(Default::default);
 /// Keys in their last seconds, when they end, and how many these are.
@@ -108,13 +120,6 @@ pub fn is_source(to: &str) -> bool {
     let (Ok(to), Ok(from)) = (addresses(to), addresses(&srv().config.text("takeover"))) else { return false };
     to.iter().any(|a| from.iter().any(|b| a.1 == b.1 && a.0.eq_ignore_ascii_case(&b.0)))
 }
-fn usable(to: &str) -> Result<(), String> {
-    if srv().group.on() {
-        // Its next leader does not know yet what the last one has sent.
-        return Err("it cannot be used in a group yet".into());
-    }
-    addresses(to).map(drop)
-}
 /// The data is loaded, and no client was served yet: whatever changes from here on is in the stream.
 pub fn start() -> Result<(), String> {
     let sv = srv();
@@ -122,9 +127,10 @@ pub fn start() -> Result<(), String> {
     if to.is_empty() {
         return Ok(());
     }
-    usable(&to)?;
+    addresses(&to)?;
     RUNS.store(true, SeqCst);
-    let first = (!sv.has(gate::REPLICA | gate::AWAY)).then(|| reader(sv.workers + helper::MIRROR));
+    let leads = sv.group.on() || !sv.has(gate::REPLICA);
+    let first = (leads && !sv.has(gate::AWAY)).then(|| reader(sv.workers + helper::MIRROR));
     drop(memory::thread("mirror", || run(first)));
     Ok(())
 }
@@ -132,16 +138,24 @@ pub fn start() -> Result<(), String> {
 pub fn adjust() -> Result<(), String> {
     let to = srv().config.text("mirror");
     if !to.is_empty() {
-        usable(&to)?;
+        addresses(&to)?;
         if !RUNS.swap(true, SeqCst) {
             drop(memory::thread("mirror", || run(None)));
         }
+    }
+    if !srv().has(gate::REPLICA) {
+        // Nobody keeps the servers of the last setting up to date from here on.
+        WORD.lock().unwrap().take_if(|w| w.to != short(&to));
     }
     Ok(())
 }
 #[inline]
 pub fn on() -> bool {
     srv().feed.wanted(feed::MIRROR)
+}
+/// This server sends what changes here, and does not only keep it for the case that it has to.
+pub fn sends() -> bool {
+    on() && !srv().has(gate::REPLICA)
 }
 /// Something new is in the stream.
 #[inline]
@@ -176,7 +190,8 @@ pub fn last_seconds(db: usize, key: &[u8], end: u64, now: u64) {
 pub fn info() -> Option<(&'static str, u64, u64, String)> {
     let sv = srv();
     if sv.has(gate::AWAY) {
-        return Some(("handed-back", 0, 0, String::new()));
+        let (state, waits) = if is_certain() { ("handed-back", 0) } else { ("following", 1) };
+        return Some((state, waits, 0, String::new()));
     }
     let to = sv.config.text("mirror");
     if to.is_empty() {
@@ -222,32 +237,56 @@ pub fn ask() {
 pub fn all_there() -> bool {
     info().is_some_and(|x| x.0 == "following" && x.1 == 0)
 }
-/// The data belongs to the servers there from now on. Nobody changes anything at the moment.
-pub fn leave() {
-    let (sv, to) = (srv(), srv().config.text("mirror"));
+/// The data belongs to the servers there from now on. All other threads are stopped. `me` is the thread that calls.
+pub fn leave(me: usize) {
     let left = info().map_or(0, |x| x.1 + x.2);
-    let n = Note { away: clock::now_ms(), slots: MAP.lock().unwrap().clone(), to, ..Default::default() };
+    if left > 0 {
+        log::warn(&format!("{left} keys stay behind here"));
+    }
+    let to = srv().config.text("mirror");
+    let mut n = Note { away: clock::now_ms(), slots: MAP.lock().unwrap().clone(), to, ..Default::default() };
+    push(me, &mut n);
+    goes_away(n);
+}
+/// This server takes requests again. False: it did.
+pub fn stay(me: usize) -> bool {
+    if !srv().has(gate::AWAY) {
+        return false;
+    }
+    // Whoever writes from now on comes behind this in the stream.
+    push(me, &mut Note::default());
+    comes_home();
+    true
+}
+/// The stream says who has the data, so that it is true for everyone who has it as well.
+fn push(me: usize, n: &mut Note) {
+    let sv = srv();
+    if sv.feed.on() {
+        let mut b = vec![];
+        n.term = if sv.group.on() { sv.group.term() } else { 0 };
+        encode(&mut b, &[b"PING", format!("{ENTRY}{}", n.text()).as_bytes()]);
+        (n.place, n.told) = (sv.feed.push_plain(me, &b), true);
+        TURNED.store(n.place, SeqCst);
+    }
+}
+fn goes_away(n: Note) {
+    let sv = srv();
     if let Err(e) = n.save() {
         log::warn(&format!(
             "Cannot write the file {FILE}, so after a restart this server would take requests again: {e}"
         ));
     }
-    if left > 0 {
-        log::warn(&format!("{left} keys stay behind here"));
-    }
     log::note(&format!("The data is with {} again. This server refuses requests for it until REPLICAOF NO ONE", n.to));
     *AWAY.lock().unwrap() = Some(Arc::new(n));
     sv.gate(gate::AWAY, true);
+    WORD.lock().unwrap().take();
     wake();
     // Who listens would never hear anything more.
     let listens = |i: &&Arc<crate::client::Info>| i.flags.load(Relaxed) & state::PUBSUB != 0;
     sv.all_clients().iter().filter(listens).for_each(|i| repl::end(i));
 }
-/// This server is on its own again. False: it was. The others have newer data, so an old permission to overwrite it ends.
-pub fn stay() -> bool {
-    if !srv().has(gate::AWAY) {
-        return false;
-    }
+/// The others have newer data, so an old permission to overwrite it ends.
+fn comes_home() {
     if let Err(e) = std::fs::remove_file(FILE)
         && e.kind() != ErrorKind::NotFound
     {
@@ -257,8 +296,124 @@ pub fn stay() -> bool {
     *AWAY.lock().unwrap() = None;
     STAYS.fetch_add(1, SeqCst);
     srv().gate(gate::AWAY, false);
+    WORD.lock().unwrap().take();
     wake();
-    true
+}
+/// Whether it is certain that the data went back. In a group most servers have to know it: until then nobody may hear it,
+/// because the next leader could go on without knowing.
+pub fn is_certain() -> bool {
+    !srv().group.on() || srv().group.has_safe(TURNED.load(SeqCst))
+}
+
+// ---- who has the data, as a part of the data
+
+/// What such a command in the stream begins with. A server that knows nothing of it takes it for a sign of life.
+const ENTRY: &str = "densor-away\n";
+/// The name of the same in the head of a file, and the beginning of the line about it in a log.
+const HEAD: &str = "densor-away";
+const LINE: &str = "#AWAY:";
+
+/// What the command at these places says.
+pub fn note_of(b: &[u8], places: &[(u32, u32)]) -> Option<Note> {
+    let &[(from, to), (start, end)] = places else { return None };
+    let text = b[start as usize..end as usize].strip_prefix(ENTRY.as_bytes())?;
+    if !b[from as usize..to as usize].eq_ignore_ascii_case(b"ping") {
+        return None;
+    }
+    Note::read(std::str::from_utf8(text).ok()?)
+}
+pub fn of_head(k: &[u8], v: &[u8]) -> Option<Note> {
+    (k == HEAD.as_bytes()).then(|| std::str::from_utf8(v).ok().and_then(Note::read)).flatten()
+}
+/// What a file with the data of now says.
+pub fn head() -> Option<(&'static str, String)> {
+    AWAY.lock().unwrap().as_ref().map(|n| (HEAD, n.text()))
+}
+/// The same for a log. Others skip such a line only when it is not too long: then the parts of a cluster are missing.
+pub fn line() -> String {
+    let Some((_, mut v)) = head() else { return String::new() };
+    if v.len() > 900 {
+        v = v.lines().filter(|l| !l.starts_with("slots ")).collect::<Vec<_>>().join("\n");
+    }
+    format!("{LINE}{}\r\n", v.replace('\n', "\t"))
+}
+/// The data that this server loads at its start says so.
+pub fn read_head(k: &[u8], v: &[u8]) {
+    if let Some(n) = of_head(k, v) {
+        turns(n, srv().feed.position());
+    }
+}
+pub fn read_line(l: &[u8]) {
+    if let Some(v) = l.strip_prefix(LINE.as_bytes()).and_then(|v| std::str::from_utf8(v).ok())
+        && let Some(n) = Note::read(&v.trim_end().replace('\t', "\n"))
+    {
+        turns(n, srv().feed.position());
+    }
+}
+/// The stream says so before this place.
+pub fn turns(n: Note, at: u64) {
+    let sv = srv();
+    // A server that follows nobody goes by its file: what it loads may be a copy from long ago.
+    if sv.has(gate::LOADING) && !sv.has(gate::REPLICA) {
+        return;
+    }
+    TURNED.store(at, SeqCst);
+    AGAIN.store(0, SeqCst);
+    WORD.lock().unwrap().take();
+    if n.away != 0 {
+        goes_away(Note { told: true, place: at, ..n });
+    } else if sv.has(gate::AWAY) {
+        log::note("This server takes requests again: its primary does, too");
+        comes_home();
+    }
+}
+/// All data of another server took the place of ours, up to this place. All other threads are stopped.
+pub fn moved(n: Option<Note>, at: u64) {
+    LEFT.lock().unwrap().take();
+    turns(n.unwrap_or_default(), at);
+}
+/// What only the file says.
+fn untold() -> Option<Note> {
+    AWAY.lock().unwrap().as_ref().filter(|n| !n.told).map(|n| (**n).clone())
+}
+/// This server goes on from here with the stream of another one, which says it if the data went back. When this server
+/// has read that place already, the file is from a time whose end it missed.
+pub fn goes_on(at: u64) {
+    if let Some(n) = untold() {
+        AGAIN.store(n.place.max(1), SeqCst);
+        reads(at);
+    }
+}
+/// It read the stream up to here.
+#[inline]
+pub fn reads(at: u64) {
+    let again = AGAIN.load(Relaxed);
+    if again != 0 && at >= again {
+        never_was();
+    }
+}
+/// It read in the stream that the leader of this term begins. What counts of the terms before is in front of that.
+pub fn begins(term: u64) {
+    if AGAIN.load(Relaxed) != 0 && untold().is_some_and(|n| n.term < term) {
+        never_was();
+    }
+}
+/// The stream does not say what the file does.
+fn never_was() {
+    AGAIN.store(0, SeqCst);
+    if untold().is_some() {
+        log::note("This server takes requests again: its primary does, too");
+        comes_home();
+    }
+}
+/// This server leads its group from now on. All other threads are stopped.
+pub fn leads(me: usize) {
+    AGAIN.store(0, SeqCst);
+    if let Some(mut n) = untold() {
+        push(me, &mut n);
+        *AWAY.lock().unwrap() = Some(Arc::new(n));
+        WORD.lock().unwrap().take();
+    }
 }
 /// The parts of the cluster that has the data now.
 pub fn parts() -> Vec<(u16, u16, Address)> {
@@ -280,8 +435,8 @@ pub fn elsewhere(me: &Client, c: &Command, a: Args) -> String {
 
 /// Next to the files with the data.
 const FILE: &str = "densor-mirror";
-#[derive(Default)]
-struct Note {
+#[derive(Default, Clone)]
+pub struct Note {
     /// The setting of that time.
     to: String,
     /// When the data went back there, in milliseconds since 1970. 0: it did not.
@@ -291,25 +446,46 @@ struct Note {
     /// The files with the data when this server ended in order, and what `stamp` told about each server there.
     files: String,
     servers: Vec<(Address, (String, u64))>,
+    /// The stream says it before this place, in this term of a group, and the data here knows that too.
+    place: u64,
+    term: u64,
+    told: bool,
 }
 impl Note {
-    fn save(&self) -> Result<(), String> {
-        let mut l = vec![format!("to {}", self.to), format!("away {}", self.away), format!("files {}", self.files)];
+    fn text(&self) -> String {
+        let mut l = vec![format!("to {}", self.to), format!("away {}", self.away)];
+        if self.place != 0 {
+            l.push(format!("place {}", self.place));
+        }
+        if self.term != 0 {
+            l.push(format!("term {}", self.term));
+        }
+        if !self.files.is_empty() {
+            l.push(format!("files {}", self.files));
+        }
         l.extend(self.slots.iter().map(|(from, to, (host, port))| format!("slots {from} {to} {port} {host}")));
         l.extend(self.servers.iter().map(|((host, port), (run, n))| format!("server {run} {n} {port} {host}")));
-        let b = l.join("\n") + "\n";
+        l.join("\n")
+    }
+    fn save(&self) -> Result<(), String> {
+        let b = self.text() + "\n";
         let (to, tmp) = (PathBuf::from(FILE), PathBuf::from(format!("temp-{FILE}")));
         save::replace(&to, &tmp, |f| f.add(b.as_bytes()).map_err(|e| text::os(&e)))
     }
     fn load() -> Option<Note> {
+        Note::read(&std::fs::read_to_string(FILE).ok()?)
+    }
+    fn read(text: &str) -> Option<Note> {
         let mut n = Note::default();
-        for l in std::fs::read_to_string(FILE).ok()?.lines() {
+        for l in text.lines() {
             let (what, rest) = l.split_once(' ')?;
             let mut four = rest.splitn(4, ' ');
             let mut four = || four.next();
             match what {
                 "to" => n.to = rest.into(),
                 "away" => n.away = rest.parse().ok()?,
+                "place" => n.place = rest.parse().ok()?,
+                "term" => n.term = rest.parse().ok()?,
                 "files" => n.files = rest.into(),
                 "slots" => {
                     let (from, to, port) = (four()?.parse().ok()?, four()?.parse().ok()?, four()?.parse().ok()?);
@@ -396,6 +572,117 @@ pub fn ended() {
     }
 }
 
+// ---- what the servers of a group tell each other
+
+/// How far the servers there are, as the leader tells it to the others with each sign of life.
+#[derive(Clone, Copy, PartialEq)]
+struct Word {
+    /// Short names of the setting, and of the servers there in the run that each one is in.
+    to: u64,
+    there: u64,
+    /// They have everything before this place of the stream, which goes on with that database. None: they belong to this
+    /// group, but all data has to go there again.
+    at: u64,
+    db: Option<usize>,
+}
+impl Word {
+    fn text(&self) -> String {
+        let db = self.db.map_or("x".into(), |n| n.to_string());
+        format!("{:x}-{:x}-{db}-{}", self.to, self.there, self.at)
+    }
+    fn read(b: &[u8]) -> Option<Word> {
+        let l: Vec<&str> = std::str::from_utf8(b).ok()?.split('-').collect();
+        let &[to, there, db, at] = &l[..] else { return None };
+        let hex = |s| u64::from_str_radix(s, 16).ok();
+        let db = if db == "x" { None } else { Some(db.parse().ok()?) };
+        Some(Word { to: hex(to)?, there: hex(there)?, at: at.parse().ok()?, db })
+    }
+}
+/// A short name for a text, the same in every server.
+fn short(s: &str) -> u64 {
+    s.bytes().fold(0xcbf29ce484222325, |n, b| (n ^ b as u64).wrapping_mul(0x100000001b3))
+}
+/// What this leader tells. That the data went back is in the stream: whoever has not read it there may be the next
+/// leader, and then it goes on from the last word.
+pub fn word() -> Option<String> {
+    let w = WORD.lock().unwrap();
+    (!srv().has(gate::AWAY)).then(|| w.map_or("0".into(), |w| w.text()))
+}
+/// The leader of this time told it.
+pub fn hears(b: &[u8]) {
+    static WARNED: AtomicU64 = AtomicU64::new(0);
+    let w = Word::read(b);
+    // One from before the data went back or came home says nothing about now.
+    *WORD.lock().unwrap() = w.filter(|w| w.at >= TURNED.load(SeqCst));
+    if let Some(w) = w {
+        let own = srv().config.text("mirror");
+        if w.to != short(&own) && WARNED.swap(w.to, SeqCst) != w.to {
+            let own = if own.is_empty() { "none" } else { &own };
+            log::warn(&format!(
+                "The leader of the group has another setting 'mirror' than this server ({own}). When this server leads, \
+                 nobody keeps the servers of that setting up to date."
+            ));
+        }
+    }
+}
+/// Whose connections these are.
+#[derive(Clone)]
+struct Sign {
+    who: String,
+    term: u64,
+    era: u64,
+}
+impl Sign {
+    fn new(era: u64) -> Sign {
+        let sv = srv();
+        let who = match sv.group.on() {
+            false => sv.run_id.clone(),
+            // Several groups can have parts of one cluster.
+            true if config::CLUSTER.on() => sv.group.name(),
+            true => "group".into(),
+        };
+        Sign { who, term: sv.group.term(), era }
+    }
+    /// What earlier connections sent may still wait there, also those of the last leader of the group. It must not run
+    /// after what comes now, so they end first.
+    fn alone(&self, w: &mut Wire) -> Result<(), Error> {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let head = format!("densor-mirror-{}-", self.who);
+        let own = format!("{head}{}-{}", self.term, COUNT.fetch_add(1, SeqCst));
+        takeover::ask(w, &[b"CLIENT", b"SETNAME", own.as_bytes()])?;
+        let until = Instant::now() + SECOND;
+        loop {
+            let Answer::Bulk(l) = takeover::ask(w, &[b"CLIENT", b"LIST"])? else {
+                return Err(ErrorKind::InvalidData.into());
+            };
+            let (mut here, mut others) = (false, false);
+            for l in text::lossy(&l).lines() {
+                let field = |n: &str| l.split(' ').find_map(|x| x.strip_prefix(n));
+                let Some(name) = field("name=").filter(|n| n.starts_with(&head)) else { continue };
+                if name == own {
+                    here = true;
+                    continue;
+                }
+                if name[head.len()..].split('-').next().and_then(|n| n.parse().ok()).is_some_and(|n: u64| n > self.term)
+                {
+                    return Err(Error::other("a later leader of the group writes there"));
+                }
+                others = true;
+                match takeover::ask(w, &[b"CLIENT", b"KILL", b"ID", field("id=").unwrap_or("").as_bytes()]) {
+                    Err(e) if e.kind() != ErrorKind::Other => return Err(e),
+                    _ => {}
+                }
+            }
+            match () {
+                _ if !here => return Err(Error::other("it does not tell the names of its connections")),
+                _ if !others => return Ok(()),
+                _ if Instant::now() > until => return Err(Error::other("an earlier connection there does not end")),
+                _ => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    }
+}
+
 // ---- one server
 
 /// Commands that belong together.
@@ -416,6 +703,8 @@ struct Form {
 }
 /// A write that changes nothing.
 const PROOF: Form = Form { name: "proof", args: 0, careful: false };
+/// The stream of a group says with this that a copy of all data begins.
+const COPIES: &[u8] = b"densor-mirror-copies";
 impl Sent {
     fn changed(mut self) -> Vec<Name> {
         self.names.truncate(self.writes);
@@ -432,6 +721,8 @@ struct Batch {
     since: u64,
     /// So many messages of this server were known when it was made.
     heard: u64,
+    /// It holds what the stream had before this place. In a group most servers have to have that first.
+    needs: u64,
 }
 impl Batch {
     /// Another command or more ends at the end of the bytes, which began at `from`.
@@ -514,6 +805,7 @@ fn tell(to: &Tell, id: u64, n: News) {
 struct Line {
     id: u64,
     to: Address,
+    sign: Sign,
     tell: Tell,
     work: Mutex<Work>,
     bell: Condvar,
@@ -576,7 +868,11 @@ impl Line {
                 _ => {}
             }
         }
-        // What the last connection sent may still wait there. It must not run after what comes now.
+        match self.sign.alone(&mut w) {
+            // For one server the next lines do most of it. In a group nothing else does.
+            Err(e) if e.kind() == ErrorKind::Other && !srv().group.on() => {}
+            r => r?,
+        }
         let id = had.1.to_string();
         if had.1 > 0 && had.0 == run && !run.is_empty() {
             match takeover::ask(&mut w, &[b"CLIENT", b"KILL", b"ID", id.as_bytes()]) {
@@ -613,6 +909,11 @@ impl Line {
             Err(e) if e.kind() != ErrorKind::Other => return Err(e),
             _ => false,
         };
+        // The next leader finds this connection there from now on: it cannot begin before this one has lost its right.
+        let g = &srv().group;
+        if g.on() && !(g.leads() && g.era() == self.sign.era) {
+            return Err(Error::other("this server does not lead the group"));
+        }
         let turn = self.work.lock().unwrap().turn;
         Ok((w, News::Up { turn, dbs, run, keys, few }))
     }
@@ -761,9 +1062,18 @@ struct Node {
     noted: BTreeSet<Name>,
     last: Option<Name>,
     bytes: usize,
-    /// What this round adds, and the database of its last command.
+    /// So often the turns began anew.
+    turns: u64,
+    /// The libraries go there as they are now. True: it did not hear of a change of them, so its own go away first.
+    libraries: Option<bool>,
+    /// It may have some from here.
+    loaded: bool,
+    /// What this round adds, and the database of its last command. How many there were, and those that may not go yet.
     out: Batch,
     db: usize,
+    sent: u64,
+    held: VecDeque<Batch>,
+    step: Step,
     /// So many bytes were waiting at the last look, and so many commands had no answer.
     ahead: usize,
     open: usize,
@@ -776,9 +1086,31 @@ struct Node {
     /// Its keys are being listed: parts that nobody looked at yet.
     seen: Option<Arc<AtomicUsize>>,
 }
+/// How far a server is on its way to a mark. See `Mirror::mark`.
+enum Step {
+    /// The keys that were noted go until this turn.
+    Turn(u64),
+    /// So many commands have to be answered.
+    Answer(u64),
+}
 impl Node {
     fn name(&self) -> String {
         format!("{}:{}", self.line.to.0, self.line.to.1)
+    }
+    /// Whether it has everything that waited for it when the mark was set.
+    fn is_through(&mut self) -> bool {
+        if matches!(self.step, Step::Turn(n) if self.noted.is_empty() || self.turns >= n) {
+            self.step = Step::Answer(self.sent);
+        }
+        matches!(self.step, Step::Answer(n) if self.sent - self.open as u64 >= n)
+    }
+    fn goes_now(&self, safe: u64) -> bool {
+        self.held.front().is_some_and(|b| b.needs <= safe)
+    }
+    /// What waits here for the group, and what became of this round, goes no more.
+    fn lost(&mut self) -> Lost {
+        let l = std::mem::take(&mut self.held).into_iter().chain([std::mem::take(&mut self.out)]);
+        l.flat_map(|b| b.list).collect()
     }
     fn note(&mut self, name: Name) {
         let size = name.1.len() + NAME;
@@ -797,6 +1129,7 @@ impl Node {
     }
     fn next(&mut self) -> Option<Name> {
         let after = self.last.as_ref().and_then(|l| self.noted.range::<Name, _>((Excluded(l), Unbounded)).next());
+        self.turns += after.is_none() as u64;
         let x = after.or_else(|| self.noted.first())?.clone();
         self.noted.remove(&x);
         self.bytes -= x.1.len() + NAME;
@@ -837,6 +1170,7 @@ impl Node {
             at = *end;
         }
         o.list.push(sent);
+        self.sent += 1;
     }
 }
 
@@ -859,13 +1193,44 @@ fn end_reader(me: usize, r: &Arc<Reader>) {
     ENDING.lock().unwrap().clear();
     ENDINGS.store(0, SeqCst);
 }
+/// What others may hear of: in a group most servers have the stream up to here, so it stays as it is.
+fn safe() -> u64 {
+    let g = &srv().group;
+    if g.on() { g.safe() } else { u64::MAX }
+}
+fn lasting() -> u64 {
+    srv().feed.done().min(safe())
+}
+/// A server of a group that follows keeps the part of the stream that the leader may not have passed on yet.
+fn keep(me: usize, had: &mut Option<Arc<Reader>>) {
+    let sv = srv();
+    let r = had.get_or_insert_with(|| reader(me));
+    // Nobody can start the stream at another place during a turn.
+    sv.store.epochs.enter(me);
+    let (at, done) = (r.at(), sv.feed.done());
+    match *WORD.lock().unwrap() {
+        Some(Word { db: Some(_), at: to, .. }) => {
+            if at < to && to <= done {
+                r.go_to(to);
+            }
+        }
+        // The data that this server brought to the group may be there already.
+        None if LEFT.lock().unwrap().is_some() => {}
+        _ => r.go_to(done),
+    }
+    if done.saturating_sub(r.at()) > KEPT {
+        LEFT.lock().unwrap().take();
+        r.go_to(done);
+    }
+    sv.store.epochs.leave(me);
+}
 /// `first`: a reader from before the first change.
 fn run(mut first: Option<Arc<Reader>>) {
     let sv = srv();
     let mut t = Thread::new(sv.workers + helper::MIRROR);
     loop {
-        let (to, stays) = (sv.config.text("mirror"), STAYS.load(SeqCst));
-        if to.is_empty() || sv.has(gate::REPLICA | gate::AWAY) {
+        let (to, stays, era) = (sv.config.text("mirror"), STAYS.load(SeqCst), sv.group.era());
+        if to.is_empty() || sv.has(gate::AWAY) || sv.has(gate::REPLICA) && !sv.group.on() {
             if let Some(r) = first.take() {
                 end_reader(t.id, &r);
             }
@@ -879,9 +1244,12 @@ fn run(mut first: Option<Arc<Reader>>) {
         } else if sv.has(gate::REPLICA | gate::LOADING | gate::AWAY) {
             // Another server has the changes, or there are none yet.
             *SHOWN.lock().unwrap() = Shown { to, stays, state: "waiting", ..NOTHING };
+            if sv.group.on() && !sv.has(gate::LOADING | gate::AWAY) {
+                keep(t.id, &mut first);
+            }
             std::thread::sleep(Duration::from_millis(10));
         } else if let Ok(l) = addresses(&to) {
-            Mirror::begin(&mut t, to, l, first.take(), stays).run();
+            Mirror::begin(&mut t, to, l, first.take(), (stays, era)).run();
         }
     }
 }
@@ -911,8 +1279,10 @@ struct Mirror<'a> {
     /// The setting, and its servers.
     to: String,
     first: Vec<Address>,
-    /// `STAYS` when it began.
+    /// `STAYS` when it began, and the time in which this server leads its group.
     stays: u64,
+    era: u64,
+    sign: Sign,
     reader: Arc<Reader>,
     /// The stream was read up to here. `b` holds what of it is not passed on, and `at` is where a command begins.
     read: u64,
@@ -920,8 +1290,9 @@ struct Mirror<'a> {
     at: u64,
     /// The database of the stream.
     db: usize,
-    /// When everything was read last, and what follows is not older than that.
+    /// What follows is not older than this. From that place on it is not older than that time.
     since: u64,
+    soon: (u64, u64),
     nodes: Vec<Node>,
     next: u64,
     /// First and last slot, and the place of their server in `nodes`. None: there is one server.
@@ -947,6 +1318,17 @@ struct Mirror<'a> {
     complete: bool,
     /// The same is true if they are still as this note says.
     left: Option<Note>,
+    /// Libraries went there before, and some changed before these servers were known.
+    loaded: bool,
+    missed: bool,
+    /// In a group: they belong to it as the last leader said. Whether it sent something from before `sure` is not known.
+    heir: Option<Word>,
+    sure: u64,
+    /// The names of the setting and of the servers there, as in `Word`. None: one of them does not tell which it is.
+    names: (u64, Option<u64>),
+    /// Every server has everything up to `have`, and it will be so for `mark` when each did its step. With the database.
+    have: Option<(u64, usize)>,
+    mark: Option<(u64, usize)>,
     /// Changes may go there.
     open: bool,
     walk: Option<Walk>,
@@ -968,12 +1350,32 @@ impl Drop for Mirror<'_> {
     }
 }
 impl<'a> Mirror<'a> {
-    fn begin(t: &'a mut Thread, to: String, first: Vec<Address>, from: Option<Arc<Reader>>, stays: u64) -> Mirror<'a> {
+    fn begin(
+        t: &'a mut Thread,
+        to: String,
+        first: Vec<Address>,
+        from: Option<Arc<Reader>>,
+        (stays, era): (u64, u64),
+    ) -> Mirror<'a> {
         let sv = srv();
-        let moves = sv.has(gate::TAKEOVER) && is_source(&to);
-        let left = LEFT.lock().unwrap().take().filter(|n| n.to == to && from.is_some() && !moves);
-        let complete = moves && from.is_some() || left.is_some();
-        let reader = from.unwrap_or_else(|| reader(t.id));
+        let (moves, name) = (sv.has(gate::TAKEOVER) && is_source(&to), short(&to));
+        let heir = WORD.lock().unwrap().filter(|w| w.to == name && sv.group.on());
+        let left = LEFT.lock().unwrap().take();
+        let left = left.filter(|n| n.to == to && from.is_some() && !moves && heir.is_none());
+        let mut complete = moves && from.is_some() || left.is_some();
+        let mut reader = from.unwrap_or_else(|| reader(t.id));
+        let (mut db, mut sure) = (0, 0);
+        if sv.group.on() && !complete {
+            let _alone = sv.store.epochs.stop_world(t.id);
+            let goes_on = heir.and_then(|w| Some((w.db?, sv.feed.reader(Some(w.at))?)));
+            if let Some((n, r)) = goes_on {
+                sv.feed.end_reader(&reader);
+                (reader, db, sure, complete) = (r, n, sv.feed.position(), true);
+            } else {
+                sv.feed.name_db();
+                reader.go_to(sv.feed.position());
+            }
+        }
         let (at, (tell, news)) = (reader.at(), channel());
         *SHOWN.lock().unwrap() = Shown { to: to.clone(), stays, at: Some(at), ..NOTHING };
         KNOWN.lock().unwrap().clear();
@@ -984,12 +1386,15 @@ impl<'a> Mirror<'a> {
             to,
             first,
             stays,
+            era,
+            sign: Sign::new(era),
             reader,
             read: at,
             b: vec![],
             at,
-            db: 0,
+            db,
             since: clock::mono_ms(),
+            soon: (0, clock::mono_ms()),
             nodes: vec![],
             next: 0,
             slots: None,
@@ -1006,7 +1411,14 @@ impl<'a> Mirror<'a> {
             moves,
             owned: moves,
             complete,
+            loaded: left.is_some() || heir.is_some(),
+            missed: false,
             left,
+            heir,
+            sure,
+            names: (name, None),
+            have: complete.then_some((at, db)),
+            mark: None,
             open: false,
             walk: None,
             twice: false,
@@ -1036,19 +1448,22 @@ impl<'a> Mirror<'a> {
                 did |= self.open && self.send(n, now);
             }
             did |= self.open && self.walk();
+            self.libraries(now);
             self.prove(now);
             self.hand_over();
+            self.mark();
             self.show();
             self.reader.go_to(self.read);
             // Somebody may wait until everything is there.
             sv.failover.others(self.t);
             if !did {
-                BELL.sleep(Duration::from_millis(50), || NEWS.load(SeqCst) || sv.feed.done() > self.read);
+                let more = || NEWS.load(SeqCst) || lasting() > self.read || self.goes_now();
+                BELL.sleep(Duration::from_millis(50), more);
             }
         }
     }
     fn may_still(&self) -> bool {
-        STAYS.load(SeqCst) == self.stays
+        STAYS.load(SeqCst) == self.stays && srv().group.era() == self.era
     }
     /// Whether the servers may get something now.
     fn may(&mut self) -> bool {
@@ -1072,6 +1487,15 @@ impl<'a> Mirror<'a> {
                 log::note(&format!("{} is as this server left it, so only new changes go there", self.to));
             } else {
                 self.all_again("somebody else may have changed something there");
+            }
+        }
+        if up && let Some(w) = self.heir.take() {
+            self.owned = true;
+            if self.names.1 != Some(w.there) {
+                self.all_again("it started again, or another server has its place");
+                self.nodes.iter_mut().for_each(|x| x.doubt = x.keys > 0);
+            } else if let Some((at, _)) = self.have {
+                log::note(&format!("{} has everything up to {at}, and gets what changed after that", self.to));
             }
         }
         if !self.owned && up {
@@ -1123,6 +1547,7 @@ impl<'a> Mirror<'a> {
         }
     }
     fn odd(&mut self, name: Name, why: Odd) {
+        self.mark = None;
         self.waits += (why != Odd::Refused) as usize;
         self.odd.insert(name, why);
         if self.waits > NAMES / NAME / 2 {
@@ -1161,7 +1586,7 @@ impl<'a> Mirror<'a> {
         if !self.owned && now >= self.ask + 1000 {
             // Somebody may have emptied it.
             self.ask = now;
-            self.nodes.iter().for_each(|x| x.line.ask(|w| w.again = true));
+            self.nodes.iter().filter(|x| x.up).for_each(|x| x.line.ask(|w| w.again = true));
         }
         if self.waits > 0 && now >= self.look {
             self.look = now + 100;
@@ -1176,7 +1601,8 @@ impl<'a> Mirror<'a> {
         }
         for x in &mut self.nodes {
             let w = x.line.work.lock().unwrap();
-            (x.ahead, x.open) = (w.next.bytes.len(), w.next.list.len() + w.busy);
+            let held = x.held.iter().fold((0, 0), |n, b| (n.0 + b.bytes.len(), n.1 + b.list.len()));
+            (x.ahead, x.open) = (w.next.bytes.len() + held.0, w.next.list.len() + w.busy + held.1);
         }
     }
     fn news(&mut self, now: u64) -> bool {
@@ -1201,6 +1627,10 @@ impl<'a> Mirror<'a> {
     fn told(&mut self, n: usize, news: News, now: u64) {
         let x = &mut self.nodes[n];
         let host = x.name();
+        if matches!(news, News::Down(..) | News::Refused(..) | News::Spoiled(_)) {
+            // Something from before it goes again.
+            self.mark = None;
+        }
         match news {
             News::Up { turn, dbs, run, keys, few } => {
                 let run = if run.is_empty() { "?".into() } else { run };
@@ -1213,13 +1643,15 @@ impl<'a> Mirror<'a> {
                 x.few = few;
                 x.foreign.clear();
                 self.trouble(String::new());
+                self.names.1 = self.runs();
             }
             News::Down(why, lost) => {
                 (x.up, self.asked) = (false, 0);
-                if lost.all {
+                let held = x.lost();
+                if lost.all || held.all {
                     x.again("it was cut off while a database was emptied");
                 }
-                lost.names.into_iter().for_each(|k| self.note(k));
+                lost.names.into_iter().chain(held.names).for_each(|k| self.note(k));
                 if !why.is_empty() {
                     self.trouble(format!("{host}: {why}"));
                 }
@@ -1325,7 +1757,11 @@ impl<'a> Mirror<'a> {
                 if form.is_some_and(|f| f.name.starts_with("flush")) {
                     x.again("it did not empty a database");
                 }
-                self.trouble(format!("{host}: {why}"));
+                // A library may be there already, or be gone. An older server has none, and then none has to go away.
+                let none = why.contains("unknown command") && script::libraries().is_empty();
+                if !none && !why.contains("already exists") && !why.contains("not found") {
+                    self.trouble(format!("{host}: {why}"));
+                }
             }
             _ => match form {
                 Some(f) => *x.foreign.entry(f).or_default() += 1,
@@ -1351,17 +1787,20 @@ impl<'a> Mirror<'a> {
         for to in &all {
             let n = old.iter().position(|x| x.line.to == *to);
             let x = n.map(|n| old.swap_remove(n)).unwrap_or_else(|| {
-                // A cluster hands the keys over to a new server with their slots.
-                self.connect(to.clone(), if first && !self.complete { Copy::Wanted } else { Copy::No })
+                // A cluster hands the keys over to a new server with their slots, but no libraries.
+                let mut x = self.connect(to.clone(), if first && !self.complete { Copy::Wanted } else { Copy::No });
+                x.libraries = (!first || self.missed).then_some(x.loaded);
+                x
             });
             self.nodes.push(x);
         }
+        self.missed = false;
         let mut left: Vec<Name> = vec![];
-        for x in old {
+        for mut x in old {
             x.line.ask(|w| w.end = true);
             // What it did not answer comes again: nobody reads its last message.
             let w = std::mem::take(&mut x.line.work.lock().unwrap().next);
-            left.extend(x.noted.into_iter().chain(x.out.lost().names).chain(w.lost().names));
+            left.extend(x.lost().names.into_iter().chain(x.noted).chain(w.lost().names));
         }
         // Names that are noted for a server that has their slot no more.
         for x in &mut self.nodes {
@@ -1380,12 +1819,29 @@ impl<'a> Mirror<'a> {
         let homeless = self.odd.iter().filter(|x| *x.1 == Odd::Homeless).map(|x| x.0.clone());
         left.extend(homeless.collect::<Vec<_>>());
         left.into_iter().for_each(|k| self.note(k));
-        self.complete = false;
+        (self.complete, self.mark, self.names.1) = (false, None, self.runs());
+    }
+    /// A short name for the servers there, which is another one when one of them starts again. None: one does not tell in
+    /// which run it is, or did not answer yet.
+    fn runs(&self) -> Option<u64> {
+        let mut l: Vec<&str> = self.nodes.iter().map(|x| &x.run[..]).collect();
+        l.sort();
+        (l.first().is_some_and(|r| r.len() > 1)).then(|| short(&l.join(" ")))
+    }
+    fn goes_now(&self) -> bool {
+        let safe = safe();
+        self.nodes.iter().any(|x| x.goes_now(safe))
     }
     fn connect(&mut self, to: Address, copy: Copy) -> Node {
         self.next += 1;
-        let line = Line { id: self.next, to, tell: self.tell.clone(), work: Default::default(), bell: Condvar::new() };
-        let line = Arc::new(line);
+        let line = Arc::new(Line {
+            id: self.next,
+            to,
+            sign: self.sign.clone(),
+            tell: self.tell.clone(),
+            work: Default::default(),
+            bell: Condvar::new(),
+        });
         let l = line.clone();
         drop(memory::thread("mirror-to", move || l.run()));
         Node {
@@ -1401,8 +1857,14 @@ impl<'a> Mirror<'a> {
             noted: BTreeSet::new(),
             last: None,
             bytes: 0,
+            turns: 0,
+            libraries: None,
+            loaded: self.loaded,
             out: Batch::default(),
             db: 0,
+            sent: 0,
+            held: VecDeque::new(),
+            step: Step::Answer(0),
             ahead: 0,
             open: 0,
             rest: 0,
@@ -1420,7 +1882,7 @@ impl<'a> Mirror<'a> {
         // Nobody can start it at another place during a turn.
         sv.store.epochs.enter(self.t.id);
         let same = self.reader.at() == self.read;
-        let done = sv.feed.done();
+        let (end, done) = (sv.feed.position(), lasting());
         if same {
             // What is on its way into the stream lies between its end and the place where all of it is there.
             let to = done.clamp(self.read, self.read + CHUNK as u64);
@@ -1456,8 +1918,8 @@ impl<'a> Mirror<'a> {
                 self.fresh.remove(&name);
             }
         }
-        if self.read >= done && self.b.is_empty() {
-            self.since = now;
+        if self.at >= self.soon.0 {
+            (self.since, self.soon) = (self.soon.1, (end, now));
         }
         self.no_longer_ending();
         Some(at > 0)
@@ -1468,7 +1930,7 @@ impl<'a> Mirror<'a> {
         let _alone = sv.store.epochs.stop_world(self.t.id);
         sv.feed.name_db();
         self.read = sv.feed.position();
-        (self.at, self.since) = (self.read, clock::mono_ms());
+        (self.at, self.since, self.soon) = (self.read, clock::mono_ms(), (self.read, clock::mono_ms()));
         self.b.clear();
         self.fresh.clear();
         self.order.clear();
@@ -1498,18 +1960,29 @@ impl<'a> Mirror<'a> {
     fn one(&mut self, a: Args, raw: &[u8], now: u64) {
         let Some(cmd) = srv().table.find(a[0]) else { return };
         let name = cmd.real();
+        // The last leader may have sent this one already.
+        let again = self.at < self.sure;
         match name {
             "select" => self.db = a.get(1).and_then(|n| text::int(n)).unwrap_or(0) as usize,
             "flushall" => self.flushed(None, name, a.len(), raw),
             "flushdb" => self.flushed(Some(self.db), name, a.len(), raw),
             "swapdb" => self.all_again("databases changed their places"),
             "function" => {
+                self.missed = self.nodes.is_empty();
                 let form = Form { name, args: a.len(), careful: false };
-                for x in self.nodes.iter_mut().filter(|x| self.open && x.ready(now)) {
-                    let sent = Sent { names: vec![], writes: 0, answers: 1, form: Some(form) };
-                    x.put(0, sent, raw, &[raw.len()], self.since);
+                for x in &mut self.nodes {
+                    let goes = self.open && x.ready(now);
+                    if goes {
+                        let sent = Sent { names: vec![], writes: 0, answers: 1, form: Some(form) };
+                        x.put(0, sent, raw, &[raw.len()], self.since);
+                        x.loaded = true;
+                    }
+                    if again || !goes {
+                        x.libraries = Some(x.loaded);
+                    }
                 }
             }
+            "ping" if again && a.get(1) == Some(&COPIES) => self.all_again("nobody knows how far the last copy came"),
             _ if cmd.subs.is_empty() => self.pass(cmd, a, raw, now),
             _ => {
                 if let Some(cmd) = a.get(1).and_then(|n| srv().table.sub(cmd, n)) {
@@ -1540,7 +2013,7 @@ impl<'a> Mirror<'a> {
         }
         let covered = |k: &Name| self.fresh.get(k).is_some_and(|p| *p > self.at);
         let ahead = !self.fresh.is_empty() && names.iter().any(covered);
-        if !ahead && self.goes(cmd, &names, now) {
+        if !ahead && self.at >= self.sure && self.goes(cmd, &names, now) {
             let extends = matches!(cmd.real(), "pexpireat" | "persist" | "expire" | "pexpire" | "expireat");
             let careful = extends || names.len() > 1 && places.iter().any(|p| p.read);
             let form = Form { name: &cmd.name, args: a.len(), careful };
@@ -1637,8 +2110,9 @@ impl<'a> Mirror<'a> {
         }
         let ends = ends(&b);
         let sent = Sent { names: vec![name], writes: 1, answers: ends.len() as u32, form: None };
-        let db = sent.names[0].0;
-        self.nodes[n].put(db, sent, &b, &ends, self.since);
+        let (db, x) = (sent.names[0].0, &mut self.nodes[n]);
+        x.put(db, sent, &b, &ends, self.since);
+        x.out.needs = x.out.needs.max(at);
     }
     /// The commands that make a key there what it is here, and the place in the stream from which on more follows.
     fn value(&mut self, (db, key): &Name, few: bool) -> (Vec<u8>, u64) {
@@ -1730,20 +2204,23 @@ impl<'a> Mirror<'a> {
     }
     /// Asks servers that need everything for what they have, and begins to copy to those that told it.
     fn begin_walk(&mut self) -> bool {
-        let (now, since) = (clock::mono_ms(), self.since);
+        let now = clock::mono_ms();
         // What was sent before has to be done there, or its keys would come after the list.
-        let ready = |x: &&mut Node| {
+        let ready = |x: &Node| {
             x.copy == Copy::Wanted && x.up && now >= x.rest && x.seen.is_none() && x.open == 0 && x.out.list.is_empty()
         };
-        for x in self.nodes.iter_mut().filter(ready) {
-            x.copy = Copy::Lists;
-            x.tells();
-            for code in script::libraries() {
-                let mut b = vec![];
-                encode(&mut b, &[b"FUNCTION", b"LOAD", b"REPLACE", &code]);
-                let form = Some(Form { name: "function", args: 4, careful: false });
-                x.put(0, Sent { names: vec![], writes: 0, answers: 1, form }, &b, &[b.len()], since);
+        if srv().group.on() && self.nodes.iter().any(ready) {
+            // The next leader has to know of this copy when anything of it can be there: what it holds is newer than this.
+            let mut b = vec![];
+            encode(&mut b, &[b"PING", COPIES]);
+            if repl::say(self.t.id, &b).is_none() {
+                return false;
             }
+        }
+        for x in self.nodes.iter_mut().filter(|x| ready(x)) {
+            x.copy = Copy::Lists;
+            x.libraries.get_or_insert(x.loaded);
+            x.tells();
         }
         let mut ids = vec![];
         for x in self.nodes.iter_mut().filter(|x| x.copy == Copy::Lists && x.seen.is_none()) {
@@ -1766,6 +2243,20 @@ impl<'a> Mirror<'a> {
 
     // ---- at the end of each round
 
+    fn libraries(&mut self, now: u64) {
+        for x in self.nodes.iter_mut().filter(|x| self.open && x.ready(now)) {
+            let Some(anew) = x.libraries.take() else { continue };
+            let all = script::libraries();
+            x.loaded |= !all.is_empty();
+            let load = all.iter().map(|code| vec![&b"FUNCTION"[..], b"LOAD", b"REPLACE", code]);
+            for a in anew.then(|| vec![&b"FUNCTION"[..], b"FLUSH"]).into_iter().chain(load) {
+                let mut b = vec![];
+                encode(&mut b, &a);
+                let form = Some(Form { name: "function", args: a.len(), careful: false });
+                x.put(0, Sent { names: vec![], writes: 0, answers: 1, form }, &b, &[b.len()], self.since);
+            }
+        }
+    }
     /// The data goes back only to servers that take writes now: one may be gone, be a replica meanwhile, or have a full
     /// disk. So each one gets a write that changes nothing.
     fn prove(&mut self, now: u64) {
@@ -1788,27 +2279,61 @@ impl<'a> Mirror<'a> {
         }
     }
     fn hand_over(&mut self) {
+        let safe = safe();
         for n in 0..self.nodes.len() {
             let x = &mut self.nodes[n];
-            if x.out.list.is_empty() {
+            if !x.out.list.is_empty() {
+                let out = std::mem::take(&mut x.out);
+                x.open += out.list.len();
+                x.held.push_back(out);
+            }
+            if !x.goes_now(safe) {
                 continue;
             }
-            let out = std::mem::take(&mut x.out);
             let mut w = x.line.work.lock().unwrap();
             if w.turn == x.turn && x.up {
-                x.open += out.list.len();
-                w.next.add(out);
+                while x.goes_now(safe) {
+                    w.next.add(x.held.pop_front().unwrap());
+                }
                 drop(w);
                 x.line.bell.notify_all();
             } else {
                 // The connection is another one meanwhile.
                 drop(w);
-                let lost = out.lost();
+                self.mark = None;
+                let lost = x.lost();
                 if lost.all {
                     x.again("it was cut off while a database was emptied");
                 }
                 lost.names.into_iter().for_each(|k| self.note(k));
             }
+        }
+    }
+    /// In a group: finds out up to which place of the stream every server there has everything, and tells the others. What
+    /// goes there after a mark was set is about keys that change behind it. So the next leader makes up for all that did
+    /// not arrive, or only half, when it sends the keys again that changed behind the last mark that was reached.
+    fn mark(&mut self) {
+        let sv = srv();
+        if !sv.group.on() || self.heir.is_some() || self.left.is_some() || !self.nodes.iter().all(|x| x.up) {
+            return;
+        }
+        let copied = self.nodes.iter().all(|x| x.copy == Copy::No && x.seen.is_none());
+        if !self.owned || self.nodes.is_empty() || !copied || self.twice {
+            (self.have, self.mark) = (None, None);
+        } else if self.mark.is_none() || self.nodes.iter_mut().fold(true, |all, x| x.is_through() && all) {
+            self.have = self.mark.or(self.have);
+            // A key that was refused comes again with the next leader, which has to know about it.
+            self.mark = self.odd.is_empty().then_some((self.at, self.db)).filter(|m| self.have != Some(*m));
+            self.nodes.iter_mut().for_each(|x| x.step = Step::Turn(x.turns + 2));
+        }
+        let new = self.owned.then(|| {
+            let (at, db) = self.have.map_or((self.at, None), |(at, db)| (at, Some(db)));
+            Word { to: self.names.0, there: self.names.1.unwrap_or(0), at, db: db.filter(|_| self.names.1.is_some()) }
+        });
+        let mut w = WORD.lock().unwrap();
+        // The next leader tells it otherwise.
+        if self.may_still() && !sv.has(gate::REPLICA | gate::AWAY) {
+            *w = new;
         }
     }
     fn show(&mut self) {

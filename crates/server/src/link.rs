@@ -927,13 +927,17 @@ impl Wire {
     /// Tells who we are.
     fn hello(&mut self) -> Result<(), Stop> {
         let sv = srv();
-        self.ask(&[b"PING"])?;
-        let l = self.line()?;
-        let fine = ["+", "-NOAUTH", "-NOPERM", "-ERR operation not permitted"].iter().any(|x| l.starts_with(x));
-        if !fine {
-            return lost(format!("Error reply to PING from master: '{l}'"));
+        // A leader that gave the data back answers this when that is certain, and it needs this server for that.
+        if !sv.group.on() {
+            self.ask(&[b"PING"])?;
+            let l = self.line()?;
+            // The last one is what a server says that gave its data back: whoever follows it has to hear that.
+            let fine = ["+", "-NOAUTH", "-NOPERM", "-ERR operation not permitted", "-READONLY"];
+            if !fine.iter().any(|x| l.starts_with(x)) {
+                return lost(format!("Error reply to PING from master: '{l}'"));
+            }
+            log::note("Master replied to PING, replication can continue...");
         }
-        log::note("Master replied to PING, replication can continue...");
         let c = |name: &str| sv.config.text(name);
         let (user, password) = (c("primaryuser"), c("primaryauth"));
         let (ip, port) = announced();
@@ -1055,6 +1059,7 @@ impl Wire {
                 }
             }
             sv.failover.done(r.t);
+            crate::mirror::goes_on(at);
             let id = sv.repl.names.lock().unwrap().id.clone();
             r.past = Some(Past { id, at, db: sv.link.db() });
             r.me.db = sv.link.db();
@@ -1247,7 +1252,7 @@ impl Wire {
         log::note("MASTER <-> REPLICA sync: Loading DB in memory");
         let begun = clock::mono_ms();
         let done = self.load(r, aside, file.as_deref(), mark, size);
-        let (keys, db, terms) = match done {
+        let (keys, db, terms, away) = match done {
             Ok(x) => x,
             Err(e) => {
                 let from = if file.is_some() { "disk" } else { "socket" };
@@ -1286,6 +1291,7 @@ impl Wire {
             }
             link.forget_own();
             repl::move_to(&past);
+            crate::mirror::moved(away, past.at);
             if sv.group.on() {
                 sv.group.moved(terms);
             }
@@ -1321,8 +1327,8 @@ impl Wire {
         repl::wake();
         Ok(())
     }
-    /// Reads the copy into the store. Returns the number of keys, the database that the stream goes on with, and the
-    /// leaders of a group that wrote it.
+    /// Reads the copy into the store. Returns the number of keys, the database that the stream goes on with, the leaders
+    /// of a group that wrote it, and who has the data now if it went back.
     fn load(
         &mut self,
         r: &mut Runner,
@@ -1330,7 +1336,7 @@ impl Wire {
         file: Option<&std::path::Path>,
         mark: Option<&str>,
         size: u64,
-    ) -> Result<(u64, usize, densor_group::Past), String> {
+    ) -> Result<(u64, usize, densor_group::Past, Option<crate::mirror::Note>), String> {
         let sv = srv();
         let mut l = save::Loader::new(r.t, true);
         l.aside = aside;
@@ -1353,6 +1359,7 @@ impl Wire {
         let db = db.map_or(0, |n| n.clamp(0, sv.store.dbs() as i64 - 1) as usize);
         let keys = l.keys;
         let terms = l.aux.iter().find_map(|(k, v)| crate::group::of_head(k, v)).unwrap_or_default();
+        let away = l.aux.iter().find_map(|(k, v)| crate::mirror::of_head(k, v));
         if file.is_none() {
             match mark {
                 None if end != size => return Err(format!("the copy has {end} bytes instead of {size}")),
@@ -1369,7 +1376,7 @@ impl Wire {
         if aside {
             script::load_libraries(&l.libraries, script::Policy::Flush)?;
         }
-        Ok((keys, db, terms))
+        Ok((keys, db, terms, away))
     }
 
     // ---- the stream
@@ -1523,8 +1530,12 @@ impl Wire {
                         asked = Some((begun + (self.at - first) as u64, word(2) == b"!"));
                     } else if let Some(term) = crate::group::term_of(&self.b, &places) {
                         r.term(term, &self.b[start..self.at], &self.b[self.at..end]);
+                        crate::mirror::begins(term);
                         start = end;
                     } else {
+                        if let Some(n) = crate::mirror::note_of(&self.b, &places) {
+                            crate::mirror::turns(n, begun + (end - first) as u64);
+                        }
                         r.run_at(&self.b, &places);
                         if r.begins(&self.b[start..self.at]) {
                             start = self.at;
@@ -1553,6 +1564,7 @@ impl Wire {
             }
         }
         self.places = places;
+        crate::mirror::reads(begun + (self.at - first) as u64);
         r.pass_on(&self.b[start..self.at]);
         if let Some(p) = &r.past {
             link.db.store(p.db, SeqCst);

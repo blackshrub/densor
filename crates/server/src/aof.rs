@@ -144,13 +144,13 @@ fn create(p: &Place, name: &str) -> Result<Out, String> {
         File::create(p.file(name)).map_err(|e| format!("Can't open the append-only file {name}: {}", text::os(&e)))?;
     Ok(Out { file: Arc::new(file), size: 0, db: None })
 }
-/// What the file says about the changes behind this place: the name of their history, when others may ask for it, and the
-/// leaders of a group that wrote it.
+/// What the file says about the changes behind this place: the name of their history, when others may ask for it, the
+/// leaders of a group that wrote it, and who has the data now if it went back.
 fn history(at: u64) -> Option<(u64, String)> {
     let sv = srv();
     let named = sv.feed.wanted(feed::COPY | feed::RAW);
     let id = if named { repl::Past::line(&sv.repl.names.lock().unwrap().id, at) } else { String::new() };
-    Some((at, id + &sv.group.line())).filter(|n| !n.1.is_empty())
+    Some((at, id + &sv.group.line() + &crate::mirror::line())).filter(|n| !n.1.is_empty())
 }
 
 impl Log {

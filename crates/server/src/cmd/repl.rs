@@ -139,8 +139,14 @@ fn take_over(c: &mut Ctx, a: Args) -> Res {
 }
 /// REPLICAOF: copies from another server, or stops that.
 fn replicaof(c: &mut Ctx, a: Args) -> Res {
-    if c.sv.group.on() {
+    let alone = is(a[1], "no") && is(a[2], "one");
+    if c.sv.group.on() && !(alone && c.sv.has(gate::AWAY)) {
         return Err(IN_GROUP.into());
+    }
+    if c.sv.group.on() && c.sv.has(gate::REPLICA) {
+        let l = c.sv.group.seats().into_iter().find(|s| s.leads && s.alive);
+        let who = l.map_or("nobody at the moment".into(), |s| format!("{}:{}", s.host, s.port));
+        return Err(format!("ERR Only the leader of the group can take the data back: {who}").into());
     }
     if c.sv.has(gate::TAKEOVER) {
         return Err("ERR REPLICAOF not allowed while data comes from another server.".into());
@@ -149,13 +155,16 @@ fn replicaof(c: &mut Ctx, a: Args) -> Res {
         return Err("ERR REPLICAOF not allowed while failing over.".into());
     }
     let by = super::client::line(&c.me.info, clock::now_ms());
-    if is(a[1], "no") && is(a[2], "one") {
+    if alone {
         if c.sv.has(gate::REPLICA) {
+            // When the data went back this one goes on refusing requests: a Sentinel may have sent this.
             link::lead(c.t);
             log::note(&format!("MASTER MODE enabled (user request from '{by}')"));
-        }
-        if mirror::stay() {
+        } else if mirror::stay(c.t.id) {
             log::note(&format!("This server takes requests again (user request from '{by}')"));
+            if c.sv.group.on() {
+                c.me.net.hold.touch(c.sv.group.era(), true);
+            }
         }
         c.out.ok();
         return Ok(());
@@ -173,7 +182,6 @@ fn replicaof(c: &mut Ctx, a: Args) -> Res {
         return Ok(());
     }
     link::follow(c.t, &host, port);
-    mirror::stay();
     log::note(&format!("REPLICAOF {host}:{port} enabled (user request from '{by}')"));
     c.out.ok();
     Ok(())

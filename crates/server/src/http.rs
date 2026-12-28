@@ -3,7 +3,7 @@
 use crate::acl::User;
 use crate::server::{gate, srv};
 use crate::tls::Stream;
-use crate::{certs, cmd, crash, link, log, memory, metrics, net, text};
+use crate::{certs, cmd, crash, link, log, memory, metrics, mirror, net, text};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -62,7 +62,7 @@ pub fn state() -> &'static str {
     } else if cmd::admin::ending().is_some() {
         "stopping"
     } else if sv.has(gate::AWAY) {
-        "handed-back"
+        if mirror::is_certain() { "handed-back" } else { "handing-back" }
     } else if sv.has(gate::REPLICA) && !link::is_up() {
         "disconnected"
     } else {

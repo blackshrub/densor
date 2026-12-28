@@ -442,7 +442,7 @@ impl Doors {
         let keys = match w[0] {
             "PTTL" | "DUMP" | "MEMORY" => w[w.len() - 1].to_string(),
             "ASKING" | "SELECT" | "CLUSTER" | "SCAN" | "INFO" | "CLIENT" | "TIME" | "PING" => String::new(),
-            _ => back.ask(&[&["command", "getkeys"], w].concat()),
+            _ => back.try_ask(&[&["command", "getkeys"], w].concat())?,
         };
         let keys: Vec<&str> = keys.split(' ').filter(|k| !k.is_empty() && !keys.starts_with("ERR ")).collect();
         // Nothing moves while this looks for a key and then for its value.
@@ -452,7 +452,10 @@ impl Doors {
             if keys.iter().any(|k| densor_store::db::slot(k.as_bytes()) != slot) {
                 return Some(b"-CROSSSLOT Keys in request don't hash to the same slot\r\n".into());
             }
-            let there = keys.iter().filter(|k| back.ask(&["exists", k]) == "1").count();
+            let mut there = 0;
+            for k in &keys {
+                there += (back.try_ask(&["exists", k])? == "1") as usize;
+            }
             let (first, next) = (has[slot as usize], goes.get(&slot).copied());
             match (first == me, next) {
                 (true, Some(n)) if there == 0 => return Some(format!("-ASK {slot} {}\r\n", self.place(n)).into()),

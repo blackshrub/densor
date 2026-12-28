@@ -262,9 +262,13 @@ fn replicate(c: &mut Ctx, a: Args) -> Res {
     Ok(())
 }
 /// The servers of the cluster that has the data instead of this one, and first and last slot of all their parts.
-fn elsewhere(c: &Ctx) -> Vec<(Address, Vec<(u16, u16)>)> {
+fn elsewhere(c: &mut Ctx) -> Vec<(Address, Vec<(u16, u16)>)> {
     let mut l: Vec<(Address, Vec<_>)> = vec![];
-    for (from, to, at) in if c.sv.has(gate::AWAY) { mirror::parts() } else { vec![] } {
+    let away = c.sv.has(gate::AWAY);
+    if away && c.sv.group.on() {
+        c.me.net.hold.touch(c.sv.group.era(), !c.sv.has(gate::REPLICA));
+    }
+    for (from, to, at) in if away { mirror::parts() } else { vec![] } {
         match l.iter_mut().find(|x| x.0 == at) {
             Some(x) => x.1.push((from, to)),
             None => l.push((at, vec![(from, to)])),

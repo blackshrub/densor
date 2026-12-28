@@ -10,7 +10,7 @@ use crate::exec::{Args, Ctx, Res, Thread};
 use crate::migrate::{Answer, Wire};
 use crate::resp::encode;
 use crate::server::{gate, helper, random_name, srv};
-use crate::{clock, config, feed, link, log, memory, net, repl, save, text};
+use crate::{clock, config, feed, link, log, memory, mirror, net, repl, save, text};
 use densor_group::{Do, Group, Message, Past, Place, Say, Times};
 use std::collections::VecDeque;
 use std::net::{ToSocketAddrs, UdpSocket};
@@ -82,7 +82,7 @@ struct Rules {
     /// The leaders that wrote the stream of this server.
     past: Past,
     /// From whom, what, and the members that the sender hears if it leads.
-    news: VecDeque<(usize, Message, Option<u32>)>,
+    news: VecDeque<(usize, Message, Option<Extra>)>,
     /// The version of the link that copies from a leader, the term of that one, and its number.
     link: (u64, u64, usize),
     /// The servers that the file names as members: those of the setting once they had a leader, before that the ones of
@@ -147,6 +147,8 @@ pub struct State {
     runs: AtomicBool,
 }
 const OPEN: u8 = 0;
+/// What stands behind a sign of life: whom that leader hears, and what it knows about its mirror.
+type Extra = (u32, Option<Vec<u8>>);
 const CLOSES: u8 = 1;
 const CLOSED: u8 = 2;
 /// The word of a server without data.
@@ -371,6 +373,10 @@ impl State {
         }
         self.safe.load(SeqCst)
     }
+    /// Whether most servers have what is before this place, also when nobody leads at the moment.
+    pub fn has_safe(&self, at: u64) -> bool {
+        self.safe.load(SeqCst) >= at
+    }
     #[inline(always)]
     pub fn era(&self) -> u64 {
         self.era.load(SeqCst)
@@ -384,6 +390,7 @@ impl State {
         self.lease.store(ends, SeqCst);
         // Also when only the lease is new: it may have been over when they looked.
         srv().log.call();
+        mirror::wake();
     }
     /// Up to where this server confirms changes itself.
     fn own(&self) -> u64 {
@@ -603,12 +610,14 @@ impl State {
             repl::rename(random_name(40));
             sv.feed.want(feed::RAW, false);
             let end = sv.feed.push_plain(t.id, &entry(term));
-            let mut r = self.rules();
-            if let Some(g) = &mut r.group {
-                g.begun(end);
+            {
+                let mut r = self.rules();
+                if let Some(g) = &mut r.group {
+                    g.begun(end);
+                }
+                was = self.led_by(r.me);
             }
-            was = self.led_by(r.me);
-            drop(r);
+            mirror::leads(t.id);
             sv.gate(gate::REPLICA, false);
             // They come back at once, and hear the new name.
             repl::part_with_all();
@@ -1068,18 +1077,19 @@ fn work() {
             let (mut out, mut sees) = (vec![], None);
             {
                 let mut r = g.rules();
-                let Some((from, m, alive)) = r.news.pop_front() else { break };
+                let Some((from, m, extra)) = r.news.pop_front() else { break };
                 let (log, now) = (r.log(), clock::alive_ms());
                 let x = r.group.as_mut().expect("the rules");
                 x.hear(from, &m, now, log, &mut out);
                 if x.leader() == Some(from) && x.term() == m.term {
-                    sees = alive;
+                    sees = extra;
                 }
                 g.show(&r);
             }
             g.carry_out(&mut t, out);
-            if let Some(alive) = sees {
+            if let Some((alive, word)) = sees {
                 g.sees(&mut t, alive);
+                word.iter().for_each(|w| mirror::hears(w));
             }
         }
         let (mut out, next) = (vec![], {
@@ -1124,8 +1134,9 @@ fn words(m: &Message) -> Vec<String> {
         }
         Say::Vote { trial, yes, whole } => vec!["vote".into(), n(*trial), n(*yes), n(*whole)],
         Say::Beat { stamp, at, safe } => {
-            let alive = srv().group.alive.load(SeqCst);
-            ["beat".into()].into_iter().chain([*stamp, *at, *safe, alive as u64].map(|n| n.to_string())).collect()
+            let alive = srv().group.alive.load(SeqCst) as u64;
+            let l = [*stamp, *at, *safe, alive].map(|n| n.to_string());
+            ["beat".into()].into_iter().chain(l).chain(mirror::word()).collect()
         }
         Say::Heard { stamp } => vec!["heard".into(), stamp.to_string()],
         Say::Yield => vec!["yield".into()],
@@ -1254,8 +1265,8 @@ pub fn hear(c: &mut Ctx, a: Args) -> Res {
         c.out.ok();
         return Ok(());
     }
-    // Behind a beat follows whom that leader hears.
-    let alive = a.get(11).filter(|_| matches!(m.say, Say::Beat { .. })).and_then(|b| text::int(b)).map(|n| n as u32);
+    let alive = a.get(11).filter(|_| matches!(m.say, Say::Beat { .. })).and_then(|b| text::int(b));
+    let extra = alive.map(|n| (n as u32, a.get(12).map(|b| b.to_vec())));
     {
         let mut r = g.rules();
         // Until the data is here there is nobody who could answer.
@@ -1263,7 +1274,7 @@ pub fn hear(c: &mut Ctx, a: Args) -> Res {
             if r.news.len() == WAITS * g.members.len() {
                 r.news.pop_front();
             }
-            r.news.push_back((from, m, alive));
+            r.news.push_back((from, m, extra));
         }
     }
     g.call();

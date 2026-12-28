@@ -119,8 +119,14 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
         reject(t, me, Some(cmd), &e);
         return false;
     }
-    if gates & gate::AWAY != 0 && me.id != 0 && !serves_no_data(me, cmd) {
+    // In a group without a leader nobody knows yet whether it went back.
+    let unsure = || sv.group.on() && sv.group.lacks() == group::NONE && sv.group.unsure();
+    if gates & gate::AWAY != 0 && me.id != 0 && !obeyed && !serves_no_data(me, cmd) && !unsure() {
         let e = crate::mirror::elsewhere(me, cmd, a);
+        if sv.group.on() {
+            // The client hears it as soon as it is certain: then it may write there.
+            me.net.hold.touch(sv.group.era(), gates & gate::REPLICA == 0);
+        }
         if cmd.has(flag::EXEC) {
             me.end_multi();
         }

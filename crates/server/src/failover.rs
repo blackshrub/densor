@@ -188,13 +188,8 @@ impl Failover {
         let late = p.until != 0 && p.until <= now;
         let why = match () {
             _ if all || late && p.force => {
-                mirror::leave();
-                *p = Plan::default();
-                self.stage.store(NONE, SeqCst);
                 drop(p);
-                link::unblock(t);
-                srv().pause.end(now, Some(Pause::FAILOVER));
-                cron::wake();
+                self.gives_back(t);
                 return false;
             }
             _ if late => "The mirror never caught up before timeout",
@@ -204,6 +199,22 @@ impl Failover {
         drop(p);
         self.stop(t, why);
         false
+    }
+    fn gives_back(&self, t: &mut Thread) {
+        {
+            let _alone = (!t.alone()).then(|| srv().store.epochs.stop_world(t.id));
+            let mut p = self.plan.lock().unwrap();
+            // Somebody may have stopped it meanwhile.
+            if self.stage.load(SeqCst) != WAITS || !matches!(p.to, To::Mirror(_)) || srv().has(gate::REPLICA) {
+                return;
+            }
+            mirror::leave(t.id);
+            *p = Plan::default();
+            self.stage.store(NONE, SeqCst);
+        }
+        link::unblock(t);
+        srv().pause.end(clock::now_ms(), Some(Pause::FAILOVER));
+        cron::wake();
     }
     /// Goes on when a replica has everything, or the time is over. The thread holds no lock.
     pub fn look(&self, t: &mut Thread) {

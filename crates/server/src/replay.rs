@@ -186,11 +186,14 @@ impl<'a> Runner<'a> {
                 Error::Sink(e) => e,
                 e => format!("Error reading the RDB base file {name}, AOF loading aborted: {e}"),
             })?;
+            let aux = std::mem::take(&mut l.aux);
+            drop(l);
             if self.turns {
-                l.aux.iter().for_each(|(k, v)| crate::group::read_head(k, v));
-            }
-            if let Some(p) = Past::of_head(&l.aux).filter(|_| self.turns) {
-                self.go_on_with(p);
+                aux.iter().for_each(|(k, v)| crate::group::read_head(k, v));
+                if let Some(p) = Past::of_head(&aux) {
+                    self.go_on_with(p);
+                }
+                aux.iter().for_each(|(k, v)| crate::mirror::read_head(k, v));
             }
             if old {
                 log::note("Reading the remaining AOF tail...");
@@ -252,6 +255,10 @@ impl<'a> Runner<'a> {
                                         good = base + at as u64;
                                         continue;
                                     }
+                                    if let Some(n) = crate::mirror::note_of(&b, &places).filter(|_| r.turns) {
+                                        let begun = r.past.as_ref().map_or(0, |p| p.at);
+                                        crate::mirror::turns(n, begun + (end - from) as u64);
+                                    }
                                     if r.run_at(&b, &places) && word.eq_ignore_ascii_case(b"select") {
                                         return Err(format!("The append only file {name} needs more databases"));
                                     }
@@ -280,6 +287,7 @@ impl<'a> Runner<'a> {
                                 }
                                 if r.turns {
                                     crate::group::read_line(&b[at..at + n]);
+                                    crate::mirror::read_line(&b[at..at + n]);
                                 }
                                 at += n + 1;
                                 from = at;

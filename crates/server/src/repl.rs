@@ -439,8 +439,9 @@ pub fn adjust() {
     let needs = config::MIN_REPLICAS.get() > 0 && config::MIN_LAG.get() > 0 && !sv.has(gate::REPLICA);
     sv.gate(gate::MIN_REPLICAS, needs);
 }
-/// Adds a command to the stream that is not a change. The thread is not in a turn.
-fn say(me: usize, b: &[u8]) -> Option<u64> {
+/// Adds a command to the stream that is not a change. The thread is not in a turn. None: nobody reads it, or this server
+/// follows another one.
+pub fn say(me: usize, b: &[u8]) -> Option<u64> {
     let sv = srv();
     sv.store.epochs.enter(me);
     let on = sv.feed.wanted(feed::COPY) && !sv.feed.wanted(feed::RAW);
@@ -1009,6 +1010,7 @@ pub fn file_head(at: u64) -> save::Head {
     let db = if sv.feed.wanted(feed::RAW) { sv.link.db() } else { 0 };
     let mut l = vec![("repl-stream-db", db.to_string()), ("repl-id", id), ("repl-offset", at.to_string())];
     l.extend(sv.group.head());
+    l.extend(crate::mirror::head());
     l
 }
 /// A save in the background ended.

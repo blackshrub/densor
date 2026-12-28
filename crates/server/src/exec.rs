@@ -1132,7 +1132,7 @@ fn reads(t: &mut Thread, cmd: &'static Command, a: Args, db: &'static Db, held: 
 /// Removes the expired keys among those a command is about to change.
 fn purge_all(t: &mut Thread, cmd: &'static Command, a: Args, db: &'static Db, now: u64) {
     let s = &srv().store;
-    let last = crate::mirror::on() && crate::mirror::careful(cmd);
+    let last = crate::mirror::sends() && crate::mirror::careful(cmd);
     let one = |t: &mut Thread, k: &Key| {
         if !purge(t, db, k, now)
             && last

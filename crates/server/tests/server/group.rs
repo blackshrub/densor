@@ -4,16 +4,16 @@ use crate::http::free_ports;
 use crate::tls::Signer;
 
 /// Three servers that are a group.
-struct Three(Vec<Server>);
+pub struct Three(pub Vec<Server>);
 impl Three {
-    fn start(args: &[&str]) -> Three {
+    pub fn start(args: &[&str]) -> Three {
         let ports = free_ports::<3>();
         let list = ports.iter().map(|p| format!("127.0.0.1:{p}")).collect::<Vec<_>>().join(" ");
         let all = [&["--group", &list, "--group-patience", "300"], args].concat();
         Three(ports.iter().map(|p| Server::at(p.parse().ok(), &all)).collect())
     }
     /// Waits until one of those that `may` leads, and tells which one.
-    fn leader(&self, may: impl Fn(usize) -> bool) -> usize {
+    pub fn leader(&self, may: impl Fn(usize) -> bool) -> usize {
         let mut l = None;
         until("somebody leads", || {
             l = (0..3).filter(|i| may(*i)).find(|i| group(&self.0[*i], "role") == "leader");
@@ -22,13 +22,13 @@ impl Three {
         l.unwrap()
     }
     /// Waits until all servers have the same.
-    fn agree(&self, key: &str) {
+    pub fn agree(&self, key: &str) {
         let of = |s: &Server| s.client().try_ask(&["get", key]);
         until("all have the same", || of(&self.0[0]) == of(&self.0[1]) && of(&self.0[1]) == of(&self.0[2]));
     }
 }
 /// A line of GROUP INFO.
-fn group(s: &Server, field: &str) -> String {
+pub fn group(s: &Server, field: &str) -> String {
     let all = s.client().ask(&["group", "info"]);
     let line = all.lines().find_map(|l| l.strip_prefix("group_")?.strip_prefix(field)?.strip_prefix(':'));
     line.unwrap_or("").trim().into()

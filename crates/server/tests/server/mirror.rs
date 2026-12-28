@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::net::TcpListener;
 
 /// It has everything, and nothing is on its way.
-fn arrived(s: &Server) {
+pub fn arrived(s: &Server) {
     let state = || (s.info("mirror_state"), s.info("mirror_keys_waiting"), s.info("mirror_last_error"));
     let start = Instant::now();
     while !matches!(state(), (a, b, _) if ["following", "handed-back"].contains(&&a[..]) && b == "0") {
@@ -17,7 +17,7 @@ fn arrived(s: &Server) {
     }
 }
 /// The same data is on both sides, as soon as nobody changes anything.
-fn equal(s: &Server, there: &Server) {
+pub fn equal(s: &Server, there: &Server) {
     // Some keys may still go by themselves, at a time that differs a little.
     sleep(Duration::from_millis(150));
     arrived(s);
@@ -27,9 +27,10 @@ fn equal(s: &Server, there: &Server) {
         panic!("not the same: {}, the log says {}", l.join(""), log(s));
     }
 }
-fn log(s: &Server) -> String {
+pub fn log(s: &Server) -> String {
     let l = std::fs::read_to_string(s.dir.join("log")).unwrap();
-    l.lines().filter(|l| ["irror", "data", "left it"].iter().any(|w| l.contains(w))).collect::<Vec<_>>().join("\n")
+    let ours = ["irror", "data", "left it", "has everything"];
+    l.lines().filter(|l| ours.iter().any(|w| l.contains(w))).collect::<Vec<_>>().join("\n")
 }
 /// The first keys that are not the same, with what each side has.
 fn differences(s: &Server, there: &Server) -> Vec<String> {
@@ -84,7 +85,7 @@ fn pair(fill: &[&str], more: &[&str]) -> (Server, Server) {
     assert_eq!(s.client().ask(&["config", "set", "mirror", &place(&there)]), "OK");
     (s, there)
 }
-fn place(s: &Server) -> String {
+pub fn place(s: &Server) -> String {
     format!("127.0.0.1:{}", s.port)
 }
 
@@ -94,96 +95,107 @@ fn changes(s: &Server, steps: usize, f: impl FnOnce()) {
 }
 /// `one`: all in the first database, and some of them in the same slot of a cluster.
 fn changes_in(s: &Server, one: bool, steps: usize, f: impl FnOnce()) {
-    let work = |n: u64| {
-        let (mut c, mut seed) = (s.client(), n + 77);
-        let mut below = |m: u64| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed % m
-        };
-        c.ask(&["select", ["0", "0", "3", "0"][n as usize % 4 * !one as usize]]);
-        for i in 0..steps {
-            let mut key = |t: &str| match one {
-                true => format!("{t}{}{{{}}}", below(12), below(5)),
-                false => format!("{t}{}", below(60)),
-            };
-            let l: [String; 14] = std::array::from_fn(|i| {
-                key(["s", "s", "l", "l", "h", "h", "S", "S", "z", "z", "x", "n", "any", "any"][i])
-            });
-            let [s1, s2, l1, l2, h1, h2, a1, a2, z1, z2, x1, n1, any1, any2] = l.each_ref().map(|s| &s[..]);
-            let (v, m) = (i.to_string(), below(20).to_string());
-            let (v, m) = (&v[..], &m[..]);
-            let end = (below(90) + 1).to_string();
-            let long = "y".repeat(below(3000) as usize);
-            let w: Vec<&str> = match below(52) {
-                0 => vec!["set", s1, v],
-                1 => vec!["set", s1, &long],
-                2 => vec!["set", s1, v, "px", &end],
-                3 => vec!["append", s1, v],
-                4 => vec!["setrange", s1, "7", v],
-                5 => vec!["incr", n1],
-                6 => vec!["incrbyfloat", n1, "0.5"],
-                7 => vec!["del", s1, l1, h1],
-                8 => vec!["rpush", l1, v, m, v],
-                9 => vec!["lpush", l1, v],
-                10 => vec!["lpop", l1],
-                11 => vec!["lmove", l1, l2, "left", "right"],
-                12 => vec!["linsert", l1, "before", m, v],
-                13 => vec!["ltrim", l1, "1", "-2"],
-                14 => vec!["hset", h1, m, v],
-                15 => vec!["hdel", h1, m],
-                16 => vec!["hincrby", h2, m, "3"],
-                17 => vec!["hpexpire", h1, &end, "fields", "1", m],
-                18 => vec!["hpersist", h1, "fields", "1", m],
-                19 => vec!["sadd", a1, m, v],
-                20 => vec!["spop", a1],
-                21 => vec!["smove", a1, a2, m],
-                22 => vec!["sinterstore", a1, a1, a2],
-                23 => vec!["sunionstore", a2, a1, a2],
-                24 => vec!["zadd", z1, v, m],
-                25 => vec!["zincrby", z1, "1.5", m],
-                26 => vec!["zpopmin", z1],
-                27 => vec!["zunionstore", z2, "2", z1, z2],
-                28 => vec!["zrangestore", z1, z2, "0", "5"],
-                29 => vec!["zremrangebyrank", z1, "0", "0"],
-                30 => vec!["xadd", x1, "maxlen", "50", "*", "f", v],
-                31 => vec!["xgroup", "create", x1, m, "0", "mkstream"],
-                32 => vec!["xreadgroup", "group", m, "me", "count", "3", "streams", x1, ">"],
-                33 => vec!["xack", x1, m, "1-1"],
-                34 => vec!["xtrim", x1, "maxlen", "5"],
-                35 => vec!["rename", any1, any2],
-                36 => vec!["copy", s1, any1, "replace"],
-                37 if !one => vec!["copy", h1, any1, "db", "5", "replace"],
-                38 if !one => vec!["move", any1, "7"],
-                39 => vec!["pexpire", any1, &end],
-                40 => vec!["pexpire", l1, "900000"],
-                41 => vec!["persist", any1],
-                42 => vec!["persist", s1],
-                43 => vec!["getex", s1, "px", &end],
-                44 => vec!["sort", l1, "alpha", "store", any1],
-                45 => vec!["pfadd", any2, v, m],
-                46 => vec!["setbit", any1, m, "1"],
-                47 => vec!["bitop", "or", any2, s1, s2],
-                48 => vec!["mset", s1, v, any1, v, n1, m],
-                49 => vec!["eval", BOTH, "2", s1, h1, v],
-                50 => vec!["geoadd", z1, "13.3", "38.1", m],
-                _ => vec![],
-            };
-            if w.is_empty() {
-                for w in [&["multi"][..], &["incr", n1], &["set", s2, v], &["lpush", l2, v], &["exec"]] {
-                    c.ask(w);
-                }
-            } else {
-                c.ask(&w);
-            }
-        }
-    };
-    let work = &work;
     scope(|t| {
-        (0..4).for_each(|n| drop(t.spawn(move || work(n))));
+        for n in 0..4 {
+            let mut c = s.client();
+            c.ask(&["select", base(n, one)]);
+            t.spawn(move || {
+                work(n, one, steps, |l| {
+                    l.iter().for_each(|w| _ = c.ask(w));
+                    true
+                })
+            });
+        }
         f();
     });
+}
+/// The database that such a client works in.
+pub fn base(n: usize, one: bool) -> &'static str {
+    ["0", "0", "3", "0"][n % 4 * !one as usize]
+}
+/// What one of them does: commands that belong together, one after the other, until that was enough.
+pub fn work(n: usize, one: bool, steps: usize, mut ask: impl FnMut(&[&[&str]]) -> bool) {
+    let mut seed = n as u64 + 77;
+    let mut below = |m: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % m
+    };
+    for i in 0..steps {
+        let mut key = |t: &str| match one {
+            true => format!("{t}{}{{{}}}", below(12), below(5)),
+            false => format!("{t}{}", below(60)),
+        };
+        let l: [String; 14] =
+            std::array::from_fn(|i| key(["s", "s", "l", "l", "h", "h", "S", "S", "z", "z", "x", "n", "any", "any"][i]));
+        let [s1, s2, l1, l2, h1, h2, a1, a2, z1, z2, x1, n1, any1, any2] = l.each_ref().map(|s| &s[..]);
+        let (v, m) = (i.to_string(), below(20).to_string());
+        let (v, m) = (&v[..], &m[..]);
+        let end = (below(90) + 1).to_string();
+        let long = "y".repeat(below(3000) as usize);
+        let w: Vec<&str> = match below(52) {
+            0 => vec!["set", s1, v],
+            1 => vec!["set", s1, &long],
+            2 => vec!["set", s1, v, "px", &end],
+            3 => vec!["append", s1, v],
+            4 => vec!["setrange", s1, "7", v],
+            5 => vec!["incr", n1],
+            6 => vec!["incrbyfloat", n1, "0.5"],
+            7 => vec!["del", s1, l1, h1],
+            8 => vec!["rpush", l1, v, m, v],
+            9 => vec!["lpush", l1, v],
+            10 => vec!["lpop", l1],
+            11 => vec!["lmove", l1, l2, "left", "right"],
+            12 => vec!["linsert", l1, "before", m, v],
+            13 => vec!["ltrim", l1, "1", "-2"],
+            14 => vec!["hset", h1, m, v],
+            15 => vec!["hdel", h1, m],
+            16 => vec!["hincrby", h2, m, "3"],
+            17 => vec!["hpexpire", h1, &end, "fields", "1", m],
+            18 => vec!["hpersist", h1, "fields", "1", m],
+            19 => vec!["sadd", a1, m, v],
+            20 => vec!["spop", a1],
+            21 => vec!["smove", a1, a2, m],
+            22 => vec!["sinterstore", a1, a1, a2],
+            23 => vec!["sunionstore", a2, a1, a2],
+            24 => vec!["zadd", z1, v, m],
+            25 => vec!["zincrby", z1, "1.5", m],
+            26 => vec!["zpopmin", z1],
+            27 => vec!["zunionstore", z2, "2", z1, z2],
+            28 => vec!["zrangestore", z1, z2, "0", "5"],
+            29 => vec!["zremrangebyrank", z1, "0", "0"],
+            30 => vec!["xadd", x1, "maxlen", "50", "*", "f", v],
+            31 => vec!["xgroup", "create", x1, m, "0", "mkstream"],
+            32 => vec!["xreadgroup", "group", m, "me", "count", "3", "streams", x1, ">"],
+            33 => vec!["xack", x1, m, "1-1"],
+            34 => vec!["xtrim", x1, "maxlen", "5"],
+            35 => vec!["rename", any1, any2],
+            36 => vec!["copy", s1, any1, "replace"],
+            37 if !one => vec!["copy", h1, any1, "db", "5", "replace"],
+            38 if !one => vec!["move", any1, "7"],
+            39 => vec!["pexpire", any1, &end],
+            40 => vec!["pexpire", l1, "900000"],
+            41 => vec!["persist", any1],
+            42 => vec!["persist", s1],
+            43 => vec!["getex", s1, "px", &end],
+            44 => vec!["sort", l1, "alpha", "store", any1],
+            45 => vec!["pfadd", any2, v, m],
+            46 => vec!["setbit", any1, m, "1"],
+            47 => vec!["bitop", "or", any2, s1, s2],
+            48 => vec!["mset", s1, v, any1, v, n1, m],
+            49 => vec!["eval", BOTH, "2", s1, h1, v],
+            50 => vec!["geoadd", z1, "13.3", "38.1", m],
+            _ => vec![],
+        };
+        let more = match w.is_empty() {
+            true => ask(&[&["multi"], &["incr", n1], &["set", s2, v], &["lpush", l2, v], &["exec"]]),
+            false => ask(&[&w]),
+        };
+        if !more {
+            return;
+        }
+    }
 }
 const BOTH: &str = "redis.call('set', KEYS[1], ARGV[1]) return redis.call('hset', KEYS[2], 'both', ARGV[1])";
 
@@ -403,7 +415,7 @@ fn a_full_mirror_gets_the_rest_later() {
 // ---- a cluster
 
 /// All servers of the cluster together have what the server has.
-fn equal_to_all(s: &Server, servers: &[Server]) {
+pub fn equal_to_all(s: &Server, servers: &[Server]) {
     sleep(Duration::from_millis(150));
     arrived(s);
     // Digests are sums of those of the keys, and of one for the database.
@@ -443,7 +455,7 @@ fn equal_to_all(s: &Server, servers: &[Server]) {
     panic!("not the same: {l:#?}, the log says {}", log(s));
 }
 /// Slots of the first server go to the last one, some at once and some slowly.
-fn slots_move(servers: &[Server], doors: &Doors) {
+pub fn slots_move(servers: &[Server], doors: &Doors) {
     let (mut from, to) = (servers[0].client(), servers[2].port.to_string());
     for slot in (0..8000).step_by(5) {
         doors.slots.lock().unwrap().1.insert(slot, 2);
@@ -462,7 +474,7 @@ fn slots_move(servers: &[Server], doors: &Doors) {
         x.1.remove(&slot);
     }
 }
-fn doors(d: &Doors) -> String {
+pub fn doors(d: &Doors) -> String {
     format!("{},{}", d.place(0), d.place(1))
 }
 /// Every key goes to the server that has its slot, also while slots move, and when a server is lost with its last changes.
@@ -539,7 +551,7 @@ fn the_old_cluster_stays_up_to_date() {
 // ---- the way back
 
 /// Ends a server, in order or in the middle of everything, does something, and starts it again.
-fn again(s: &mut Server, in_order: bool, meanwhile: impl FnOnce()) {
+pub fn again(s: &mut Server, in_order: bool, meanwhile: impl FnOnce()) {
     if in_order {
         s.client().try_ask(&["shutdown", "save"]);
     } else {
@@ -550,13 +562,13 @@ fn again(s: &mut Server, in_order: bool, meanwhile: impl FnOnce()) {
     s.p = Server::run(&s.dir, &s.args);
     until("it is back", || UnixStream::connect(s.socket()).is_ok() && s.info("loading") == "0");
 }
-fn give_back(s: &Server, port: u16, more: &[&str]) -> String {
+pub fn give_back(s: &Server, port: u16, more: &[&str]) -> String {
     s.client().ask(&[&["failover", "to", "127.0.0.1", &port.to_string()], more].concat())
 }
-fn is_back(s: &Server) {
+pub fn is_back(s: &Server) {
     until("the data is back", || s.info("mirror_state") == "handed-back");
 }
-const AWAY: &str = "READONLY This server gave its data back to";
+pub const AWAY: &str = "READONLY This server gave its data back to";
 /// One command gives the data back. No change that was confirmed is lost, and nobody gets old data here.
 #[test]
 fn one_command_gives_the_data_back() {

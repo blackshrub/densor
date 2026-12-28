@@ -880,6 +880,9 @@ impl rdb::Sink for Loader<'_> {
                 self.tells = true;
             }
         }
+        if self.begins {
+            crate::mirror::read_head(k, v);
+        }
         Ok(())
     }
     fn wants_pieces(&self) -> bool {
