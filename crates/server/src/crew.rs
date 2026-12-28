@@ -1,13 +1,13 @@
 //! Loads a file with all workers. One thread reads it and passes on pieces of whole records. The workers load them one
 //! after the other and look after their clients in between.
-use crate::evict;
 use crate::exec::Thread;
 use crate::net::{Mail, Worker};
 use crate::save::Loader;
 use crate::server::srv;
+use crate::{clock, evict};
 use densor_rdb::{Error, Piece};
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering::*;
+use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 /// So many bytes may wait for each worker. When there are more, the thread that reads loads a piece itself.
@@ -16,8 +16,9 @@ const WAITING: usize = 512 << 10;
 fn waiting() -> usize {
     (WAITING * srv().workers).min(evict::reach() / 16)
 }
-/// Over the limit for memory nothing more is loaded as long as every turn makes at least so much room.
-const PROGRESS: u64 = 64 << 10;
+/// Milliseconds for which a worker waits when there should be more room soon and none comes. After that this load does not
+/// wait again: it is better to pass the limit for a moment than not to start.
+const PATIENCE: u64 = 10_000;
 
 struct Job {
     piece: Piece,
@@ -45,11 +46,13 @@ pub struct Crew {
     state: Mutex<State>,
     /// A piece is loaded.
     done: Condvar,
+    /// See `PATIENCE`.
+    hasty: AtomicBool,
 }
 impl Crew {
     pub fn new() -> Arc<Crew> {
         let state = State { idle: (0..srv().workers).collect(), ..State::default() };
-        Arc::new(Crew { state: Mutex::new(state), done: Condvar::new() })
+        Arc::new(Crew { state: Mutex::new(state), done: Condvar::new(), hasty: AtomicBool::new(false) })
     }
     /// Passes on a piece. An error only says that one came before, `finish` tells which.
     pub fn give(self: &Arc<Crew>, t: &mut Thread, piece: Piece, now: u64, tells: bool) -> Result<(), Error> {
@@ -66,7 +69,7 @@ impl Crew {
         let (full, idle) = (s.bytes > waiting(), s.idle.pop());
         drop(s);
         if let Some(w) = idle {
-            self.call(w, u64::MAX);
+            self.call(w, None);
         }
         if full && evict::over().is_some() {
             // The workers make room first.
@@ -76,14 +79,23 @@ impl Crew {
         }
         Ok(())
     }
-    /// This worker takes a piece as soon as it has time, and goes on while there are more. `used`: the memory in use
-    /// when it was over the limit and left its turn to `evict::make_good`.
-    fn call(self: &Arc<Crew>, worker: usize, used: u64) {
+    /// This worker takes a piece as soon as it has time, and goes on while there are more. Over the limit for memory it
+    /// makes room instead, as long as that helps. `waits`: the least that was in use meanwhile, and when that was.
+    fn call(self: &Arc<Crew>, worker: usize, waits: Option<(u64, u64)>) {
         let me = self.clone();
-        let job = move |w: &mut Worker| match evict::over() {
-            Some(now) if now.saturating_add(PROGRESS) <= used => me.call(w.t.id, now),
-            _ if me.work(&mut w.t) => me.call(w.t.id, u64::MAX),
-            _ => {}
+        let job = move |w: &mut Worker| {
+            let used = if me.hasty.load(Relaxed) { None } else { evict::room_comes(&mut w.t) };
+            if let Some(used) = used {
+                let now = clock::mono_ms();
+                let (least, since) = waits.filter(|x| x.0 <= used).unwrap_or((used, now));
+                if now - since < PATIENCE {
+                    return me.call(w.t.id, Some((least, since)));
+                }
+                me.hasty.store(true, Relaxed);
+            }
+            if me.work(&mut w.t) {
+                me.call(w.t.id, None);
+            }
         };
         srv().mail[worker].put(Mail::Run(Box::new(job)));
     }

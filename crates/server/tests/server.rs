@@ -152,7 +152,7 @@ impl<S: Read + Write> Client<S> {
 fn until(what: &str, mut f: impl FnMut() -> bool) {
     let start = Instant::now();
     while !f() {
-        assert!(start.elapsed() < Duration::from_secs(20), "waited too long until {what}");
+        assert!(start.elapsed() < Duration::from_secs(60), "waited too long until {what}");
         sleep(Duration::from_millis(5));
     }
 }

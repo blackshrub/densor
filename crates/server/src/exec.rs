@@ -116,6 +116,8 @@ pub struct Thread {
     /// What this thread used when it last looked at the limit, see `evict::make_room`.
     pub looked: i64,
     pub picks: densor_store::evict::Picks,
+    /// Memory was over the limit when this thread last looked, and there will be more room in a moment.
+    pub room_comes: bool,
     /// Keys that a command found expired and could not remove at once.
     over: Vec<(u32, Vec<u8>)>,
     /// The reply has to wait until no other thread works with the rules that were true before.
@@ -179,6 +181,7 @@ impl Thread {
             own: vec![],
             full: false,
             looked: 0,
+            room_comes: false,
             picks: Default::default(),
             over: vec![],
             settle: false,

@@ -230,7 +230,7 @@ fn every_server_tells_where_the_leader_is() {
         assert_eq!(c.ask(&["sentinel", "get-primary-addr-by-name", "other"]), name(first));
         assert_eq!(c.ask(&["sentinel", "get-master-addr-by-name", "nobody"]), "(nil)");
         assert!(c.ask(&["sentinel", "master", "nobody"]).starts_with("ERR No such master"));
-        assert!(c.ask(&["sentinel", "ckquorum", "mymaster"]).starts_with("OK 3 usable"));
+        until("all are heard", || c.ask(&["sentinel", "ckquorum", "mymaster"]).starts_with("OK 3 usable"));
         assert_eq!(c.ask(&["sentinel", "masters"]).matches(" flags master ").count(), 2);
         assert_eq!(c.ask(&["sentinel", "replicas", "mymaster"]).matches(" flags slave ").count(), 2);
         assert_eq!(c.ask(&["sentinel", "sentinels", "mymaster"]).matches(" flags sentinel ").count(), 2);
@@ -269,9 +269,10 @@ fn every_server_tells_where_the_leader_is() {
     assert!(unknown < 64, "{unknown}");
     drop(ears);
     // The end of a leader is a planned change too.
+    let mut l = 0;
     count_everywhere(&g, "end", || {
         sleep(Duration::from_millis(100));
-        let l = g.leader(|_| true);
+        l = g.leader(|_| true);
         signal(&g.0[l], "-TERM");
         until("another one leads", || {
             (0..3).any(|i| i != l && UnixStream::connect(g.0[i].socket()).is_ok() && group(&g.0[i], "role") == "leader")
@@ -280,11 +281,8 @@ fn every_server_tells_where_the_leader_is() {
         let log = std::fs::read_to_string(g.0[l].dir.join("log")).unwrap();
         assert!(log.contains("is synced, failing over"), "{log}");
     });
-    for s in &mut g.0 {
-        if s.p.try_wait().unwrap().is_some() {
-            s.crash();
-        }
-    }
+    g.0[l].p.wait().unwrap();
+    g.0[l].crash();
     g.agree("end:0");
 }
 /// A leader alone cannot promise anything. Who writes waits for a moment, and then hears why.

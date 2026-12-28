@@ -968,13 +968,7 @@ impl Drop for Mirror<'_> {
     }
 }
 impl<'a> Mirror<'a> {
-    fn begin(
-        t: &'a mut Thread,
-        to: String,
-        first: Vec<Address>,
-        from: Option<Arc<Reader>>,
-        stays: u64,
-    ) -> Mirror<'a> {
+    fn begin(t: &'a mut Thread, to: String, first: Vec<Address>, from: Option<Arc<Reader>>, stays: u64) -> Mirror<'a> {
         let sv = srv();
         let moves = sv.has(gate::TAKEOVER) && is_source(&to);
         let left = LEFT.lock().unwrap().take().filter(|n| n.to == to && from.is_some() && !moves);
@@ -1283,8 +1277,18 @@ impl<'a> Mirror<'a> {
         let (host, form) = (x.name(), sent.form);
         if form == Some(PROOF) {
             // Whoever does not know the command, or does not allow it, has answered as well.
-            let no = ["MOVED", "ASK", "TRYAGAIN", "LOADING", "BUSY", "CLUSTERDOWN", "MASTERDOWN", "READONLY", "MISCONF",
-                "NOREPLICAS"];
+            let no = [
+                "MOVED",
+                "ASK",
+                "TRYAGAIN",
+                "LOADING",
+                "BUSY",
+                "CLUSTERDOWN",
+                "MASTERDOWN",
+                "READONLY",
+                "MISCONF",
+                "NOREPLICAS",
+            ];
             if no.contains(&word) {
                 (x.rest, self.asked) = (now + 100, 0);
                 self.old |= self.slots.is_some();

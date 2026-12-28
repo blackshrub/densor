@@ -146,6 +146,13 @@ pub fn relieve(t: &mut Thread) {
 pub fn make_good(t: &mut Thread) {
     let _ = has_room(t) || look(t, None);
 }
+/// For a thread that loads a file, in a turn: makes room when memory is over the limit. Gives what is in use when nothing
+/// more should be loaded now, because there will be more room in a moment.
+pub fn room_comes(t: &mut Thread) -> Option<u64> {
+    over()?;
+    look(t, None);
+    over().filter(|_| t.room_comes)
+}
 #[inline(always)]
 fn has_room(t: &Thread) -> bool {
     let (room, moved) = (room(), memory::own(&t.l).wrapping_sub(t.looked));
@@ -165,6 +172,7 @@ fn look(t: &mut Thread, me: Option<&Client>) -> bool {
     let limits = limits();
     // What packs and removes is shared by all that this thread does.
     let open = epoch::open(false);
+    t.room_comes = false;
     let (ok, room) = look_for(t, limits, me);
     epoch::open(open);
     t.looked = memory::own(&t.l);
@@ -205,6 +213,7 @@ fn look_for(t: &mut Thread, limits: Option<Limits>, me: Option<&Client>) -> (boo
         used = memory::apart(|| help(t, limit - want));
         if used + want > limit && sv.store.is_freeing() {
             // The rest will be free soon. No key has to go for it.
+            t.room_comes = true;
             sv.store.tidy.wake();
             return (true, 0);
         }
@@ -235,6 +244,7 @@ fn look_for(t: &mut Thread, limits: Option<Limits>, me: Option<&Client>) -> (boo
             let more;
             (used, more) = memory::apart(|| pack(t, limit - want, early, all));
             if used + want > limit && more {
+                t.room_comes = true;
                 return (true, 0);
             }
         }
@@ -256,6 +266,7 @@ fn look_for(t: &mut Thread, limits: Option<Limits>, me: Option<&Client>) -> (boo
         let need = loop {
             let need = (over - now.max(going)).max(least);
             if need == 0 {
+                t.room_comes = true;
                 return (true, 0);
             }
             match GOING.compare_exchange(now, now + need, Relaxed, Relaxed) {
@@ -268,6 +279,7 @@ fn look_for(t: &mut Thread, limits: Option<Limits>, me: Option<&Client>) -> (boo
         let freed = memory::apart(|| free(t, rule, (need, looks), (used, limit - want)));
         GOING.fetch_sub(need.saturating_sub(freed) as i64, Relaxed);
         ok |= freed > 0;
+        t.room_comes = freed > 0;
     }
     if ok && !BEHIND.load(Relaxed) {
         return (true, step);

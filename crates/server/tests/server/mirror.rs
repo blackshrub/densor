@@ -246,8 +246,9 @@ fn emptied_databases_are_empty_there() {
 /// What a server knows of a stream and its readers, without the times.
 fn readers(s: &Server, key: &str) -> [String; 3] {
     let mut c = s.client();
-    let [waits, groups, about] = [&["xpending", key, "all", "-", "+", "20"][..], &["xinfo", "groups", key], &["xinfo", "stream", key]]
-        .map(|x| c.ask(x));
+    let [waits, groups, about] =
+        [&["xpending", key, "all", "-", "+", "20"][..], &["xinfo", "groups", key], &["xinfo", "stream", key]]
+            .map(|x| c.ask(x));
     let waits: Vec<&str> = waits.split(' ').collect();
     let waits = waits.chunks(4).map(|x| [x[0], x[1], x[3]].join(" ")).collect::<Vec<_>>().join(", ");
     [waits, groups, about[about.find("last-generated-id").unwrap()..].into()]
@@ -303,8 +304,7 @@ fn silent(there: &Server) -> String {
     let place = l.local_addr().unwrap().to_string();
     std::thread::spawn(move || {
         for c in l.incoming() {
-            let (mut c, mut back) =
-                (BufReader::new(c.unwrap()), BufReader::new(UnixStream::connect(&socket).unwrap()));
+            let (mut c, mut back) = (BufReader::new(c.unwrap()), BufReader::new(UnixStream::connect(&socket).unwrap()));
             std::thread::spawn(move || {
                 loop {
                     let (mut l, mut o) = (vec![], vec![]);
@@ -562,7 +562,16 @@ const AWAY: &str = "READONLY This server gave its data back to";
 fn one_command_gives_the_data_back() {
     let there = Server::start(&["--threads", "2"]);
     let [http, cache] = free_ports();
-    let mut s = Server::start(&["--threads", "2", "--mirror", &place(&there), "--http-port", &http, "--memcached-port", &cache]);
+    let mut s = Server::start(&[
+        "--threads",
+        "2",
+        "--mirror",
+        &place(&there),
+        "--http-port",
+        &http,
+        "--memcached-port",
+        &cache,
+    ]);
     s.client().ask(&["eval", EVERY_TYPE, "0"]);
     let mut listens = s.client();
     listens.ask(&["subscribe", "news"]);
@@ -671,7 +680,9 @@ fn without_the_other_server_nothing_goes_back() {
     assert!(give_back(&s, 1, &[]).starts_with("ERR FAILOVER requires connected replicas"));
     signal(&there, "-STOP");
     // It stops when the time is over, when somebody says so, and when nothing arrives any more.
-    for (n, more, abort, least) in [(2, &["timeout", "300"][..], false, 150), (4, &[], true, 150), (6, &[], false, 4000)] {
+    for (n, more, abort, least) in
+        [(2, &["timeout", "300"][..], false, 150), (4, &[], true, 150), (6, &[], false, 4000)]
+    {
         assert_eq!(s.client().ask(&["incr", "a"]), n.to_string());
         assert_eq!(give_back(&s, there.port, more), "OK");
         assert_eq!(s.client().ask(&["get", "a"]), n.to_string());
