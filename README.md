@@ -9,7 +9,7 @@
 
 **An open source in-memory store for what runs on Redis, Valkey or Memcached today. Your client library stays.**
 
-[densor.io](https://densor.io) · [Features](docs/FEATURES.md) · [Switching](docs/SWITCHING.md) · [Scoreboard](docs/SCOREBOARD.md) · [Roadmap](docs/ROADMAP.md) · [Design](docs/DESIGN.md)
+[densor.io](https://densor.io) · [Features](docs/FEATURES.md) · [Switching](docs/SWITCHING.md) · [Compare](https://densor.io/compare/) · [Scoreboard](docs/SCOREBOARD.md) · [Roadmap](docs/ROADMAP.md) · [Design](docs/DESIGN.md)
 
 <a href="docs/FEATURES.md">
 <picture>
