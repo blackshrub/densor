@@ -331,6 +331,10 @@ impl Hold {
     }
 }
 impl Client {
+    /// What it says comes from the primary, or from a file.
+    pub fn is_primary(&self) -> bool {
+        self.flags & state::PRIMARY != 0
+    }
     pub fn new(info: Info) -> Client {
         let sv = srv();
         let rules = sv.acl.version.load(SeqCst);

@@ -1,5 +1,6 @@
 //! Keys as such, whatever they hold.
 use super::{List, is};
+use crate::client::Client;
 use crate::command::Command;
 use crate::config;
 use crate::exec::{Args, Ctx, Fail, NO_KEY, NOT_INT, Nil, Res, SYNTAX, Thread, Why};
@@ -102,10 +103,11 @@ pub const LIST: List = &[
     ("swapdb", swap),
     ("select", |c, a| {
         let n = text::int(a[1]).ok_or(NOT_INT)?;
-        if !(0..c.s.dbs() as i64).contains(&n) {
-            return Err("ERR DB index is out of range".into());
+        let n = selected(c.me, n).ok_or("ERR DB index is out of range")?;
+        if n != 0 && crate::takeover::is_single() && !c.me.is_primary() {
+            return Err(crate::takeover::ONE.into());
         }
-        c.me.db = n as usize;
+        c.me.db = n;
         c.out.ok();
         Ok(())
     }),
@@ -160,6 +162,14 @@ pub fn other_db<'a>(cmd: &Command, a: Args<'a>) -> Option<(usize, &'a [u8])> {
     // The last one counts.
     Some((n(a[copy_dbs(a).last()?])?, a[2]))
 }
+/// The database that SELECT with this number leads to.
+pub fn selected(me: &Client, n: i64) -> Option<usize> {
+    if config::SINGLE_DB.on() && !me.is_primary() {
+        return (n >= 0).then_some(0);
+    }
+    usize::try_from(n).ok().filter(|n| *n < srv().store.dbs())
+}
+const SINGLE: &str = "ERR This is not allowed with single-database yes";
 /// Places of the database numbers of COPY.
 pub fn copy_dbs(a: Args) -> impl Iterator<Item = usize> {
     let mut i = 3;
@@ -312,6 +322,9 @@ fn move_to(c: &mut Ctx, a: Args) -> Res {
     if config::CLUSTER.on() {
         return Err("ERR MOVE is not allowed in cluster mode".into());
     }
+    if config::SINGLE_DB.on() && !c.me.is_primary() {
+        return Err(SINGLE.into());
+    }
     let n = text::int(a[2]).ok_or(NOT_INT)?;
     if !(0..c.s.dbs() as i64).contains(&n) {
         return Err("ERR DB index is out of range".into());
@@ -370,6 +383,9 @@ fn copy(c: &mut Ctx, a: Args) -> Res {
     let n = n as usize;
     if config::CLUSTER.on() && n != 0 {
         return Err("ERR Copying to another database is not allowed in cluster mode".into());
+    }
+    if config::SINGLE_DB.on() && n != 0 && !c.me.is_primary() {
+        return Err(SINGLE.into());
     }
     if n == c.me.db && a[1] == a[2] {
         return Err("ERR source and destination objects are the same".into());
@@ -519,6 +535,9 @@ pub fn empty_all(t: &mut Thread, one: Option<usize>) {
 fn swap(c: &mut Ctx, a: Args) -> Res {
     if config::CLUSTER.on() {
         return Err("ERR SWAPDB is not allowed in cluster mode".into());
+    }
+    if config::SINGLE_DB.on() && !c.me.is_primary() {
+        return Err(SINGLE.into());
     }
     if c.sv.has(gate::TAKEOVER) {
         return Err("ERR SWAPDB is not allowed while data comes from another server".into());

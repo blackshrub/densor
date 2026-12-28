@@ -9,11 +9,11 @@ use crate::migrate::{self, Answer, Wire};
 use crate::net::Mail;
 use crate::resp::encode;
 use crate::server::{gate, helper, srv};
-use crate::{clock, cmd, evict, log, memory, save, text};
+use crate::{clock, cmd, evict, garnet, log, memory, pieces, save, text};
 use densor_store::db::slot;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{Error, ErrorKind};
-use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Condvar, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -46,6 +46,8 @@ static ORDERS: LazyLock<Mutex<Orders>> = LazyLock::new(Default::default);
 static BELL: Condvar = Condvar::new();
 static STATE: Mutex<&str> = Mutex::new("connecting");
 static KEYS: AtomicU64 = AtomicU64::new(0);
+/// Keys that did not come when all were gone through the last time.
+static REFUSED: AtomicU64 = AtomicU64::new(0);
 /// What was last in the way of the copy. Empty when all data is here.
 static TROUBLE: Mutex<String> = Mutex::new(String::new());
 /// Keys that came before anybody knew their end, with the one that they have until then.
@@ -66,7 +68,8 @@ struct Rest {
     keys: VecDeque<Find>,
     /// So many more are on their way.
     busy: usize,
-    /// Why one of them did not come.
+    /// So many did not come, and why the first one of them did not.
+    refused: u64,
     bad: Option<String>,
 }
 static REST: LazyLock<Mutex<Rest>> = LazyLock::new(Default::default);
@@ -167,10 +170,11 @@ pub fn start() -> Result<(), String> {
     (0..helper::GROUP - helper::BRING).for_each(|n| drop(memory::thread("bring", move || carry(n))));
     Ok(())
 }
-/// State, number of keys that came, and what was last in the way.
-pub fn info() -> Option<(&'static str, u64, String)> {
+/// State, number of keys that came and of those that do not, and what was last in the way.
+pub fn info() -> Option<(&'static str, [u64; 2], String)> {
     source().ok()??;
-    Some((*STATE.lock().unwrap(), KEYS.load(Relaxed), TROUBLE.lock().unwrap().clone()))
+    let keys = [KEYS.load(Relaxed), REFUSED.load(Relaxed)];
+    Some((*STATE.lock().unwrap(), keys, TROUBLE.lock().unwrap().clone()))
 }
 /// The log tells it once, not at every new try.
 pub fn trouble(what: &str, e: String) {
@@ -182,6 +186,9 @@ pub fn trouble(what: &str, e: String) {
 }
 /// A client removes everything, or one database. Nothing of that comes back.
 pub fn emptied(one: Option<usize>) {
+    if one.is_none() {
+        SINGLE.store(false, Relaxed);
+    }
     match one {
         _ if !srv().has(gate::TAKEOVER) => {}
         None => finish("cut_off"),
@@ -205,6 +212,7 @@ fn finish(state: &'static str) {
     sv.store.marks.stop();
     drop(s);
     TROUBLE.lock().unwrap().clear();
+    REFUSED.store(0, Relaxed);
     *ORDERS.lock().unwrap() = Orders::default();
     BELL.notify_all();
     REST.lock().unwrap().keys.clear();
@@ -275,7 +283,7 @@ pub fn ready(t: &Thread, me: &mut Client, c: &Command, a: Args) -> Result<bool, 
             needs(q.cmd, &a, db, &mut l)?;
             script |= q.cmd.has(flag::SCRIPT);
             if q.cmd.name == "select" {
-                db = text::int(a[1]).map_or(db, |n| n as usize);
+                db = text::int(a[1]).and_then(|n| cmd::keys::selected(me, n)).unwrap_or(db);
             }
         }
     }
@@ -397,7 +405,75 @@ fn open() -> Result<Link, Error> {
     if s.pool {
         return Ok(Link::Pool(Pool::new(s.all)));
     }
-    reach(&s.all, &KNOWN).map(|(w, p)| p.map_or(Link::One(w), Link::Cluster))
+    let (mut w, p) = reach(&s.all, &KNOWN)?;
+    look(&mut w)?;
+    Ok(p.map_or(Link::One(w), Link::Cluster))
+}
+/// What sets a server apart from Redis, as far as its data are concerned.
+#[derive(Clone, Copy, Default)]
+pub struct Nature {
+    pub garnet: bool,
+    pub kvrocks: bool,
+    /// It takes every number in SELECT, and has one database for all of them.
+    pub one: bool,
+}
+/// `info`: what INFO says about the server.
+pub fn nature(w: &mut Wire, info: &str) -> Result<Nature, Error> {
+    let has = |name: &str| info.lines().any(|l| l.starts_with(name));
+    let mut n = Nature { garnet: has("garnet_version:"), kvrocks: has("kvrocks_version:"), one: false };
+    if n.kvrocks {
+        n.one = match ask(w, &[b"CONFIG", b"GET", b"redis-databases"]) {
+            Ok(Answer::List(l)) => !matches!(l.last(), Some(Answer::Bulk(n)) if text::int(n) > Some(0)),
+            Err(e) if e.kind() != ErrorKind::Other => return Err(e),
+            _ => true,
+        };
+    }
+    Ok(n)
+}
+static LOOKED: Mutex<bool> = Mutex::new(false);
+static SINGLE: AtomicBool = AtomicBool::new(false);
+static GARNET: AtomicBool = AtomicBool::new(false);
+/// What DUMP gives there is not what the key holds.
+static BY_TYPE: AtomicBool = AtomicBool::new(false);
+/// Fields of hashes may have ends there.
+static ENDS: AtomicBool = AtomicBool::new(false);
+/// Whether the data comes, or came, from a server with one database for all numbers.
+pub fn is_single() -> bool {
+    SINGLE.load(Relaxed)
+}
+/// Looks at the server that the data comes from, once.
+fn look(w: &mut Wire) -> Result<(), Error> {
+    let mut looked = LOOKED.lock().unwrap();
+    if *looked {
+        return Ok(());
+    }
+    let info = match ask(w, &[b"INFO", b"server"]) {
+        Ok(Answer::Bulk(b)) => text::lossy(&b),
+        Err(e) if e.kind() != ErrorKind::Other => return Err(e),
+        _ => String::new(),
+    };
+    let n = nature(w, &info)?;
+    if n.one {
+        log::warn(
+            "Kvrocks has one database for all numbers, and here each number has its own. Its data goes to database 0",
+        );
+        SINGLE.store(true, Relaxed);
+    }
+    BY_TYPE.store(n.kvrocks, Relaxed);
+    // Not with names from there: Kvrocks repeats them as they are when it does not know a command, and a line that ends
+    // in the middle of one ruins all answers after it.
+    let known = match ask(w, &[b"HPEXPIRETIME", b"densor", b"FIELDS", b"1", b"field"]) {
+        Err(e) if e.kind() != ErrorKind::Other => return Err(e),
+        Err(e) => !e.to_string().to_ascii_lowercase().contains("unknown command"),
+        Ok(_) => true,
+    };
+    ENDS.store(known, Relaxed);
+    if n.garnet {
+        GARNET.store(true, Relaxed);
+        cmd::hll::as_garnet();
+    }
+    *looked = true;
+    Ok(())
 }
 /// The first server that answers, and its cluster when it belongs to one.
 pub fn reach(all: &[Address], known: Known) -> Result<(Wire, Option<Parts>), Error> {
@@ -436,11 +512,20 @@ pub fn ask(w: &mut Wire, l: &[&[u8]]) -> Result<Answer, Error> {
         x => Ok(x),
     }
 }
+pub const ONE: &str = "ERR The server that this data comes from has one database for all numbers, and its data is in \
+                   database 0 here. Use that one, or set single-database yes";
 /// Asks for some keys and puts each into its place as it comes.
 fn bring(t: &mut Thread, w: &mut Link, l: &[Name], ends: &[Option<u64>], done: Done) -> Result<(), Error> {
     match w {
         Link::One(w) => {
-            let all: Vec<usize> = (0..l.len()).collect();
+            let one = is_single();
+            let (all, other): (Vec<usize>, Vec<usize>) = (0..l.len()).partition(|i| !one || l[*i].0 == 0);
+            for i in other {
+                done(i, Some(ONE.into()), true);
+            }
+            if all.is_empty() {
+                return Ok(());
+            }
             let sent = request(w, l, &all, false)?;
             match receive(t, w, l, &all, (sent, false), done)?.pop() {
                 Some((_, e)) => Err(refused(e)),
@@ -465,7 +550,7 @@ fn bring(t: &mut Thread, w: &mut Link, l: &[Name], ends: &[Option<u64>], done: D
                     };
                     (b, end.or(listed).unwrap_or_else(until))
                 });
-                let r = install(t, x, v);
+                let r = restore(t, x, v);
                 // Somebody asked for it when the list was not that far.
                 if let Some(end) = listed {
                     has_end(t, x, end);
@@ -480,12 +565,13 @@ fn bring(t: &mut Thread, w: &mut Link, l: &[Name], ends: &[Option<u64>], done: D
 /// to those who know that. Returns when that was.
 fn request(w: &mut Wire, l: &[Name], which: &[usize], asking: bool) -> Result<u64, Error> {
     let (mut b, mut at, sent) = (vec![], w.db, clock::now_ms());
+    let what = if BY_TYPE.load(Relaxed) { &b"TYPE"[..] } else { b"DUMP" };
     for (db, k) in which.iter().map(|i| &l[*i]) {
         if at != Some(*db as i64) {
             encode(&mut b, &[b"SELECT", db.to_string().as_bytes()]);
             at = Some(*db as i64);
         }
-        for command in [&b"PTTL"[..], b"DUMP"] {
+        for command in [b"PTTL", what] {
             if asking {
                 encode(&mut b, &[b"ASKING"]);
             }
@@ -503,7 +589,8 @@ fn receive(
     (sent, asking): (u64, bool),
     done: Done,
 ) -> Result<Vec<(usize, String)>, Error> {
-    let mut gone = vec![];
+    let (mut gone, mut parts) = (vec![], vec![]);
+    let refusal = |e| format!("ERR The other server does not give this key: {e}");
     for i in which {
         let x = &l[*i];
         if w.db != Some(x.0 as i64) {
@@ -523,18 +610,45 @@ fn receive(
                 gone.push((*i, e));
                 continue;
             }
+            // Not in one piece, but it is there.
+            (Answer::Int(n), Answer::Nil | Answer::Line(_)) if n != -2 => {
+                parts.push(*i);
+                continue;
+            }
+            (Answer::Int(n), Answer::Error(e)) if n != -2 && is_own(&e) => {
+                parts.push(*i);
+                continue;
+            }
             // Others mean that the whole server cannot answer now.
-            (Answer::Error(e), _) | (_, Answer::Error(e)) if e.starts_with("ERR") || e.starts_with("NOPERM") => Err(e),
+            (Answer::Error(e), _) | (_, Answer::Error(e)) if is_own(&e) => Err(e),
             (Answer::Error(e), _) | (_, Answer::Error(e)) => return Err(refused(e)),
-            (_, Answer::Nil) => install(t, x, None),
+            (_, Answer::Nil | Answer::Line(_)) => restore(t, x, None),
             (Answer::Int(n), Answer::Bulk(v)) => {
-                install(t, x, Some((v, if n < 0 { 0 } else { sent + n.max(1) as u64 })))
+                restore(t, x, Some((v, if n < 0 { 0 } else { sent + n.max(1) as u64 })))
             }
             _ => return Err(ErrorKind::InvalidData.into()),
         };
-        done(*i, r.err().map(|e| format!("ERR The other server does not give this key: {e}")), w.more());
+        done(*i, r.err().map(refusal), w.more());
+    }
+    let way = pieces::Way { asking, still: srv().config.on(PAUSE_WRITES), ends: ENDS.load(Relaxed), wait: wait() };
+    parts.sort_by_key(|i| l[*i].0);
+    for part in parts.chunk_by(|a, b| l[*a].0 == l[*b].0) {
+        let db = l[part[0]].0;
+        if w.db != Some(db as i64) {
+            ask(w, &[b"SELECT", db.to_string().as_bytes()])?;
+            w.db = Some(db as i64);
+        }
+        let keys: Vec<&[u8]> = part.iter().map(|i| &l[*i].1[..]).collect();
+        for (i, got) in part.iter().zip(pieces::read(w, &keys, way)?) {
+            let r = got.and_then(|v| install(t, &l[*i], v.map(|(v, end)| (v, None, end))));
+            done(*i, r.err().map(refusal), true);
+        }
     }
     Ok(gone)
+}
+/// An error about this key only.
+fn is_own(e: &str) -> bool {
+    e.starts_with("ERR") || e.starts_with("NOPERM")
 }
 impl Parts {
     /// None: this server belongs to no cluster.
@@ -637,7 +751,7 @@ impl Parts {
         let (mut each, mut bad, mut gone) = (vec![vec![]; self.all.len()], None, vec![]);
         for (i, x) in l.iter().enumerate() {
             match self.place(&x.1) {
-                _ if x.0 > 0 && self.one => done(i, install(t, x, None).err(), true),
+                _ if x.0 > 0 && self.one => done(i, restore(t, x, None).err(), true),
                 Some(n) => each[n].push(i),
                 None => bad = Some(refused("CLUSTERDOWN The slot of a key has no server".into())),
             }
@@ -701,12 +815,24 @@ fn sizes(w: &mut Wire, l: &[Name]) -> Result<Vec<usize>, Error> {
     let size = |a| if let Answer::Int(n) = a { n.max(1) as usize } else { UNKNOWN };
     l.iter().map(|_| w.answer().map(size)).collect()
 }
-/// Puts a value into its place, or a mark, unless the key was settled meanwhile.
-fn install(t: &mut Thread, (db, key): &Name, got: Option<(Vec<u8>, u64)>) -> Result<(), String> {
+/// The same for a value in the form of DUMP.
+fn restore(t: &mut Thread, x: &Name, got: Option<(Vec<u8>, u64)>) -> Result<(), String> {
+    let read = |(b, end): (Vec<u8>, u64)| cmd::dump::read(&b).map(|v| (v, Some(b), end));
+    install(t, x, got.map(read).transpose().map_err(|e| e.to_string())?)
+}
+/// Puts a value into its place, or a mark, unless the key was settled meanwhile. It may come with its form of DUMP.
+fn install(
+    t: &mut Thread,
+    (db, key): &Name,
+    got: Option<(densor_rdb::Value, Option<Vec<u8>>, u64)>,
+) -> Result<(), String> {
     let s = &srv().store;
     let mut new = None;
-    if let Some((b, end)) = got {
-        let v = cmd::dump::read(&b).map_err(|e| e.to_string())?;
+    if let Some((mut v, mut b, end)) = got {
+        if GARNET.load(Relaxed) && garnet::come(key, &mut v)? {
+            b = None;
+        }
+        let b = b.map_or_else(|| cmd::dump::pack(&v), Ok)?;
         new = save::accept(v, clock::now_ms()).map(|v| (v, b, end));
     }
     let l = migrate::lock(t, *db, &[key]);
@@ -862,17 +988,24 @@ fn carry(n: usize) {
         if l.is_empty() {
             continue;
         }
-        let (mut open_yet, mut bad, fresh) = (vec![true; l.len()], None, is_fresh(&wire));
+        let (mut open_yet, mut refused, fresh) = (vec![true; l.len()], 0, is_fresh(&wire));
+        let mut bad = None;
         let r = with(&mut wire, |w| {
             bring(&mut t, w, &l, &ends, &mut |i, e, _| {
                 open_yet[i] = false;
-                bad = e.or(bad.take());
+                if let Some(e) = e {
+                    refused += 1;
+                    bad.get_or_insert_with(|| {
+                        format!("'{}': {}", text::lossy(&l[i].1), e.strip_prefix("ERR ").unwrap_or(&e))
+                    });
+                }
             })
         });
         let none = open_yet.iter().all(|x| *x);
         let mut rest = REST.lock().unwrap();
         rest.busy -= l.len();
-        rest.bad = bad.or(rest.bad.take());
+        rest.refused += refused;
+        rest.bad = rest.bad.take().or(bad);
         // Behind the others, see `fetch`.
         found.into_iter().zip(open_yet).filter(|x| x.1).for_each(|(x, _)| rest.keys.push_back(x));
         drop(rest);
@@ -921,11 +1054,14 @@ fn fill() {
     left.iter().for_each(|x| has_end(&mut t, x, clock::now_ms()));
 }
 fn find(t: &mut Thread) {
-    let (sv, mut seen) = (srv(), Seen::default());
+    let (sv, mut seen, mut pause) = (srv(), Seen::default(), 1);
     while sv.store.marks.on() {
         let r = match source() {
             Ok(Some(s)) if s.pool => all_of_pool(t, &s.all, &mut seen),
-            Ok(Some(s)) => held().and_then(|()| reach(&s.all, &KNOWN)).and_then(|(w, p)| all(t, w, p)),
+            Ok(Some(s)) => held().and_then(|()| reach(&s.all, &KNOWN)).and_then(|(mut w, p)| {
+                look(&mut w)?;
+                all(t, w, p)
+            }),
             _ => return,
         };
         if !sv.store.marks.on() {
@@ -943,7 +1079,9 @@ fn find(t: &mut Thread) {
             }
         };
         trouble("Data of the other server is still missing, trying again", e);
-        std::thread::sleep(Duration::from_secs(1));
+        // Each try goes through all its keys.
+        pause = if REFUSED.load(Relaxed) > 0 { (pause * 2).min(10) } else { 1 };
+        std::thread::sleep(Duration::from_secs(pause));
     }
 }
 /// The way through all keys of one server.
@@ -972,7 +1110,7 @@ impl Walk {
     }
     /// False: there is no such database.
     fn enter(&mut self, db: usize) -> Result<bool, Error> {
-        if db >= srv().store.dbs() {
+        if db >= srv().store.dbs() || db > 0 && is_single() {
             return Ok(false);
         }
         match ask(&mut self.w, &[b"SELECT", db.to_string().as_bytes()]) {
@@ -1010,7 +1148,8 @@ impl Walk {
 /// are worth nothing then.
 fn all(t: &mut Thread, w: Wire, parts: Option<Parts>) -> Result<Option<String>, Error> {
     let mut r = REST.lock().unwrap();
-    (r.keys.clear(), r.bad = None);
+    r.keys.clear();
+    (r.bad, r.refused) = (None, 0);
     drop(r);
     let mut walks: VecDeque<Walk> = match &parts {
         None => VecDeque::from([Walk::begin(w)?]),
@@ -1021,13 +1160,21 @@ fn all(t: &mut Thread, w: Wire, parts: Option<Parts>) -> Result<Option<String>, 
             walks.push_back(x);
         }
     }
-    let bad = room(0).bad.take();
+    let bad = lost();
     match parts {
         Some(p) if bad.is_none() && srv().store.marks.on() && p.moved()? => {
             Ok(Some("slots went from one of its servers to another meanwhile".into()))
         }
         _ => Ok(bad),
     }
+}
+/// Waits until all that were found are here, or did not come. Tells how many did not, and why.
+fn lost() -> Option<String> {
+    let mut r = room(0);
+    let (n, e) = (std::mem::take(&mut r.refused), r.bad.take());
+    REFUSED.store(n, Relaxed);
+    let e = e?;
+    Some(if n == 1 { format!("one key does not come, {e}") } else { format!("{n} keys do not come, such as {e}") })
 }
 /// Those that are not settled yet.
 fn missing(t: &Thread, mut l: Vec<Name>) -> Vec<Name> {
@@ -1077,7 +1224,7 @@ fn all_of_pool(t: &mut Thread, from: &[Address], seen: &mut Seen) -> Result<Opti
             Err(e) => wrong = Some(format!("{host}:{port}: {e}")),
         }
     }
-    let bad = room(0).bad.take();
+    let bad = lost();
     // Keys that were in use at that moment may be missing in the list of an old server. The next one has them.
     let sought = !SOUGHT.lock().unwrap().is_empty();
     seen.turns += 1;

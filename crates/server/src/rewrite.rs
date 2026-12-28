@@ -21,6 +21,8 @@ pub struct Commands {
     old: bool,
     /// Servers before 7.0 keep less about a stream. This is the arity of their XSETID.
     few: bool,
+    /// Scores are places on the map of Garnet.
+    geo: bool,
 }
 /// Makes several commands out of many items.
 struct Split<'a> {
@@ -145,7 +147,7 @@ impl Form for Commands {
 }
 impl Commands {
     fn value(&mut self, exp: u64, v: View) {
-        let (o, key, old) = (&mut self.o, &self.key[..], self.old);
+        let (o, key, old, geo) = (&mut self.o, &self.key[..], self.old, self.geo);
         match &v {
             View::Str(b) => o.texts(&[b"SET", key, b]),
             View::List(l) => {
@@ -165,6 +167,7 @@ impl Commands {
             View::ZSet(z) => {
                 let mut s = Split::new(o, "ZADD", key, z.len());
                 z.range(0, z.len(), |i, score| {
+                    let score = if geo { crate::cmd::geo::to_garnet(score) } else { score };
                     i.with(|b| s.item(&[&text::show_text(score), b]));
                     true
                 });
@@ -206,9 +209,9 @@ impl Commands {
         }
     }
 }
-/// Commands that give a key this value at another server, whatever it is there. `few`: see `Commands`.
-pub fn whole(key: &[u8], exp: u64, v: View, few: bool) -> Vec<u8> {
-    let mut c = Commands { key: key.to_vec(), old: true, few, ..Commands::default() };
+/// Commands that give a key this value at another server, whatever it is there. `few` and `geo`: see `Commands`.
+pub fn whole(key: &[u8], exp: u64, v: View, few: bool, geo: bool) -> Vec<u8> {
+    let mut c = Commands { key: key.to_vec(), old: true, few, geo, ..Commands::default() };
     if !matches!(v, View::Str(_)) {
         c.o.texts(&[b"UNLINK", key]);
     }

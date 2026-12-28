@@ -77,7 +77,7 @@ pub fn plan<'a>(a: Args<'a>) -> Res<Plan<'a>> {
 /// One answer of another server.
 pub(crate) enum Answer {
     Nil,
-    Line,
+    Line(String),
     Int(i64),
     Bulk(Vec<u8>),
     List(Vec<Answer>),
@@ -133,7 +133,7 @@ impl Wire {
             (Some(b'$' | b'*' | b'_'), _) => Answer::Nil,
             (Some(b':'), Some(n)) => Answer::Int(n),
             (Some(b'-'), _) => Answer::Error(text::lossy(&l[1..])),
-            _ => Answer::Line,
+            _ => Answer::Line(text::lossy(l.get(1..).unwrap_or_default())),
         })
     }
     pub(crate) fn bytes(&mut self, n: usize) -> Result<Vec<u8>, Error> {

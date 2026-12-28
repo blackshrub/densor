@@ -37,12 +37,20 @@ pub const LIST: List = &[
 ];
 /// A value as DUMP gives it. Only hashes with fields that expire need the newer form, and older servers an older one.
 pub fn dump(v: &densor_store::value::View) -> Result<Vec<u8>, String> {
-    let mut opt = save::leaving();
     let newer = matches!(v, densor_store::value::View::Hash(h) if h.min_exp() != u64::MAX);
+    save::lend(v, |x| rdb::dump(x, form(newer))).map_err(|e| e.to_string())
+}
+/// The same for one that comes from another server.
+pub fn pack(v: &rdb::Value) -> Result<Vec<u8>, String> {
+    let newer = matches!(v, rdb::Value::Hash(l) if l.iter().any(|x| x.2.is_some()));
+    v.with_ref(|x| rdb::dump(x, form(newer))).map_err(|e| e.to_string())
+}
+fn form(newer: bool) -> rdb::Options {
+    let mut opt = save::leaving();
     if opt.target.version() >= 11 {
         opt.target = if newer { rdb::Target::Valkey } else { rdb::Target::Common };
     }
-    save::lend(v, |x| rdb::dump(x, opt)).map_err(|e| e.to_string())
+    opt
 }
 fn restore(c: &mut Ctx, a: Args) -> Res {
     let (mut replace, mut absolute, mut used, mut i) = (false, false, false, 4);

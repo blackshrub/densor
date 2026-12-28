@@ -333,6 +333,7 @@ impl Rules {
             (0..srv().store.dbs() as i64).contains(&n).then_some((i, n as usize))
         };
         let named: Vec<(usize, usize)> = match cmd.real() {
+            "select" if crate::config::SINGLE_DB.on() => vec![Some((1, 0))],
             "select" => vec![number(1)],
             "swapdb" => vec![number(1), number(2)],
             "move" => vec![number(2)],

@@ -218,7 +218,10 @@ fn group(name: &[u8], g: &Group) -> rdb::Group {
 /// The other way. None when nothing is left of the value, because all its fields are over.
 pub fn accept(v: rdb::Value, now: u64) -> Option<Value> {
     Some(match v {
-        rdb::Value::Str(b) => Value::Str(Text::new(&b)),
+        rdb::Value::Str(b) => {
+            cmd::hll::seen(&b);
+            Value::Str(Text::new(&b))
+        }
         rdb::Value::List(v) => {
             let mut l = densor_store::list::List::default();
             v.iter().for_each(|x| l.push(Item::new(x), false));

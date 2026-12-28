@@ -97,6 +97,7 @@ fast! {
     SAVE_DELAY "rdb-key-save-delay"
     DEFAULT_RESP "client-default-resp"
     ERRORS_END "propagation-error-behavior"
+    SINGLE_DB "single-database"
 }
 
 /// Values of `appendfsync`, by their place in the table.

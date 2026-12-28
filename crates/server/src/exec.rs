@@ -840,7 +840,7 @@ fn plan_exec(t: &mut Thread, me: &Client, cmd: &'static Command, a: Args) -> Nee
             return Need::World;
         }
         if q.cmd.name == "select" {
-            db = crate::text::int(a[1]).filter(|n| (0..s.dbs() as i64).contains(n)).map_or(db, |n| n as usize);
+            db = crate::text::int(a[1]).and_then(|n| crate::cmd::keys::selected(me, n)).unwrap_or(db);
         }
         writes |= q.cmd.has(flag::WRITE);
         note(t, db, q.cmd, &a);
@@ -1328,11 +1328,12 @@ fn unknown(t: &mut Thread, me: &mut Client, a: Args) {
 /// Puts a command into the open transaction.
 pub fn queue(me: &mut Client, cmd: &'static Command, a: Args) {
     let q = Queued { cmd, args: a.iter().map(|x| x.to_vec()).collect() };
+    let db = a.get(1).and_then(|n| crate::text::int(n)).and_then(|n| crate::cmd::keys::selected(me, n));
     let m = me.multi.as_mut().unwrap();
     if cmd.real() == "select"
-        && let Some(n) = crate::text::int(a[1])
+        && let Some(n) = db
     {
-        m.db = usize::try_from(n).ok();
+        m.db = Some(n);
     }
     m.queue.push(q);
     me.out.raw(b"+QUEUED\r\n");

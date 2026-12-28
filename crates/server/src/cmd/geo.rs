@@ -150,6 +150,29 @@ fn centre(score: f64) -> Point {
     let a = Cell { bits: score as u64, step: STEP }.area();
     (((a.lon.0 + a.lon.1) / 2.0).clamp(-LON, LON), ((a.lat.0 + a.lat.1) / 2.0).clamp(-LAT, LAT))
 }
+/// Whether these may be the scores of positions. Small ones lie at the South Pole, and few have nothing else.
+pub fn look_like(scores: impl IntoIterator<Item = f64>) -> bool {
+    let mut most = 0.0;
+    let all = scores.into_iter().all(|s| {
+        most = s.max(most);
+        s.fract() == 0.0 && (0.0..2f64.powi(52)).contains(&s)
+    });
+    all && most >= 2f64.powi(44)
+}
+/// The latitudes of Garnet's map.
+const POLES: f64 = 90.0;
+/// The score of the same position there. None: the map here ends before it.
+pub fn from_garnet(score: f64) -> Option<f64> {
+    let (bits, n) = (score as u64, (1u64 << STEP) as f64);
+    let at = |i: u32, top: f64| -top + (i as f64 + 0.5) / n * (top + top);
+    let (lon, lat) = (at(gather(bits >> 1), LON), at(gather(bits), POLES));
+    (lat.abs() <= LAT).then(|| encode(lon, lat, LAT, STEP).bits as f64)
+}
+/// The other way. Its cells are the larger ones, so a position that came from there gets its old score.
+pub fn to_garnet(score: f64) -> f64 {
+    let (lon, lat) = centre(score);
+    encode(lon, lat, POLES, STEP).bits as f64
+}
 fn rad(d: f64) -> f64 {
     d * (PI / 180.0)
 }

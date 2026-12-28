@@ -17,7 +17,7 @@ use crate::migrate::{Answer, Wire};
 use crate::resp::{Limits, Parsed, encode, parse};
 use crate::server::{gate, helper, srv};
 use crate::takeover::{self, Address, Parts};
-use crate::{clock, cluster, cmd, config, log, memory, repl, rewrite, save, script, text};
+use crate::{clock, cluster, cmd, config, garnet, log, memory, repl, rewrite, save, script, text};
 use densor_store::db::slot;
 use densor_store::value::View;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -909,15 +909,13 @@ impl Line {
     fn open(&self, had: &mut (String, i64)) -> Result<(Wire, News), Error> {
         let mut w = takeover::open_one(&self.to)?;
         let (all, run) = about(&mut w, b"")?;
-        let (mut kvrocks, mut garnet, mut keys) = (false, false, 0);
+        let mut keys = 0;
         for l in all.lines() {
             match l.trim().split_once(':') {
                 // It would look as if it had no keys.
                 Some(("loading" | "async_loading", "1")) => return Err(Error::other("it still loads its data")),
                 Some(("role", "slave")) => return Err(Error::other("it follows another server")),
                 Some(("run_id", v)) if v == srv().run_id => return Err(Error::other("it is this server")),
-                Some(("kvrocks_version", _)) => kvrocks = true,
-                Some(("garnet_version", _)) => garnet = true,
                 Some((n, v)) if n.starts_with("db") => {
                     let n = v.strip_prefix("keys=").and_then(|v| v.split(',').next());
                     keys += n.and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
@@ -939,15 +937,8 @@ impl Line {
         }
         *had = (run.clone(), if let Ok(Answer::Int(n)) = takeover::ask(&mut w, &[b"CLIENT", b"ID"]) { n } else { 0 });
         // A command for a database that is not there would go to the one before.
-        let (mut dbs, mut most) = (1, srv().store.dbs());
-        if kvrocks {
-            // It takes every number, and has one database until it is set up for more.
-            match takeover::ask(&mut w, &[b"CONFIG", b"GET", b"redis-databases"]) {
-                Ok(Answer::List(l)) if matches!(l.last(), Some(Answer::Bulk(n)) if text::int(n) > Some(0)) => {}
-                Err(e) if e.kind() != ErrorKind::Other => return Err(e),
-                _ => most = 1,
-            }
-        }
+        let nature = takeover::nature(&mut w, &all)?;
+        let (mut dbs, mut most) = (1, if nature.one { 1 } else { srv().store.dbs() });
         while dbs < most {
             let n = (dbs + most) / 2;
             match takeover::ask(&mut w, &[b"SELECT", n.to_string().as_bytes()]) {
@@ -980,7 +971,7 @@ impl Line {
             return Err(Error::other("this server does not lead the group"));
         }
         let turn = self.work.lock().unwrap().turn;
-        Ok((w, News::Up { turn, dbs, run, keys, few, garnet }))
+        Ok((w, News::Up { turn, dbs, run, keys, few, garnet: nature.garnet }))
     }
     /// Sends what comes, one batch after the other. Returns why it ended, and the keys nobody knows about.
     fn serve(&self, mut w: Wire) -> (String, Lost) {
@@ -2082,7 +2073,7 @@ impl<'a> Mirror<'a> {
         }
         let covered = |k: &Name| self.fresh.get(k).is_some_and(|p| *p > self.at);
         let ahead = !self.fresh.is_empty() && names.iter().any(covered);
-        if !ahead && self.at >= self.sure && self.goes(cmd, &names, now) {
+        if !ahead && self.at >= self.sure && self.goes(cmd, &names, now) && !self.differs(cmd, a, &names[0]) {
             let extends = matches!(cmd.real(), "pexpireat" | "persist" | "expire" | "pexpire" | "expireat");
             let careful = extends || names.len() > 1 && places.iter().any(|p| p.read);
             let form = Form { name: &cmd.name, args: a.len(), careful };
@@ -2115,12 +2106,21 @@ impl<'a> Mirror<'a> {
             && !cmd.has(flag::SORT)
             // The field may be gone there already.
             && !matches!(cmd.real(), "hpersist" | "hpexpireat")
-            // Behind the end of a value Garnet shows what was in its memory before.
-            && !(x.garnet && cmd.real() == "setrange")
             && !(ENDINGS.load(SeqCst) > 0 && {
                 let l = ENDING.lock().unwrap();
                 names.iter().any(|k| l.contains_key(k))
             })
+    }
+    /// Whether the value has to go whole, because the server there may make something else of the command.
+    fn differs(&self, cmd: &Command, a: Args, name: &Name) -> bool {
+        let garnet = self.place(name).is_some_and(|n| self.nodes[n].garnet);
+        match cmd.real() {
+            "set" => cmd::hll::is_one(a[2]),
+            // Behind the end of a value Garnet shows what was in its memory before. Its map has other cells.
+            "setrange" | "geosearchstore" | "georadius" | "georadiusbymember" => garnet,
+            "zadd" | "zincrby" => garnet && garnet::is_named(&name.1) == Some(true),
+            _ => false,
+        }
     }
     /// Everything went away, or one database.
     fn flushed(&mut self, db: Option<usize>, name: &'static str, args: usize, raw: &[u8]) {
@@ -2174,11 +2174,18 @@ impl<'a> Mirror<'a> {
         did
     }
     fn whole(&mut self, n: usize, name: Name) {
-        let (b, at) = self.value(&name, self.nodes[n].few);
+        let (b, at) = self.value(&name, self.nodes[n].few, self.nodes[n].garnet);
         if at > self.at {
             self.fresh.insert(name.clone(), at);
             self.order.push_back((at, name.clone()));
         }
+        let b = match b {
+            Ok(b) => b,
+            Err(e) => {
+                self.trouble(format!("'{}' does not go to {}: {e}", text::lossy(&name.1), self.nodes[n].name()));
+                return self.odd(name, Odd::Refused);
+            }
+        };
         let ends = ends(&b);
         let sent = Sent { names: vec![name], writes: 1, answers: ends.len() as u32, form: None };
         let (db, x) = (sent.names[0].0, &mut self.nodes[n]);
@@ -2186,7 +2193,11 @@ impl<'a> Mirror<'a> {
         x.out.needs = x.out.needs.max(at);
     }
     /// The commands that make a key there what it is here, and the place in the stream from which on more follows.
-    fn value(&mut self, (db, key): &Name, few: bool) -> (Vec<u8>, u64) {
+    fn value(&mut self, (db, key): &Name, few: bool, garnet: bool) -> (Result<Vec<u8>, String>, u64) {
+        let words = |exp: u64, v: View| {
+            let l = garnet::leave(key, &v, garnet)?;
+            Ok(rewrite::whole(key, exp, l.text.as_deref().map_or(v, View::Str), few, l.geo))
+        };
         let (sv, ms) = (srv(), clock::now_ms());
         let s = &sv.store;
         s.epochs.enter(self.t.id);
@@ -2202,10 +2213,10 @@ impl<'a> Mirror<'a> {
                 g.unlock_shared();
                 let mut b = vec![];
                 encode(&mut b, &[b"UNLINK", key]);
-                b
+                Ok(b)
             }
             (Some(r), None) => {
-                let b = rewrite::whole(key, r.exp, r.small(&mut tmp), few);
+                let b = words(r.exp, r.small(&mut tmp));
                 g.unlock_shared();
                 b
             }
@@ -2213,7 +2224,7 @@ impl<'a> Mirror<'a> {
                 let (kind, heap, exp) = (r.kind(), r.heap(), r.exp);
                 g.unlock_shared();
                 // SAFETY: the hold keeps the value alive, and nobody changes one that somebody else holds.
-                rewrite::whole(key, exp, unsafe { View::large(kind, heap, &mut tmp) }, few)
+                words(exp, unsafe { View::large(kind, heap, &mut tmp) })
             }
         };
         s.epochs.leave(self.t.id);

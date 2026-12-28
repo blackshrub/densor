@@ -1,4 +1,5 @@
-//! HyperLogLog: counts different elements in at most 12 KB. The bytes are those of Redis and Valkey.
+//! HyperLogLog: counts different elements in at most 12 KB. The bytes are those of Redis and Valkey. One that came from
+//! Garnet has a mark: its elements are placed as Garnet does it, or each one would count again.
 use super::{List, is};
 use crate::config;
 use crate::exec::{Args, Ctx, Fail, Res, WRONG_TYPE, locked};
@@ -7,6 +8,7 @@ use densor_store::bytes::Rng;
 use densor_store::epoch::worked;
 use densor_store::value::{Text, View};
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 pub const LIST: List = &[
     ("pfadd", pfadd),
@@ -27,11 +29,15 @@ const DENSE: usize = HEAD + REGS * 6 / 8;
 /// The highest value of a register that the sparse form can hold.
 const SPARSE_MAX: u8 = 32;
 type Raw = [u8; REGS];
+/// The mark, in a place of the head that nobody uses.
+const GARNET: u8 = b'G';
+/// New ones get the mark too as soon as one was seen, so that all can be added up.
+static MARKS: AtomicBool = AtomicBool::new(false);
 
 /// Register and value that an element stands for.
-fn place(b: &[u8]) -> (usize, u8) {
+fn place(b: &[u8], garnet: bool) -> (usize, u8) {
     const M: u64 = 0xc6a4_a793_5bd1_e995;
-    let mut h = 0xadc8_3b19u64 ^ (b.len() as u64).wrapping_mul(M);
+    let mut h = if garnet { 0 } else { 0xadc8_3b19u64 } ^ (b.len() as u64).wrapping_mul(M);
     let (words, rest) = b.as_chunks::<8>();
     for w in words {
         let k = u64::from_le_bytes(*w).wrapping_mul(M);
@@ -44,7 +50,83 @@ fn place(b: &[u8]) -> (usize, u8) {
     }
     h = (h ^ h >> 47).wrapping_mul(M);
     h ^= h >> 47;
-    (h as usize % REGS, (h >> 14 | 1 << 50).trailing_zeros() as u8 + 1)
+    let zeros = if garnet { h.leading_zeros().min(50) } else { (h >> 14 | 1 << 50).trailing_zeros() };
+    (h as usize % REGS, zeros as u8 + 1)
+}
+pub fn is_one(b: &[u8]) -> bool {
+    b.len() >= HEAD && b.starts_with(b"HYLL")
+}
+/// Looks for the mark in a value that comes from a file or another server.
+pub fn seen(b: &[u8]) {
+    if is_one(b) && b[5] == GARNET {
+        MARKS.store(true, Relaxed);
+    }
+}
+/// From now on new ones get the mark.
+pub fn as_garnet() {
+    MARKS.store(true, Relaxed);
+}
+fn is_garnet(b: &[u8]) -> bool {
+    let yes = b[5] == GARNET;
+    if yes && !MARKS.load(Relaxed) {
+        MARKS.store(true, Relaxed);
+    }
+    yes
+}
+/// All that are added up have to place their elements in the same way.
+fn same(way: &mut Option<bool>, b: &[u8]) -> Res {
+    let x = is_garnet(b);
+    if way.is_some_and(|w| w != x) {
+        return Err(
+            "ERR One of these HyperLogLogs came from Garnet, which counts in another way, and one did not".into()
+        );
+    }
+    *way = Some(x);
+    Ok(())
+}
+/// One in the form of Garnet, as it is kept here. None: this is something else.
+pub fn from_garnet(b: &[u8]) -> Option<Vec<u8>> {
+    if b.len() < HEAD + 2 || &b[4..8] != b"LLYH" {
+        return None;
+    }
+    let (mut raw, mut i) = ([0; REGS], 0);
+    match b[3] {
+        // Runs of registers without a value, and single ones with one less than theirs.
+        0 => {
+            for x in b.get(HEAD + 2..)?.get(..u16::from_le_bytes([b[HEAD], b[HEAD + 1]]) as usize)? {
+                if x & 0x80 != 0 {
+                    i += (x & 0x7f) as usize + 1;
+                } else {
+                    *raw.get_mut(i).filter(|_| *x < 51)? = x + 1;
+                    i += 1;
+                }
+            }
+            if i != REGS {
+                return None;
+            }
+        }
+        1 if b.len() == DENSE => unfold(&b[HEAD..], &mut raw),
+        _ => return None,
+    }
+    let mut v = build(&raw, b[3] == 1);
+    v[5] = GARNET;
+    v[8..HEAD].copy_from_slice(&b[8..HEAD]);
+    Some(v)
+}
+/// What another server gets instead of this text, if it is a HyperLogLog that needs another form there. Err: it would
+/// count wrong with it.
+pub fn leave(b: &[u8], garnet: bool) -> Result<Option<Vec<u8>>, String> {
+    if check(b).is_err() || is_garnet(b) == garnet && !garnet {
+        return Ok(None);
+    }
+    if !garnet || !is_garnet(b) {
+        let [here, there] = if garnet { ["Redis", "Garnet"] } else { ["Garnet", "Redis"] };
+        return Err(format!("it is a HyperLogLog that counts as {here} does, and {there} counts in another way"));
+    }
+    let mut v = b.to_vec();
+    to_dense(&mut v).map_err(|e| e.0.to_string())?;
+    v[..8].copy_from_slice(b"\0\0\0\x01LLYH");
+    Ok(Some(v))
 }
 fn check(b: &[u8]) -> Res<&[u8]> {
     let ok = b.len() >= HEAD && b.starts_with(b"HYLL") && (b[4] == 1 || (b[4] == 0 && b.len() == DENSE));
@@ -196,6 +278,30 @@ fn raise(v: &mut Vec<u8>, i: usize, val: u8) -> Res<bool> {
     }
     Ok(true)
 }
+/// The value with these registers, without a number.
+fn build(raw: &Raw, mut dense: bool) -> Vec<u8> {
+    let mut v = empty();
+    v.truncate(HEAD);
+    if !dense && raw.iter().all(|r| *r <= SPARSE_MAX) {
+        let mut i = 0;
+        while i < REGS {
+            let n = raw[i..].iter().take_while(|r| **r == raw[i]).count();
+            run(&mut v, n, raw[i]);
+            i += n;
+        }
+        dense = v.len() > config::HLL_SPARSE.size();
+    } else {
+        dense = true;
+    }
+    if dense {
+        v.truncate(HEAD);
+        v[4] = 0;
+        v.resize(DENSE, 0);
+        fold(raw, &mut v[HEAD..]);
+    }
+    forget(&mut v);
+    v
+}
 type Histogram = [u32; 64];
 fn histogram(raw: &Raw) -> Histogram {
     // Four tables, so that equal neighbours do not wait for each other.
@@ -268,16 +374,20 @@ fn forget(v: &mut [u8]) {
 }
 
 fn pfadd(c: &mut Ctx, a: Args) -> Res {
-    let hits: Vec<_> = a[2..].iter().map(|x| place(x)).collect();
     // Most elements of a full counter change nothing, and then it is not copied.
-    let idle = c.text(a[1], |_, v| match v {
-        None => Ok(false),
-        Some(b) => check(b).map(|b| is_dense(b) && hits.iter().all(|h| register(b, h.0) >= h.1)),
+    let (idle, garnet, hits) = c.text(a[1], |_, v| -> Res<_> {
+        let garnet = v.map_or(Ok(MARKS.load(Relaxed)), |b| check(b).map(is_garnet))?;
+        let hits: Vec<_> = a[2..].iter().map(|x| place(x, garnet)).collect();
+        Ok((v.is_some_and(|b| is_dense(b) && hits.iter().all(|h| register(b, h.0) >= h.1)), garnet, hits))
     })??;
+    let mut first = None;
     let new = !idle
         && c.edit::<Text, _>(a[1], |_, t, e| -> Res<bool> {
             let mut v = if e.found { t.with(|b| b.to_vec()) } else { empty() };
             let mut new = !e.found;
+            if new && garnet {
+                v[5] = GARNET;
+            }
             e.same = true;
             for (i, val) in &hits {
                 new |= raise(&mut v, *i, *val)?;
@@ -286,9 +396,14 @@ fn pfadd(c: &mut Ctx, a: Args) -> Res {
             if new {
                 forget(&mut v);
                 *t = Text::new(&v);
+                first = (garnet && !e.found).then_some(v);
             }
             Ok(new)
         })??;
+    if let Some(v) = first {
+        // Another server may not know about the mark yet.
+        c.send(&[b"SET", a[1], &v]);
+    }
     if new {
         c.changed(STRING, "pfadd", a[1]);
     }
@@ -297,9 +412,9 @@ fn pfadd(c: &mut Ctx, a: Args) -> Res {
 }
 fn pfcount(c: &mut Ctx, a: Args) -> Res {
     if a.len() > 2 {
-        let mut raw = [0; REGS];
+        let (mut raw, mut way) = ([0; REGS], None);
         for k in &a[1..] {
-            c.text(k, |_, v| v.map_or(Ok(()), |b| merge(&mut raw, check(b)?)))??;
+            c.text(k, |_, v| v.map_or(Ok(()), |b| same(&mut way, check(b)?).and_then(|()| merge(&mut raw, b))))??;
             worked(100);
         }
         c.out.int(estimate(&histogram(&raw)) as i64);
@@ -348,36 +463,24 @@ fn pfcount(c: &mut Ctx, a: Args) -> Res {
     Ok(())
 }
 fn pfmerge(c: &mut Ctx, a: Args) -> Res {
-    let (mut raw, mut dense) = ([0; REGS], false);
+    let (mut raw, mut dense, mut way) = ([0; REGS], false, None);
     for k in &a[1..] {
         c.text(k, |_, v| {
             v.map_or(Ok(()), |b| {
                 dense |= is_dense(check(b)?);
+                same(&mut way, b)?;
                 merge(&mut raw, b)
             })
         })??;
         worked(100);
     }
-    let mut v = empty();
-    if !dense && raw.iter().all(|r| *r <= SPARSE_MAX) {
-        v.truncate(HEAD);
-        let mut i = 0;
-        while i < REGS {
-            let n = raw[i..].iter().take_while(|r| **r == raw[i]).count();
-            run(&mut v, n, raw[i]);
-            i += n;
+    let mut v = build(&raw, dense);
+    if way.unwrap_or_else(|| MARKS.load(Relaxed)) {
+        v[5] = GARNET;
+        if way.is_none() {
+            c.send(&[b"SET", a[1], &v]);
         }
-        dense = v.len() > config::HLL_SPARSE.size();
-    } else {
-        dense = true;
     }
-    if dense {
-        v.truncate(HEAD);
-        v[4] = 0;
-        v.resize(DENSE, 0);
-        fold(&raw, &mut v[HEAD..]);
-    }
-    forget(&mut v);
     let exp = c.expiry(a[1]).unwrap_or(0);
     c.set(a[1], &v, exp);
     c.changed(STRING, "pfadd", a[1]);
@@ -443,7 +546,7 @@ fn selftest(r: &mut Rng) -> Res {
     to_dense(&mut a)?;
     let (seed, mut stop) = (r.below(u64::MAX), 1);
     for i in 1..=1_000_000u64 {
-        let (at, val) = place(&(i ^ seed).to_le_bytes());
+        let (at, val) = place(&(i ^ seed).to_le_bytes(), false);
         raise(&mut a, at, val)?;
         raise(&mut b, at, val)?;
         if i == stop {

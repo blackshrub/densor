@@ -1245,9 +1245,10 @@ pub fn info(f: &mut dyn FnMut(&str, String)) {
     for (i, Replica { ip, port, offset, state, lag, .. }) in list.iter().enumerate() {
         f(&format!("slave{i}"), format!("ip={ip},port={port},state={state},offset={offset},lag={lag}"));
     }
-    if let Some((state, keys, trouble)) = crate::takeover::info() {
+    if let Some((state, [keys, refused], trouble)) = crate::takeover::info() {
         f("takeover_state", state.into());
         f("takeover_keys", keys.to_string());
+        f("takeover_keys_refused", refused.to_string());
         f("takeover_last_error", trouble);
     }
     if let Some((state, waiting, refused, trouble)) = crate::mirror::info() {

@@ -94,6 +94,7 @@ event-loop	e	auto	auto,epoll,io_uring	I
 extended-redis-compatibility	b	no
 forkless-infrastructure-enabled	b	no		I
 forkless-policy	e	prefer-forkless	require-fork,prefer-forkless
+garnet-geo-keys	s
 group	s			I
 group-name	s	mymaster
 group-patience	i	1000	50..60000	I
@@ -211,6 +212,7 @@ set-proc-title	b	yes		I
 shutdown-on-sigint	e	default	default,save,nosave,now,force,safe,failover	A
 shutdown-on-sigterm	e	default	default,save,nosave,now,force,safe,failover	A
 shutdown-timeout	i	10	0..2147483647
+single-database	b	no
 slot-migration-max-failover-repl-bytes	m	0	-1..9223372036854775807
 socket-mark-id	i	0	0..4294967295	I
 stop-writes-on-bgsave-error	b	yes
