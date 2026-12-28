@@ -343,3 +343,40 @@ fn large_values_after_small_ones_come_in_small_parts() {
     let most = most.load(SeqCst);
     assert!((100_000..=1 << 20).contains(&most), "{most} bytes at once");
 }
+#[test]
+fn a_smaller_server_takes_what_fits() {
+    let old = Server::start(&[]);
+    // No two values are alike, so little is won by packing them.
+    let fill = "for i = 1, 50000 do local v = {} for j = 1, 20 do v[j] = redis.sha1hex(i .. ',' .. j) end \
+                redis.call('set', 'k' .. i, table.concat(v)) end";
+    old.client().ask(&["eval", fill, "0"]);
+    let limit = ["--maxmemory", "16mb", "--maxmemory-policy"];
+    let new = takes(&old, &[&limit[..], &["allkeys-lru"]].concat());
+    until("no more fits", || new.info("takeover_state") == "full");
+    let (mut c, mut o) = (new.client(), old.client());
+    // It is a server like any other then: what is not here is a miss.
+    assert_eq!(c.ask(&["swapdb", "0", "1"]), "OK");
+    assert_eq!(c.ask(&["swapdb", "0", "1"]), "OK");
+    let mut here = 0;
+    for i in (1..=50000).step_by(7) {
+        let k = format!("k{i}");
+        let v = c.ask(&["get", &k]);
+        assert!(v == "(nil)" || v == o.ask(&["get", &k]), "{k}");
+        here += (v != "(nil)") as usize;
+    }
+    assert!((1000..6000).contains(&here), "{here} of 7143 keys are here");
+    // Nothing may go here, so it waits.
+    let new = takes(&old, &[&limit[..], &["noeviction"]].concat());
+    let most = AtomicUsize::new(0);
+    until("it says what is missing", || {
+        let count = |k| new.info(k).parse::<usize>().unwrap_or(0);
+        most.fetch_max(count("used_memory").saturating_sub(count("mem_not_counted_for_evict")), SeqCst);
+        new.info("takeover_last_error").contains("raise maxmemory")
+    });
+    assert!(most.load(SeqCst) < 20 << 20, "{most:?} bytes with a limit of 16 MB");
+    let mut c = new.client();
+    assert_eq!((c.ask(&["get", "k49999"]), new.info("takeover_state")), (o.ask(&["get", "k49999"]), "copying".into()));
+    assert_eq!(c.ask(&["config", "set", "maxmemory", "100mb"]), "OK");
+    ended(&new);
+    assert_eq!(digest(&new), digest(&old));
+}

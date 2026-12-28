@@ -289,3 +289,23 @@ fn servers_talk_encrypted() {
     assert_eq!(on_b.ask(&["mget", "k1", "k2", "k20000"]), ["1", "2", "20000"].map(|x| x.repeat(50)).join(" "));
     assert_eq!(on_a.ask(&["exists", "k1", "k2", "k20000"]), "0");
 }
+#[test]
+fn the_data_of_another_server_comes_encrypted() {
+    let [old, new] = &crate::http::free_ports::<2>();
+    let ca = Signer::new();
+    let s = Server::encrypted(&ca);
+    s.set(&["memcached-tls", "yes", "memcached-port", old]);
+    let mut c = s.client();
+    c.ask(&["eval", "for i = 1, 20000 do redis.call('set', 'k' .. i, string.rep(i, 50)) end", "0"]);
+    let digest = c.ask(&["debug", "digest"]);
+    s.set(&["requirepass", "secret"]);
+    for from in [format!("127.0.0.1:{}", s.port), format!("memcached://127.0.0.1:{old}")] {
+        let [cert, key, all] = ["server.crt", "server.key", "ca.crt"].map(|f| s.dir.join(f).display().to_string());
+        let files = ["--tls-cert-file", &cert, "--tls-key-file", &key, "--tls-ca-cert-file", &all];
+        let place = ["--tls-replication", "yes", "--memcached-port", new, "--takeover", &from];
+        let login = ["--primaryuser", "default", "--primaryauth", "secret"];
+        let n = Server::start(&[&files[..], &place, &login].concat());
+        until("all data is there", || n.info("takeover_state") == "done");
+        assert_eq!(n.client().ask(&["debug", "digest"]), digest, "{from}");
+    }
+}

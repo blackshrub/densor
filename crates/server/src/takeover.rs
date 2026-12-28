@@ -496,8 +496,13 @@ fn fetch() {
             }
         }
         sv.store.collect(&mut t.l, clock::now_ms());
-        evict::make_good(&mut t);
+        make_good(&mut t);
     }
+}
+/// Packs or removes what is over the limit, in a turn as those of the clients.
+fn make_good(t: &mut Thread) {
+    let _turn = srv().store.epochs.turn(t.id);
+    evict::make_good(t);
 }
 /// One of the threads that bring all others. A cut costs nothing but a new connection.
 fn carry(n: usize) {
@@ -550,7 +555,17 @@ fn carry(n: usize) {
             }
         }
         sv.store.collect(&mut t.l, clock::now_ms());
-        evict::make_good(&mut t);
+        make_good(&mut t);
+        // Nobody waits for these keys, so they come when there is room.
+        let (begin, mut told) = (clock::mono_ms(), false);
+        while evict::over().is_some() && !evict::is_full() && sv.store.marks.on() {
+            if !told && clock::mono_ms() - begin > 1000 {
+                told = true;
+                trouble("The copy waits for room", "the memory limit is reached, so raise maxmemory".into());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            make_good(&mut t);
+        }
         if evict::is_full() && sv.store.marks.on() {
             log::note(&format!(
                 "The memory limit is reached after {} keys, so the others stay where they are",

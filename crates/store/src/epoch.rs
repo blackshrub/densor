@@ -165,6 +165,7 @@ impl Epochs {
     /// As if this thread had ended its turn and started a new one. It holds no lock and keeps no reference into the store.
     pub fn renew(&self, id: usize) {
         debug_assert!(!NESTED.get(), "the turn is that of another request");
+        debug_assert!(self.marks[id].0.load(Relaxed) != AWAY, "nobody would end this turn");
         self.marks[id].0.store(self.now.load(SeqCst), SeqCst);
         self.step_aside(id);
     }

@@ -114,7 +114,8 @@ impl Link {
     fn open(host: &str, port: u16, wait: Duration) -> Result<Self, Error> {
         let c = &srv().config;
         let mut w = Wire::to(host, port, wait, c.on("tls-replication"))?;
-        w.send(b"mn\r\n", wait)?;
+        // One that wants a login closes when a first line is shorter than any login.
+        w.send(b"mn        \r\n", wait)?;
         let mut l = w.line()?;
         if l == b"CLIENT_ERROR unauthenticated" {
             let login = format!("{} {}", c.text("primaryuser"), c.text("primaryauth"));
