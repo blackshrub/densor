@@ -47,27 +47,21 @@ fn hold(name: &Path) -> Option<File> {
     let f = File::options().write(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(name).ok()?;
     f.metadata().is_ok_and(|m| m.is_file() && m.len() > GOES).then_some(f)
 }
-/// Whether nobody else can read this file: it has no name, and it is open only here.
-fn is_ours(f: &File) -> bool {
-    const F_SETSIG: i32 = 10;
-    let set = |what, to: i32| {
-        // SAFETY: plain calls with an open file.
-        unsafe { libc::fcntl(f.as_raw_fd(), what, to) == 0 }
-    };
-    // The system gives the right to hear of others only to the one who is alone. The signal that would tell is one that
-    // nobody listens to.
-    let alone = || set(F_SETSIG, libc::SIGURG) && set(libc::F_SETLEASE, libc::F_WRLCK as i32);
-    f.metadata().is_ok_and(|m| m.nlink() == 0) && alone() && set(libc::F_SETLEASE, libc::F_UNLCK as i32)
-}
-/// Lets go of a file that is open for writing and has lost its name. Somebody who still reads it keeps it as it is.
+/// Lets go of a file that has lost its name. Its pages leave the memory in steps, and what is left goes with the end of
+/// the last one who has it open. It never gets shorter: what `sendfile` handed to a connection are the pages themselves,
+/// ours or those of another program, and they would lose their bytes on the way.
 pub fn clear(f: File) {
     let work = move || {
-        let mut size = f.metadata().map_or(0, |m| m.len());
-        while size > GOES && is_ours(&f) {
-            size -= GOES;
-            if f.set_len(size).is_err() {
-                break;
-            }
+        let fd = f.as_raw_fd();
+        let all = libc::SYNC_FILE_RANGE_WAIT_BEFORE | libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+        let (size, mut at) = (f.metadata().map_or(0, |m| m.len()), 0);
+        // Only what is on the disk can go.
+        // SAFETY: a plain call for an open file.
+        unsafe { libc::sync_file_range(fd, 0, 0, all) };
+        while at < size && f.metadata().is_ok_and(|m| m.nlink() == 0) {
+            // SAFETY: as above.
+            unsafe { libc::posix_fadvise(fd, at as i64, GOES as i64, libc::POSIX_FADV_DONTNEED) };
+            at += GOES;
             yield_now();
         }
     };
@@ -98,18 +92,28 @@ impl Drop for Nameless {
 mod tests {
     use super::*;
     use std::io::Read;
+    use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant};
 
-    /// How large the file with this number is now, wherever it is still open.
-    fn size(f: &File) -> u64 {
-        f.metadata().unwrap().len()
+    /// How many bytes of the file are in memory.
+    fn cached(f: &File) -> usize {
+        let n = f.metadata().unwrap().len() as usize;
+        let mut pages = vec![0u8; n.div_ceil(4096)];
+        // SAFETY: the file is mapped for reading, as long as its pages are looked at, and nothing touches them.
+        unsafe {
+            let at = libc::mmap(std::ptr::null_mut(), n, libc::PROT_READ, libc::MAP_SHARED, f.as_raw_fd(), 0);
+            assert!(at != libc::MAP_FAILED);
+            assert_eq!(libc::mincore(at, n, pages.as_mut_ptr()), 0);
+            libc::munmap(at, n);
+        }
+        pages.iter().filter(|p| **p & 1 != 0).count() * 4096
     }
     #[test]
-    fn a_file_goes_in_steps_unless_somebody_needs_it() {
+    fn a_file_goes_in_steps_and_stays_whole() {
         let dir = std::env::temp_dir().join(format!("densor-files-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
-        let data: Vec<u8> = (0..5 << 20).map(|i| (i / 4096) as u8).collect();
+        let data: Vec<u8> = (0..(5 << 20) + 1234).map(|i| (i / 4096) as u8 | 1).collect();
         let new = |name: &Path| {
             let f = File::create(name).unwrap();
             write(&f, &data, 0).unwrap();
@@ -120,6 +124,26 @@ mod tests {
             f.read_to_end(&mut got).unwrap();
             assert!(got == data, "{} bytes are left", got.len());
         };
+        // It is on its way through a connection, the last part of it as pages. Whoever sent it has closed it already.
+        new(&a);
+        let (to, mut from) = UnixStream::pair().unwrap();
+        let (f, size) = (File::open(&a).unwrap(), data.len() as i64);
+        let reads = std::thread::spawn(move || {
+            let mut got = vec![0; 1 << 20];
+            from.read_exact(&mut got).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            from.read_to_end(&mut got).unwrap();
+            got
+        });
+        let mut at = 0;
+        while at < size {
+            // SAFETY: a plain call with open descriptors.
+            let n = unsafe { libc::sendfile(to.as_raw_fd(), f.as_raw_fd(), &mut at, (size - at) as usize) };
+            assert!(n > 0, "{}", io::Error::last_os_error());
+        }
+        drop((f, to));
+        remove(&a).unwrap();
+        assert!(reads.join().unwrap() == data, "bytes changed on their way");
         // Somebody reads it, another one has a second name for it.
         new(&a);
         new(&b);
@@ -127,27 +151,18 @@ mod tests {
         let reads = File::open(&a).unwrap();
         remove(&a).unwrap();
         remove(&b).unwrap();
-        std::thread::sleep(Duration::from_millis(100));
+        let end = Instant::now();
+        while cached(&reads) > 64 << 10 {
+            assert!(end.elapsed() < Duration::from_secs(20), "it stays in memory");
+        }
         whole(&reads);
         whole(&File::open(&c).unwrap());
-        // One that replaces another, which nobody needs any more.
+        // One replaces another.
         new(&a);
-        let old = File::options().read(true).write(true).open(&c).unwrap();
-        assert!(!is_ours(&old), "it has a name");
+        let old = File::open(&c).unwrap();
         rename(&a, &c).unwrap();
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(size(&old), 5 << 20, "it was open twice");
-        assert!(is_ours(&old), "nobody has it but us");
+        whole(&old);
         whole(&File::open(&c).unwrap());
-        // It looks at the file through a link of the system, which does not open it.
-        use std::os::fd::IntoRawFd;
-        let n = old.into_raw_fd();
-        // SAFETY: the number is that of an open file, and nobody else closes it.
-        clear(unsafe { std::os::fd::FromRawFd::from_raw_fd(n) });
-        let (left, end) = (|| fs::metadata(format!("/proc/self/fd/{n}")).map_or(0, |m| m.len()), Instant::now());
-        while left() == 5 << 20 {
-            assert!(end.elapsed() < Duration::from_secs(20), "it does not go");
-        }
         assert!(!a.exists() && !b.exists());
         fs::remove_dir_all(&dir).unwrap();
     }

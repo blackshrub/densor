@@ -1779,7 +1779,17 @@ impl Worker {
                     self.flush();
                     self.t.last = clock::ticks();
                 }
-                self.one(c, r.cmd, r.hash, &args[r.from as usize..r.to as usize]);
+                let a = &args[r.from as usize..r.to as usize];
+                self.t.again = r.hash != 0
+                    && batch.get(i + 1).is_some_and(|n| {
+                        n.hash == r.hash
+                            && args[n.from as usize + 1] == a[1]
+                            && n.cmd.is_some_and(|c| c.has(flag::QUICK))
+                    });
+                self.one(c, r.cmd, r.hash, a);
+                if !self.t.again {
+                    self.t.let_go();
+                }
                 if c.out.b.len() > much && at < data.len() && !c.stopped() {
                     // The others get their turn before its next request.
                     c.flow = Some(Box::default());
@@ -1793,7 +1803,8 @@ impl Worker {
                     break;
                 }
             }
-            self.t.last = 0;
+            (self.t.last, self.t.again) = (0, false);
+            self.t.let_go();
             if at < data.len() && !c.stopped() && others_wait(start, 2.0 * LOOKS) {
                 c.flow = Some(Box::default());
             }
@@ -2094,7 +2105,7 @@ impl Worker {
         let (from, began) = (c.out.at(), self.t.last);
         c.flags &= !state::REPLIED;
         self.t.known = if hash != 0 { (a[1].as_ptr() as usize, a[1].len(), hash) } else { (0, 0, 0) };
-        if c.flags & WHOLE == 0 && !c.info.mc {
+        if c.flags & WHOLE == 0 && !c.info.mc && !LIMITED.load(Relaxed) {
             (c.out.flows, c.out.turn) = (true, TURN);
         }
         request(&mut self.t, c, cmd, a);
@@ -2593,6 +2604,8 @@ pub fn send_file(net: &mut Net, f: &File, at: u64, end: u64, most: u64) -> Optio
 }
 type OutputLimits = [[u64; 3]; 3];
 static OUTPUT: std::sync::RwLock<OutputLimits> = std::sync::RwLock::new([[0; 3]; 3]);
+/// There is a limit for the output of ordinary clients. It counts whole replies, so none of them goes in pages.
+static LIMITED: AtomicBool = AtomicBool::new(false);
 
 /// How much may wait for a client: at most, and for how many seconds. 0 stands for no limit.
 fn output_limit(c: &Client) -> [u64; 3] {
@@ -2622,6 +2635,7 @@ pub fn read_output_limits() {
             l[i][k] = text::memory(c[k + 1].as_bytes()).unwrap_or(0) as u64;
         }
     }
+    LIMITED.store(l[0][0] != 0 || l[0][1] != 0, Relaxed);
     *OUTPUT.write().unwrap() = l;
 }
 /// The reply of a client whose time is over.

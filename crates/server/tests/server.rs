@@ -118,13 +118,16 @@ impl Drop for Server {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
+/// A request as clients send it.
+fn wire(words: &[&str]) -> String {
+    let head = format!("*{}\r\n", words.len());
+    words.iter().fold(head, |b, w| b + &format!("${}\r\n{w}\r\n", w.len()))
+}
 struct Client<S = UnixStream>(BufReader<S>);
 impl<S: Read + Write> Client<S> {
     /// False when the server is gone.
     fn send(&mut self, words: &[&str]) -> bool {
-        let mut b = format!("*{}\r\n", words.len());
-        words.iter().for_each(|w| b.push_str(&format!("${}\r\n{w}\r\n", w.len())));
-        self.0.get_mut().write_all(b.as_bytes()).is_ok()
+        self.0.get_mut().write_all(wire(words).as_bytes()).is_ok()
     }
     /// The answer as text. Nothing when the server is gone.
     fn answer(&mut self) -> Option<String> {
@@ -1343,4 +1346,69 @@ fn settings_files_of_others_work() {
     // What somebody may count on is not left out unseen.
     let said = String::from_utf8(start("active-replica yes\n").wait_with_output().unwrap().stderr).unwrap();
     assert!(said.contains("active-replica yes") && said.contains("Densor does not have this"), "{said}");
+}
+
+/// Requests of one client for one key that follow each other share a lock. Nobody else may notice: the replies are those
+/// of requests sent one by one, whatever stands between them, and afterwards the key is free.
+#[test]
+fn requests_for_one_key_in_a_row() {
+    let mut s = Server::start(&["--appendonly", "yes", "--appendfsync", "always"]);
+    let rows = [
+        "set k 1|incr k|get k|append k 0|get k|strlen k|decr k",
+        "set k v|get|get k|set k|get k|lpush k x|get k|set k w|getdel k|get k",
+        "del k|rpush k a|rpush k b|lpush k c|llen k|lrange k 0 -1|lpop k|rpop k|lpop k|llen k|exists k",
+        "set k v px 1|debug sleep 0.01|get k|set k v|pttl k|get k",
+        "set k 1|multi|incr k|incr k|get k|exec|get k|incr k",
+        "set k 1|eval return(redis.call('incr',KEYS[1])) 1 k|get k|incr k|get k",
+        "set k 1|select 1|get k|set k 5|get k|select 0|get k|incr k",
+        "hset k f v|hget k f|hset k f w|hget k f|del k|hget k f|set k v|hget k f|get k",
+        "set k v|get k|nosuch k|get k|set k w|get k|get k|get k",
+    ];
+    for row in rows {
+        let all: Vec<Vec<&str>> = row.split('|').map(|r| r.split(' ').collect()).collect();
+        let (mut one, mut many) = (s.client(), s.client());
+        let by_one: Vec<String> = all.iter().map(|r| one.ask(r)).collect();
+        for c in [&mut one, &mut many] {
+            c.ask(&["select", "1"]);
+            c.ask(&["del", "k"]);
+            c.ask(&["select", "0"]);
+            c.ask(&["del", "k"]);
+        }
+        let text: String = all.iter().map(|r| wire(r)).collect();
+        many.0.get_mut().write_all(text.as_bytes()).unwrap();
+        let at_once: Vec<String> = all.iter().map(|_| many.answer().unwrap()).collect();
+        assert_eq!(by_one, at_once, "{row}");
+        assert_eq!(one.ask(&["set", "k", "free"]), "OK");
+        one.ask(&["del", "k"]);
+    }
+    // Whoever waits for the key is served in the middle.
+    let mut waits = s.client();
+    waits.send(&["blpop", "k", "0"]);
+    until("it waits", || s.info("blocked_clients") == "1");
+    let mut c = s.client();
+    let text = wire(&["rpush", "k", "a"]) + &wire(&["rpush", "k", "b"]) + &wire(&["llen", "k"]);
+    c.0.get_mut().write_all(text.as_bytes()).unwrap();
+    assert_eq!([c.answer().unwrap(), c.answer().unwrap(), c.answer().unwrap()], ["1", "1", "1"]);
+    assert_eq!(waits.answer().unwrap(), "k a");
+    // Many at once: no change is lost, and every client sees the counter go up.
+    std::thread::scope(|t| {
+        for _ in 0..6 {
+            t.spawn(|| {
+                let (mut c, mut last) = (s.client(), 0);
+                let text: String = (0..16).map(|i| wire(&[if i % 3 == 1 { "get" } else { "incr" }, "n"])).collect();
+                for _ in 0..300 {
+                    c.0.get_mut().write_all(text.as_bytes()).unwrap();
+                    for i in 0..16 {
+                        let n: u64 = c.answer().unwrap().parse().unwrap();
+                        assert!(if i % 3 == 1 { n >= last } else { n > last }, "{n} after {last}");
+                        last = n;
+                    }
+                }
+            });
+        }
+    });
+    let n = (6 * 300 * (0..16).filter(|i| i % 3 != 1).count()).to_string();
+    assert_eq!(s.client().ask(&["get", "n"]), n);
+    s.crash();
+    assert_eq!(s.client().ask(&["get", "n"]), n);
 }

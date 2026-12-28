@@ -2,10 +2,12 @@
 use super::*;
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair, date_time_ymd};
 use rcgen::{PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_44, PKCS_ML_DSA_65, PKCS_ML_DSA_87, SignatureAlgorithm};
+use rustls::crypto::{SupportedKxGroup, aws_lc_rs::kx_group};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::version::{TLS12, TLS13};
 use rustls::{
-    ClientConfig, ClientConnection, NamedGroup, ProtocolVersion, RootCertStore, StreamOwned, SupportedProtocolVersion,
+    ClientConfig, ClientConnection, HandshakeKind, NamedGroup, ProtocolVersion, RootCertStore, StreamOwned,
+    SupportedProtocolVersion,
 };
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -75,10 +77,21 @@ impl Server {
     }
     /// A connection that is encrypted, of a client that trusts this signer and shows this certificate.
     pub(super) fn secret(&self, v: &'static SupportedProtocolVersion, ca: &Signer, mine: Option<&Pair>) -> Secret {
+        let mut groups = rustls::crypto::aws_lc_rs::default_provider().kx_groups;
+        groups.push(kx_group::MLKEM1024);
+        self.secret_with(v, ca, mine, groups)
+    }
+    fn secret_with(
+        &self,
+        v: &'static SupportedProtocolVersion,
+        ca: &Signer,
+        mine: Option<&Pair>,
+        groups: Vec<&'static dyn SupportedKxGroup>,
+    ) -> Secret {
         let mut roots = RootCertStore::empty();
         roots.add(ca.0.der().clone()).unwrap();
         let mut all = rustls::crypto::aws_lc_rs::default_provider();
-        all.kx_groups.push(rustls::crypto::aws_lc_rs::kx_group::MLKEM1024);
+        all.kx_groups = groups;
         // An old client does not name what came after it.
         all.cipher_suites.retain(|x| x.tls13().is_some() == (v.version == ProtocolVersion::TLSv1_3));
         let c = ClientConfig::builder_with_provider(Arc::new(all)).with_protocol_versions(&[v]).unwrap();
@@ -142,6 +155,33 @@ fn an_encrypted_connection_carries_everything() {
     c.write_all(b"PING\r\n").unwrap();
     assert!(!matches!(c.read(&mut [0; 9]), Ok(1..)));
     until("all are gone", || s.info("connected_clients") == "1");
+}
+
+/// A client that knows none of the newer groups sends its part of X25519 with the first message. That is enough: it
+/// need not begin again, and gets one ticket for the next time. One that knows only slow groups is served as well.
+#[test]
+fn an_older_client_is_served_at_once() {
+    use kx_group::*;
+    let ca = Signer::new();
+    let (s, me) = (Server::encrypted(&ca), ca.signs("me", 2099));
+    let come = |v, l: Vec<&'static dyn SupportedKxGroup>| {
+        let mut c = s.secret_with(v, &ca, Some(&me), l);
+        assert_eq!(c.ask(&["ping"]), "PONG");
+        let conn = &c.0.get_ref().conn;
+        let group = conn.negotiated_key_exchange_group().unwrap().name();
+        (group, conn.handshake_kind().unwrap() == HandshakeKind::Full, conn.tls13_tickets_received())
+    };
+    assert_eq!(come(&TLS13, vec![X25519, SECP256R1, SECP384R1]), (NamedGroup::X25519, true, 1));
+    assert_eq!(come(&TLS13, vec![SECP256R1, SECP384R1]), (NamedGroup::secp256r1, true, 1));
+    assert_eq!(come(&TLS13, vec![SECP384R1]), (NamedGroup::secp384r1, true, 1));
+    assert_eq!(come(&TLS13, vec![X25519, X25519MLKEM768]).0, NamedGroup::X25519MLKEM768);
+    assert_eq!(come(&TLS12, vec![X25519, SECP256R1, SECP384R1]).0, NamedGroup::X25519);
+    assert_eq!(come(&TLS12, vec![SECP384R1]).0, NamedGroup::secp384r1);
+    // Whoever wants the slow one first says so.
+    s.client().ask(&["config", "set", "tls-groups", "secp384r1:x25519"]);
+    assert_eq!(come(&TLS13, vec![X25519, SECP384R1]), (NamedGroup::secp384r1, false, 1));
+    s.client().ask(&["config", "set", "tls-groups", "x25519:secp384r1"]);
+    assert_eq!(come(&TLS13, vec![X25519, SECP384R1]), (NamedGroup::X25519, true, 1));
 }
 
 #[test]

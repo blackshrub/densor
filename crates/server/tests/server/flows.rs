@@ -304,3 +304,16 @@ fn a_long_pipeline_delays_only_its_sender() {
         }
     });
 }
+/// A limit for the output of clients counts a reply as a whole. Whoever asks for a longer one loses the connection.
+#[test]
+fn a_limit_counts_the_whole_reply() {
+    let s = Server::start(&[]);
+    s.client().ask(&["eval", "for i = 1, 20000 do redis.call('rpush', KEYS[1], 'item ' .. i) end return 1", "1", "l"]);
+    let all = || s.client().try_ask(&["lrange", "l", "0", "-1"]).map_or(0, |r| r.len());
+    let whole = all();
+    assert!(whole > 200_000);
+    for (limit, gets) in [("100000 0 0", 0), ("0 100000 1", whole), ("10mb 0 0", whole), ("0 0 0", whole)] {
+        s.client().ask(&["config", "set", "client-output-buffer-limit", &format!("normal {limit}")]);
+        assert_eq!(all(), gets, "{limit}");
+    }
+}

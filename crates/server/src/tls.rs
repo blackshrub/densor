@@ -8,7 +8,8 @@ use crate::server::srv;
 use crate::{clock, log, text};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{ClientConnectionData, UnbufferedClientConnection, verify_server_cert_signed_by_trust_anchor};
-use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs, verify_tls12_signature, verify_tls13_signature};
+use rustls::crypto::{ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, SupportedKxGroup, aws_lc_rs};
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer};
 use rustls::pki_types::{ServerName, UnixTime};
 use rustls::server::{
@@ -18,9 +19,10 @@ use rustls::server::{
 use rustls::sign::CertifiedKey;
 use rustls::unbuffered::{ConnectionState, EncodeError, EncryptError, UnbufferedStatus};
 use rustls::{
-    ClientConfig, DigitallySignedStruct, Error, RootCertStore, ServerConfig, SignatureScheme, SupportedCipherSuite,
-    SupportedProtocolVersion,
+    ClientConfig, DigitallySignedStruct, Error, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig,
+    SignatureScheme, SupportedCipherSuite, SupportedProtocolVersion,
 };
+use std::cell::Cell;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::fd::AsRawFd;
@@ -208,6 +210,7 @@ impl Session {
             End::Server(c) => walk(c, b, plain, say, m),
             End::Client(c) => walk(c, b, plain, say, m),
         };
+        KNOWS_FAST.set(false);
         self.broken = r.is_err();
         if !self.broken && !self.over {
             if alone {
@@ -530,7 +533,9 @@ fn load(c: &Config) -> Result<Keys, String> {
     let (roots, ca) = roots(&t("tls-ca-cert-file"), &t("tls-ca-cert-dir"))?;
     let wrong = |e: &dyn std::fmt::Display| format!("Failed to configure TLS: {e}");
 
-    let b = ServerConfig::builder_with_provider(provider.clone()).with_protocol_versions(&versions);
+    let mut serves = (*provider).clone();
+    let fast = put_last(&mut serves.kx_groups);
+    let b = ServerConfig::builder_with_provider(Arc::new(serves)).with_protocol_versions(&versions);
     let b = b.map_err(|e| wrong(&e))?;
     let b = if asks == "no" {
         b.with_no_client_auth()
@@ -542,11 +547,14 @@ fn load(c: &Config) -> Result<Keys, String> {
     let of = |k: &CertifiedKey| k.cert.first().and_then(|c| certs::about(c));
     let (about, about_alt, about_own) = (of(&main), alt.as_deref().and_then(of), own.as_deref().and_then(of));
     let mine = own.clone().unwrap_or(main.clone());
-    let mut server = b.with_cert_resolver(Arc::new(Choice { all: [Some(main), alt].into_iter().flatten().collect() }));
+    let all = [Some(main), alt].into_iter().flatten().collect();
+    let mut server = b.with_cert_resolver(Arc::new(Choice { all, fast }));
     server.ignore_client_order = c.on("tls-prefer-server-ciphers");
     if c.on("tls-session-caching") {
         server.session_storage = ServerSessionMemoryCache::new((c.num("tls-session-cache-size") as usize).min(1 << 20));
         server.ticketer = aws_lc_rs::Ticketer::new().map_err(|e| wrong(&e))?;
+        // A client gets a new one each time it comes back with it. Two are for browsers, which open several at once.
+        server.send_tls13_tickets = 1;
     } else {
         server.session_storage = Arc::new(NoServerSessionStorage {});
         server.send_tls13_tickets = 0;
@@ -660,12 +668,13 @@ fn provider(old: &str, new: &str, groups: &str) -> Result<CryptoProvider, String
         suites.extend(if some.is_empty() { offered } else { some });
     }
     p.cipher_suites = suites;
-    // Those that stand up to a quantum computer come first.
-    p.kx_groups = aws_lc_rs::ALL_KX_GROUPS.to_vec();
+    use aws_lc_rs::kx_group::*;
+    // Those that stand up to a quantum computer come first. Of the others X25519, see `Last`.
+    p.kx_groups =
+        vec![X25519MLKEM768, SECP256R1MLKEM768, SECP384R1MLKEM1024, X25519, SECP256R1, SECP384R1, MLKEM768, MLKEM1024];
     if !groups.trim().is_empty() {
         let mut some: Vec<&'static dyn SupportedKxGroup> = vec![];
         for w in groups.split([':', ',', ' ']).filter(|w| !w.is_empty()) {
-            use aws_lc_rs::kx_group::*;
             // A question mark says that it is fine when a group is not known.
             let (w, may) = w.strip_prefix('?').map_or((w, false), |w| (w, true));
             some.push(match w.to_ascii_lowercase().as_str() {
@@ -687,6 +696,38 @@ fn provider(old: &str, new: &str, groups: &str) -> Result<CryptoProvider, String
         p.kx_groups = some;
     }
     Ok(p)
+}
+thread_local! {
+    /// The client whose first message is looked at right now knows a group that comes before P-384 in our list.
+    static KNOWS_FAST: Cell<bool> = const { Cell::new(false) };
+}
+/// P-384 for those who know nothing before it. rustls takes it before X25519. But nearly every client has sent its part
+/// of X25519 with the first message, so it would have to begin again, and with a group that is much slower.
+#[derive(Debug)]
+struct Last;
+impl SupportedKxGroup for Last {
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
+        aws_lc_rs::kx_group::SECP384R1.start()
+    }
+    fn start_and_complete(&self, other: &[u8]) -> Result<CompletedKeyExchange, Error> {
+        aws_lc_rs::kx_group::SECP384R1.start_and_complete(other)
+    }
+    fn name(&self) -> NamedGroup {
+        NamedGroup::secp384r1
+    }
+    fn usable_for_version(&self, _: ProtocolVersion) -> bool {
+        !KNOWS_FAST.get()
+    }
+}
+/// Puts `Last` in the place of P-384 when a faster one comes before it, and tells which ones do.
+fn put_last(l: &mut [&'static dyn SupportedKxGroup]) -> Vec<NamedGroup> {
+    let Some(at) = l.iter().position(|g| g.name() == NamedGroup::secp384r1) else { return vec![] };
+    let fast = [NamedGroup::X25519, NamedGroup::secp256r1];
+    let before: Vec<_> = l[..at].iter().map(|g| g.name()).filter(|g| fast.contains(g)).collect();
+    if !before.is_empty() {
+        l[at] = &Last;
+    }
+    before
 }
 /// A certificate, those between it and the root, and its key.
 fn pair(p: &CryptoProvider, cert: &str, key: &str, pass: &str) -> Result<Arc<CertifiedKey>, String> {
@@ -750,13 +791,16 @@ fn roots(file: &str, dir: &str) -> Result<(Arc<RootCertStore>, Option<About>), S
     }
     Ok((Arc::new(store), first))
 }
-/// Offers the first certificate that the client can check.
+/// Offers the first certificate that the client can check. rustls asks for it before it chooses a group, so this also
+/// notes for `Last` what the client knows.
 #[derive(Debug)]
 struct Choice {
     all: Vec<Arc<CertifiedKey>>,
+    fast: Vec<NamedGroup>,
 }
 impl ResolvesServerCert for Choice {
     fn resolve(&self, h: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        KNOWS_FAST.set(h.named_groups().is_some_and(|l| l.iter().any(|g| self.fast.contains(g))));
         let fits = |k: &&Arc<CertifiedKey>| k.key.choose_scheme(h.signature_schemes()).is_some();
         self.all.iter().find(fits).or(self.all.first()).cloned()
     }

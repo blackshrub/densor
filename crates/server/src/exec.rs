@@ -138,6 +138,10 @@ pub struct Thread {
     pub open: bool,
     /// Only what does not take long, please.
     pub quick: bool,
+    /// The next request of the client that is served is for the same key.
+    pub again: bool,
+    /// The lock of a request like that, which stays for the next one: when it was taken, in ticks. 0 for none.
+    kept: u64,
 }
 thread_local! {
     static ID: Cell<usize> = const { Cell::new(usize::MAX) };
@@ -194,7 +198,27 @@ impl Thread {
             aside: false,
             open: false,
             quick: false,
+            again: false,
+            kept: 0,
         }
+    }
+    /// Gives back a lock that stayed for the next request.
+    #[inline(always)]
+    pub fn let_go(&mut self) {
+        if self.kept != 0 {
+            self.kept = 0;
+            srv().store.unlock_all(&self.locks, true, self.hides);
+            self.locks.clear();
+        }
+    }
+    /// Whether the lock may stay after a command that began at `start`: nothing is left to do that needs other locks, and
+    /// it was not taken long ago.
+    #[inline(always)]
+    fn may_keep(&self, start: u64) -> bool {
+        /// Microseconds.
+        const LONG: f64 = 10.0;
+        let nothing = self.ready.is_empty() && self.over.is_empty() && !self.settle && self.held.noted == 0;
+        nothing && (self.kept == 0 || (start.wrapping_sub(self.kept)) as f64 * srv().us_per_tick < LONG)
     }
     /// Start of a turn: reads the clock, unless that was less than a millisecond ago.
     pub fn sync_clock(&mut self) {
@@ -953,6 +977,7 @@ pub fn call(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     if cmd.has(flag::ONE) && me.flags & ODD == 0 && a.len() > 1 && usual {
         run::<true>(t, me, cmd, a)
     } else {
+        t.let_go();
         run::<false>(t, me, cmd, a)
     }
 }
@@ -975,7 +1000,10 @@ fn run<const ONE: bool>(t: &mut Thread, me: &mut Client, cmd: &'static Command, 
     // Inside a script or EXEC the locks are there already, or are not needed any more.
     let inside = nested && !t.alone();
     let several = !ONE && cmd.has(flag::EXEC | flag::SCRIPT);
-    let need = if ONE {
+    let kept = ONE && t.kept != 0;
+    let need = if kept {
+        Need::Writer
+    } else if ONE {
         t.locks.clear();
         if cmd.has(flag::WRITE) {
             t.locks.push((me.db as u32, sv.store.db(me.db).seg_of(t.key(&sv.store, a[1]).h) as u32));
@@ -990,7 +1018,11 @@ fn run<const ONE: bool>(t: &mut Thread, me: &mut Client, cmd: &'static Command, 
             n => n,
         }
     };
-    let hide = !ONE && (several || t.locks.len() > 1) || need == Need::Writer && sv.hides.load(Relaxed);
+    let hide = if kept {
+        t.hides
+    } else {
+        !ONE && (several || t.locks.len() > 1) || need == Need::Writer && sv.hides.load(Relaxed)
+    };
     if sv.group.on() && cmd.has(flag::LOOKS) {
         me.net.hold.touch(sv.group.era(), !sv.has(gate::REPLICA));
     }
@@ -1008,6 +1040,7 @@ fn run<const ONE: bool>(t: &mut Thread, me: &mut Client, cmd: &'static Command, 
     }
     match need {
         Need::Nothing => {}
+        _ if kept => {}
         Need::World => t.world = Some(sv.store.epochs.stop_world(t.id)),
         _ => {
             (t.writes, t.hides) = (need == Need::Writer, hide);
@@ -1071,7 +1104,11 @@ fn run<const ONE: bool>(t: &mut Thread, me: &mut Client, cmd: &'static Command, 
     let waits = block.map(|b| crate::interest::wait(t, me, cmd, a, *b));
     if !ONE && !nested && t.world.take().is_some() {
         t.locks.clear();
+    } else if ONE && t.again && need == Need::Writer && waits.is_none() && t.may_keep(start) {
+        // Others do not get the lock between two requests for one key. They would only hand it back and forth.
+        t.kept = if kept { t.kept } else { start };
     } else if matches!(need, Need::Shared | Need::Writer) && !t.locks.is_empty() {
+        t.kept = 0;
         sv.store.unlock_all(&t.locks, need == Need::Writer, hide);
         if t.held.noted > 0 {
             t.held.clear(&mut t.locks);
@@ -1273,6 +1310,7 @@ pub fn request(t: &mut Thread, me: &mut Client, cmd: Option<&'static Command>, a
     }
     // Administrative commands always go there: the audit file has to see them.
     if gated(me, sv) || t.aside || cmd.has(flag::PROTECTED | flag::ADMIN) {
+        t.let_go();
         if !crate::gate::pass(t, me, cmd, a) {
             return;
         }
