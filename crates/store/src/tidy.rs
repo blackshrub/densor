@@ -1050,6 +1050,10 @@ impl Store {
             some.sort_unstable();
             next = next.max(some.get(some.len() / 20).copied().unwrap_or(next).min(now + LATE));
         }
+        if m.closed.load(Relaxed) == 0 {
+            // Its thread may have added a record in this moment, and neither of the two saw the other.
+            next = next.min(now + LATE);
+        }
         m.min_exp.fetch_min(next, SeqCst);
         self.unclaim(b);
     }

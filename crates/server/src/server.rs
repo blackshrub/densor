@@ -522,6 +522,9 @@ impl Server {
     /// The store removes keys whose time is over by itself, but not on a replica, not while clients are paused, and not
     /// before everything is loaded: what follows may give a key more time.
     pub fn look_at_expiry(&self) {
+        // Of two that change something at once the last one sees both.
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap();
         let off = self.passive_expire.load(SeqCst) || self.has(gate::REPLICA | gate::PAUSED | gate::LOADING);
         self.store.tidy.passive.store(off, SeqCst);
     }
