@@ -15,6 +15,7 @@ mod crash;
 mod crew;
 mod cron;
 mod digits;
+mod entries;
 mod evict;
 mod exec;
 mod failover;

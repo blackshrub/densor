@@ -463,6 +463,9 @@ pub struct Bell {
     who: Mutex<Option<std::thread::Thread>>,
 }
 impl Bell {
+    pub const fn new() -> Bell {
+        Bell { sleeps: AtomicBool::new(false), who: Mutex::new(None) }
+    }
     /// Rings when the thread sleeps. Call it after the news is there.
     #[inline]
     pub fn ring(&self) {

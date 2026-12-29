@@ -318,6 +318,8 @@ pub enum Why {
     Password,
     /// MIGRATE: another thread hands keys over.
     Move,
+    /// Reads the change stream: another thread finds the entries.
+    Changes,
 }
 
 /// A value that may be looked at next to others, while the locks of the command are held.
@@ -1315,6 +1317,25 @@ fn serve_one(t: &mut Thread, w: &Arc<Waiter>) -> Option<bool> {
     }
     crate::tracking::served(t, w, done);
     Some(done)
+}
+
+/// The same on a thread for one kind of work, which is in no turn and has claimed the client. False: it waits again.
+pub fn serve_here(t: &mut Thread, w: &Arc<Waiter>) -> bool {
+    let e = &srv().store.epochs;
+    e.enter(t.id);
+    t.sync_clock();
+    let done = serve_one(t, w) == Some(true);
+    if done {
+        w.finish();
+    } else {
+        while !w.release() {}
+    }
+    serve(t);
+    e.leave(t.id);
+    if std::mem::take(&mut t.pushed) {
+        crate::repl::wake();
+    }
+    done
 }
 
 /// Entry for requests of clients. `cmd` is known when the caller looked it up already.

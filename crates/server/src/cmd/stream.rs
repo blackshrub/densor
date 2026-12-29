@@ -1,6 +1,7 @@
 //! Streams and their consumer groups.
 use super::admin::{help_lines, no_sub};
 use super::{List, is};
+use crate::changes::{self, Ask, Part};
 use crate::client::state;
 use crate::config;
 use crate::exec::{Args, Ctx, Fail, NO_KEY, NOT_INT, Nil, Res, SYNTAX, Why, wrong_arity};
@@ -510,6 +511,16 @@ fn xrange(c: &mut Ctx, a: Args, back: bool) -> Res {
         };
         i += 2;
     }
+    if let Some(pattern) = changes::of(c, a[1]).filter(|_| most != 0) {
+        changes::allowed(c, a, &pattern)?;
+        let part = if back { Part::Back(lo, hi) } else { Part::On(lo.prev().unwrap_or(lo), hi) };
+        let ask = Ask { db: c.me.db as u32, pattern, part, most, all: true, wait: None };
+        if let Some(f) = changes::find(c, ask)? {
+            c.out.array(f.ids.len());
+            c.out.raw(&f.b);
+        }
+        return Ok(());
+    }
     c.stream(a[1], |o, s| {
         let Some(s) = s else { return o.array(0) };
         if most == 0 {
@@ -606,8 +617,63 @@ fn section(o: &mut Out, key: &[u8], f: impl FnOnce(&mut Out) -> Option<usize>) -
 fn close_sections(o: &mut Out, at: usize, n: usize) {
     o.close(at, |o| if o.v3 { o.map(n) } else { o.array(n) })
 }
+/// XREAD of the change stream, which another thread reads.
+fn xread_changes(c: &mut Ctx, a: Args, r: &Read, pattern: Option<Vec<u8>>) -> Res {
+    if r.keys.len() > 1 {
+        return Err("ERR a change stream is read by itself, without other keys".into());
+    }
+    changes::allowed(c, a, &pattern)?;
+    let most = if r.count == 0 { usize::MAX } else { r.count };
+    let wait = r.until.map(|u| if u == 0 { 0 } else { (u - c.now).max(1) });
+    let db = c.me.db as u32;
+    let ask = |pattern, part, most, wait| Ask { db, pattern, part, most, all: false, wait };
+    let (now, last) = (changes::end(), ask(pattern.clone(), Part::Back(Id::ZERO, Id::MAX), 1, None));
+    let ask = |from| ask(pattern, Part::On(from, Id::MAX), most, wait);
+    let (ask, from) = match r.ids[0] {
+        b"$" => (ask(now), Some(now)),
+        b"+" => match changes::find(c, last)? {
+            Some(f) if f.ids.is_empty() => (ask(now), Some(now)),
+            Some(f) => {
+                let at = c.out.at();
+                section(&mut c.out, r.keys[0], |o| {
+                    o.raw(&f.b);
+                    Some(1)
+                });
+                close_sections(&mut c.out, at, 1);
+                return Ok(());
+            }
+            None => return Ok(()),
+        },
+        b">" => return Err(ONLY_GROUPS),
+        b => (ask(id(b)?), None),
+    };
+    if let Some(f) = changes::find(c, ask)? {
+        if f.ids.is_empty() {
+            c.out.nil_array();
+            return Ok(());
+        }
+        let at = c.out.at();
+        section(&mut c.out, r.keys[0], |o| {
+            o.raw(&f.b);
+            Some(f.ids.len())
+        });
+        close_sections(&mut c.out, at, 1);
+    } else if let (Some(from), Some(b)) = (from, &mut c.block) {
+        // Changes from now on count, however late the command runs again.
+        let mut v: Vec<Vec<u8>> = a.iter().map(|b| b.to_vec()).collect();
+        v[r.at] = id_text(from);
+        b.args = Some(v);
+    }
+    Ok(())
+}
+const ONLY_GROUPS: Fail = Fail(Cow::Borrowed(
+    "ERR The > ID can be specified only when calling XREADGROUP using the GROUP <group> <consumer> option.",
+));
 fn xread(c: &mut Ctx, a: Args) -> Res {
     let r = read_options(c, a, false)?;
+    if let Some(pattern) = r.keys.iter().find_map(|k| changes::of(c, k)) {
+        return xread_changes(c, a, &r, pattern);
+    }
     let mut from = vec![];
     for (k, b) in r.keys.iter().zip(r.ids) {
         let last = c.stream(k, |_, s| {
@@ -625,11 +691,7 @@ fn xread(c: &mut Ctx, a: Args) -> Res {
         })?;
         from.push(match *b {
             b"$" | b"+" => last.unwrap_or(Id::ZERO),
-            b">" => {
-                return Err("ERR The > ID can be specified only when calling XREADGROUP using the GROUP <group> \
-                            <consumer> option."
-                    .into());
-            }
+            b">" => return Err(ONLY_GROUPS),
             b => id(b)?,
         });
     }

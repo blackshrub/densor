@@ -179,6 +179,10 @@ fn work() {
     repl::cron();
     sv.tracking.rest();
     memory::purge_loose();
+    static SECOND: AtomicU64 = AtomicU64::new(0);
+    if SECOND.swap(now / 1000, Relaxed) != now / 1000 {
+        crate::changes::forget();
+    }
 }
 /// Takes new connections. Waits for them, or for a call to look around, at most this long.
 fn look(ms: i32) {

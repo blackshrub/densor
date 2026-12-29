@@ -313,6 +313,7 @@ pub fn settle(me: &mut Client, w: Arc<Waiter>) {
             Why::End(e) => crate::cron::end(e, Some(&w)),
             Why::Copies(..) => crate::repl::waits(&w),
             Why::Move => crate::migrate::begin(&w),
+            Why::Changes => crate::changes::begin(&w),
             Why::Free(_) => crate::evict::waits(&w),
             _ => {}
         }

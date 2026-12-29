@@ -59,3 +59,78 @@ fn files_that_stay_for_the_stream_survive_a_restart() {
     s.crash();
     assert_eq!(s.client().ask(&["dbsize"]), "1502");
 }
+/// What the entries say, without their IDs.
+fn read(c: &mut Client, words: &[&str]) -> Vec<String> {
+    let all = c.ask(words);
+    let mut v = vec![];
+    for part in all.split(" command ").skip(1) {
+        // The ID of the next entry is at the end.
+        let words: Vec<&str> = part.split(' ').collect();
+        let has_id = |w: &&str| w.split_once('-').is_some_and(|(a, b)| (a.len(), b.is_empty()) == (13, false));
+        let n = words.len() - words.last().is_some_and(has_id) as usize;
+        v.push(words[..n].join(" "));
+    }
+    v
+}
+#[test]
+fn changes_are_read_as_a_stream() {
+    let mut s = Server::start(&["--change-stream", "changes"]);
+    let mut c = s.client();
+    assert_eq!(c.ask(&["set", "a:1", "x"]), "OK");
+    assert_eq!(c.ask(&["mset", "a:2", "y", "b:1", "z"]), "OK");
+    assert_eq!(c.ask(&["del", "a:1", "b:1"]), "2");
+    assert_eq!(c.ask(&["incr", "n"]), "1");
+    let all =
+        ["set key a:1 arg1 x", "set key a:2 arg1 y", "set key b:1 arg1 z", "del key a:1", "del key b:1", "incr key n"];
+    assert_eq!(read(&mut c, &["xrange", "changes", "-", "+"]), all);
+    let back: Vec<&str> = all.iter().rev().copied().collect();
+    assert_eq!(read(&mut c, &["xrevrange", "changes", "+", "-"]), back);
+    assert_eq!(read(&mut c, &["xrevrange", "changes", "+", "-", "count", "2"]), back[..2]);
+    assert_eq!(read(&mut c, &["xread", "count", "3", "streams", "changes", "0"]), all[..3]);
+    assert_eq!(read(&mut c, &["xread", "streams", "changes:b:*", "0"]), [all[2], all[4]]);
+    // Reading changes nothing, and other databases have changes of their own.
+    assert_eq!(c.ask(&["select", "1"]), "OK");
+    assert!(read(&mut c, &["xrange", "changes", "-", "+"]).is_empty());
+    assert_eq!(c.ask(&["select", "0"]), "OK");
+    assert_eq!(read(&mut c, &["xread", "streams", "changes", "+"]), ["incr key n"]);
+    assert_eq!(c.ask(&["xread", "block", "20", "streams", "changes", "$"]), "(nil)");
+    assert!(c.ask(&["xrange", "changes", "1-1", "+"]).contains("the change stream begins at"));
+
+    // Whoever waits gets the next change that fits, and a transaction as a whole.
+    let mut waits = s.client();
+    assert!(waits.send(&["xread", "block", "0", "streams", "changes:t*", "$"]));
+    until("it waits", || s.info("blocked_clients") == "1");
+    for words in [&["multi"][..], &["set", "other", "1"], &["set", "t1", "1"], &["set", "t2", "2"], &["exec"]] {
+        c.ask(words);
+    }
+    let got = waits.answer().unwrap();
+    assert!(got.contains("key t1 arg1 1") && got.contains("key t2 arg1 2") && !got.contains("other"), "{got}");
+
+    // A client that goes away while it waits leaves nothing behind.
+    let mut gone = s.client();
+    assert!(gone.send(&["xread", "block", "0", "streams", "changes", "$"]));
+    until("it waits", || s.info("blocked_clients") == "1");
+    drop(gone);
+    until("it is gone", || s.info("blocked_clients") == "0");
+    assert_eq!(c.ask(&["ping"]), "PONG");
+}
+/// The IDs of entries stay after a restart, and a reader goes on where it was.
+#[test]
+fn readers_go_on_after_a_restart() {
+    let mut s = Server::start(&["--appendonly", "yes", "--change-stream", "changes"]);
+    let mut c = s.client();
+    for i in 0..300 {
+        assert_eq!(c.ask(&["set", &format!("k{i}"), &"v".repeat(3000)]), "OK");
+        if i == 150 {
+            rewrite(&s);
+        }
+    }
+    let before = c.ask(&["xrange", "changes", "-", "+"]);
+    let id = before.split(' ').next().unwrap().to_string();
+    s.crash();
+    let mut c = s.client();
+    until("the older files are known", || c.ask(&["xrange", "changes", "-", "+"]) == before);
+    assert_eq!(c.ask(&["set", "new", "1"]), "OK");
+    let after = read(&mut c, &["xread", "streams", "changes", &id]);
+    assert_eq!((after.len(), after.last().unwrap().as_str()), (300, "set key new arg1 1"));
+}
