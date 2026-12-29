@@ -3,6 +3,7 @@
 Run from the repository root with Python 3.11+, the same native toolchain and a
 default Cargo configuration. Prepare the offline cache with cargo fetch --locked.
 """
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -104,7 +105,7 @@ def inventory(root, ids, binary, commit, env):
             "dependencies": [{"ref": ref, "dependsOn": sorted(graph[ref])} for ref in sorted(graph)]}
 
 
-def build(root, commit, epoch, out):
+def build(root, commit, epoch, jobs):
     archive = root / "source.tar"
     subprocess.run(["git", "archive", "-o", archive, commit, "Cargo.toml", "Cargo.lock", "crates", "bench"], check=True)
     subprocess.run(["tar", "-xf", archive], cwd=root, check=True)
@@ -114,12 +115,13 @@ def build(root, commit, epoch, out):
     rust = "\x1f".join(f"--remap-path-prefix={a}={b}" for a, b in mappings)
     native = " ".join(f"-ffile-prefix-map={a}={b}" for a, b in mappings)
     env = dict(os.environ, SOURCE_DATE_EPOCH=epoch, TZ="UTC", LC_ALL="C", CARGO_TARGET_DIR=str(root / "target"),
-               CARGO_INCREMENTAL="0", CARGO_ENCODED_RUSTFLAGS=rust, CFLAGS=native, CXXFLAGS=native)
+               CARGO_BUILD_JOBS=str(jobs), CARGO_INCREMENTAL="0", CARGO_ENCODED_RUSTFLAGS=rust, CFLAGS=native, CXXFLAGS=native)
     result = run("cargo", "build", "--frozen", "--release", "-p", "densor-server", "--bin", "densor-server",
                  "--message-format=json-render-diagnostics", cwd=root, env=env)
     ids = {m["package_id"] for m in map(json.loads, result.splitlines()) if m["reason"] == "compiler-artifact"}
     binary = root / "target/release/densor-server"
     data = inventory(root, ids, binary, commit, env)
+    out = root / "artifacts"
     out.mkdir()
     shutil.copy(binary, out / binary.name)
     bom = out / "densor-server.cdx.json"
@@ -135,13 +137,18 @@ def reproduce(out):
     parent = os.getenv("CARGO_TARGET_DIR")
     if parent:
         Path(parent).mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=parent) as temp:
-        root = Path(temp).resolve()
-        sums = build(root, commit, epoch, root / "artifacts")
-    with tempfile.TemporaryDirectory(dir=parent) as temp:
-        root = Path(temp).resolve()
-        artifacts = root / "artifacts"
-        other = build(root, commit, epoch, artifacts)
+    available = len(os.sched_getaffinity(0))
+    configured = os.getenv("CARGO_BUILD_JOBS", "default")
+    jobs = available if configured == "default" else int(configured)
+    if jobs < 0:
+        jobs = max(1, available + jobs)
+    # Both builds together respect the job limit, including a serial build on one core.
+    with (tempfile.TemporaryDirectory(dir=parent) as first, tempfile.TemporaryDirectory(dir=parent) as second,
+          ThreadPoolExecutor(max_workers=min(2, jobs)) as pool):
+        builds = [pool.submit(build, Path(folder).resolve(), commit, epoch, max(1, jobs // 2))
+                  for folder in (first, second)]
+        sums, other = (task.result() for task in builds)
+        artifacts = Path(second) / "artifacts"
         if sums != other:
             raise SystemExit(f"Builds differ\n{sums}{other}")
         (artifacts / "SHA256SUMS").write_text(sums)
