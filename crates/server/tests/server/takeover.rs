@@ -457,14 +457,21 @@ impl Doors {
             if keys.iter().any(|k| densor_store::db::slot(k.as_bytes()) != slot) {
                 return Some(b"-CROSSSLOT Keys in request don't hash to the same slot\r\n".into());
             }
-            let mut there = 0;
-            for k in &keys {
-                there += (back.try_ask(&["exists", k])? == "1") as usize;
-            }
             let (first, next) = (has[slot as usize], goes.get(&slot).copied());
             match (first == me, next) {
-                (true, Some(n)) if there == 0 => return Some(format!("-ASK {slot} {}\r\n", self.place(n)).into()),
-                (true, Some(_)) if there < keys.len() => return Some(b"-TRYAGAIN Some keys are gone\r\n".into()),
+                (true, Some(n)) => {
+                    // Only a migrating slot needs a lookup while the cluster map is locked.
+                    let mut there = 0;
+                    for k in &keys {
+                        there += (back.try_ask(&["exists", k])? == "1") as usize;
+                    }
+                    if there == 0 {
+                        return Some(format!("-ASK {slot} {}\r\n", self.place(n)).into());
+                    }
+                    if there < keys.len() {
+                        return Some(b"-TRYAGAIN Some keys are gone\r\n".into());
+                    }
+                }
                 (true, _) => {}
                 (false, Some(n)) if n == me && asking => {}
                 _ => return Some(format!("-MOVED {slot} {}\r\n", self.place(first)).into()),
