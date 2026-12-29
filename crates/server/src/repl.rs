@@ -659,16 +659,17 @@ pub fn gone(c: &mut Client) {
     if let Some(x) = r.reader.get() {
         sv.feed.end_reader(x);
     }
+    log::note(&format!("Connection with replica {} lost.", r.name()));
+    // Before it leaves the list: who sees that it is gone may come for the next copy at once.
+    if r.silent && !r.copy_only && was == ONLINE && !r.old {
+        older_files(&r);
+    }
     {
         let mut l = sv.repl.list.lock().unwrap();
         l.retain(|x| !Arc::ptr_eq(x, &r));
         if l.is_empty() {
             sv.repl.lonely.store(clock::now_ms(), SeqCst);
         }
-    }
-    log::note(&format!("Connection with replica {} lost.", r.name()));
-    if r.silent && !r.copy_only && was == ONLINE && !r.old {
-        older_files(&r);
     }
     look_at_good();
 }

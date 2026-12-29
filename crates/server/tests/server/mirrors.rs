@@ -500,6 +500,8 @@ fn a_server_with_a_mirror_becomes_a_group() {
     let mut g = Three([s].into_iter().chain(ports[1..].iter().map(new)).collect());
     let mut l = g.leader(|_| true);
     assert_eq!(l, 0, "only this one has data");
+    // A leader that ends before it looked at the mirror leaves nobody who knows it: the next one would not touch it.
+    arrived(&g.0[l]);
     whole(&g);
     changes(&mut g, false, |g| {
         sleep(Duration::from_millis(200));
