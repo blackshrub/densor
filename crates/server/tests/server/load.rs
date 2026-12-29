@@ -46,7 +46,12 @@ fn all_there(s: &Server) {
 /// What the server wrote about its last start with a file.
 fn told(s: &Server) -> String {
     all_there(s);
-    let log = std::fs::read_to_string(s.dir.join("log")).unwrap();
+    // Instant start clears its active flag before writing the final two lines.
+    let mut log = String::new();
+    until("the load summary is in the log", || {
+        log = std::fs::read_to_string(s.dir.join("log")).unwrap();
+        log.contains("DB loaded from disk")
+    });
     let line = log.lines().rfind(|l| l.contains("Done loading RDB")).unwrap_or_default();
     line.split_once("keys loaded: ").unwrap_or_default().1.into()
 }
