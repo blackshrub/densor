@@ -245,10 +245,12 @@ mod tests {
         let big = format!("*2\r\n$3\r\nDEL\r\n${LONG}\r\n{}\r\n", "x".repeat(LONG as usize));
         let (multi, exec) = ("*1\r\n$5\r\nMULTI\r\n", "*1\r\n$4\r\nEXEC\r\n");
         let gone = "*2\r\n$4\r\nPING\r\n$14\r\ndensor-expired\r\n";
-        let s = format!("{multi}{big}{del}{exec}{del}{big}{gone}{del}{del}");
+        // So long that only the PING behind it makes the way long enough.
+        let near = format!("*2\r\n$3\r\nDEL\r\n${}\r\n{}\r\n", LONG - 60, "x".repeat(LONG as usize - 60));
+        let s = format!("{multi}{big}{del}{exec}{del}{near}{gone}{del}{del}");
         let e = write("e", &format!("{select}#ID:{id}:50\r\n#TIME:9\r\n{s}")).unwrap();
         let place = |n: usize| 50 + n as u64;
-        let (one, two) = (multi.len() + big.len() + del.len() + exec.len(), del.len() + big.len());
+        let (one, two) = (multi.len() + big.len() + del.len() + exec.len(), del.len() + near.len());
         let two = one + two + gone.len() + del.len();
         assert_eq!(e.points, [50, place(one), place(two)].map(|at| Point { at, ms: 9, db: 3 }));
         // A file with another place in the middle has only what follows.

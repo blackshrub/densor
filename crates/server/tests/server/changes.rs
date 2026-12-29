@@ -328,6 +328,11 @@ fn some_changes(i: usize, c: &mut Client) {
     c.ask(&["exec"]);
     c.ask(&["del", &format!("{key}:big"), "nothing"]);
 }
+/// Waits until the log of a replica has its base. What came between the copy and that is only in memory.
+fn logs_all(replica: &Server) {
+    let says = "Changes are safe in the append-only log from now on";
+    until("its log is whole", || std::fs::read_to_string(replica.dir.join("log")).unwrap().contains(says));
+}
 /// A change has the same ID on every server, also when a replica came late, was gone for a while, or began again.
 #[test]
 fn replicas_show_the_same_changes() {
@@ -337,26 +342,28 @@ fn replicas_show_the_same_changes() {
     let mut r = meanwhile(&s, some_changes, || {
         let r = Server::start(&[&on[..], &["--replicaof", &to]].concat());
         until("it follows", || r.info("master_link_status") == "up");
-        until("it has some changes", || all(&r, "-").len() > 1 << 20);
+        logs_all(&r);
         r
     });
     follows(&r, &s);
-    let from = first(&r);
-    let was = all(&s, &from);
-    assert!(was.len() > 1 << 20 && all(&r, "-") == was, "the copy shows something else");
+    assert!(all(&r, "-") == all(&s, &first(&r)), "the copy shows something else");
+    let last = s.client().ask(&["xrevrange", "changes", "+", "-", "count", "1"]);
+    let from = last.split(' ').next().unwrap();
+    meanwhile(&s, some_changes, || until("there are more changes", || all(&r, from).len() > 1 << 20));
+    let was = all(&s, from);
 
     // It goes on with a part of the stream, and what it has from before the crash is still there.
     meanwhile(&s, some_changes, || r.crash());
     follows(&r, &s);
-    let now = all(&s, &from);
+    let now = all(&s, from);
     assert!(now.len() > was.len());
-    until("the older files are known", || first(&r) == from);
-    assert!(all(&r, "-") == now, "after a crash the replica shows something else");
+    until("the older files are known", || !all(&r, from).contains("begins at"));
+    assert!(all(&r, from) == now, "after a crash the replica shows something else");
     // A new base of the log is no change, and the places stay the same.
     rewrite(&r);
     s.client().ask(&["set", "last", "1"]);
     follows(&r, &s);
-    assert!(all(&r, "-") == all(&s, &from));
+    assert!(all(&r, from) == all(&s, from));
 }
 /// Consumers go on at the server that takes over: nothing is missing, nothing comes twice.
 #[test]
@@ -397,6 +404,7 @@ fn changes_of_a_primary_without_marks() {
     let to = format!("127.0.0.1 {}", s.port);
     let mut r = Server::start(&["--appendonly", "yes", "--change-stream", "changes", "--replicaof", &to]);
     until("it follows", || r.info("master_link_status") == "up");
+    logs_all(&r);
     let mut c = s.client();
     (0..1500).for_each(|i| assert_eq!(c.ask(&["set", &format!("k{i}"), &"v".repeat(2000)]), "OK"));
     follows(&r, &s);
@@ -432,6 +440,13 @@ fn a_group_shows_only_what_stays() {
     };
     let others: Vec<usize> = (0..3).filter(|i| *i != l).collect();
     others.iter().for_each(|i| signal(*i, "-STOP"));
+    // The signal comes to one thread after the other.
+    let stands = |i: &usize| {
+        let all = std::fs::read_dir(format!("/proc/{}/task", g.0[*i].p.id())).unwrap();
+        all.map(|t| std::fs::read_to_string(t.unwrap().path().join("stat")).unwrap())
+            .all(|s| s.rsplit_once(')').unwrap().1.starts_with(" T"))
+    };
+    until("they stand still", || others.iter().all(stands));
     c.send(&["set", "alone", "1"]);
     let start = Instant::now();
     while start.elapsed() < Duration::from_millis(1500) {
@@ -515,4 +530,33 @@ fn info_about_the_stream_and_its_groups() {
     let mut c = s.client();
     assert_eq!(c.ask(&["config", "set", "change-stream", ""]), "OK");
     assert_eq!(s.info("change_stream"), "");
+}
+/// What memory has no more comes from the file that is being written, between the checksums in it, and one change can be
+/// larger than everything that is read at a time.
+#[test]
+fn older_changes_come_from_the_file_that_is_written() {
+    let s = Server::start(&["--appendonly", "yes", "--change-stream", "changes"]);
+    let mut c = s.client();
+    let value = |i: usize| format!("{i}:{}", "v".repeat(60_000 + i));
+    let big = "b".repeat(20 << 20);
+    for i in 0..500 {
+        assert_eq!(c.ask(&["set", "k", &value(i)]), "OK");
+        if i == 250 {
+            assert_eq!(c.ask(&["set", "big", &big]), "OK");
+        }
+    }
+    until("checksums are in the file", || {
+        files(&s).len() == 1 && files(&s).values().all(|b| b.windows(5).filter(|w| *w == b"#SUM:").count() > 1)
+    });
+    let (mut from, mut all) = ("0".to_string(), vec![]);
+    loop {
+        let l = entries(&c.ask(&["xread", "count", "70", "streams", "changes", &from]));
+        let Some(last) = l.last() else { break };
+        from = last.0.clone();
+        all.extend(l.into_iter().map(|e| e.1));
+    }
+    let mut should: Vec<String> = (0..500).map(|i| format!("command set key k arg1 {}", value(i))).collect();
+    should.insert(251, format!("command set key big arg1 {big}"));
+    assert_eq!(all.len(), should.len());
+    assert!(all.iter().zip(&should).all(|(a, b)| a == b), "an entry says something else");
 }

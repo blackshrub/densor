@@ -76,7 +76,8 @@ fn both_formats_say_the_same() {
     assert_eq!(names(&old), names(&new));
     for (k, v) in [
         ("redis_up", 1.0),
-        ("redis_db_keys{db=\"db0\"}", 2.0),
+        // The group of the stream has a key too.
+        ("redis_db_keys{db=\"db0\"}", 3.0),
         ("redis_db_keys_expiring{db=\"db0\"}", 1.0),
         ("redis_commands_total{cmd=\"set\"}", 2.0),
         ("redis_commands_failed_calls_total{cmd=\"lpush\"}", 1.0),
