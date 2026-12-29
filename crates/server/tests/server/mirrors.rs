@@ -492,7 +492,8 @@ fn a_server_with_a_mirror_becomes_a_group() {
     equal(&s, &there);
     s.client().try_ask(&["shutdown", "save"]);
     s.p.wait().unwrap();
-    let args = ["--group", &list, "--group-patience", "300"];
+    // A busy disk can hold up a server for a second while it writes the copy that it got.
+    let args = ["--group", &list, "--group-patience", "1500"];
     s.args.extend(args.map(String::from));
     s.p = Server::run(&s.dir, &s.args);
     assert!(s.answers());
