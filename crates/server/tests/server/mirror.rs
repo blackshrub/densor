@@ -593,11 +593,15 @@ fn one_command_gives_the_data_back() {
     let mut waits = s.client();
     waits.send(&["blpop", "nothing", "0"]);
     let last: [AtomicU64; 8] = Default::default();
+    let refused: [AtomicBool; 8] = Default::default();
     let count = |i: usize, c: &mut Client| {
         let a = c.ask(&["incr", &format!("count:{i}")]);
         match a.parse() {
             Ok(n) => last[i].store(n, SeqCst),
-            Err(_) => assert!(a.starts_with(AWAY), "{a}"),
+            Err(_) => {
+                assert!(a.starts_with(AWAY), "{a}");
+                refused[i].store(true, SeqCst);
+            }
         }
     };
     arrived(&s);
@@ -607,9 +611,11 @@ fn one_command_gives_the_data_back() {
     }
     meanwhile(&s, count, || {
         sleep(Duration::from_millis(100));
+        until("all writers have confirmed changes", || last.iter().all(|n| n.load(SeqCst) > 10));
         assert_eq!(give_back(&s, there.port, &["timeout", "10000"]), "OK");
         is_back(&s);
         sleep(Duration::from_millis(50));
+        until("the old server refuses every writer", || refused.iter().all(|r| r.load(SeqCst)));
     });
     for (i, n) in last.iter().enumerate() {
         let n = n.load(SeqCst);
