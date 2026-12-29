@@ -362,6 +362,9 @@ fn run(c: config::Config) {
             quiet = if more { 0 } else { quiet + 1 };
             if quiet == 20 {
                 densor_store::pack::rest();
+                sv.store.epochs.enter(t.l.id);
+                sv.store.rest(&t.l);
+                sv.store.epochs.leave(t.l.id);
             }
             if !more {
                 sv.store.tidy.rest(std::time::Duration::from_millis(50));

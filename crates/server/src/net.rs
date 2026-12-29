@@ -13,7 +13,7 @@ use crate::tracking::letter;
 use crate::{clock, config, feed, idle, log, memcached_binary, memory, repl, text};
 use densor_store::db::give_back;
 use densor_store::epoch::{self, Pause};
-use densor_store::index::{Bucket, prefetch};
+use densor_store::index::prefetch;
 use densor_store::steps;
 use densor_store::tidy::{self, Help};
 use std::cell::{Cell, RefCell, RefMut};
@@ -172,7 +172,6 @@ struct Request {
     cmd: Option<&'static Command>,
     /// Of its first key, or 0.
     hash: u64,
-    bucket: Option<&'static Bucket>,
 }
 #[derive(Default)]
 struct Slot {
@@ -322,6 +321,9 @@ pub struct Worker {
     kinds: idle::Kinds,
     /// So many clients left only a record since memory went back for that.
     shelved: usize,
+    /// Bytes from clients until the last look at all of them, and whether there were hardly any since the one before.
+    came: u64,
+    silent: bool,
     turns: u64,
     /// When the turn began, in ticks, and how many of them a reply may wait.
     began: u64,
@@ -524,6 +526,8 @@ impl Worker {
             next: usize::MAX,
             kinds: Default::default(),
             shelved: 0,
+            came: 0,
+            silent: true,
             turns: 0,
             began: 0,
             patience: (clock::rate() * PATIENCE) as u64,
@@ -1831,7 +1835,7 @@ impl Worker {
                 let from = args.len() as u32;
                 match resp::request(data, next, &mut args, &lim, |a, b| &data[a..b]) {
                     Parsed::Done(end) => {
-                        batch.push(Request { from, to: args.len() as u32, end, cmd: None, hash: 0, bucket: None });
+                        batch.push(Request { from, to: args.len() as u32, end, cmd: None, hash: 0 });
                         next = end;
                     }
                     p => {
@@ -2163,10 +2167,10 @@ impl Worker {
         }
         if batch.len() > 1 {
             for r in batch.iter_mut().filter(|r| r.hash != 0) {
-                r.bucket = Some(db.seg(r.hash).prefetch_bucket(r.hash));
+                db.seg(r.hash).prefetch(r.hash);
             }
-            for r in batch.iter() {
-                r.bucket.inspect(|b| b.prefetch_record(&sv.store.arena, r.hash));
+            for r in batch.iter().filter(|r| r.hash != 0) {
+                db.seg(r.hash).prefetch_record(&sv.store.arena, r.hash);
             }
         }
     }
@@ -2616,11 +2620,19 @@ impl Worker {
             }
         }
         self.next = if to == all { usize::MAX } else { to };
-        // Many of them left room behind.
-        if to == all && quiet && self.shelved >= 64 {
-            self.shelved = 0;
-            self.kinds.forget();
-            memory::loosen();
+        if to == all {
+            // Many of them left room behind, or nobody has work for this thread any more.
+            let came = srv().stats[self.t.id].net_in.get();
+            let silent = came.abs_diff(self.came) < 4096;
+            if silent && !self.silent {
+                srv().store.rest(&self.t.l);
+            }
+            if silent && !self.silent || quiet && self.shelved >= 64 {
+                self.shelved = 0;
+                self.kinds.forget();
+                memory::loosen();
+            }
+            (self.came, self.silent) = (came, silent);
         }
     }
     /// Leaves only a record of a client that is silent, or gives it back.

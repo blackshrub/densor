@@ -258,7 +258,7 @@ impl Store {
             let from = p.keys.len();
             r.put_key(&mut p.keys);
             let h = self.key(&p.keys[from..]).h;
-            db.seg(h).prefetch_bucket(h);
+            db.seg(h).prefetch(h);
             p.list.push(Pick { db: id, h, loc, key: (from, p.keys.len()), unless });
         }
         if at < end {

@@ -418,7 +418,7 @@ impl Walk {
                     let from = self.keys.len();
                     r.put_key(&mut self.keys);
                     let h = s.key(&self.keys[from..]).h;
-                    db.seg(h).prefetch_bucket(h);
+                    db.seg(h).prefetch(h);
                     self.spots.push(Spot { loc: ((start + self.at) / 2) as u64, h, key: (from, self.keys.len()) });
                 }
                 self.at += r.size();
@@ -1021,6 +1021,7 @@ impl Store {
                     continue;
                 }
                 1 => {
+                    self.arena.cut(b);
                     m.since.store(0, Relaxed);
                     m.closed.store(2, Release);
                 }
@@ -1196,7 +1197,9 @@ impl Store {
                     m.looked.store(0, Relaxed);
                     m.raw.store(1, Relaxed);
                 }
-                hit.set(loc, r.has(HEAP));
+                if let Some(t) = hit.set(loc, r.has(HEAP)) {
+                    self.drop_leaf(l, t);
+                }
                 self.unlink(l, db, &r);
             }
         }

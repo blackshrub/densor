@@ -355,7 +355,7 @@ fn an_empty_index_is_small() {
             index(&s)
         };
         let full = fill(&mut l);
-        assert!(full > empty + keys * 8, "{full} bytes for {keys} keys");
+        assert!(full > empty + keys * 5, "{full} bytes for {keys} keys");
         assert_eq!(evict(&s, &mut l, &mut p, Rule::Reads, false, 0), Some(keys));
         assert_eq!((s.db(0).len(), index(&s)), (0, empty));
         fill(&mut l);
@@ -363,7 +363,7 @@ fn an_empty_index_is_small() {
             assert!(locked(&s, &mut l, 0, format!("key:{i}").as_bytes(), |db, l, k| db.remove(&s, l, k)));
         }
         let left = index(&s) - empty;
-        assert!(left <= 64 * s.db(0).segments().len(), "{left} bytes are left of {full}");
+        assert!(left <= 32 * s.db(0).segments().len(), "{left} bytes are left of {full}");
         s.collect(&mut l, now());
     }
 }

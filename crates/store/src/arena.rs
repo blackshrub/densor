@@ -11,6 +11,8 @@ const SMALL: u32 = 16;
 const WATCH: Duration = Duration::from_millis(50);
 /// So long blocks that nobody uses keep their memory when nobody needs new ones.
 const KEEP: Duration = Duration::from_secs(5);
+/// Less than this at the end of a block is not worth a call.
+const TAIL: usize = 64 << 10;
 
 #[repr(C)]
 pub struct Meta {
@@ -230,6 +232,15 @@ impl Arena {
             // SAFETY: nobody uses the block. The range stays mapped and reads as zeros.
             unsafe { libc::madvise(self.at(b as usize * BLOCK) as *mut _, BLOCK, libc::MADV_DONTNEED) };
             self.free.lock().unwrap().cold.push(b);
+        }
+    }
+    /// Gives the memory behind the last record back to the system. Nobody writes to the block meanwhile, and it is not
+    /// released.
+    pub(crate) fn cut(&self, b: u32) {
+        let from = (self.meta(b).used.load(Relaxed) as usize).next_multiple_of(4096);
+        if from + TAIL <= BLOCK {
+            // SAFETY: nobody has anything there. The range stays mapped and reads as zeros.
+            unsafe { libc::madvise(self.at(b as usize * BLOCK + from) as *mut _, BLOCK - from, libc::MADV_DONTNEED) };
         }
     }
     /// Only for blocks nobody can still read.

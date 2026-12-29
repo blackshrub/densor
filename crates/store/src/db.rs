@@ -3,7 +3,7 @@ use crate::arena::{Arena, BLOCK, Zeros};
 use crate::bytes::{Rng, hash, random, seed};
 use crate::chunk::Chunk;
 use crate::epoch::{Epochs, wait_holding, wait_open, worked};
-use crate::index::{HEAPED, Hit, Segment, TAG_BITS, Table, prefetch};
+use crate::index::{self, HEAPED, Hit, Segment, TAG_BITS, prefetch};
 use crate::marks::Marks;
 use crate::pack;
 use crate::record::{EDITED, EXP, HEAP, KeyCode, Kind, PACKED, Rec, SEEN, SEEN_ONE, flags, racy_copy, room, write};
@@ -540,6 +540,11 @@ impl Store {
         o.at = o.block as usize * BLOCK + 2;
         o.end = (o.block as usize + 1) * BLOCK;
     }
+    /// The thread will hardly write for a while: the room it has left in its blocks takes no memory until then. Only
+    /// during a turn, as nobody takes a block away before its end.
+    pub fn rest(&self, l: &Local) {
+        l.open.iter().filter(|o| o.end != 0 && self.is_open(o)).for_each(|o| self.arena.cut(o.block));
+    }
     /// The record at `p` is no longer in the index.
     fn drop_record(&self, l: &Local, db: &Db, r: &Rec) {
         let (n, b) = (r.size(), (self.arena.offset(r.p) / BLOCK) as u32);
@@ -547,9 +552,17 @@ impl Store {
         db.counts[l.id].live.fetch_sub(n as i64, Relaxed);
         l.grown.set(l.grown.get() - n as i64);
     }
-    fn drop_table(&self, l: &mut Local, t: Option<u64>) {
-        if let Some(t) = t {
-            l.tables.push((self.epochs.retire(), t));
+    /// Takes a leaf of the index that is no longer used, until nobody can read it any more.
+    pub(crate) fn drop_leaf(&self, l: &mut Local, t: u64) {
+        l.tables.push((self.epochs.retire(), t));
+    }
+    /// The hash of a record that a leaf names. The lock is held.
+    pub(crate) fn hash_at(&self) -> impl FnMut(u64) -> u64 {
+        let mut key = vec![];
+        move |loc| {
+            key.clear();
+            self.rec(loc).put_key(&mut key);
+            self.key(&key).h
         }
     }
     /// Between two turns: frees what nobody can read any more.
@@ -563,7 +576,7 @@ impl Store {
             l.tables.retain(|&(e, t)| {
                 if e < safe {
                     // SAFETY: it left the index at epoch `e`, and every thread has started a newer turn.
-                    unsafe { Table::free(t) }
+                    unsafe { index::free(t) }
                 }
                 e >= safe
             });
@@ -847,7 +860,7 @@ impl Db {
             && (h.rec.exp != 0) == (exp != 0)
             && !s.snaps.active()
         {
-            // Same shape: write over it. Readers without a lock check the version of the bucket.
+            // Same shape: write over it. Readers without a lock check the version of the segment.
             h.overwrite(|| {
                 if exp != 0 {
                     h.rec.write_exp(exp);
@@ -890,7 +903,9 @@ impl Db {
         match hit {
             Some(h) => {
                 let (r, old) = (h.rec, h.loc());
-                h.set(loc, flag & HEAP != 0);
+                if let Some(t) = h.set(loc, flag & HEAP != 0) {
+                    s.drop_leaf(l, t);
+                }
                 if r.has(EXP) != (exp != 0) {
                     c.timed.fetch_add(if exp != 0 { 1 } else { -1 }, Relaxed);
                 }
@@ -901,11 +916,10 @@ impl Db {
             }
             None => {
                 let g = self.seg(k.h);
-                let t = g.insert(k.h, loc, flag & HEAP != 0);
+                g.insert(k.h, loc, flag & HEAP != 0, s.hash_at(), |t| s.drop_leaf(l, t));
                 if g.len.load(Relaxed) == 1 {
                     self.mark(k.h, true);
                 }
-                s.drop_table(l, t);
                 l.born += 1;
                 if l.counted {
                     return;
@@ -964,11 +978,10 @@ impl Db {
             self.free(s, h, &r, loc);
         }
         let g = self.seg(h);
-        let t = g.remove(hit, last);
+        g.remove(hit, last, |t| s.drop_leaf(l, t));
         if g.len.load(Relaxed) == 0 {
             self.mark(h, false);
         }
-        s.drop_table(l, t);
         s.drop_record(l, self, &r);
         let c = &self.counts[l.id];
         c.keys.fetch_sub(1, Relaxed);
@@ -1131,7 +1144,7 @@ impl Db {
             }
             let g = &self.segs[seg];
             g.lock_shared();
-            let next = g.walk(from, (want - seen).max(1), grain, |v| {
+            let next = g.walk(from, (want - seen).max(1), grain, s.hash_at(), |v| {
                 seen += 1;
                 // SAFETY: the entry is in the index and the lock is held.
                 f(&unsafe { Rec::read(s.arena.at((v >> 24) as usize * 2)) });

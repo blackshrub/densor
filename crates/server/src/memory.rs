@@ -252,6 +252,8 @@ pub fn background(mut on: bool) {
         ));
     }
 }
+/// Bytes that the pass over loose memory has moved.
+static GATHERED: AtomicU64 = AtomicU64::new(0);
 /// Room for `bytes` in a better place, if more than an eighth of the run of equal pieces around `p` is not in use.
 fn better_place(p: *const u8, bytes: usize) -> Option<NonNull<u8>> {
     /// How the allocator answers: the run it fills now, free pieces and all pieces of this run, its bytes, all runs.
@@ -290,6 +292,7 @@ fn better_place(p: *const u8, bytes: usize) -> Option<NonNull<u8>> {
         unsafe { je::dallocx(new.as_ptr() as *mut _, je::MALLOCX_TCACHE_NONE) };
         return None;
     }
+    GATHERED.fetch_add(bytes as u64, Relaxed);
     Some(new)
 }
 /// Bytes that the allocator gave out, and room it holds for small pieces that nobody uses.
@@ -298,13 +301,16 @@ fn loose() -> (u64, u64) {
     let (given, held) = (ask::<usize>(b"stats.allocated\0", 0) as u64, ask::<usize>(b"stats.active\0", 0) as u64);
     (given, held.saturating_sub(given))
 }
-/// Moves the pieces of large values together when much room between them is not used, see `densor_store::gather`.
+/// Moves the leaves of the index and the pieces of large values together when much room between them is not used, see `densor_store::gather`.
 #[derive(Default)]
 pub struct Gather {
     pass: Option<gather::Pass>,
     next: u64,
-    /// Room that the last pass could not free.
+    /// Room that the last pass could not free, as soon as it is known.
     left: u64,
+    judge: bool,
+    /// Pieces that were moved until the end of the last pass.
+    moved: u64,
 }
 impl Gather {
     /// Some of the work. False when there is nothing to do now.
@@ -316,12 +322,17 @@ impl Gather {
             self.next = now + 1000;
             let on = srv().config.on("activedefrag") && !s.snaps.active();
             let (given, lost) = if on { loose() } else { (0, 0) };
-            self.left = self.left.min(lost);
+            // Only now is the room free that the last pass left: threads could still read it. While one moves much, new
+            // data came meanwhile, or gaps that were small are large now: another pass follows.
+            let moved = GATHERED.swap(0, Relaxed);
+            self.left = if moved * 16 > lost { 0 } else { self.left.max(self.judge as u64 * lost).min(lost) };
+            self.judge = false;
             if lost < 4 << 20 || lost < given / 16 || lost < self.left + self.left / 4 + (1 << 20) {
                 return false;
             }
             let _ = gather::BETTER.set(better_place);
             self.pass = Some(gather::Pass::default());
+            self.judge = true;
             gather::BEGAN.store(now, Relaxed);
         }
         let p = self.pass.as_mut().unwrap();
@@ -333,7 +344,11 @@ impl Gather {
         gather::TOOK.fetch_add(took, Relaxed);
         // SAFETY: a command without arguments. Pieces that were moved away wait in the store of this thread.
         unsafe { je::mallctl(b"thread.tcache.flush\0".as_ptr() as *const _, null_mut(), null_mut(), null_mut(), 0) };
-        self.left = loose().1;
+        if gather::MOVED.load(Relaxed) != self.moved {
+            // Nobody is likely to fill the runs again that are empty now.
+            self.moved = gather::MOVED.load(Relaxed);
+            purge();
+        }
         // It takes a tenth of the time of this thread at most.
         self.next = now + (10 * took).max(1000);
         false

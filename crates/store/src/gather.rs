@@ -1,4 +1,5 @@
-//! Pieces of large values lie in memory of the allocator, which keeps pieces of one size together in runs of pages.
+//! Pieces of large values and the leaves of the index lie in memory of the allocator, which keeps pieces of one size
+//! together in runs of pages.
 //! When most pieces of a run are gone, because they were packed or their keys deleted, the few that are left still hold
 //! all of its pages. A pass moves them to runs that are full, and the pages go back to the system.
 use crate::db::{Local, Store};
@@ -62,6 +63,11 @@ impl Store {
             let end = db.segments().len().min(p.seg + SEGMENTS);
             for seg in p.seg..end {
                 db.lock(self, seg, false);
+                if let Some(better) = BETTER.get() {
+                    let (moved, left) = db.segments()[seg].gather(better, |t| self.drop_leaf(l, t));
+                    MOVED.fetch_add(moved, Relaxed);
+                    LEFT.fetch_add(left, Relaxed);
+                }
                 db.segments()[seg].large(|loc| {
                     key.clear();
                     self.rec(loc).put_key(&mut key);
