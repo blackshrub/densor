@@ -1,4 +1,4 @@
-//! Speed of files with small strings: `cargo run --release --example speed`.
+//! Run `cargo run --release --example rdb_speed` to time files with small strings.
 use densor_rdb::*;
 use std::io::{BufReader, Write};
 use std::time::Instant;
