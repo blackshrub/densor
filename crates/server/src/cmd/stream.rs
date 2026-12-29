@@ -868,7 +868,8 @@ impl Delivered {
         if delivered {
             c.dirty += 1;
         }
-        if self.new || delivered {
+        // Whoever watches the key hears of new places, not that a consumer read its own entries again.
+        if self.new || self.set.is_some() {
             c.touched(c.me.db, k);
         }
     }

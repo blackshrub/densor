@@ -173,8 +173,14 @@ fn groups_share_the_changes() {
     let said = |l: &[(String, String)]| l.iter().map(|x| x.1.clone()).collect::<Vec<_>>();
     assert_eq!(said(&a), ["command set key k1 arg1 1", "command set key k2 arg1 2"]);
     assert_eq!(said(&b), ["command set key k3 arg1 3", "command set key k4 arg1 4"]);
-    // What a consumer has not confirmed it can read again.
+    // What a consumer has not confirmed it can read again. That stops no transaction of others.
+    let mut other = s.client();
+    assert_eq!(other.ask(&["watch", "changes"]), "OK");
     assert_eq!(read(&mut c, "a", "10", "0"), a);
+    assert_eq!(
+        (other.ask(&["multi"]), other.ask(&["ping"]), other.ask(&["exec"])),
+        ("OK".into(), "QUEUED".into(), "PONG".into())
+    );
     assert_eq!(c.ask(&["xack", "changes", "g", &a[0].0]), "1");
     assert_eq!(read(&mut c, "a", "10", "0"), a[1..]);
     assert!(c.ask(&["xpending", "changes", "g"]).starts_with(&format!("3 {} {}", a[1].0, b[1].0)));
