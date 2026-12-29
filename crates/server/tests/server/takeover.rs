@@ -505,7 +505,9 @@ impl Doors {
     }
     fn serve(&self, me: usize, c: TcpStream) {
         let (mut c, mut out, mut asking) = (Client(BufReader::with_capacity(1 << 20, c)), vec![], false);
-        let mut back = Client(BufReader::new(UnixStream::connect(&self.behind[me]).unwrap()));
+        // The server behind it may have ended with its test.
+        let Ok(back) = UnixStream::connect(&self.behind[me]) else { return };
+        let mut back = Client(BufReader::new(back));
         loop {
             let mut l = vec![];
             if raw(&mut c.0, &mut l).is_none() || self.gone[me].load(SeqCst) {

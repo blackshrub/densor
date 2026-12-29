@@ -78,7 +78,9 @@ fn mirrored(more: &[&str]) -> (Three, Server) {
     let mut l = 0;
     until("it is filled", || {
         l = g.leader(|_| true);
-        g.0[l].client().try_ask(&["eval", EVERY_TYPE, "0"]).is_some_and(|a| a == "OK")
+        // The lead may have changed while it was filled: what is there stays there, and a stream takes no entry twice.
+        let mut c = g.0[l].client();
+        [&["flushall"][..], &["eval", EVERY_TYPE, "0"]].iter().all(|w| c.try_ask(w).is_some_and(|a| a == "OK"))
     });
     arrived(&g.0[l]);
     (g, there)
@@ -267,7 +269,9 @@ fn a_cluster_gets_every_change_of_a_group() {
     // On a busy machine the first leader may not stay one.
     until("it is filled", || {
         l = g.leader(|_| true);
-        g.0[l].client().try_ask(&["eval", EVERY_TYPE, "0"]).is_some_and(|a| a == "OK")
+        // The lead may have changed while it was filled: what is there stays there, and a stream takes no entry twice.
+        let mut c = g.0[l].client();
+        [&["flushall"][..], &["eval", EVERY_TYPE, "0"]].iter().all(|w| c.try_ask(w).is_some_and(|a| a == "OK"))
     });
     for moves in [false, true] {
         changes(&mut g, true, |g| {
