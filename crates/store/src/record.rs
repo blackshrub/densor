@@ -1,14 +1,19 @@
-//! Records of the log: flags, key head, prefix, value length, expiry, key, value.
+//! Records of the log: flags, key head, digits, prefix, value length, expiry, key, value.
 //!
-//! Keys take less room than their text. A start that many keys share ("user:") is one byte, digits and hexadecimal
-//! letters take half a byte each, and a UUID takes 16 bytes.
+//! Keys take less room than their text. A start that many keys share ("user:") is one byte, a number takes the bytes of
+//! its value and one for its digits when it begins with zeros, hexadecimal letters take half a byte each, and a UUID
+//! takes 16 bytes. What stands in front of the expiry is the shape of a record. One that many records share is written
+//! in one or two bytes, which name it.
 use crate::bytes::{hash, seed, var_len};
+use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::*};
 
 pub const EXP: u8 = 1;
 pub const PACKED: u8 = 2;
 const KIND: u8 = 0b1_1100;
+/// In place of a kind: the other three bits name the shape of the record, or say that a byte with its number follows.
+const SHAPED: u8 = KIND;
 /// The value is a pointer to a large object.
 pub const HEAP: u8 = 32;
 /// Reads since the background pass came by, up to 3.
@@ -42,7 +47,91 @@ const PREFIXED: u8 = 128;
 const RAW: u8 = 0;
 const EVEN: u8 = 1;
 const ODD: u8 = 2;
-const UUID: u8 = 3;
+/// A UUID when the length is 16. Shorter: a decimal number in so many bytes. Longer: so many more than 16, for a number
+/// that begins with zeros, and its digits are counted behind the head.
+const NUMBER: u8 = 3;
+const UUID: u8 = 16;
+/// As many digits fit into 8 bytes, whatever they are.
+const DIGITS: usize = 19;
+
+/// Shapes that many records share: flags, head, digits and prefix in one byte each, then the length of the value.
+/// Number 1 to 7 take no byte of their own in a record. They are never removed.
+static SHAPES: [AtomicU64; 8 + 256] = [const { AtomicU64::new(0) }; 8 + 256];
+/// Where the number of a shape is found.
+static SHAPED_AT: [AtomicU16; 1024] = [const { AtomicU16::new(0) }; 1024];
+/// How many of the short and of the long numbers are given.
+static SHAPE_COUNT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+/// Whether the common starts of keys were looked for. Shapes are learned after them.
+pub(crate) static STARTED: AtomicBool = AtomicBool::new(false);
+
+/// The place of a shape, or where it belongs.
+fn shape_at(w: u64) -> (usize, u16) {
+    let mut i = (w.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
+    loop {
+        let id = SHAPED_AT[i].load(Acquire);
+        if id == 0 || SHAPES[id as usize].load(Relaxed) == w {
+            return (i, id);
+        }
+        i = (i + 1) % SHAPED_AT.len();
+    }
+}
+/// Gives a shape a number. False when it has one that is as good, or there is none left.
+fn add_shape(w: u64, short: bool) -> bool {
+    let _g = ADDING.lock().unwrap();
+    let ((i, id), n) = (shape_at(w), &SHAPE_COUNT[!short as usize]);
+    let new = n.load(Relaxed) as usize + if short { 1 } else { 8 };
+    if id != 0 && (!short || id < 8) || new >= if short { 8 } else { SHAPES.len() } {
+        return false;
+    }
+    SHAPES[new].store(w, Relaxed);
+    SHAPED_AT[i].store(new as u16, Release);
+    n.fetch_add(1, Release);
+    true
+}
+/// Finds the shapes that many records of one thread share.
+#[derive(Default)]
+pub struct Shapes {
+    /// Records until the next one that is looked at, and how many are passed over each time.
+    left: u32,
+    every: u32,
+    n: u32,
+    seen: HashMap<u64, u32>,
+}
+impl Shapes {
+    const ROUND: u32 = 512;
+    /// A record without a number for its shape was written. `blocks`: how large the store is.
+    #[inline(always)]
+    pub fn look(&mut self, h: &Head, blocks: u32) {
+        match self.left {
+            0 => self.count(h, blocks),
+            _ => self.left -= 1,
+        }
+    }
+    #[cold]
+    fn count(&mut self, h: &Head, blocks: u32) {
+        self.every = self.every.max(8);
+        self.left = self.every;
+        if !STARTED.load(Relaxed) || h.long {
+            return;
+        }
+        *self.seen.entry(h.word).or_default() += 1;
+        self.n += 1;
+        if self.n < Self::ROUND {
+            return;
+        }
+        let mut new = false;
+        for (w, n) in self.seen.drain() {
+            // The larger the store, the more of the shortest numbers are given: what comes later may need them more.
+            let given = SHAPE_COUNT[0].load(Relaxed);
+            if n >= Self::ROUND / 8 && given.pow(3) <= blocks && add_shape(w, true) {
+                new = true;
+            } else if n >= Self::ROUND / 128 {
+                new |= add_shape(w, false);
+            }
+        }
+        (self.n, self.every) = (0, if new { 8 } else { (self.every * 2).min(4096) });
+    }
+}
 
 pub struct Prefix {
     pub text: Box<[u8]>,
@@ -102,6 +191,66 @@ pub fn cuts(k: &[u8]) -> ([u8; 6], usize) {
     (c, n)
 }
 
+/// The value of eight digits, the first one in the lowest byte.
+#[inline(always)]
+fn eight(x: u64) -> u64 {
+    let x = (x & 0x0F0F_0F0F_0F0F_0F0F).wrapping_mul(2561) >> 8;
+    let x = (x & 0x00FF_00FF_00FF_00FF).wrapping_mul(6_553_601) >> 16;
+    (x & 0x0000_FFFF_0000_FFFF).wrapping_mul(42_949_672_960_001) >> 32
+}
+/// The value of a text of 1 to `DIGITS` digits.
+#[inline]
+fn number(k: &[u8]) -> Option<u64> {
+    const HIGH: u64 = 0xF0F0_F0F0_F0F0_F0F0;
+    const ZERO: u64 = 0x3030_3030_3030_3030;
+    let digits = |x: u64| x & HIGH == ZERO && (x + 0x0606_0606_0606_0606) & HIGH == ZERO;
+    let get = |k: &[u8]| u64::from_le_bytes(k.try_into().unwrap());
+    let n = k.len();
+    if n == 0 || n > DIGITS {
+        return None;
+    }
+    if n < 8 {
+        let mut b = [b'0'; 8];
+        b[8 - n..].copy_from_slice(k);
+        let x = u64::from_le_bytes(b);
+        return digits(x).then(|| eight(x));
+    }
+    let (mut v, mut at) = (0, 0);
+    while n - at >= 8 {
+        let x = get(&k[at..at + 8]);
+        if !digits(x) {
+            return None;
+        }
+        (v, at) = (v * 100_000_000 + eight(x), at + 8);
+    }
+    if at < n {
+        // The last eight, without those that are counted already.
+        let (x, over) = (get(&k[n - 8..]), 8 * (8 - (n - at)));
+        if !digits(x) {
+            return None;
+        }
+        v = v * 10u64.pow((n - at) as u32) + eight(x >> over << over);
+    }
+    Some(v)
+}
+#[inline(always)]
+fn bytes_of(v: u64) -> usize {
+    (8 - (v | 1).leading_zeros() as usize / 8).max(1)
+}
+/// # Safety
+/// `p` has `n` bytes, 1 to 8.
+#[inline(always)]
+unsafe fn low_bytes(p: *const u8, n: usize) -> u64 {
+    unsafe {
+        if n >= 4 {
+            let high = (p.add(n - 4) as *const u32).read_unaligned() as u64;
+            return (p as *const u32).read_unaligned() as u64 | high << (8 * (n - 4));
+        }
+        let (a, b, c) = (*p as u64, *p.add(n / 2) as u64, *p.add(n - 1) as u64);
+        a | b << (8 * (n / 2)) | c << (8 * (n - 1))
+    }
+}
+
 #[inline(always)]
 fn nibble(c: u8) -> u8 {
     match c {
@@ -118,9 +267,12 @@ const DASHES: [usize; 4] = [8, 13, 18, 23];
 pub struct KeyCode {
     pub prefix: u8,
     enc: u8,
+    /// Digits of a number that begins with zeros.
+    digits: u8,
     /// Where the part behind the prefix starts.
     from: usize,
     stored: usize,
+    number: u64,
 }
 impl KeyCode {
     #[inline]
@@ -137,17 +289,62 @@ impl KeyCode {
             }
         }
         let s = &k[from..];
+        if let Some(number) = number(s) {
+            let (stored, zeros) = (bytes_of(number), s[0] == b'0' && s.len() > 1);
+            if stored + (zeros as usize) < s.len().div_ceil(2) {
+                return KeyCode { prefix, enc: NUMBER, digits: zeros as u8 * s.len() as u8, from, stored, number };
+            }
+        }
         let (enc, stored) = if s.len() == 36
             && DASHES.iter().all(|&i| s[i] == b'-')
             && s.iter().enumerate().all(|(i, &c)| nibble(c) < 16 || DASHES.contains(&i))
         {
-            (UUID, 16)
+            (NUMBER, UUID as usize)
         } else if s.len() > 1 && s.iter().all(|&c| nibble(c) < 16) {
             (if s.len() % 2 == 0 { EVEN } else { ODD }, s.len().div_ceil(2))
         } else {
             (RAW, s.len())
         };
-        KeyCode { prefix, enc, from, stored }
+        KeyCode { prefix, enc, digits: 0, from, stored, number: 0 }
+    }
+}
+/// What stands in front of the expiry of a record that is to be written, and how many bytes the record takes.
+#[derive(Clone, Copy)]
+pub struct Head {
+    word: u64,
+    /// The number of its shape, 0 for none.
+    shape: u16,
+    /// Its key or value is so long that its shape gets no number.
+    long: bool,
+    size: usize,
+}
+impl Head {
+    #[inline]
+    pub fn new(flags: u8, code: &KeyCode, exp: bool, vlen: usize) -> Head {
+        let more = if code.digits != 0 { UUID } else { 0 };
+        let head = if code.prefix != 0 { PREFIXED } else { 0 } | code.enc << 5 | code.stored.min(31) as u8 | more;
+        let flags = flags & !(SEEN | EXP) | exp as u8;
+        let word = u32::from_le_bytes([flags, head, code.digits, code.prefix]) as u64 | (vlen as u64) << 32;
+        let long = code.stored >= 31 || vlen > u32::MAX as usize;
+        let known = SHAPE_COUNT[0].load(Relaxed) + SHAPE_COUNT[1].load(Relaxed) != 0;
+        let shape = if known && !long { shape_at(word).1 } else { 0 };
+        let first = match shape {
+            0 => {
+                let stored = if code.stored >= 31 { var_len(code.stored as u64) } else { 0 };
+                2 + (code.digits != 0) as usize + (code.prefix != 0) as usize + stored + var_len(vlen as u64)
+            }
+            1..8 => 1,
+            _ => 2,
+        };
+        Head { word, shape, long, size: first + exp as usize * 5 + code.stored + vlen }
+    }
+    /// Bytes that the record takes.
+    #[inline(always)]
+    pub fn room(&self) -> usize {
+        (self.size + 1) & !1
+    }
+    pub fn is_shaped(&self) -> bool {
+        self.shape != 0
     }
 }
 
@@ -156,7 +353,10 @@ impl KeyCode {
 pub struct Rec {
     pub p: *const u8,
     pub flags: u8,
+    /// The first byte as it is there.
+    first: u8,
     head: u8,
+    digits: u8,
     pub prefix: u8,
     stored: usize,
     /// Milliseconds since 1970, 0 for none.
@@ -166,16 +366,6 @@ pub struct Rec {
     pub vlen: usize,
 }
 
-/// Bytes a record takes, before rounding up to an even number.
-#[inline]
-fn size(code: &KeyCode, exp: bool, vlen: usize) -> usize {
-    let long = if code.stored >= 31 { var_len(code.stored as u64) } else { 0 };
-    2 + (code.prefix != 0) as usize + long + var_len(vlen as u64) + exp as usize * 5 + code.stored + vlen
-}
-#[inline]
-pub fn room(code: &KeyCode, exp: bool, vlen: usize) -> usize {
-    (size(code, exp, vlen) + 1) & !1
-}
 fn exp_bytes(exp: u64) -> [u8; 8] {
     let v = exp.saturating_sub(EPOCH_MS).max(1);
     let v = if v < SECONDS { v } else { SECONDS | ((v + 500) / 1000).min(SECONDS - 1) };
@@ -183,31 +373,44 @@ fn exp_bytes(exp: u64) -> [u8; 8] {
 }
 /// Writes a record and returns its size.
 /// # Safety
-/// `p` has `room` bytes that nobody reads yet.
-pub unsafe fn write(p: *mut u8, flags: u8, code: &KeyCode, key: &[u8], exp: u64, val: &[&[u8]]) -> usize {
+/// `p` has as many bytes as `h` says, which nobody reads yet, and `h` was made for these flags, this key and value.
+pub unsafe fn write(p: *mut u8, h: &Head, flags: u8, code: &KeyCode, key: &[u8], exp: u64, val: &[&[u8]]) -> usize {
     unsafe {
-        let vlen: usize = val.iter().map(|v| v.len()).sum();
+        let vlen = val.iter().map(|v| v.len()).sum::<usize>();
         let mut q = p;
         let mut put = |b: u8| {
             q.write(b);
             q = q.add(1);
         };
-        put(flags | (exp != 0) as u8);
-        put(if code.prefix != 0 { PREFIXED } else { 0 } | code.enc << 5 | code.stored.min(31) as u8);
-        if code.prefix != 0 {
-            put(code.prefix);
-        }
-        let mut var = |mut n: usize| {
-            while n > 127 {
-                put(n as u8 | 128);
-                n >>= 7;
+        let [f, head, digits, prefix] = (h.word as u32).to_le_bytes();
+        if h.shape != 0 {
+            // Three bits that do not lie next to each other.
+            let n = h.shape.min(8) as u8 - 1;
+            put(flags & SEEN | SHAPED | n & 3 | (n & 4) << 3);
+            if h.shape >= 8 {
+                put((h.shape - 8) as u8);
             }
-            put(n as u8);
-        };
-        if code.stored >= 31 {
-            var(code.stored);
+        } else {
+            put(flags & SEEN | f);
+            put(head);
+            if digits != 0 {
+                put(digits);
+            }
+            if prefix != 0 {
+                put(prefix);
+            }
+            let mut var = |mut n: usize| {
+                while n > 127 {
+                    put(n as u8 | 128);
+                    n >>= 7;
+                }
+                put(n as u8);
+            };
+            if code.stored >= 31 {
+                var(code.stored);
+            }
+            var(vlen);
         }
-        var(vlen);
         if exp != 0 {
             std::ptr::copy_nonoverlapping(exp_bytes(exp).as_ptr(), q, 5);
             q = q.add(5);
@@ -215,7 +418,10 @@ pub unsafe fn write(p: *mut u8, flags: u8, code: &KeyCode, key: &[u8], exp: u64,
         let s = &key[code.from..];
         match code.enc {
             RAW => std::ptr::copy_nonoverlapping(s.as_ptr(), q, s.len()),
-            UUID => {
+            NUMBER if code.stored < UUID as usize => {
+                std::ptr::copy_nonoverlapping(code.number.to_le_bytes().as_ptr(), q, code.stored)
+            }
+            NUMBER => {
                 let mut i = 0;
                 for j in 0..16 {
                     i += DASHES.contains(&i) as usize;
@@ -245,31 +451,48 @@ impl Rec {
     pub unsafe fn read(p: *const u8) -> Rec {
         unsafe {
             // The flags may be changed by a reader that counts itself.
-            let flags = AtomicU8::from_ptr(p as *mut u8).load(Relaxed);
-            let head = *p.add(1);
-            let mut q = p.add(2);
-            let mut prefix = 0;
-            if head & PREFIXED != 0 {
-                prefix = *q;
-                q = q.add(1);
-            }
-            let var = |q: &mut *const u8| {
-                let (mut v, mut s) = (0usize, 0);
-                loop {
-                    let c = **q;
-                    *q = q.add(1);
-                    v |= ((c & 127) as usize) << s;
-                    if c < 128 || s > 28 {
-                        return v;
-                    }
-                    s += 7;
+            let first = AtomicU8::from_ptr(p as *mut u8).load(Relaxed);
+            let mut q = p.add(1);
+            let (flags, head, digits, prefix, stored, vlen);
+            if first & KIND == SHAPED {
+                let mut n = (first & 3 | (first & HEAP) >> 3) as usize + 1;
+                if n == 8 {
+                    n += *q as usize;
+                    q = q.add(1);
                 }
-            };
-            let mut stored = (head & 31) as usize;
-            if stored == 31 {
-                stored = var(&mut q);
+                // The number was given before the record was written, and whoever knows the record sees all of that.
+                let w = SHAPES.get_unchecked(n).load(Relaxed);
+                let f;
+                [f, head, digits, prefix] = (w as u32).to_le_bytes();
+                flags = f | first & SEEN;
+                stored = Self::stored(head);
+                vlen = (w >> 32) as usize;
+            } else {
+                flags = first;
+                head = *q;
+                q = q.add(1);
+                let mut next = |there: bool| {
+                    let x = if there { *q } else { 0 };
+                    q = q.add(there as usize);
+                    x
+                };
+                digits = next(head >> 5 & 3 == NUMBER && head & 31 > UUID);
+                prefix = next(head & PREFIXED != 0);
+                let mut var = || {
+                    let (mut v, mut s) = (0usize, 0);
+                    loop {
+                        let c = *q;
+                        q = q.add(1);
+                        v |= ((c & 127) as usize) << s;
+                        if c < 128 || s > 28 {
+                            return v;
+                        }
+                        s += 7;
+                    }
+                };
+                stored = if head & 31 == 31 { var() } else { Self::stored(head) };
+                vlen = var();
             }
-            let vlen = var(&mut q);
             let mut exp = 0;
             if flags & EXP != 0 {
                 let low = (q as *const u32).read_unaligned() as u64;
@@ -277,8 +500,19 @@ impl Rec {
                 exp = if exp < SECONDS { exp } else { (exp - SECONDS) * 1000 } + EPOCH_MS;
                 q = q.add(5);
             }
-            Rec { p, flags, head, prefix, stored, exp, key: q, val: q.add(stored), vlen }
+            Rec { p, flags, first, head, digits, prefix, stored, exp, key: q, val: q.add(stored), vlen }
         }
+    }
+    /// Bytes of the key, unless there are 31 or more.
+    #[inline(always)]
+    fn stored(head: u8) -> usize {
+        let n = head & 31;
+        (if head >> 5 & 3 == NUMBER && n > UUID { n - UUID } else { n }) as usize
+    }
+    #[inline(always)]
+    fn number(&self) -> u64 {
+        // SAFETY: the key of a number has 1 to 8 bytes.
+        unsafe { low_bytes(self.key, self.stored) }
     }
     #[inline(always)]
     pub fn size(&self) -> usize {
@@ -330,7 +564,11 @@ impl Rec {
         let s = self.stored_key();
         match self.head >> 5 & 3 {
             RAW => s == k,
-            UUID => {
+            NUMBER if self.stored < UUID as usize => {
+                let alike = if self.digits != 0 { k.len() == self.digits as usize } else { k.first() != Some(&b'0') };
+                alike && number(k) == Some(self.number())
+            }
+            NUMBER => {
                 k.len() == 36 && DASHES.iter().all(|&i| k[i] == b'-') && {
                     let mut i = 0;
                     s.iter().all(|&b| {
@@ -360,8 +598,17 @@ impl Rec {
             return o.extend_from_slice(s);
         }
         let from = o.len();
+        if e == NUMBER && self.stored < UUID as usize {
+            let (mut v, mut b, mut at) = (self.number(), [b'0'; 20], 20);
+            while v != 0 {
+                at -= 1;
+                b[at] = b'0' + (v % 10) as u8;
+                v /= 10;
+            }
+            return o.extend_from_slice(&b[at.min(20 - (self.digits as usize).clamp(1, 20))..]);
+        }
         for &b in s {
-            if e == UUID && DASHES.contains(&(o.len() - from)) {
+            if e == NUMBER && DASHES.contains(&(o.len() - from)) {
                 o.push(b'-');
             }
             o.extend_from_slice(&[HEX[(b >> 4) as usize], HEX[(b & 15) as usize]]);
@@ -376,7 +623,7 @@ impl Rec {
         if self.flags & SEEN != SEEN {
             // SAFETY: flags are only changed atomically after the record was published.
             let f = unsafe { AtomicU8::from_ptr(self.p as *mut u8) };
-            f.store((self.flags & !SEEN) | ((self.flags & SEEN) + SEEN_ONE), Relaxed);
+            f.store((self.first & !SEEN) | ((self.flags & SEEN) + SEEN_ONE), Relaxed);
         }
     }
     pub fn reads(&self) -> u8 {
@@ -386,7 +633,7 @@ impl Rec {
     pub fn set_reads(&self, n: u8) {
         if self.reads() != n {
             // SAFETY: as above.
-            unsafe { AtomicU8::from_ptr(self.p as *mut u8) }.store(self.flags & !SEEN | n << 6, Relaxed);
+            unsafe { AtomicU8::from_ptr(self.p as *mut u8) }.store(self.first & !SEEN | n << 6, Relaxed);
         }
     }
     /// Lowers it by one.
@@ -467,18 +714,45 @@ mod tests {
             "a:b:c:d:e:f:g:h",
             &long,
             &hex,
+            "0",
+            "00",
+            "0000000",
+            "00000000",
+            "255",
+            "256",
+            "0255",
+            "00000255",
+            "00000256",
+            "12345678",
+            "123456789",
+            "1234567890123456",
+            "0000000000000000007",
+            "9999999999999999999",
+            "00000000000000000007",
+            "18446744073709551615",
+            "user:000000000001",
+            "user:0000000000001",
+            "user:16777216",
+            "user:99999999x",
+            "user:0000:00000001",
         ];
-        let check = || {
+        let check = |learn: bool| {
             let mut b = vec![0u8; 4096];
             for k in keys {
                 let k = k.as_bytes();
                 for (exp, v) in [(0, &b"value"[..]), (EPOCH_MS + 77_777, &[7u8; 200][..])] {
-                    let c = KeyCode::new(k);
-                    let n = unsafe {
-                        write(b.as_mut_ptr(), flags(Kind::Hash, false, true), &c, k, exp, &[&v[..2], &v[2..]])
-                    };
-                    assert_eq!(n, room(&c, exp != 0, v.len()));
+                    let (c, f) = (KeyCode::new(k), flags(Kind::Hash, false, true) | SEEN_ONE);
+                    let h = Head::new(f, &c, exp != 0, v.len());
+                    let n = unsafe { write(b.as_mut_ptr(), &h, f, &c, k, exp, &[&v[..2], &v[2..]]) };
+                    assert_eq!(n, h.room());
                     let r = unsafe { Rec::read(b.as_ptr()) };
+                    assert_eq!(r.reads(), 1);
+                    r.seen();
+                    let r = unsafe { Rec::read(b.as_ptr()) };
+                    assert_eq!(r.reads(), 2);
+                    if learn && !h.long {
+                        add_shape(h.word, k.len() % 3 == 0);
+                    }
                     assert!(
                         r.size() == n
                             && r.kind() == Kind::Hash
@@ -496,9 +770,43 @@ mod tests {
                 }
             }
         };
-        check();
+        let room = |k: &[u8]| Head::new(0, &KeyCode::new(k), false, 64).room();
+        check(false);
         assert!(add_prefix(b"user:") && add_prefix(b"session:") && add_prefix(b"a:b:c:") && !add_prefix(b"user:"));
-        check();
-        assert_eq!(room(&KeyCode::new(b"user:000000012345"), false, 64), 74);
+        check(true);
+        // Some have a number of one byte now, some of two.
+        assert_eq!(SHAPE_COUNT[0].load(Relaxed), 7);
+        assert!(SHAPE_COUNT[1].load(Relaxed) > 10);
+        check(false);
+        assert_eq!(room(b"user:000000012345"), 72);
+        let mut s = Shapes::default();
+        STARTED.store(true, Relaxed);
+        for i in 0..20_000 {
+            let k = format!("user:{:012}", 70_000 + i % 1000);
+            s.look(&Head::new(0, &KeyCode::new(k.as_bytes()), false, 64), 1000);
+        }
+        assert_eq!(room(b"user:000000071234"), 2 + 3 + 64 + 1);
+    }
+    #[test]
+    fn numbers_are_read() {
+        let mut x = 1u64;
+        for n in 1..=DIGITS {
+            for _ in 0..2000 {
+                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                let v = (x >> 1) % 10u64.pow(n as u32);
+                let t = format!("{v:0n$}");
+                assert_eq!(number(t.as_bytes()), Some(v), "{t}");
+                let at = (x >> 40) as usize % n;
+                for c in [b'/', b':', b'a', b' ', 0, 255] {
+                    let mut t = t.clone().into_bytes();
+                    t[at] = c;
+                    assert_eq!(number(&t), None);
+                }
+                let b = v.to_le_bytes();
+                assert_eq!(unsafe { low_bytes(b.as_ptr(), bytes_of(v)) }, v);
+            }
+        }
+        assert_eq!(number(b""), None);
+        assert_eq!(number(&[b'1'; DIGITS + 1]), None);
     }
 }

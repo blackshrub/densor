@@ -10,7 +10,7 @@ use crate::list::List;
 use crate::map::{Hash, Map};
 use crate::pack;
 use crate::record::{
-    EXP, HEAP, KeyCode, Kind, PACKED, Rec, SEEN, SEEN_ONE, add_prefix, cuts, prefixes, racy_copy, room,
+    EXP, HEAP, Head, KeyCode, Kind, PACKED, Rec, SEEN, SEEN_ONE, STARTED, add_prefix, cuts, prefixes, racy_copy,
 };
 use crate::seq::{Row, Seq};
 use crate::value::{Text, Value, View};
@@ -677,7 +677,8 @@ impl Looking {
             let new = if r.has(PACKED) { pack::dict_of(&self.buf) != d } else { r.vlen >= SHORT };
             let better = new && better(&r, &self.buf, d, &mut self.tmp, &mut self.out);
             x.was += r.size();
-            x.could += room(code, r.exp != 0, if better { self.out.len() } else { r.vlen });
+            let (flags, vlen) = if better { (r.flags | PACKED, self.out.len()) } else { (r.flags, r.vlen) };
+            x.could += Head::new(flags, code, r.exp != 0, vlen).room();
             self.done += 1;
             if is_over(since) {
                 break;
@@ -1219,6 +1220,7 @@ impl Store {
         let least = learn.keys / 100;
         let mut some: Vec<(Box<[u8]>, u32)> = learn.cuts.drain().filter(|x| x.1 > least && x.0.len() >= 3).collect();
         learn.keys = 0;
+        STARTED.store(true, Relaxed);
         drop(learn);
         // Keys behind a longer common prefix do not count for the shorter one.
         some.sort_unstable();

@@ -6,7 +6,9 @@ use crate::epoch::{Epochs, wait_holding, wait_open, worked};
 use crate::index::{self, HEAPED, Hit, Segment, TAG_BITS, prefetch};
 use crate::marks::Marks;
 use crate::pack;
-use crate::record::{EDITED, EXP, HEAP, KeyCode, Kind, PACKED, Rec, SEEN, SEEN_ONE, flags, racy_copy, room, write};
+use crate::record::{
+    EDITED, EXP, HEAP, Head, KeyCode, Kind, PACKED, Rec, SEEN, SEEN_ONE, Shapes, flags, racy_copy, write,
+};
 use crate::snap::Snapshots;
 use crate::value::{Form, Text, Typed, Value, View};
 use std::cell::Cell;
@@ -74,6 +76,8 @@ struct Counts {
     keys: AtomicI64,
     timed: AtomicI64,
     live: AtomicI64,
+    /// Segments that hold something.
+    busy: AtomicI64,
 }
 pub struct Db {
     /// Names the owner of blocks. Changes when a database is flushed.
@@ -177,7 +181,7 @@ pub struct Local {
     pub(crate) asked: Vec<(u32, u64)>,
     /// The time in milliseconds, kept up to date by the owner.
     pub now: u64,
-    /// Bytes of records this thread added, less those it removed.
+    /// Bytes of records and segments this thread added, less those it removed.
     pub grown: std::cell::Cell<i64>,
     /// Keys this thread added.
     pub born: u64,
@@ -185,6 +189,7 @@ pub struct Local {
     pub counted: bool,
     /// The block whose records are being moved: whether an eviction has seen them, and their age.
     pub(crate) moving: Option<(u32, u64)>,
+    shapes: Shapes,
     /// Work on a block that this thread does in between, a few records at a time.
     pub(crate) task: Option<crate::tidy::Task>,
 }
@@ -265,6 +270,7 @@ impl Store {
             born: 0,
             counted: false,
             moving: None,
+            shapes: Shapes::default(),
             task: None,
         }
     }
@@ -471,7 +477,11 @@ impl Store {
         val: &[&[u8]],
         due: u64,
     ) -> u64 {
-        let n = room(code, exp != 0, val.iter().map(|v| v.len()).sum());
+        let head = Head::new(flag, code, exp != 0, val.iter().map(|v| v.len()).sum());
+        let n = head.room();
+        if !head.is_shaped() {
+            l.shapes.look(&head, self.arena.top());
+        }
         let (moved, (kept, age)) = (l.moving.is_some(), l.moving.unwrap_or((0, l.now)));
         let i = match l.open.iter().position(|o| o.db == db.id && o.kept == kept && o.moved == moved) {
             Some(i) => i,
@@ -487,7 +497,7 @@ impl Store {
         }
         let m = self.arena.meta(o.block);
         // SAFETY: the room behind `at` belongs to this thread alone.
-        let w = unsafe { write(self.arena.at(o.at), flag, code, key, exp, val) };
+        let w = unsafe { write(self.arena.at(o.at), &head, flag, code, key, exp, val) };
         debug_assert_eq!(w, n);
         let loc = (o.at / 2) as u64;
         let age = if !moved {
@@ -609,7 +619,7 @@ impl Store {
 impl Db {
     /// Bytes of the segments that hold something.
     pub fn touched(&self) -> usize {
-        self.len().min(self.segs.len()) * size_of::<Segment>()
+        self.counts.iter().map(|c| c.busy.load(Relaxed)).sum::<i64>().max(0) as usize * size_of::<Segment>()
     }
     /// The first segment from `seg` on that holds something.
     #[inline]
@@ -624,14 +634,18 @@ impl Db {
     }
     /// The lock of the segment is held.
     #[cold]
-    fn mark(&self, h: u64, busy: bool) {
+    fn mark(&self, l: &Local, h: u64, busy: bool) {
         let i = self.seg_of(h);
         let bit = 1 << (i % 64);
-        if busy {
-            self.busy[i / 64].fetch_or(bit, AcqRel)
+        let one = if busy {
+            self.busy[i / 64].fetch_or(bit, AcqRel);
+            1
         } else {
-            self.busy[i / 64].fetch_and(!bit, AcqRel)
+            self.busy[i / 64].fetch_and(!bit, AcqRel);
+            -1
         };
+        self.counts[l.id].busy.fetch_add(one, Relaxed);
+        l.grown.set(l.grown.get() + one * size_of::<Segment>() as i64);
     }
 }
 
@@ -918,7 +932,7 @@ impl Db {
                 let g = self.seg(k.h);
                 g.insert(k.h, loc, flag & HEAP != 0, s.hash_at(), |t| s.drop_leaf(l, t));
                 if g.len.load(Relaxed) == 1 {
-                    self.mark(k.h, true);
+                    self.mark(l, k.h, true);
                 }
                 l.born += 1;
                 if l.counted {
@@ -980,7 +994,7 @@ impl Db {
         let g = self.seg(h);
         g.remove(hit, last, |t| s.drop_leaf(l, t));
         if g.len.load(Relaxed) == 0 {
-            self.mark(h, false);
+            self.mark(l, h, false);
         }
         s.drop_record(l, self, &r);
         let c = &self.counts[l.id];

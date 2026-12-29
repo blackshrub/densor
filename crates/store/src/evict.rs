@@ -280,7 +280,7 @@ impl Db {
             return None;
         }
         let hit = self.segments()[self.seg_of(x.h)].find_loc(&s.arena, x.h, x.loc)?;
-        let mut size = hit.rec.size() + 11;
+        let mut size = hit.rec.size() + 6;
         if hit.rec.has(HEAP) {
             size += self.footprint_of(&hit.rec);
             if let Some(kept) = x.unless

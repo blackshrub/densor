@@ -16,7 +16,7 @@ A connection stays with one thread. That thread reads requests, runs them, and w
 - Ubuntu's kernel 6.8.0-139 refuses the call that hands over the buffers, because its test of the spare fields is the
   wrong way round. The thread tries once more with a spare field filled.
 - Requests that came together are looked at together: the thread finds all commands and hashes all keys first, and asks
-  the processor to fetch the index buckets, then the records. When the commands run, their data is in the cache.
+  the processor to fetch the parts of the index, then the records. When the commands run, their data is in the cache.
 - When a client asks for one key several times in a row and one of these requests writes, the lock of that key stays
   until the last of them, at most 10 µs. Then the others get it.
 - A command is one of four kinds: it needs nothing (reads of one key), shared locks, write locks, or the world, which
@@ -63,8 +63,12 @@ of that thread are served in between.
 Values live in a log: blocks of 2 MB, each filled by one thread. A record is flags, key, optional expiry, value. Nothing
 in it points anywhere, so it can move. The number of a record (its byte offset / 2) fits 40 bits.
 
-- Keys are stored short. A prefix that at least 1% of the keys share ("user:") becomes one byte. Hexadecimal and decimal
-  rests take half a byte for each character, UUIDs 16 bytes. The prefixes are learned from the data (`tidy`).
+- Keys are stored short. A prefix that at least 1% of the keys share ("user:") becomes one byte. A number takes the bytes
+  of its value, hexadecimal rests take half a byte for each character, UUIDs 16 bytes. The prefixes are learned from the
+  data (`tidy`).
+- What stands in front of key and value (kind, form of the key, prefix, length of the value) is the shape of a record.
+  Shapes that many records share get a number and take one or two bytes instead of three to six.
+- A key of 16 bytes such as `key:000001234567` with a value of 64 bytes is a record of 68 bytes.
 - Small hashes, lists, sets and sorted sets (up to 1 KB) are one record too. Larger ones, all streams, and strings above
   16 KB live in their own memory, and the record holds the pointer.
 - A string is overwritten in place when the new one has the same length. Everything else is written behind the last
@@ -72,15 +76,17 @@ in it points anywhere, so it can move. The number of a record (its byte offset /
 
 ## Index (`index`)
 
-1,024 to 65,536 segments, chosen by the top bits of the hash. A segment has one lock word and one table of 64-byte
-buckets. A bucket has a version and 7 entries of 8 bytes: place of the record, 22 bits of the hash, two flags.
+1,024 to 65,536 segments, chosen by the top bits of the hash. A segment has one lock word, one version and one leaf, or a
+directory of leaves. A leaf has room for 3 to 62 keys in 16 to 320 bytes: for each key 8 bits of its hash, one bit that
+marks large values, and the place of the record in 4 bytes, 5 when the data is larger than 8 GB.
 
-- A key can be in two buckets. A new key moves up to two others out of the way before the table grows. Tables are about
-  88% full when they grow, by a fifth. The index costs 10 to 12 bytes for each key.
-- The 22 bits alone decide both buckets. Growing never reads a record. The second bucket is one of 16 distances from the
-  first, so `SCAN` can find all entries of a range of these bits: every key that stays is returned exactly once, also
-  when the table grows in between.
-- Reading takes no lock. The reader notes the versions, reads, and compares them again. Writers take the lock of the
+- The index costs 5 to 6 bytes for each key. A leaf grows in 13 steps. A full one of the last size becomes two, by the
+  next bit of the hash, which is read from the records. Two that are almost empty become one again.
+- Finding a key compares 16 of the 8-bit marks at a time, then reads the record whose mark is the same.
+- The directory follows 22 bits of the hash, and `SCAN` goes along them: every key that stays is returned exactly once,
+  also when leaves split in between.
+- When the data is at rest, leaves that lie in half-empty pages move together, and the pages go back to the system.
+- Reading takes no lock. The reader notes the version, reads, and compares it again. Writers take the lock of the
   segment. A command with several keys takes all its locks in one order. It also makes the counter in the lock word odd
   while it runs, and readers without a lock wait for it: nobody sees half a transaction.
 

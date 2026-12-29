@@ -39,7 +39,8 @@ fn hurry(s: &Server) {
 fn whole(s: &Server) {
     hurry(s);
     until("all data is there", || !comes(s));
-    assert!(log(s).contains("DB loaded from disk"));
+    // The line comes a moment later.
+    until("the log says so", || log(s).contains("DB loaded from disk"));
 }
 fn log(s: &Server) -> String {
     std::fs::read_to_string(s.dir.join("log")).unwrap()

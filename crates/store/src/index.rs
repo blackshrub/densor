@@ -842,7 +842,7 @@ pub fn prefetch(p: *const u8) {
 mod tests {
     use super::*;
     use crate::bytes::Rng;
-    use crate::record::{KeyCode, racy_copy, write};
+    use crate::record::{Head, KeyCode, racy_copy, write};
     use std::collections::HashSet;
     use std::sync::atomic::AtomicBool;
 
@@ -987,9 +987,10 @@ mod tests {
                 assert_eq!(hit.is_some(), has.contains(&k));
                 let write = |at: &mut [usize; 2]| {
                     let p = base(high) + at[high as usize];
+                    let code = KeyCode::new(key.as_bytes());
+                    let head = Head::new(0, &code, false, val.len());
                     // SAFETY: nobody else writes here.
-                    at[high as usize] +=
-                        unsafe { write(a.at(p), 0, &KeyCode::new(key.as_bytes()), key.as_bytes(), 0, &[&val]) };
+                    at[high as usize] += unsafe { write(a.at(p), &head, 0, &code, key.as_bytes(), 0, &[&val]) };
                     p as u64 / 2
                 };
                 let rec = |loc: u64| {
