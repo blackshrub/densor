@@ -236,7 +236,8 @@ fn an_incomplete_manifest_preserves_the_log() {
     let list = std::fs::read_to_string(&manifest).unwrap();
     let changes = std::fs::read(&file).unwrap();
     assert!(!changes.is_empty());
-    for broken in [None, list.split_inclusive('\n').next(), Some(&list[..list.len() - 3])] {
+    let retired = list.replace("type i", "type h");
+    for broken in [None, list.split_inclusive('\n').next(), Some(&list[..list.len() - 3]), Some(&retired)] {
         if let Some(line) = broken {
             std::fs::write(&manifest, line).unwrap();
         } else {
@@ -256,10 +257,19 @@ fn an_incomplete_manifest_preserves_the_log() {
     until("the server ends", || s.p.try_wait().unwrap().is_some());
     assert!(std::fs::read_to_string(s.dir.join("log")).unwrap().contains("appendonly.aof.2.incr.aof"));
     assert_eq!(std::fs::read_to_string(&newer).unwrap(), added);
-    std::fs::write(manifest, list + "file appendonly.aof.2.incr.aof seq 2 type i\n").unwrap();
+    let previous = dir.join("appendonly.aof.0.base.rdb");
+    std::fs::write(&previous, "old base").unwrap();
+    std::fs::write(
+        manifest,
+        list + "file appendonly.aof.2.incr.aof seq 2 type i\nfile appendonly.aof.0.base.rdb seq 1 type h\n",
+    )
+    .unwrap();
     s.p = Server::run(&s.dir, &s.args);
     assert!(s.answers());
     assert_eq!(s.client().ask(&["mget", "kept", "another"]), "yes key");
+    assert!(previous.exists());
+    assert!(s.client().ask(&["bgrewriteaof"]).starts_with("Background"));
+    until("a new base replaces the old one", || !previous.exists());
 }
 
 /// An empty increment is normal after rotation. An RDB base must hold at least the file header and end.

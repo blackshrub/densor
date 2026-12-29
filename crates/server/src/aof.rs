@@ -966,7 +966,7 @@ impl Log {
         }
         self.begin_thread();
         crate::evict::keep_all(false);
-        self.clean();
+        // A damaged list may have put a live file in the history. Leave it until a new base is published.
         Ok(())
     }
     /// There is no log yet. It begins with the last save, or with nothing.

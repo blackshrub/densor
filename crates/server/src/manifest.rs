@@ -69,18 +69,24 @@ impl Manifest {
             let entry = entry.map_err(read)?;
             let name = entry.file_name();
             let Some(name) = name.to_str().filter(|n| !names.contains(n)) else { continue };
-            let Some(rest) = name.strip_prefix(&p.name).and_then(|s| s.strip_prefix('.')) else { continue };
-            let Some((seq, kind)) = rest.split_once('.') else { continue };
-            let Ok(seq) = seq.parse::<u64>() else { continue };
-            // A rewrite may leave an unpublished base or an empty increment. The previous list still works.
-            let missing = match kind {
-                "incr.aof" => seq > self.incr_seq,
-                "base.rdb" | "base.aof" => self.base.is_none(),
-                _ => false,
+            let missing = if name == p.name {
+                // A single-file log that was moved into the directory on an earlier start.
+                self.base.is_none()
+            } else {
+                let Some(rest) = name.strip_prefix(&p.name).and_then(|s| s.strip_prefix('.')) else { continue };
+                let Some((seq, kind)) = rest.split_once('.') else { continue };
+                let Ok(seq) = seq.parse::<u64>() else { continue };
+                // A rewrite may leave an unpublished base or an empty increment. The previous list still works.
+                match kind {
+                    "incr.aof" => seq > self.incr_seq,
+                    "base.rdb" | "base.aof" => self.base.is_none(),
+                    _ => false,
+                }
             };
             if missing && entry.metadata().map_err(read)?.len() != 0 {
                 return Err(format!(
-                    "The AOF manifest {} does not account for {name}. Restore the manifest before starting.",
+                    "The AOF manifest {} does not account for {name}. Restore the manifest from backup, or move {name} \
+                     out of the directory only if you have verified it holds no changes you need.",
                     p.list().display()
                 ));
             }
@@ -215,6 +221,19 @@ impl Manifest {
         if m.is_empty() {
             return Err((0, vec![], "Found an empty AOF manifest"));
         }
+        // One bit changes an active 'i' into a retired 'h'. Never reuse a name still in the history.
+        let incr = |p: &Part| p.name.ends_with(".incr.aof");
+        if let Some(last) = m.history.iter().filter(|p| incr(p)).map(|p| p.seq).max() {
+            if m.incr.is_empty() {
+                // A rewrite with logging off retires both the old base and its increments.
+                if m.history.iter().all(incr) {
+                    return Err((0, vec![], "Found an AOF history without its base or an active increment"));
+                }
+                m.incr_seq = last;
+            } else if last >= m.incr_seq {
+                return Err((0, vec![], "Found an AOF history as new as the active log"));
+            }
+        }
         Ok(m)
     }
     /// The log of servers before version 7 is one file outside of the folder. It becomes the base.
@@ -264,6 +283,8 @@ mod tests {
         assert_eq!((r.text(), r.base_seq, r.incr_seq), (want.to_string(), 3, 3));
         m.retire(false);
         assert_eq!(m.parts().count(), 1);
+        let mut r = Manifest::parse(m.text().as_bytes()).unwrap();
+        assert_eq!(r.new_incr(&p), "x.4.incr.aof");
     }
     #[test]
     fn names_and_errors() {
@@ -274,6 +295,8 @@ mod tests {
         let e = |t: &str| Manifest::parse(t.as_bytes()).unwrap_err().2;
         assert!(e("").contains("empty"));
         assert!(e("# note\n").contains("empty"));
+        assert!(e("file a seq 1 type b\nfile x.1.incr.aof seq 1 type h\n").contains("history"));
+        assert!(e("file a seq 1 type i\nfile x.2.incr.aof seq 2 type h\n").contains("history"));
         assert!(e("file a seq 1 type i\nfile a seq 2 type h\n").contains("duplicate"));
         assert!(e("file a seq 1 type b\n\n").contains("format"));
         assert!(e("file a seq 1 type b x\n").contains("format"));
