@@ -313,7 +313,7 @@ pub enum Why {
     /// FLUSHALL and FLUSHDB: the memory of so many emptied databases.
     Free(u64),
     /// SHUTDOWN: the end of the server.
-    End,
+    End(crate::cron::Ending),
     /// The password check must finish before this request can run.
     Password,
     /// MIGRATE: another thread hands keys over.

@@ -503,3 +503,26 @@ fn exact_expiries_survive_updates_and_restart() {
         check(&mut s.client());
     }
 }
+
+/// After a shutdown by signal fails, a command can retry it and then exit without saving.
+/// A late reply from the first attempt must never reach the next one.
+#[test]
+fn a_failed_shutdown_cannot_refuse_the_next_request() {
+    let mut s = Server::start(&["--threads", "2", "--shutdown-on-sigterm", "save"]);
+    std::fs::create_dir(s.dir.join("dump.rdb")).unwrap();
+    let mut c = s.client();
+    assert_eq!(c.ask(&["set", "k", "v"]), "OK");
+    let _others: Vec<_> = (0..256).map(|_| s.client()).collect();
+    let log = s.dir.join("log");
+    signal(&s, "-TERM");
+    let start = Instant::now();
+    while !std::fs::read_to_string(&log).unwrap().contains("Error trying to save the DB") {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::yield_now();
+    }
+    assert!(c.ask(&["shutdown", "save"]).contains("Errors trying to SHUTDOWN"));
+    assert_eq!(c.ask(&["get", "k"]), "v");
+    assert_eq!(c.try_ask(&["shutdown", "nosave"]), None);
+    until("the server ends", || s.p.try_wait().unwrap().is_some());
+    assert!(s.p.wait().unwrap().success());
+}

@@ -325,7 +325,7 @@ pub fn unblock(t: &mut Thread) {
     let e = "UNBLOCKED force unblock from blocking operation, instance state changed (master -> replica?)";
     for i in srv().awake() {
         let w = i.waiter.lock().unwrap().clone();
-        if let Some(w) = w.filter(|w| w.why != Why::End)
+        if let Some(w) = w.filter(|w| !matches!(w.why, Why::End(_)))
             && w.cancel()
         {
             w.count(t, Some(e));

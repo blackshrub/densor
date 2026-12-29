@@ -1,14 +1,13 @@
 //! The main thread: new connections, what happens ten times in a second, and the end of the server.
-use crate::client::Info;
-use crate::exec::Why;
+use crate::interest::Waiter;
 use crate::net::Mail;
 use crate::server::{Pause, gate, helper, srv};
 use crate::{clock, cmd, config, log, memory, mirror, net, repl, save, text};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering::*};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 /// How the server shall end.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
 pub struct Ending {
     /// Save, do not save, or save when save points are set.
     pub save: Option<bool>,
@@ -17,7 +16,12 @@ pub struct Ending {
     /// Also when something goes wrong.
     pub force: bool,
 }
-static REQUEST: Mutex<Option<Ending>> = Mutex::new(None);
+struct Request {
+    how: Ending,
+    finishing: bool,
+    waiters: Vec<Weak<Waiter>>,
+}
+static REQUEST: Mutex<Option<Request>> = Mutex::new(None);
 /// Until when to wait for replicas, in milliseconds since 1970.
 static UNTIL: AtomicU64 = AtomicU64::new(0);
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -29,21 +33,28 @@ pub fn wake() {
     // SAFETY: also used by the signal handler, where `write` is allowed.
     unsafe { libc::write(WAKE.load(Relaxed), &one as *const u64 as *const _, 8) };
 }
-pub fn end(e: Ending) {
+/// Register a caller and its request together. A signal has no waiting client.
+pub fn end(e: Ending, client: Option<&Arc<Waiter>>) {
     let mut r = REQUEST.lock().unwrap();
-    if r.is_none() {
-        *r = Some(e);
+    let request = r.get_or_insert_with(|| Request { how: e, finishing: false, waiters: vec![] });
+    if let Some(w) = client {
+        let list = &mut request.waiters;
+        if list.len() == list.capacity() {
+            list.retain(|w| w.strong_count() != 0);
+        }
+        list.push(Arc::downgrade(w));
     }
     drop(r);
     wake();
 }
 /// SHUTDOWN ABORT. False when no end is planned.
 pub fn go_on() -> bool {
-    if REQUEST.lock().unwrap().take().is_none() {
+    let r = REQUEST.lock().unwrap();
+    if r.as_ref().is_none_or(|r| r.finishing) {
         return false;
     }
     log::note("Shutdown manually aborted.");
-    stay();
+    stay(r);
     true
 }
 pub fn left() -> Option<u64> {
@@ -51,7 +62,7 @@ pub fn left() -> Option<u64> {
     (t != 0).then(|| t.saturating_sub(clock::now_ms()))
 }
 /// The server does not end after all: commands go on, and who asked for the end hears about it.
-fn stay() {
+fn stay(mut r: MutexGuard<'_, Option<Request>>) {
     let sv = srv();
     UNTIL.store(0, Relaxed);
     // The next signal counts like the first one, also when it is here already.
@@ -59,10 +70,13 @@ fn stay() {
     sv.pause.end(clock::now_ms(), Some(Pause::END));
     sv.log.go_on();
     sv.group.reopen();
-    let mine = |i: &Info| i.waiter.lock().unwrap().clone().filter(|w| w.why == Why::End);
-    for i in sv.awake() {
-        if let Some(w) = mine(&i).filter(|w| w.cancel()) {
+    // A retry can arrive as soon as the first error goes out. It belongs to a new request.
+    let waiters = r.take().unwrap().waiters;
+    drop(r);
+    for w in waiters {
+        if let Some(w) = w.upgrade().filter(|w| w.cancel()) {
             let b = w.answer(Some("ERR Errors trying to SHUTDOWN. Check logs."));
+            let i = &w.info;
             sv.mail[i.thread()].put(Mail::Woken { id: i.id, b, sent: 0 });
         }
     }
@@ -187,10 +201,7 @@ fn look(ms: i32) {
 /// While this thread waits for others: who is new may bring the command that ends the wait.
 fn meanwhile(_: densor_store::epoch::Pause) -> bool {
     look(0);
-    if let Some(e) = *REQUEST.lock().unwrap()
-        && e.save == Some(false)
-        && srv().has(gate::BUSY)
-    {
+    if REQUEST.lock().unwrap().as_ref().is_some_and(|r| r.how.save == Some(false)) && srv().has(gate::BUSY) {
         leave();
     }
     false
@@ -220,7 +231,7 @@ pub fn run() -> ! {
                 let t = srv().config.text(item);
                 let has = |w: &str| t.split_whitespace().any(|x| x == w);
                 let save = if has("save") { Some(true) } else { has("nosave").then_some(false) };
-                end(Ending { save, now: has("now"), force: has("force") });
+                end(Ending { save, now: has("now"), force: has("force") }, None);
                 // A second one of the same kind counts again only after this one is over.
                 SIGNAL.store(-1, SeqCst);
             }
@@ -230,17 +241,19 @@ pub fn run() -> ! {
             tick();
             next = now.max(next + 100);
         }
-        let r = *REQUEST.lock().unwrap();
         // What a signal asked for belongs to the work that DEBUG PAUSE-CRON holds up.
         let held = SIGNAL.load(SeqCst) == -1 && cmd::debug::NO_CRON.load(Relaxed);
-        if let Some(e) = r.filter(|_| !held) {
-            try_to_end(e);
+        if !held {
+            try_to_end();
         }
     }
 }
-fn try_to_end(e: Ending) {
+fn try_to_end() {
+    let r = REQUEST.lock().unwrap();
+    let Some(e) = r.as_ref().map(|r| r.how) else { return };
     let (sv, now) = (srv(), clock::now_ms());
     if sv.has(gate::BUSY) {
+        drop(r);
         if e.save == Some(false) {
             leave();
         }
@@ -249,14 +262,23 @@ fn try_to_end(e: Ending) {
         return;
     }
     let me = sv.workers + helper::MAIN;
-    if UNTIL.load(Relaxed) == 0 {
-        let secs = sv.config.num("shutdown-timeout") as u64;
+    let first = UNTIL.load(Relaxed) == 0;
+    let secs = sv.config.num("shutdown-timeout") as u64;
+    if first {
         UNTIL.store(now + secs * 1000, Relaxed);
+    }
+    drop(r);
+    if first {
         if !e.now && secs > 0 && sv.group.on() && sv.failover.leave(me, secs * 1000) {
             log::note("Another server of the group takes over before this one ends.");
         }
         // From here on no write is answered that the last save would not hold.
         sv.pause.start(Pause::END, u64::MAX, false, Some(me));
+        // ABORT may have run while the main thread waited for the workers.
+        if UNTIL.load(Relaxed) == 0 {
+            sv.pause.end(now, Some(Pause::END));
+            return;
+        }
         if !e.now && secs > 0 && repl::behind() > 0 {
             repl::ask_all(me);
             log::note("Waiting for replicas before shutting down.");
@@ -269,8 +291,12 @@ fn try_to_end(e: Ending) {
         return;
     }
     // Nobody can call it off any more.
-    if REQUEST.lock().unwrap().take().is_none() {
-        return;
+    {
+        let mut r = REQUEST.lock().unwrap();
+        if UNTIL.load(Relaxed) == 0 {
+            return;
+        }
+        r.as_mut().unwrap().finishing = true;
     }
     repl::last_words();
     if finish(e, me) {
@@ -278,8 +304,7 @@ fn try_to_end(e: Ending) {
         std::process::exit(0);
     }
     log::warn("Errors trying to shut down the server. Check the logs for more information.");
-    REQUEST.lock().unwrap().take();
-    stay();
+    stay(REQUEST.lock().unwrap());
 }
 fn finish(e: Ending, me: usize) -> bool {
     let sv = srv();
