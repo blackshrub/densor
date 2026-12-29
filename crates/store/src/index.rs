@@ -3,7 +3,7 @@
 //! one cannot grow any more it splits by the next bit of the hash, and a directory leads to the leaves of the segment.
 //! The low 22 bits of a hash decide the leaf. A walk goes in the order of these bits, so it survives any growth.
 use crate::arena::{Arena, Zero};
-use crate::epoch::{wait, wait_aside};
+use crate::epoch::{wait, wait_aside, wait_aside_after};
 use crate::record::Rec;
 use crate::steps;
 use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
@@ -353,7 +353,8 @@ impl Segment {
             } else if w & WAITING == 0 {
                 self.word.fetch_or(WAITING, Relaxed);
             }
-            wait_aside(&mut n);
+            // Others that wait say so once more.
+            wait_aside_after(&mut n, || self.waits_no_more());
         }
     }
     /// For threads that hold other locks already, and must not wait for this one without a plan. With `again` the

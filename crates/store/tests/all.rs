@@ -1,6 +1,7 @@
 //! The whole store: against a model, with many threads at once, and with the background pass and snapshots running.
 use densor_store::bytes::{Item, Rng};
 use densor_store::db::{Local, Store};
+use densor_store::epoch::{self, Pause};
 use densor_store::gather::{self, Pass};
 use densor_store::list::List;
 use densor_store::map::{Hash, Set};
@@ -762,4 +763,43 @@ fn a_writer_that_goes_elsewhere_keeps_nobody_out() {
         assert!(g.try_lock_shared(), "nobody can read in database {n} any more");
         g.unlock_shared();
     }
+}
+
+/// Whoever stops the world can read everything, also where a writer waited when it had to step aside.
+#[test]
+fn a_stopped_writer_keeps_no_reader_out() {
+    static PARKED: AtomicBool = AtomicBool::new(false);
+    let s = Store::new(3, 1, 1 << 30, false);
+    let (g, e) = (&s.db(0).segments()[0], &s.epochs);
+    let can_read = std::thread::scope(|t| {
+        let reader = e.turn(0);
+        g.lock_shared();
+        t.spawn(|| {
+            let _turn = e.turn(1);
+            // Whoever waits for a lock is open for others then, and whoever has stepped aside is not.
+            epoch::open(true);
+            epoch::meanwhile(|p| {
+                PARKED.fetch_or(p == Pause::Waits, SeqCst);
+                false
+            });
+            g.lock(false);
+            g.unlock(false);
+        });
+        while g.try_lock_shared() {
+            g.unlock_shared();
+            std::thread::yield_now();
+        }
+        let stop = t.spawn(|| {
+            let _turn = e.turn(2);
+            let _alone = e.stop_world(2);
+            g.try_lock_shared().then(|| g.unlock_shared()).is_some()
+        });
+        while !PARKED.load(SeqCst) {
+            std::thread::yield_now();
+        }
+        g.unlock_shared();
+        drop(reader);
+        stop.join().unwrap()
+    });
+    assert!(can_read, "the writer that waits has left its sign");
 }

@@ -336,10 +336,19 @@ impl Drop for Stopped<'_> {
 /// To be called again and again while waiting for a lock without holding one.
 #[inline]
 pub fn wait_aside(n: &mut u32) {
+    wait_aside_after(n, || ())
+}
+/// The same for a thread that has left a sign that it waits. `before` takes it away when somebody stops the world, who
+/// would wait for it, and who has to end before this thread goes on.
+#[inline]
+pub fn wait_aside_after(n: &mut u32, before: impl FnOnce()) {
     let (e, id) = TURN.get();
-    if !e.is_null() {
-        // SAFETY: the turn has not ended, so the store is still there.
-        unsafe { &*e }.step_aside(id);
+    // SAFETY: the turn has not ended, so the store is still there.
+    if let Some(e) = unsafe { e.as_ref() }
+        && e.stopping()
+    {
+        before();
+        e.step_aside(id);
     }
     wait_open(n)
 }
