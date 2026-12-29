@@ -286,6 +286,14 @@ impl Ring {
             _ => Event::Bell,
         })
     }
+    /// Bytes of clients in the next reports, and their places.
+    pub fn coming(&self) -> impl Iterator<Item = (u32, &[u8])> {
+        self.todo.iter().filter(|(tag, n, _)| tag >> 60 == HEARD && *n > 0).filter_map(|(tag, n, flags)| {
+            let b = &self.pool.all[cqueue::buffer_select(*flags)? as usize];
+            // SAFETY: the system filled this many bytes, and nobody took the buffer yet.
+            Some((*tag as u32, unsafe { std::slice::from_raw_parts(b.as_ptr(), (*n as usize).min(b.capacity())) }))
+        })
+    }
     /// Whether the next report leads to work that needs a turn. It stays here until the turn has begun: when that takes
     /// long, the second worker of the thread deals with it. None when all of the first `came` were looked at.
     pub fn works(&self, came: u64) -> Option<bool> {

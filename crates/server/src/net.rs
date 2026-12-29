@@ -325,6 +325,8 @@ pub struct Worker {
     came: u64,
     silent: bool,
     turns: u64,
+    /// For so many reports with requests the memory was asked already, see `foresee`.
+    foreseen: usize,
     /// When the turn began, in ticks, and how many of them a reply may wait.
     began: u64,
     patience: u64,
@@ -529,6 +531,7 @@ impl Worker {
             came: 0,
             silent: true,
             turns: 0,
+            foreseen: 0,
             began: 0,
             patience: (clock::rate() * PATIENCE) as u64,
             filled: 0,
@@ -639,7 +642,12 @@ impl Worker {
             // The second worker may have been here meanwhile.
             let Some(works) = self.conns().ring().works(came) else { break };
             if works {
-                self.turn(|w| w.report())
+                self.turn(|w| {
+                    if w.foreseen == 0 {
+                        w.foresee();
+                    }
+                    w.report()
+                })
             } else {
                 self.report()
             }
@@ -1445,11 +1453,52 @@ impl Worker {
 
     // ---- reports of io_uring
 
+    /// Many clients that send one request each: the parts of the memory that these need are asked for together, before
+    /// the first of them runs. `look_ahead` does the same for the requests of one client.
+    fn foresee(&mut self) {
+        const FAR: usize = 16;
+        if self.t.aside {
+            return;
+        }
+        let store = &srv().store;
+        let l = self.conns();
+        let mut come: [(u32, &[u8]); FAR] = [(0, &[]); FAR];
+        let mut n = 0;
+        for (x, y) in come.iter_mut().zip(l.ring.as_ref().unwrap().coming()) {
+            *x = y;
+            n += 1;
+        }
+        if n > 1 {
+            let mut keys = [(0, 0); FAR];
+            let mut m = 0;
+            for (s, b) in &come[..n] {
+                if let Some(c) = &l.slots[*s as usize].c
+                    && c.net.tls.is_none()
+                    && let Some(k) = resp::second(b)
+                {
+                    keys[m] = (c.db, store.key(k).h);
+                    prefetch(store.db(c.db).seg(keys[m].1) as *const _ as *const u8);
+                    m += 1;
+                }
+            }
+            let segs = || keys[..m].iter().map(|(db, h)| (store.db(*db).seg(*h), *h));
+            if segs().fold(false, |far, (s, h)| s.prefetch(h) | far) {
+                segs().for_each(|(s, h)| s.prefetch_leaf(h));
+                segs().for_each(|(s, h)| s.prefetch_place(h));
+            }
+            segs().for_each(|(s, h)| s.prefetch_record(&store.arena, h));
+        }
+        drop(l);
+        self.foreseen = n;
+    }
     fn report(&mut self) {
         let e = self.conns().ring().next();
         match e {
             None | Some(Event::Bell) => {}
-            Some(Event::Heard { slot, age, n, b, more }) => self.heard(slot, age, n, b, more),
+            Some(Event::Heard { slot, age, n, b, more }) => {
+                self.foreseen = self.foreseen.saturating_sub((n > 0) as usize);
+                self.heard(slot, age, n, b, more)
+            }
             Some(Event::Sent { flight, n }) => self.landed(flight, n),
             Some(Event::Late { slot, age }) => self.late(slot, age),
             Some(Event::Look { slot, age, writes }) => {

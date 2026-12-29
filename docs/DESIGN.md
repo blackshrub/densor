@@ -17,6 +17,7 @@ A connection stays with one thread. That thread reads requests, runs them, and w
   wrong way round. The thread tries once more with a spare field filled.
 - Requests that came together are looked at together: the thread finds all commands and hashes all keys first, and asks
   the processor to fetch the parts of the index, then the records. When the commands run, their data is in the cache.
+  With io_uring this also works across clients: up to 16 that sent one request each are looked at together.
 - When a client asks for one key several times in a row and one of these requests writes, the lock of that key stays
   until the last of them, at most 10 µs. Then the others get it.
 - A command is one of four kinds: it needs nothing (reads of one key), shared locks, write locks, or the world, which

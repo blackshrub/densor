@@ -332,6 +332,26 @@ fn digit(b: &[u8], i: usize, c: u8) -> Option<usize> {
     let w = u32::from_le_bytes(b.get(i..i + 4)?.try_into().unwrap()) ^ u32::from_le_bytes([c, b'0', b'\r', b'\n']);
     (w & 0xFF == 0 && w >> 8 <= 9).then_some((w >> 8) as usize)
 }
+/// The second word of what a client sent, mostly a key. A guess for what can be fetched ahead, so little is checked.
+pub fn second(b: &[u8]) -> Option<&[u8]> {
+    if b.first() != Some(&b'*') {
+        let from = b.iter().take(16).position(|c| *c == b' ')? + 1;
+        let n = b[from..].iter().take(256).position(|c| *c <= b' ')?;
+        return b.get(from..from + n);
+    }
+    let word = |i: usize| match digit(b, i, b'$') {
+        Some(n) => b.get(i + 4..i + 4 + n),
+        None => {
+            let w = b.get(i + 1..i + 6)?;
+            let k = w.iter().take_while(|c| c.is_ascii_digit()).count();
+            let n = w[..k].iter().fold(0, |n, c| n * 10 + (c - b'0') as usize);
+            b.get(i + k + 3..i + k + 3 + n)
+        }
+    };
+    digit(b, 0, b'*')?;
+    let first = word(4)?;
+    word(first.as_ptr() as usize - b.as_ptr() as usize + first.len() + 2)
+}
 /// The short way for a whole request with less than ten arguments, each below 100,000 bytes. None: `any` finds out.
 #[inline(always)]
 fn usual<T: Copy>(
@@ -438,6 +458,30 @@ fn any<T>(b: &[u8], at: usize, args: &mut Vec<T>, lim: &Limits, arg: impl Fn(usi
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_second_word() {
+        let long = [&b"*3\r\n$3\r\nset\r\n$120\r\n"[..], &[b'k'; 120], b"\r\n$1\r\nv\r\n"].concat();
+        for (b, w) in [
+            (&b"*2\r\n$3\r\nget\r\n$5\r\nkey:1\r\n"[..], Some(&b"key:1"[..])),
+            (b"*2\r\n$12\r\nincrbyfloatx\r\n$0\r\n\r\n", Some(b"")),
+            (b"get key:1\r\n", Some(b"key:1")),
+            (b"set key:1 0 0 3\r\nabc\r\n", Some(b"key:1")),
+            (&long, Some(&[b'k'; 120])),
+            (b"ping\r\n", None),
+            (b"*1\r\n$4\r\nping\r\n", None),
+            (b"*2\r\n$3\r\nget\r\n$99999\r\nkey", None),
+            (b"*2\r\n$\r\n\r\n", None),
+            (b"*", None),
+            (b"", None),
+        ] {
+            assert_eq!(second(b), w, "{}", String::from_utf8_lossy(b));
+        }
+        // Whatever comes, it only looks.
+        for n in 0..long.len() {
+            second(&long[..n]);
+            second(&long[n..]);
+        }
+    }
     #[test]
     fn requests() {
         let lim = Limits { bulk: 1 << 20, line: 100, trusted: true };
