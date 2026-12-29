@@ -5,7 +5,7 @@ use crate::chunk::{COOL, Chunk, DENSE, PACKED as PACKED_PIECE};
 use crate::db::{Db, Dead, Key, Local, Store};
 use crate::dict::{Dict, Shape};
 use crate::index::prefetch;
-use crate::learn::{LARGEST, Samples};
+use crate::learn::{ROOM, Samples};
 use crate::list::List;
 use crate::map::{Hash, Map};
 use crate::pack;
@@ -1270,7 +1270,7 @@ impl Store {
                 c.fresh += v;
                 if c.is_ready() {
                     let (all, sizes) = (std::mem::take(&mut c.samples), std::mem::take(&mut c.sizes));
-                    ready.push((class, Samples { all, sizes, volume: c.goal, out: Vec::with_capacity(LARGEST) }));
+                    ready.push((class, Samples { all, sizes, volume: c.goal, out: Vec::with_capacity(ROOM) }));
                     c.goal *= 8;
                     c.fresh = 0;
                 }

@@ -1,16 +1,22 @@
-//! Compression of small values against dictionaries that the server learned from its own data (zstd).
-//! A packed value: number of the dictionary, original length, frame. Dictionary 0 stands for none.
+//! Compression of small values against what the server learned from its own data: a list of phrases, or a dictionary for
+//! zstd. A packed value: number of the dictionary, original length, and numbers of phrases (`phrases.rs`) or a frame of
+//! zstd. Values above `SMALL` are frames with either of them. Dictionary 0 stands for none.
 use crate::bytes::{get_var, put_var};
+use crate::phrases::{self, CAREFUL, Cut, Finder, Phrases, QUICK};
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use zstd_safe::{CCtx, CDict, CParameter, DCtx, DDict, DParameter, FrameFormat, zstd_sys as sys};
 
 const MOST: usize = 4096;
 const LEVEL: i32 = 3;
-/// So many dictionaries are kept ready to pack with, 400 KB each. To make one ready takes up to a millisecond.
+/// So many dictionaries are kept ready to pack with, 400 to 800 KB each. To make one ready takes up to two milliseconds.
 pub const READY: usize = 16;
+/// The longest value that phrases are for. Above that zstd saves more, because it finds longer pieces from further back.
+pub const SMALL: usize = 1024;
+/// There is much to pack: rather quickly than as small as can be.
+pub static HURRY: AtomicBool = AtomicBool::new(false);
 
 /// Memory that packing and learning take while they are at work. It is no data, and goes back when they are done.
 pub static WORK: AtomicU64 = AtomicU64::new(0);
@@ -52,9 +58,26 @@ impl Drop for Work {
 
 pub struct Dictionary {
     pub id: usize,
-    d: DDict<'static>,
+    phrases: Option<Phrases<'static>>,
+    /// For values that are frames. With phrases there may be none.
+    d: OnceLock<DDict<'static>>,
     // After what reads it.
     raw: Box<[u8]>,
+    /// Without the room behind it that reading phrases needs.
+    len: usize,
+}
+impl Dictionary {
+    fn raw(&self) -> &'static [u8] {
+        // SAFETY: the bytes stay where they are, and are dropped after what is made from them.
+        unsafe { std::mem::transmute::<&[u8], &'static [u8]>(&self.raw[..self.len]) }
+    }
+    fn frames(&self) -> &DDict<'static> {
+        self.d.get_or_init(|| DDict::create_by_reference(self.raw()))
+    }
+    /// Whether a value of `n` bytes is a row of phrases.
+    fn has_phrases(&self, n: usize) -> bool {
+        self.phrases.is_some() && n <= SMALL
+    }
 }
 static DICTS: [AtomicPtr<Dictionary>; MOST] = [const { AtomicPtr::new(std::ptr::null_mut()) }; MOST];
 static ADDING: Mutex<()> = Mutex::new(());
@@ -65,13 +88,23 @@ pub fn dict(id: usize) -> Option<&'static Dictionary> {
     // SAFETY: entries are leaked boxes and never removed.
     if p.is_null() { None } else { Some(unsafe { &*p }) }
 }
-pub fn add_dict(raw: Vec<u8>) -> Option<usize> {
+pub fn add_dict(mut raw: Vec<u8>) -> Option<usize> {
     let _g = ADDING.lock().unwrap();
     let id = (1..MOST).find(|&i| DICTS[i].load(Relaxed).is_null())?;
+    let len = raw.len();
+    let has = phrases::is_list(&raw);
+    if has {
+        raw.reserve_exact(phrases::SPARE);
+        raw.resize(len + phrases::SPARE, 0);
+    }
     let raw = raw.into_boxed_slice();
-    // SAFETY: the bytes stay where they are and are dropped after what is made from them.
-    let d = DDict::create_by_reference(unsafe { std::mem::transmute::<&[u8], &'static [u8]>(&raw) });
-    DICTS[id].store(Box::into_raw(Box::new(Dictionary { id, d, raw })), Release);
+    // SAFETY: as in `raw`.
+    let all = unsafe { std::mem::transmute::<&[u8], &'static [u8]>(&raw) };
+    let d = Dictionary { id, phrases: if has { Some(Phrases::new(all)?) } else { None }, d: OnceLock::new(), raw, len };
+    if !has {
+        d.frames();
+    }
+    DICTS[id].store(Box::into_raw(Box::new(d)), Release);
     Some(id)
 }
 /// Removes a dictionary that only this thread knows, which runs in `aside`.
@@ -103,9 +136,14 @@ pub(crate) fn aside<T: Send + 'static>(name: &str, f: impl FnOnce() -> T + Send 
     };
     std::thread::Builder::new().name(name.into()).spawn(run).expect("the system gives no more threads")
 }
+/// Bytes that a dictionary takes as long as the server runs, about.
+pub(crate) fn weight(id: usize) -> usize {
+    // What zstd makes of its own dictionary takes 27 KB.
+    dict(id).map_or(0, |d| d.raw.len() + d.phrases.as_ref().map_or(27 << 10, |p| p.weight()))
+}
 /// The bytes a dictionary was made from.
 pub(crate) fn raw(id: usize) -> &'static [u8] {
-    dict(id).map_or(&[], |d| &d.raw)
+    dict(id).map_or(&[], |d| d.raw())
 }
 /// Learns a dictionary from samples that lie one after the other in `all`. `k`: the length of the parts that are chosen.
 pub fn train(all: &[u8], sizes: &[usize], size: usize, k: u32) -> Option<Vec<u8>> {
@@ -139,18 +177,24 @@ pub fn train(all: &[u8], sizes: &[usize], size: usize, k: u32) -> Option<Vec<u8>
 }
 
 /// Dictionaries that threads pack with, the one used last at the end. All threads share them, because each of them
-/// takes up to 400 KB.
+/// takes up to 800 KB.
 struct Pool {
     /// With the bytes that each of them takes.
-    all: Vec<(usize, Ready, usize)>,
+    all: Vec<(Use, Ready, usize)>,
     work: Work,
 }
-type Ready = Arc<CDict<'static>>;
+/// The number of a dictionary, and whether it is for frames.
+type Use = (usize, bool);
+#[derive(Clone)]
+enum Ready {
+    Frames(Arc<CDict<'static>>),
+    Phrases(Arc<Finder<'static>>),
+}
 static POOL: Mutex<Pool> = Mutex::new(Pool { all: vec![], work: Work::new() });
 /// Changes when a dictionary leaves the pool.
 static ERA: AtomicU64 = AtomicU64::new(0);
 impl Pool {
-    fn find(&mut self, id: usize) -> Option<Ready> {
+    fn find(&mut self, id: Use) -> Option<Ready> {
         let i = self.all.iter().position(|x| x.0 == id)?;
         self.all[i..].rotate_left(1);
         self.all.last().map(|x| x.1.clone())
@@ -159,21 +203,26 @@ impl Pool {
         self.work.set(self.all.iter().map(|x| x.2).sum());
     }
 }
-fn ready(id: usize) -> Option<Ready> {
+fn ready(id: Use) -> Option<Ready> {
     if !UNCOUNTED.get()
         && let Some(d) = POOL.lock().unwrap().find(id)
     {
         return Some(d);
     }
     let before = taken();
-    let new = Arc::new(CDict::create_by_reference(&dict(id)?.raw, LEVEL));
+    let raw = dict(id.0)?.raw();
+    let new = match id.1 {
+        true => Ready::Frames(Arc::new(CDict::create_by_reference(raw, LEVEL))),
+        false => Ready::Phrases(Arc::new(Finder::new(raw)?)),
+    };
     let took = (taken() - before).max(0) as usize;
     if !UNCOUNTED.get() {
         let mut p = POOL.lock().unwrap();
         if let Some(d) = p.find(id) {
             return Some(d);
         }
-        if p.all.len() == READY {
+        // One dictionary may be in use for both.
+        if p.all.len() == 2 * READY {
             p.all.remove(0);
             ERA.fetch_add(1, Relaxed);
         }
@@ -182,14 +231,26 @@ fn ready(id: usize) -> Option<Ready> {
     }
     Some(new)
 }
+/// The one with this number among those of a thread, which gets it when it has none.
+fn near(l: &mut Vec<(Use, Ready)>, id: Use) -> Option<&Ready> {
+    let i = match l.iter().position(|x| x.0 == id) {
+        Some(i) => i,
+        None => {
+            l.push((id, ready(id)?));
+            l.len() - 1
+        }
+    };
+    Some(&l[i].1)
+}
 /// What a thread needs to pack values.
 struct Packer {
     c: CCtx<'static>,
     /// The dictionary in use, and others that were. They go after what uses them.
     id: usize,
-    near: Vec<(usize, Ready)>,
+    near: Vec<(Use, Ready)>,
     era: u64,
     buf: Vec<u8>,
+    cut: Cut,
     /// Bytes that all this takes, except the dictionaries.
     took: i64,
     work: Work,
@@ -233,7 +294,7 @@ impl Packer {
         for p in plain {
             let _ = c.set_parameter(p);
         }
-        Packer { c, id: 0, near: vec![], era: 0, buf: vec![], took: 0, work: Work::new() }
+        Packer { c, id: 0, near: vec![], era: 0, buf: vec![], cut: Cut::default(), took: 0, work: Work::new() }
     }
     /// Uses a dictionary from now on. False when there is none with this number.
     fn take(&mut self, id: usize) -> bool {
@@ -244,21 +305,11 @@ impl Packer {
         if self.c.disable_dictionary().is_err() {
             return false;
         }
-        let era = ERA.load(Relaxed);
-        if self.era != era {
-            self.near.clear();
-            self.era = era;
-        }
+        self.tidy();
         if id == 0 {
             return true;
         }
-        let d = match self.near.iter().find(|x| x.0 == id) {
-            Some(x) => &x.1,
-            None => {
-                let Some(new) = ready(id) else { return false };
-                &self.near.push_mut((id, new)).1
-            }
-        };
+        let Some(Ready::Frames(d)) = near(&mut self.near, (id, true)) else { return false };
         // SAFETY: it stays where it is, and `near` changes only after the context has let go of it.
         let d: &'static CDict<'static> = unsafe { &*Arc::as_ptr(d) };
         if self.c.ref_cdict(d).is_err() {
@@ -267,9 +318,30 @@ impl Packer {
         self.id = id;
         true
     }
+    /// Lets go of dictionaries that have left the pool. The context uses none of them now.
+    fn tidy(&mut self) {
+        let era = ERA.load(Relaxed);
+        if self.era != era {
+            self.near.clear();
+            self.era = era;
+        }
+    }
     fn forget(&mut self, id: usize) {
         self.take(0);
-        self.near.retain(|x| x.0 != id);
+        self.near.retain(|x| x.0.0 != id);
+    }
+    /// The phrases for `v` in `buf`.
+    fn phrases(&mut self, id: usize, v: &[u8]) -> bool {
+        if self.era != ERA.load(Relaxed) {
+            if !self.take(0) {
+                return false;
+            }
+            self.tidy();
+        }
+        let Some(Ready::Phrases(f)) = near(&mut self.near, (id, false)) else { return false };
+        self.buf.clear();
+        f.write(v, if HURRY.load(Relaxed) { QUICK } else { CAREFUL }, &mut self.cut, &mut self.buf);
+        true
     }
 }
 
@@ -283,16 +355,21 @@ pub fn pack(id: usize, v: &[u8], out: &mut Vec<u8>) -> bool {
             t.work.set(USUAL.load(Relaxed));
         }
         t.took += taken() - start;
-        if !t.take(id) {
-            return false;
-        }
-        let start = taken();
-        let room = zstd_safe::compress_bound(v.len());
-        if t.buf.len() < room {
-            t.buf.resize(room, 0);
-        }
-        let done = t.c.compress2(&mut t.buf[..], v);
-        t.took += taken() - start;
+        let done = if dict(id).is_some_and(|d| d.has_phrases(v.len())) {
+            t.phrases(id, v).then(|| t.buf.len()).ok_or(0)
+        } else {
+            if !t.take(id) {
+                return false;
+            }
+            let start = taken();
+            let room = zstd_safe::compress_bound(v.len());
+            if t.buf.len() < room {
+                t.buf.resize(room, 0);
+            }
+            let done = t.c.compress2(&mut t.buf[..], v);
+            t.took += taken() - start;
+            done
+        };
         t.work.set(t.took.max(0) as usize);
         if new {
             USUAL.store(t.took.max(0) as usize, Relaxed);
@@ -323,6 +400,13 @@ pub fn unpack(b: &[u8], out: &mut Vec<u8>) {
     let mut at = 0;
     let id = get_var(b, &mut at) as usize;
     let n = get_var(b, &mut at) as usize;
+    if let Some(p) = dict(id).filter(|d| d.has_phrases(n)).and_then(|d| d.phrases.as_ref()) {
+        let from = out.len();
+        out.reserve(n + phrases::SPARE);
+        assert!(p.read(&b[at..], out.spare_capacity_mut(), n), "a packed value cannot be read (phrases {id})");
+        // SAFETY: that wrote `n` bytes.
+        return unsafe { out.set_len(from + n) };
+    }
     READER.with_borrow_mut(|t| {
         let t = t.get_or_insert_with(|| {
             // As for a packer: it counts before it is there.
@@ -335,7 +419,7 @@ pub fn unpack(b: &[u8], out: &mut Vec<u8>) {
         });
         if t.id != id {
             match dict(id) {
-                Some(d) => t.d.ref_ddict(&d.d).map(|_| ()).expect("dictionary"),
+                Some(d) => t.d.ref_ddict(d.frames()).map(|_| ()).expect("dictionary"),
                 None => t.d.disable_dictionary().map(|_| ()).expect("dictionary"),
             }
             t.id = id;

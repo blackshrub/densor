@@ -13,6 +13,7 @@ pub mod list;
 pub mod map;
 pub mod marks;
 pub mod pack;
+pub(crate) mod phrases;
 pub mod record;
 pub mod seq;
 pub mod snap;
