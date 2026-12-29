@@ -1125,24 +1125,36 @@ fn work() {
 
 // ---- messages
 
-fn words(m: &Message) -> Vec<String> {
+/// The common message can be decoded without the sender's local state.
+fn fields(m: &Message) -> Vec<String> {
     let n = |b: bool| (b as u8).to_string();
-    let say = match &m.say {
+    let mut words = Vec::with_capacity(9);
+    words.extend([m.term, m.from_run, m.to_run].map(|x| x.to_string()));
+    match &m.say {
         Say::Ask { trial, order, last } => {
-            let data = srv().group.brought.lock().unwrap().clone();
-            vec!["ask".into(), n(*trial), n(*order), last.term.to_string(), last.at.to_string(), data]
+            words.extend(["ask".into(), n(*trial), n(*order), last.term.to_string(), last.at.to_string()]);
         }
-        Say::Vote { trial, yes, whole } => vec!["vote".into(), n(*trial), n(*yes), n(*whole)],
+        Say::Vote { trial, yes, whole } => words.extend(["vote".into(), n(*trial), n(*yes), n(*whole)]),
         Say::Beat { stamp, at, safe } => {
-            let alive = srv().group.alive.load(SeqCst) as u64;
-            let l = [*stamp, *at, *safe, alive].map(|n| n.to_string());
-            ["beat".into()].into_iter().chain(l).chain(mirror::word()).collect()
+            words.extend(["beat".into(), stamp.to_string(), at.to_string(), safe.to_string()]);
         }
-        Say::Heard { stamp } => vec!["heard".into(), stamp.to_string()],
-        Say::Yield => vec!["yield".into()],
-        Say::Hello => vec!["hello".into()],
-    };
-    [m.term, m.from_run, m.to_run].iter().map(|x| x.to_string()).chain(say).collect()
+        Say::Heard { stamp } => words.extend(["heard".into(), stamp.to_string()]),
+        Say::Yield => words.push("yield".into()),
+        Say::Hello => words.push("hello".into()),
+    }
+    words
+}
+fn words(m: &Message) -> Vec<String> {
+    let mut words = fields(m);
+    match m.say {
+        Say::Ask { .. } => words.push(srv().group.brought.lock().unwrap().clone()),
+        Say::Beat { .. } => {
+            words.push(srv().group.alive.load(SeqCst).to_string());
+            words.extend(mirror::word());
+        }
+        _ => {}
+    }
+    words
 }
 fn message(a: Args) -> Option<Message> {
     let n = |i: usize| std::str::from_utf8(a.get(i)?).ok()?.parse::<u64>().ok();
@@ -1323,4 +1335,36 @@ pub fn info() -> Vec<(String, String)> {
         }
     }
     l
+}
+
+/// A receiver reads every field of an election message, including offsets above the signed range.
+#[test]
+fn group_message_fields_round_trip() {
+    let mut seed = 991_757u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        seed
+    };
+    for term in [0, 1, i64::MAX as u64, u64::MAX].into_iter().chain((0..512).map(|_| next())) {
+        let (from_run, to_run) = (term.rotate_left(17), term.rotate_right(11));
+        let last = Place { term: from_run, at: to_run };
+        let trial = term & 1 != 0;
+        let order = term & 2 != 0;
+        for say in [
+            Say::Ask { trial, order, last },
+            Say::Vote { trial, yes: order, whole: term & 4 != 0 },
+            Say::Beat { stamp: from_run, at: to_run, safe: term },
+            Say::Heard { stamp: to_run },
+            Say::Hello,
+            Say::Yield,
+        ] {
+            let m = Message { term, from_run, to_run, say };
+            let fields = fields(&m);
+            let args: Vec<_> = fields.iter().map(String::as_bytes).collect();
+            for n in 0..args.len() {
+                assert!(message(&args[..n]).is_none());
+            }
+            assert_eq!(message(&args).as_ref(), Some(&m));
+        }
+    }
 }
