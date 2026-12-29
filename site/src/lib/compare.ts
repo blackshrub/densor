@@ -11,7 +11,7 @@ export interface About {
   note: string
 }
 export const about: Record<Server, About> = {
-  densor: { licence: 'Apache-2.0', at: `${hub}/blackshrub/densor/blob/main/LICENSE`, note: 'Ours. All cores work on all keys, and records are packed.' },
+  densor: { licence: 'LGPL-3.0', at: `${hub}/blackshrub/densor/blob/main/LICENSE`, note: 'Ours. All cores work on all keys, and records are packed.' },
   redis: { licence: 'AGPLv3, RSALv2 or SSPLv1', at: `${hub}/redis/redis/blob/unstable/LICENSE.txt`, note: 'JSON, search, vectors and time series are in the program.' },
   valkey: { licence: 'BSD-3-Clause', at: `${hub}/valkey-io/valkey/blob/unstable/COPYING`, note: 'The fork of Redis 7.2 that kept the old licence. Modules come as a bundle.' },
   dragonfly: { licence: 'Dragonfly Source-Available License', at: `${hub}/dragonflydb/dragonfly/blob/main/LICENSE.md`, note: 'A shard for each thread. More than 100 vCPUs in production need a commercial licence.' },

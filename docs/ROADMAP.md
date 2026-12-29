@@ -1,7 +1,8 @@
 # Roadmap
 
-Every line says whether it works. There is one edition of Densor, and all of this goes into it: Apache-2.0, no licence key, no
-limit on cores, memory, servers or data centres.
+Every line says whether it works. The server in this repository is open source under LGPL-3.0, without a licence key or a limit
+on cores, memory or servers. A paid edition for large companies is planned beside it. Which of the planned lines go there is not
+decided yet.
 
 | Name | What it is | State |
 |---|---|---|
@@ -44,7 +45,7 @@ Read on 27 December 2026 on the pages of the makers. The names lead to the page 
 | More data than memory | [Redis][rc], [AWS][wt] | planned, [NVMe Tier](#nvme-tier) |
 | Changes to and from other systems | [Redis][rc], [Aerospike][a], [Hazelcast][h], [GridGain][g] | planned, [Change Stream](#change-stream) |
 | Operator for Kubernetes | [Redis][rq], [Aerospike][a], [Hazelcast][h], [GridGain][g] | planned, [Kubernetes Operator](#kubernetes-operator) |
-| Fixes between releases | [Aerospike][a], [Hazelcast][h] | one edition, so everybody gets a fix on the same day |
+| Fixes between releases | [Aerospike][a], [Hazelcast][h] | everybody gets a fix on the same day |
 
 Some of this is free elsewhere too: KeyDB lets several servers accept writes and keeps data on SSD, Dragonfly keeps data on
 SSD up to 100 vCPU, Redis encrypts the traffic between servers, and Valkey has a module for LDAP.
@@ -122,7 +123,7 @@ A data store stays for ten or twenty years. This is what keeps it from being the
 | **A full machine** | When memory runs out, also that of a container, values are packed before more is written. Then writes are refused or old keys go. The system does not kill the server | |
 | **Dates** | Keys can end in any year up to 19,000. 2038 and 2106, where 32 bits run out, are years like any other | |
 | **Your way out** | Files in the documented formats of Redis. A Redis or Valkey server can follow Densor live and take everything over | |
-| **The licence** | Apache-2.0 without a contributor agreement. Nobody holds the right to close the code later, and that includes us | |
+| **The licence** | LGPL-3.0. Your application stays yours. Whoever passes on a changed Densor passes on the changes too | |
 | **The code** | The parsers for files and scripts contain no `unsafe` code | An audit by somebody else. A list of all parts and builds that anybody can repeat bit by bit |
 
 ## Later

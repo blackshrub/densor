@@ -1,6 +1,10 @@
 Densor
 Copyright 2026 The Densor contributors
 
+Densor is licensed under the GNU Lesser General Public License, version 3, see LICENSE. It builds on the GNU General Public
+License, whose text is in LICENSES/GPL-3.0.txt. Versions from before 29 December 2026 were published under the Apache
+License 2.0 and stay available under it.
+
 Densor is written from the ground up. A few parts describe or follow the work of others so closely that
 their notices belong here.
 

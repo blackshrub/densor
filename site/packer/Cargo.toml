@@ -2,7 +2,7 @@
 name = "densor-packer"
 version = "0.1.0"
 edition = "2024"
-license = "Apache-2.0"
+license = "LGPL-3.0-only"
 publish = false
 description = "The packing code of the server, built for the browser: the page weighs the records of its visitors with it"
 

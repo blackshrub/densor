@@ -115,17 +115,15 @@ Keys are agreed with X25519 and ML-KEM together, so what somebody records today 
 can be signed with ML-DSA, and a client that does not know it yet gets a second one. Both change while the server runs.
 [ENCRYPTION.md](ENCRYPTION.md) has the settings.
 
-## No Paywall
+## Forkless Snapshots
 
-One edition. No licence key, no limit on cores, memory, servers or data centres. Of twelve things that others keep for
-paying customers six work here and six are planned.
-[A longer list, with sources](ROADMAP.md#what-others-keep-for-a-paid-edition)
+`SAVE` puts 10 million keys on disk in 1.1 s, Redis needs 12.5 s. It needs no second process
+for that. After a start the keys answer in 1.2 s, in Redis after 4.7 s.
 
 ## Also inside
 
 | | |
 |---|---|
-| **Forkless Snapshots** | 10 million keys are on disk in 1.1 s and answer 1.2 s after a start. Redis: 12.5 s and 4.7 s |
 | **Instant Start** | After a restart clients are served while the saved file still loads. [A key that is not there yet comes first](DESIGN.md#a-start-with-a-saved-file-frames) |
 | **Warm Takeover** | Densor takes the place of a whole cluster, of Dragonfly, Kvrocks, Garnet or a Memcached pool and [fetches a key when somebody asks for it](SWITCHING.md). No cold cache on moving day |
 | **Mirror Back** | After a move the old servers get every change, so [the way back is one command](SWITCHING.md#mirror-back), for a whole cluster too |
@@ -134,7 +132,6 @@ paying customers six work here and six are planned.
 | **Signed Audit Log** | Who did what, each line chained to the one before and signed with ML-DSA. [A changed line shows](AUDIT.md) |
 | **Dual Protocol** | Clients of Redis and of Memcached work on the same keys |
 | **Built-in Metrics** | [`/metrics`, `/health` and `/ready`](MONITORING.md) come from the server itself, with the names of redis_exporter |
-| **Open for Good** | Apache-2.0 without a contributor agreement. Nobody can close the code later, and that includes us |
 
 ## How compatible it is
 

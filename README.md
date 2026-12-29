@@ -16,13 +16,13 @@
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/features-phone-dark.svg">
   <source media="(max-width: 600px)" srcset="docs/pictures/features-phone-light.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/features-dark.svg">
-  <img width="100%" src="docs/pictures/features-light.svg" alt="What Densor does better. Shardless: Redis, 8 shards 5.8M, Densor 14.0M, requests a second on 8 cores. Learned Compression: Redis 585 bytes, Densor 134 bytes, for the same JSON event. Hot-Key Proof: Redis 2.9M, Densor 18.7M, reads a second of one key. Stall-Free: Redis 1,024 ms, Densor 0.3 ms, longest wait beside a slow script. Zero-Loss Failover: Redis + Sentinel 19%, Densor 0, acknowledged writes lost in 54 failures. Reversible Migration: There 1 command, Back 1 command, 420,321 writes meanwhile, 0 lost. Quantum-Safe TLS: Classic keys opened, Densor closed, when quantum computers arrive. No Paywall: Elsewhere paid, Densor $0, 6 things others charge for.">
+  <img width="100%" src="docs/pictures/features-light.svg" alt="What Densor does better. Shardless: Redis, 8 shards 5.8M, Densor 14.0M, requests a second on 8 cores. Learned Compression: Redis 585 bytes, Densor 134 bytes, for the same JSON event. Hot-Key Proof: Redis 2.9M, Densor 18.7M, reads a second of one key. Stall-Free: Redis 1,024 ms, Densor 0.3 ms, longest wait beside a slow script. Zero-Loss Failover: Redis + Sentinel 19%, Densor 0, acknowledged writes lost in 54 failures. Reversible Migration: There 1 command, Back 1 command, 420,321 writes meanwhile, 0 lost. Quantum-Safe TLS: Classic keys opened, Densor closed, when quantum computers arrive. Forkless Snapshots: Redis 12.5 s, Densor 1.1 s, 10 million keys on disk.">
 </picture>
 </a>
 
 <sub>8 cores for each server. Speed with 16 requests at once on each connection. [Raw results](bench/results)</sub>
 
-**[What each name means](docs/FEATURES.md)**, and ten more: Forkless Snapshots, Instant Start, Warm Takeover, Mirror Back, Preflight Check, Memory Guard, Signed Audit Log, Dual Protocol, Built-in Metrics, Open for Good.
+**[What each name means](docs/FEATURES.md)**, and eight more: Instant Start, Warm Takeover, Mirror Back, Preflight Check, Memory Guard, Signed Audit Log, Dual Protocol, Built-in Metrics.
 
 ## Switch
 
@@ -63,6 +63,6 @@ Measured against nine servers in 62 tests: 35 ahead, 14 level, 13 behind. [Score
 
 ---
 
-[Issues](https://github.com/blackshrub/densor/issues) · [Report a security problem in private](https://github.com/blackshrub/densor/security/advisories/new) · [Apache-2.0](LICENSE) · [NOTICE](NOTICE)
+[Issues](https://github.com/blackshrub/densor/issues) · [Report a security problem in private](https://github.com/blackshrub/densor/security/advisories/new) · [LGPL-3.0](LICENSE) · [NOTICE](NOTICE)
 
 <sub>Redis is a registered trademark of Redis Ltd. Valkey is a trademark of LF Projects, LLC. The other names belong to their owners. Densor belongs to none of them.</sub>

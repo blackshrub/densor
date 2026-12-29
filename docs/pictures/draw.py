@@ -174,7 +174,7 @@ def pieces(d, phone):
         for i, t in enumerate(["Put your", "cluster back into", "one server."]):
             p.text(side, 172 + i * 70, t, 66, weight=760)
     else:
-        p.text(1144, 72, "Speaks the Redis protocol. Apache-2.0.", 20, c["soft"], at="end")
+        p.text(1144, 72, "Speaks the Redis protocol. LGPL-3.0.", 20, c["soft"], at="end")
         for i, t in enumerate(["Put your cluster", "back into one server."]):
             p.text(side - 3, 178 + i * 84, t, 84, weight=760)
     n = 0
@@ -401,15 +401,12 @@ def letters():
     return above, below
 
 
-def locks(built, more, total):
-    one = (W - (total - 1) * 6) / total
-    at = [i * (one + 6) for i in range(total)]
-    mid = lambda x: x + one / 2
-    shut = [path(f"M{mid(x) - 5:.1f} 21V17a5 5 0 0 1 10 0V21", "lock") for x in at] + [box(mid(x) - 6.5, 21, 13, 10, "on-them") for x in at]
-    tick = lambda x: path(f"M{mid(x) - 5:.1f} 22.5l3.6 3.8 6.4 -8", "tick")
-    open_ = [box(x, 0, one, H, "ours") for x in at[:built]] + [tick(x) for x in at[:built]]
-    open_ += [box(x + 0.75, 0.75, one - 1.5, H - 1.5, "plan") for x in at[built:]] + [box(x, H / 2, one, H / 2, "ours") for x in at[built : built + more]]
-    return [box(x, 0, one, H, "them") for x in at] + shut, open_
+def seconds(theirs, ours):
+    """A block for each second, the last one as wide as the part that was needed."""
+    gap = 4
+    one = (W - gap * (math.ceil(theirs) - 1)) / theirs
+    row = lambda t, role: [box(round(i * (one + gap), 1), 0, round(one * min(1, t - i), 1), H, role) for i in range(math.ceil(t))]
+    return row(theirs, "them"), row(ours, "ours")
 
 
 def names(d, cluster, days):
@@ -419,7 +416,7 @@ def names(d, cluster, days):
 
     mio = lambda v: f"{v / 1e6:.1f}M"
     event, key = d["value"]("JSON event", "Bytes"), d["value"]("16 at once, all read one key")
-    wait = d["value"]("a Lua script that counts to 100 million")
+    wait, save = d["value"]("a Lua script that counts to 100 million"), d["value"]("`SAVE`")
     (theirs, share), (ours, none) = minutes(days, "redis"), minutes(days, "densor")
     faults = failures(days, ("redis", "densor"))
     assert none == 0
@@ -432,7 +429,7 @@ def names(d, cluster, days):
         ("zero-loss-failover", "Zero-Loss Failover", (theirs, ours), ("Redis + Sentinel", f"{share * 100:.0f}%"), "0", f"acknowledged writes lost in {faults} failures"),
         ("reversible-migration", "Reversible Migration", moves(), ("There", "1 command"), "1 command", "420,321 writes meanwhile, 0 lost"),
         ("quantum-safe-tls", "Quantum-Safe TLS", letters(), ("Classic keys", "opened"), "closed", "when quantum computers arrive"),
-        ("no-paywall", "No Paywall", locks(6, 0, 6), ("Elsewhere", "paid"), "$0", "6 things others charge for"),
+        ("forkless-snapshots", "Forkless Snapshots", seconds(save["redis"], save["densor"]), ("Redis", f"{save['redis']:.1f} s"), f"{save['densor']:.1f} s", "10 million keys on disk"),
     ]
 
 

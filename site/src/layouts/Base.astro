@@ -40,7 +40,7 @@ const facts = {
       ...(day ? { dateModified: day } : {}),
     },
     ...(address === home
-      ? [{ '@type': 'SoftwareApplication', name: 'Densor', description, url: home, applicationCategory: 'DeveloperApplication', applicationSubCategory: 'In-memory data store', operatingSystem: 'Linux', license: 'https://www.apache.org/licenses/LICENSE-2.0', isAccessibleForFree: true, offers: { '@type': 'Offer', price: 0, priceCurrency: 'USD' }, publisher: { '@id': maker['@id'] } }]
+      ? [{ '@type': 'SoftwareApplication', name: 'Densor', description, url: home, applicationCategory: 'DeveloperApplication', applicationSubCategory: 'In-memory data store', operatingSystem: 'Linux', license: 'https://www.gnu.org/licenses/lgpl-3.0.html', isAccessibleForFree: true, offers: { '@type': 'Offer', price: 0, priceCurrency: 'USD' }, publisher: { '@id': maker['@id'] } }]
       : [
           {
             '@type': 'BreadcrumbList',

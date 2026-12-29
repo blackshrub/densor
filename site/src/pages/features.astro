@@ -4,7 +4,6 @@
 import Days from '../components/Days.astro'
 import Fold from '../components/Fold.astro'
 import Foot from '../components/Foot.astro'
-import Free from '../components/Free.astro'
 import Head from '../components/Head.astro'
 import Same from '../components/Same.astro'
 import Strip from '../components/Strip.astro'
@@ -20,7 +19,7 @@ const say: Record<string, string> = {
   'stall-free': 'A slow command keeps one core busy. The others go on answering. Scripts and transactions stay atomic.',
   'zero-loss-failover': 'Three servers form a group. An answer goes out when two of them have the write, so it is still there when one dies.',
   'quantum-safe-tls': 'Keys are agreed with X25519 and ML-KEM together, and certificates can be signed with ML-DSA. Both can be changed while the server runs.',
-  'no-paywall': 'One edition under Apache-2.0. What others keep for paying customers belongs in it.',
+  'forkless-snapshots': 'The server saves its data while it works, without starting a second process for it.',
 }
 ---
 
@@ -44,7 +43,7 @@ const say: Record<string, string> = {
                 <h2 data-name={f.id}>{f.name}</h2>
                 <p class="lead">{say[f.id]}</p>
               </div>
-              {['shardless', 'quantum-safe-tls'].includes(f.id) && (
+              {['shardless', 'quantum-safe-tls', 'forkless-snapshots'].includes(f.id) && (
                 <div class="pair">
                   <div>
                     <Strip shapes={f.above} />
@@ -67,7 +66,6 @@ const say: Record<string, string> = {
               {f.id === 'hot-key-proof' && <Same />}
               {f.id === 'stall-free' && <Waits />}
               {f.id === 'zero-loss-failover' && <Days />}
-              {f.id === 'no-paywall' && <Free />}
             </div>
           </section>
         ))
