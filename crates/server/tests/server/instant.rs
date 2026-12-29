@@ -50,7 +50,9 @@ fn log(s: &Server) -> String {
 #[test]
 fn data_that_is_on_its_way_is_there_for_clients() {
     let saved = filled(&[]);
-    let (new, old) = (with_file(&saved, SLOW), with_file(&saved, &["--instant-start", "no"]));
+    // Finish the reference load before the other server starts serving clients from the file.
+    let old = with_file(&saved, &["--instant-start", "no"]);
+    let new = with_file(&saved, SLOW);
     assert!(comes(&new) && !comes(&old), "{}", log(&new));
     assert_eq!((new.info("loading"), old.info("loading")), ("0".into(), "0".into()));
     let (mut a, mut b) = (new.client(), old.client());
