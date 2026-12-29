@@ -403,6 +403,26 @@ fn waitaof_needs_a_published_base() {
     }
 }
 
+/// A new log cannot answer a wait for the old one. Waiting for replicas alone does not need this log.
+#[test]
+fn waitaof_ends_when_the_log_is_switched_off() {
+    let s = Server::start(&["--appendonly", "yes", "--appendfsync", "no"]);
+    let (mut local, mut remote, mut c) = (s.client(), s.client(), s.client());
+    let id = remote.ask(&["client", "id"]);
+    assert_eq!(local.ask(&["incr", "k"]), "1");
+    assert!(local.send(&["waitaof", "1", "0", "2000"]));
+    assert!(remote.send(&["waitaof", "0", "1", "0"]));
+    until("both clients wait", || s.info("blocked_clients") == "2");
+    assert_eq!(c.ask(&["multi"]), "OK");
+    for on in ["no", "yes"] {
+        assert_eq!(c.ask(&["config", "set", "appendonly", on]), "QUEUED");
+    }
+    assert_eq!(c.ask(&["exec"]), "OK OK");
+    assert_eq!(local.answer().unwrap(), "ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.");
+    assert_eq!(c.ask(&["client", "unblock", &id, "error"]), "1");
+    assert!(remote.answer().unwrap().starts_with("UNBLOCKED"));
+}
+
 /// A command can still parse after a bit changes in its value. Never repair such a log by truncation.
 #[test]
 fn a_checksum_catches_a_changed_value_in_the_log() {

@@ -954,6 +954,8 @@ impl Log {
             (true, false) => self.turn_on(c.t),
             (false, true) => {
                 self.turn_off(c.t);
+                // Wake local WAITAOF clients before another CONFIG SET can start a different log.
+                repl::serve_waiters();
                 Ok(())
             }
             _ => Ok(()),
