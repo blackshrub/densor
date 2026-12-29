@@ -193,7 +193,7 @@ impl Log {
     pub fn whole(&self) -> bool {
         self.state() == ON && !self.young.load(SeqCst)
     }
-    /// Replies to changes before this place may go out.
+    /// Replies to changes before this place may go out. Only a whole log can confirm persistence.
     #[inline(always)]
     pub fn safe(&self) -> u64 {
         self.safe.0.load(SeqCst)
@@ -203,8 +203,12 @@ impl Log {
     pub fn strict(&self) -> bool {
         self.always.load(Relaxed)
     }
-    /// The disk has all changes before this place.
+    /// Only a published base and its increments can be used to recover changes.
     pub fn synced(&self) -> u64 {
+        if self.whole() { self.flushed() } else { 0 }
+    }
+    /// Temporary files also need to be flushed while the first base is being made.
+    fn flushed(&self) -> u64 {
         self.synced.load(SeqCst)
     }
     /// Changes in memory that are not in the file yet.
@@ -239,7 +243,7 @@ impl Log {
             self.asked.fetch_max(at, SeqCst);
             self.bell.ring();
             // A disk that cannot follow holds up everybody, before memory runs out.
-            while srv().feed.position().saturating_sub(self.synced()) > 4 * FAR && self.strict() && self.on() {
+            while srv().feed.position().saturating_sub(self.flushed()) > 4 * FAR && self.strict() && self.on() {
                 std::thread::sleep(Duration::from_millis(1));
             }
             return;
@@ -418,14 +422,16 @@ impl Log {
         // What the disk has is not known while one of these holds.
         let wanted = strict || config::APPEND_SYNC.get() != config::NEVER || self.owes();
         let skip = !wanted || self.broken.load(Relaxed) || (config::FSYNC_REWRITE.on() && srv().save.busy());
-        if to > self.synced() && !skip {
+        if to > self.flushed() && !skip {
             let start = clock::ticks();
             std::thread::sleep(Duration::from_micros(SYNC_SLEEP.load(Relaxed)));
             match files.iter().try_for_each(|f| f.sync_data()) {
                 Ok(()) => {
                     self.synced.fetch_max(to, SeqCst);
-                    repl::serve_waiters();
-                    srv().link.synced(to);
+                    if self.whole() {
+                        repl::serve_waiters();
+                        srv().link.synced(to);
+                    }
                 }
                 Err(e) => {
                     self.broken.store(true, SeqCst);
@@ -447,7 +453,7 @@ impl Log {
     }
     /// Somebody waits for the disk. What was asked for in an earlier history does not count.
     fn owes(&self) -> bool {
-        self.asked.load(SeqCst).min(srv().feed.position()) > self.synced()
+        self.asked.load(SeqCst).min(srv().feed.position()) > self.flushed()
     }
     /// The thread that cares for the disk.
     fn run(&self) {
@@ -463,9 +469,9 @@ impl Log {
                 if now >= next {
                     next = now + 1000;
                 }
-                let before = self.synced();
+                let before = self.flushed();
                 self.flush();
-                if waits() && self.synced() == before {
+                if waits() && self.flushed() == before {
                     // The disk takes nothing right now.
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -589,12 +595,11 @@ impl Log {
                 f.notes.extend(history(at));
                 if state == WAIT {
                     // The changes from here on are in the log. All others are in the base.
-                    repl::want(feed::LOG);
+                    sv.feed.name_db();
                     f.reader = sv.feed.reader(Some(at));
                     f.out = Some(new);
                     f.second = 0;
                     [&self.written.0, &self.synced, &self.safe.0].iter().for_each(|x| x.store(at, SeqCst));
-                    self.asked.store(0, SeqCst);
                 } else {
                     sv.feed.name_db();
                     f.next.push_back((at, new));
@@ -713,6 +718,7 @@ impl Log {
                 if state == WAIT {
                     self.young.store(true, SeqCst);
                     self.state.store(ON, SeqCst);
+                    log::note("Changes are safe in the append-only log from now on");
                 }
             }
             std::mem::take(&mut f.old)
@@ -733,7 +739,10 @@ impl Log {
             let _alone = sv.store.epochs.stop_world(me);
             let mut f = self.hold();
             if self.state() == WAIT && f.out.is_some() {
-                self.end(&mut f);
+                // Keep the stream and the positions that WAITAOF is waiting for across retries.
+                f.close();
+                self.safe.0.store(u64::MAX, SeqCst);
+                self.size.store(0, SeqCst);
             }
         }
         let p = &self.list.lock().unwrap().0;
@@ -831,12 +840,26 @@ impl Log {
         }
     }
     pub fn turn_on(&'static self, t: &mut Thread) -> Result<(), String> {
-        self.list.lock().unwrap().0.make().map_err(|e| {
-            log::warn(&e);
-            "Unable to turn on AOF. Check server logs.".to_string()
-        })?;
+        {
+            let (p, list) = &*self.list.lock().unwrap();
+            p.make().and_then(|()| list.check_files(p)).map_err(|e| {
+                log::warn(&e);
+                "Unable to turn on AOF. Check server logs.".to_string()
+            })?;
+        }
         self.failures.store(0, SeqCst);
-        self.state.store(WAIT, SeqCst);
+        {
+            // A save or a transaction can delay the snapshot. Count writes from this command on.
+            let sv = srv();
+            let _alone = (!t.alone()).then(|| sv.store.epochs.stop_world(t.id));
+            repl::want(feed::LOG);
+            t.feeding = !t.quiet && sv.feed.on();
+            let at = sv.feed.position();
+            self.written.0.store(at, SeqCst);
+            self.synced.store(at, SeqCst);
+            self.asked.store(0, SeqCst);
+            self.state.store(WAIT, SeqCst);
+        }
         self.begin_thread();
         self.bell.ring();
         if self.rewriting() {
@@ -1050,7 +1073,7 @@ impl Log {
             f("aof_base_size", self.base_size.load(Relaxed).to_string());
             f("aof_pending_rewrite", "0".into());
             f("aof_buffer_length", self.bytes().to_string());
-            let left = self.written.0.load(Relaxed) > self.synced() && sv.config.text("appendfsync") != "no";
+            let left = self.written.0.load(Relaxed) > self.flushed() && sv.config.text("appendfsync") != "no";
             f("aof_pending_bio_fsync", (left as u8).to_string());
             f("aof_delayed_fsync", self.delayed.load(Relaxed).to_string());
         }

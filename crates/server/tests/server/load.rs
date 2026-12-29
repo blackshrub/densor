@@ -362,3 +362,38 @@ fn a_failed_log_write_gets_no_early_reply() {
     assert_eq!(s.client().ask(&["mget", "before", "during", "refused", "left"]), "one 2 (nil) 1");
     assert_eq!(s.client().ask(&["exists", "queue"]), "0");
 }
+
+/// The server takes writes during activation. Only a published log counts for WAITAOF, even after a retry.
+#[test]
+fn waitaof_needs_a_published_base() {
+    for mode in ["everysec", "always"] {
+        let mut s = Server::start(&["--appendfsync", mode, "--rdb-key-save-delay", "5000"]);
+        let mut c = s.client();
+        assert_eq!(c.ask(&["debug", "populate", "100"]), "OK");
+        let manifest = s.dir.join("appendonlydir/appendonly.aof.manifest");
+        // Fail the first rename, after both temporary files have been written.
+        std::fs::create_dir_all(&manifest).unwrap();
+        if mode == "everysec" {
+            assert!(c.ask(&["bgsave"]).contains("started"));
+        }
+        assert_eq!(c.ask(&["config", "set", "appendonly", "yes"]), "OK");
+        assert_eq!(c.ask(&["select", "2"]), "OK");
+        if mode == "always" {
+            until("the first increment is open", || s.dir.join("appendonlydir/temp-appendonly.aof.incr").exists());
+        }
+        assert_eq!(c.ask(&["incr", "waiting"]), "1");
+        assert_eq!(c.ask(&["waitaof", "1", "0", "25"]), "0 0");
+        until("the first publication failed", || {
+            std::fs::read_to_string(s.dir.join("log")).unwrap().contains("Fail to write the AOF manifest")
+        });
+        assert_eq!(c.ask(&["waitaof", "1", "0", "25"]), "0 0");
+        std::fs::remove_dir(&manifest).unwrap();
+        assert_eq!(c.ask(&["waitaof", "1", "0", "10000"]), "1 0");
+        assert!(manifest.is_file());
+        s.args.extend(["--appendonly", "yes"].map(String::from));
+        s.crash();
+        let mut after = s.client();
+        assert_eq!(after.ask(&["select", "2"]), "OK");
+        assert_eq!(after.ask(&["get", "waiting"]), "1");
+    }
+}

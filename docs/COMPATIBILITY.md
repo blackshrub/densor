@@ -72,7 +72,10 @@ an `OOM` error, or keys go if `maxmemory-policy` allows that. `memory-guard no` 
 that, and for hash fields always, every millisecond counts.
 
 **Files.** The log of changes keeps the layout of Redis 7, with a base and parts. When it is switched on and only a `dump.rdb`
-exists, the server loads that file, where Redis starts empty. With `appendfsync everysec` the log is written before the
+exists, the server loads that file, where Redis starts empty. When enabling the log at runtime with `CONFIG SET appendonly yes`,
+writes continue while the first base is built. They can be lost until the log reports "Changes are safe in the append-only
+log from now on". On the same connection as the write, `WAITAOF 1 0 5000` waits up to five seconds for disk confirmation.
+Check that the first number is 1. Once the log is ready, with `appendfsync everysec` it is written before the
 replies go out, so a killed process loses no acknowledged write. A power cut can still cost the last second.
 If a write fails, Densor holds its reply until the retry succeeds. Other writes get `MISCONF` in the meantime.
 
