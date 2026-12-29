@@ -1,6 +1,7 @@
 //! The list of the files that together are the log: a base with all data of one moment, and the changes after it.
 //! The form is the one of Redis 7 and Valkey.
 use crate::{log, text};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -59,6 +60,32 @@ impl Manifest {
     /// The files that hold the data, in their order.
     pub fn parts(&self) -> impl Iterator<Item = &Part> {
         self.base.iter().chain(&self.incr)
+    }
+    /// An absent manifest, or one cut between lines, can look like a new log. Do not replace its files.
+    pub fn check_files(&self, p: &Place) -> Result<(), String> {
+        let read = |e: std::io::Error| format!("Can't inspect the AOF directory {}: {}", p.dir.display(), text::os(&e));
+        let names: HashSet<_> = self.parts().chain(&self.history).map(|x| x.name.as_str()).collect();
+        for entry in fs::read_dir(&p.dir).map_err(read)? {
+            let entry = entry.map_err(read)?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str().filter(|n| !names.contains(n)) else { continue };
+            let Some(rest) = name.strip_prefix(&p.name).and_then(|s| s.strip_prefix('.')) else { continue };
+            let Some((seq, kind)) = rest.split_once('.') else { continue };
+            let Ok(seq) = seq.parse::<u64>() else { continue };
+            // A rewrite may leave an unpublished base or an empty increment. The previous list still works.
+            let missing = match kind {
+                "incr.aof" => seq > self.incr_seq,
+                "base.rdb" | "base.aof" => self.base.is_none(),
+                _ => false,
+            };
+            if missing && entry.metadata().map_err(read)?.len() != 0 {
+                return Err(format!(
+                    "The AOF manifest {} does not account for {name}. Restore the manifest before starting.",
+                    p.list().display()
+                ));
+            }
+        }
+        Ok(())
     }
     /// The name for the next base. The one before becomes history.
     pub fn new_base(&mut self, p: &Place, rdb: bool) -> String {
@@ -132,6 +159,7 @@ impl Manifest {
     }
     fn parse(t: &[u8]) -> Result<Manifest, (usize, Vec<u8>, &'static str)> {
         let mut m = Manifest::default();
+        let mut names = HashSet::new();
         let mut n = 0;
         for line in t.split_inclusive(|b| *b == b'\n') {
             n += 1;
@@ -160,6 +188,9 @@ impl Manifest {
             }
             let Some(kind) = kind.filter(|_| !name.is_empty() && seq != 0) else { return Err(bad(FORM)) };
             let part = Part { name: text::lossy(&name), seq };
+            if !names.insert(part.name.clone()) {
+                return Err(bad("Found duplicate AOF filename"));
+            }
             match kind {
                 b'b' if m.base.is_some() => return Err(bad("Found duplicate base file information")),
                 b'b' => (m.base, m.base_seq) = (Some(part), seq),
@@ -172,7 +203,7 @@ impl Manifest {
                 _ => return Err(bad("Unknown AOF file type")),
             }
         }
-        if n == 0 {
+        if m.is_empty() {
             return Err((0, vec![], "Found an empty AOF manifest"));
         }
         Ok(m)
@@ -233,6 +264,8 @@ mod tests {
         assert_eq!(Manifest::parse(m.text().as_bytes()).unwrap().incr, m.incr);
         let e = |t: &str| Manifest::parse(t.as_bytes()).unwrap_err().2;
         assert!(e("").contains("empty"));
+        assert!(e("# note\n").contains("empty"));
+        assert!(e("file a seq 1 type i\nfile a seq 2 type h\n").contains("duplicate"));
         assert!(e("file a seq 1 type b\n\n").contains("format"));
         assert!(e("file a seq 1 type b x\n").contains("format"));
         assert!(e("file a seq 1\n").contains("format"));

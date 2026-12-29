@@ -632,6 +632,9 @@ impl Log {
     fn next_file(&self, state: u8) -> Result<Option<Out>, String> {
         let (p, list) = &mut *self.list.lock().unwrap();
         p.make()?;
+        if state != ON {
+            list.check_files(p)?;
+        }
         Ok(match state {
             OFF => None,
             WAIT => {
@@ -914,8 +917,9 @@ impl Log {
             repl::begin(&mut t, last.and_then(|l| l.past).as_ref());
             return Ok(());
         }
-        list.take_old(&place)?;
         place.make()?;
+        list.check_files(&place)?;
+        list.take_old(&place)?;
         // Keys that have to go do so when this log can tell it.
         crate::evict::keep_all(true);
         let (size, past) = if list.is_empty() {

@@ -217,3 +217,42 @@ fn a_replica_hears_what_its_primary_left_out() {
     assert!(how == (once(), never()) || how == (never(), once()), "{how:?}");
     assert_ne!(r.client().ask(&["dbsize"]), "150000");
 }
+
+/// A lost manifest, or just its last line, must not turn an existing log into an empty one.
+#[test]
+fn an_incomplete_manifest_preserves_the_log() {
+    let mut s = Server::start(&["--appendonly", "yes", "--appendfsync", "always"]);
+    assert_eq!(s.client().ask(&["set", "kept", "yes"]), "OK");
+    s.p.kill().unwrap();
+    s.p.wait().unwrap();
+    let dir = s.dir.join("appendonlydir");
+    let manifest = dir.join("appendonly.aof.manifest");
+    let file = dir.join("appendonly.aof.1.incr.aof");
+    let list = std::fs::read_to_string(&manifest).unwrap();
+    let changes = std::fs::read(&file).unwrap();
+    assert!(!changes.is_empty());
+    for broken in [None, list.split_inclusive('\n').next(), Some(&list[..list.len() - 3])] {
+        if let Some(line) = broken {
+            std::fs::write(&manifest, line).unwrap();
+        } else {
+            std::fs::remove_file(&manifest).unwrap();
+        }
+        s.p = Server::run(&s.dir, &s.args);
+        until("the server ends", || s.p.try_wait().unwrap().is_some());
+        assert_eq!(s.p.wait().unwrap().code(), Some(1));
+        assert_eq!(std::fs::read(&file).unwrap(), changes);
+    }
+    // A whole but older list omits changes written after rotation.
+    std::fs::write(&manifest, &list).unwrap();
+    let newer = dir.join("appendonly.aof.2.incr.aof");
+    let added = wire(&["set", "another", "key"]);
+    std::fs::write(&newer, &added).unwrap();
+    s.p = Server::run(&s.dir, &s.args);
+    until("the server ends", || s.p.try_wait().unwrap().is_some());
+    assert!(std::fs::read_to_string(s.dir.join("log")).unwrap().contains("appendonly.aof.2.incr.aof"));
+    assert_eq!(std::fs::read_to_string(&newer).unwrap(), added);
+    std::fs::write(manifest, list + "file appendonly.aof.2.incr.aof seq 2 type i\n").unwrap();
+    s.p = Server::run(&s.dir, &s.args);
+    assert!(s.answers());
+    assert_eq!(s.client().ask(&["mget", "kept", "another"]), "yes key");
+}
