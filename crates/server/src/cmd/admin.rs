@@ -290,6 +290,10 @@ fn apply(c: &mut Ctx, name: &str) -> Result<(), String> {
             Ok(())
         }
         "oom-score-adj" | "oom-score-adj-values" => cron::oom_score(),
+        "acl-password-hash" => {
+            sv.acl.changed();
+            Ok(())
+        }
         "requirepass" => {
             sv.acl.set_password(&sv.config.text("requirepass"));
             Ok(())

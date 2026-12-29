@@ -109,7 +109,9 @@ pub const LIST: List = &[
     }),
     ("acl|setuser", |c, a| {
         let old = c.sv.acl.user(a[2]);
-        c.sv.acl.set_user(a[2], &a[3..], &c.sv.table).map_err(|e| format!("ERR {e}"))?;
+        if !crate::acl::password::set_user(c, a[2], &a[3..], old.clone())? {
+            return Ok(());
+        }
         if let (Some(old), Some(new)) = (old, c.sv.acl.user(a[2]))
             && old.loses_channels(&new)
         {
@@ -146,7 +148,9 @@ pub const LIST: List = &[
         if file.is_empty() {
             return Err(NO_FILE.into());
         }
-        c.sv.acl.load(&file, &c.sv.table).map_err(|e| format!("ERR {e}"))?;
+        if !crate::acl::password::load(c, file)? {
+            return Ok(());
+        }
         let left = c.sv.acl.numbers();
         // Zero is work of the server itself.
         close_all(c, |i| {

@@ -144,6 +144,8 @@ pub struct Thread {
     kept: u64,
     /// A part of the data is still on the disk.
     pub start: Option<std::sync::Arc<crate::frames::Start>>,
+    /// Set only during a password reply, once per worker instead of once per connection.
+    pub password: Option<Box<crate::acl::password::Answer>>,
 }
 thread_local! {
     static ID: Cell<usize> = const { Cell::new(usize::MAX) };
@@ -207,6 +209,7 @@ impl Thread {
             again: false,
             kept: 0,
             start: None,
+            password: None,
         }
     }
     /// Gives back a lock that stayed for the next request.
@@ -311,6 +314,8 @@ pub enum Why {
     Free(u64),
     /// SHUTDOWN: the end of the server.
     End,
+    /// The password check must finish before this request can run.
+    Password,
     /// MIGRATE: another thread hands keys over.
     Move,
 }
@@ -1164,7 +1169,10 @@ fn run<const ONE: bool>(t: &mut Thread, me: &mut Client, cmd: &'static Command, 
             st.note(took);
         }
     }
-    if sv.gates.load(Relaxed) & gate::MONITOR != 0 && me.flags & state::STAND_IN == 0 {
+    if sv.gates.load(Relaxed) & gate::MONITOR != 0
+        && me.flags & state::STAND_IN == 0
+        && !waits.as_ref().is_some_and(|w| w.why == Why::Password)
+    {
         crate::cmd::admin::monitor(t, me, cmd, a);
     }
     if let Some(w) = waits {

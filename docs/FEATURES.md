@@ -129,6 +129,7 @@ for that. After a start the keys answer in 1.2 s, in Redis after 4.7 s.
 | **Mirror Back** | After a move the old servers get every change, so [the way back is one command](SWITCHING.md#mirror-back), for a whole cluster too |
 | **Preflight Check** | `densor-server --check HOST:PORT` reads from your server and says [which commands and data would not work here](SWITCHING.md) |
 | **Memory Guard** | A full machine or container kills no server. Values get packed first, then writes are refused or old keys go ([how](DESIGN.md#when-the-machine-runs-out-of-memory-machine)) |
+| **Argon2id** | Two background threads check [ACL passwords](COMPATIBILITY.md#acl-passwords) while the server keeps serving data |
 | **Signed Audit Log** | Who did what, each line chained to the one before and signed with ML-DSA. [A changed line shows](AUDIT.md) |
 | **Dual Protocol** | Clients of Redis and of Memcached work on the same keys |
 | **Built-in Metrics** | [`/metrics`, `/health` and `/ready`](MONITORING.md) come from the server itself, with the names of redis_exporter |

@@ -35,6 +35,8 @@ mod mirror;
 mod mirrors;
 #[path = "server/moves.rs"]
 mod moves;
+#[path = "server/password.rs"]
+mod password;
 #[path = "server/takeover.rs"]
 mod takeover;
 #[path = "server/tls.rs"]

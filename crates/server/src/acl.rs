@@ -3,6 +3,8 @@
 //! A user never changes: new rules make a new one, and the version goes up. A client looks at the version when a batch
 //! of its requests starts. The commands that change rules run while all other threads stand still, so nobody works with
 //! the old rights after their reply.
+pub mod password;
+
 use crate::client::{Client, state};
 use crate::command::{Command, Place, Table, category, flag};
 use crate::config;
@@ -36,6 +38,8 @@ pub enum Wrong {
     AfterAllChannels,
     NoSuchPassword,
     BadHash,
+    BadArgon,
+    Random,
     FirstOfSub,
     BadDb,
     NoRole,
@@ -54,6 +58,10 @@ impl Wrong {
                  effect. Try 'resetchannels' to start with an empty list of channels"
             }
             Wrong::NoSuchPassword => "The password you are trying to remove from the user does not exist",
+            Wrong::Random => "The system could not prepare a password",
+            Wrong::BadArgon => {
+                "Expected an Argon2id v19 record with m=19456,t=2,p=1, a 16-byte salt and a 32-byte hash"
+            }
             Wrong::BadHash => {
                 "The password hash must be exactly 64 characters and contain only lowercase hexadecimal characters"
             }
@@ -509,8 +517,9 @@ pub struct User {
     born: u64,
     on: bool,
     no_pass: bool,
-    /// SHA-256 of each password, in hexadecimal.
+    /// SHA-256 in hex, or a complete Argon2id record.
     passwords: Vec<String>,
+    cache: password::Cache,
     /// The first set is what rules without parentheses change.
     own: Vec<Rules>,
     roles: Vec<Arc<Role>>,
@@ -524,6 +533,7 @@ impl User {
             on: false,
             no_pass: false,
             passwords: vec![],
+            cache: password::Cache::default(),
             own: vec![Rules::new()],
             roles: vec![],
             may_all: false,
@@ -543,6 +553,7 @@ impl User {
     }
     fn with_password(mut self, p: &str) -> User {
         (self.no_pass, self.passwords) = if p.is_empty() { (true, vec![]) } else { (false, vec![sha(p.as_bytes())]) };
+        self.cache.reset(&self.passwords);
         self
     }
     fn rules(&self) -> impl Iterator<Item = &Rules> {
@@ -556,7 +567,14 @@ impl User {
     fn set(&mut self, op: &[u8], all: &All, t: &Table) -> Result<(), Wrong> {
         let word = |w: &str| op.eq_ignore_ascii_case(w.as_bytes());
         let hash = |p: &[u8]| match op[0] {
-            b'>' | b'<' => Ok(sha(p)),
+            b'>' => {
+                let legacy = sha(p);
+                match self.passwords.iter().find(|h| password::matches(h, p, &legacy)) {
+                    Some(h) => Ok(h.clone()),
+                    None => password::encode(p),
+                }
+            }
+            _ if p.starts_with(b"$") => password::valid(p).then(|| text::lossy(p)).ok_or(Wrong::BadArgon),
             _ if p.len() == 64 && p.iter().all(|c| matches!(c, b'a'..=b'f' | b'0'..=b'9')) => Ok(text::lossy(p)),
             _ => Err(Wrong::BadHash),
         };
@@ -568,18 +586,30 @@ impl User {
             _ if word("nopass") || word("resetpass") => {
                 self.no_pass = word("nopass");
                 self.passwords.clear();
+                self.cache.reset(&self.passwords);
             }
             [b'>' | b'#', p @ ..] => {
                 let h = hash(p)?;
                 if !self.passwords.contains(&h) {
                     self.passwords.push(h);
+                    self.cache.reset(&self.passwords);
                 }
                 self.no_pass = false;
             }
-            [b'<' | b'!', p @ ..] => {
+            [b'<', p @ ..] => {
+                // Imported records with different salts or encodings can share the same password.
+                let (legacy, before) = (sha(p), self.passwords.len());
+                self.passwords.retain(|h| !password::matches(h, p, &legacy));
+                if before == self.passwords.len() {
+                    return Err(Wrong::NoSuchPassword);
+                }
+                self.cache.reset(&self.passwords);
+            }
+            [b'!', p @ ..] => {
                 let h = hash(p)?;
                 let i = self.passwords.iter().position(|x| *x == h).ok_or(Wrong::NoSuchPassword)?;
                 self.passwords.remove(i);
+                self.cache.reset(&self.passwords);
             }
             _ if word("reset") => *self = User::new(&self.name, self.born),
             _ if word("resetroles") => self.roles.clear(),
@@ -685,16 +715,28 @@ fn sha(p: &[u8]) -> String {
 #[derive(Clone, Default)]
 struct All {
     users: BTreeMap<Vec<u8>, Arc<User>>,
+    with_argon: usize,
     roles: BTreeMap<Vec<u8>, Arc<Role>>,
 }
 type Mistake = (Vec<u8>, Wrong);
 impl All {
+    fn put(&mut self, user: Arc<User>) {
+        self.with_argon += usize::from(user.cache.strong());
+        if let Some(old) = self.users.insert(user.name.clone(), user) {
+            self.with_argon -= usize::from(old.cache.strong());
+        }
+    }
+    fn remove(&mut self, name: &[u8]) -> Option<Arc<User>> {
+        let old = self.users.remove(name)?;
+        self.with_argon -= usize::from(old.cache.strong());
+        Some(old)
+    }
     fn set_user(&mut self, name: &[u8], born: u64, ops: &[Vec<u8>], t: &Table) -> Result<(), Mistake> {
         let mut u = self.users.get(name).map_or_else(|| User::new(name, born), |u| (**u).clone());
         for op in ops {
             u.set(op, self, t).map_err(|e| (op.clone(), e))?;
         }
-        self.users.insert(name.to_vec(), u.settle());
+        self.put(u.settle());
         Ok(())
     }
     fn set_role(&mut self, name: &[u8], ops: &[Vec<u8>], t: &Table) -> Result<(), Mistake> {
@@ -734,7 +776,7 @@ impl All {
         self.roles.values().map(role).chain(self.users.values().map(|u| line(b"user ", &u.name, &u.show()))).collect()
     }
     /// Reads a file of users. Err: everything that is wrong with it.
-    fn read(b: &[u8], file: &str, t: &Table, born: &AtomicU64) -> Result<All, String> {
+    fn read(b: &[u8], file: &str, t: &Table, born: &AtomicU64, may_hash: bool) -> Result<All, String> {
         let (mut all, mut e) = (All::default(), String::new());
         let trim = |l: &[u8]| -> Vec<u8> {
             let end = |c: &u8| !b" \t\r\n".contains(c);
@@ -785,6 +827,9 @@ impl All {
                 let done = if role {
                     all.set_role(name, &ops, t)
                 } else {
+                    if !may_hash && password::slow_edit(None, ops.iter().map(Vec::as_slice)) {
+                        return Err(password::OUTSIDE.into());
+                    }
                     all.set_user(name, born.fetch_add(1, Relaxed), &ops, t)
                 };
                 if let Err((op, x)) = done {
@@ -850,7 +895,7 @@ pub struct Acl {
 impl Default for Acl {
     fn default() -> Self {
         let mut all = All::default();
-        all.users.insert(b"default".to_vec(), Arc::new(User::default(1)));
+        all.put(Arc::new(User::default(1)));
         let (version, born) = (AtomicU64::new(1), AtomicU64::new(2));
         Acl { all: Mutex::new(all), version, born, password: Mutex::default(), log: Mutex::default() }
     }
@@ -859,7 +904,7 @@ impl Acl {
     fn all(&self) -> MutexGuard<'_, All> {
         self.all.lock().unwrap()
     }
-    fn changed(&self) {
+    pub fn changed(&self) {
         self.version.fetch_add(1, SeqCst);
     }
     pub fn user(&self, name: &[u8]) -> Option<Arc<User>> {
@@ -877,31 +922,29 @@ impl Acl {
     pub fn numbers(&self) -> Vec<u64> {
         self.all().users.values().map(|u| u.born).collect()
     }
-    pub fn login(&self, name: &[u8], pass: &[u8]) -> Option<Arc<User>> {
-        // The same work for names that do not exist, and for each password.
-        let (u, h) = (self.user(name), sha(pass));
-        let same = |p: &String| p.bytes().zip(h.bytes()).fold(0, |d, (a, b)| d | (a ^ b)) == 0;
-        u.filter(|u| u.on && (u.no_pass || u.passwords.iter().fold(false, |hit, p| hit | same(p))))
-    }
     /// The setting `requirepass` is the password of the default user.
     pub fn set_password(&self, p: &str) {
         *self.password.lock().unwrap() = p.into();
         let u = (*self.default_user()).clone().with_password(p);
-        self.all().users.insert(b"default".to_vec(), u.settle());
+        self.all().put(u.settle());
         self.changed();
     }
     pub fn set_user(&self, name: &[u8], ops: &[&[u8]], t: &Table) -> Result<(), String> {
+        self.edit(&mut self.all(), name, ops, t)?;
+        self.changed();
+        Ok(())
+    }
+    fn edit(&self, all: &mut All, name: &[u8], ops: &[&[u8]], t: &Table) -> Result<(), String> {
         if has_spaces(name) {
             return Err("Usernames can't contain spaces or null characters".into());
         }
         let ops = joined(ops)
             .map_err(|i| format!("Unmatched parenthesis in acl selector starting at '{}'.", text::lossy(ops[i])))?;
         let born = self.born.fetch_add(1, Relaxed);
-        self.all()
-            .set_user(name, born, &ops, t)
-            .map_err(|(op, e)| format!("Error in ACL SETUSER modifier '{}': {}", text::lossy(&op), e.text()))?;
-        self.changed();
-        Ok(())
+        all.set_user(name, born, &ops, t).map_err(|(op, e)| {
+            let shown = if matches!(op.first(), Some(b'>' | b'<')) { "<password>".into() } else { text::lossy(&op) };
+            format!("Error in ACL SETUSER modifier '{shown}': {}", e.text())
+        })
     }
     pub fn set_role(&self, name: &[u8], ops: &[&[u8]], t: &Table) -> Result<(), String> {
         role_name(name)?;
@@ -916,7 +959,7 @@ impl Acl {
     }
     pub fn delete_users(&self, names: &[&[u8]]) -> usize {
         let mut all = self.all();
-        let n = names.iter().filter(|n| all.users.remove(**n).is_some()).count();
+        let n = names.iter().filter(|n| all.remove(n).is_some()).count();
         self.changed();
         n
     }
@@ -987,13 +1030,17 @@ impl Acl {
     }
     /// Reads the file of the setting `aclfile` and takes its users in place of all others. A default user that it
     /// does not name keeps the password of the setting `requirepass`.
-    pub fn load(&self, file: &str, t: &Table) -> Result<(), String> {
+    fn read(&self, file: &str, t: &Table, may_hash: bool) -> Result<All, String> {
         let b =
             std::fs::read(file).map_err(|e| format!("Error loading ACLs, opening file '{file}': {}", text::os(&e)))?;
-        let mut new = All::read(&b, file, t, &self.born)?;
+        All::read(&b, file, t, &self.born, may_hash)
+    }
+    fn install(&self, mut new: All) {
         let password = self.password.lock().unwrap().clone();
         let mut all = self.all();
-        new.users.entry(b"default".to_vec()).or_insert_with(|| User::default(1).with_password(&password).settle());
+        if !new.users.contains_key(&b"default"[..]) {
+            new.put(User::default(1).with_password(&password).settle());
+        }
         // Clients of a user that is still there stay.
         for (n, u) in &mut new.users {
             if let Some(old) = all.users.get(n) {
@@ -1003,7 +1050,6 @@ impl Acl {
         *all = new;
         drop(all);
         self.changed();
-        Ok(())
     }
     pub fn save(&self, file: &str) -> Result<(), String> {
         let b = self.lines().iter().map(|l| for_file(l) + "\n").collect::<String>().into_bytes();
@@ -1059,7 +1105,9 @@ impl Acl {
                         mistakes and holes in security. Use the ACL file or the user lines, not both."
                 .into());
         }
-        self.load(file, t).map_err(|e| format!("Aborting startup because of ACL errors: {e}"))
+        self.read(file, t, true)
+            .map(|all| self.install(all))
+            .map_err(|e| format!("Aborting startup because of ACL errors: {e}"))
     }
 
     // ---- the log of refused requests

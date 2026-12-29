@@ -1,3 +1,4 @@
+acl-password-hash	e	sha256	sha256,argon2id
 acl-pubsub-default	e	resetchannels	allchannels,resetchannels
 aclfile	s			I
 acllog-max-len	i	128	0..9223372036854775807

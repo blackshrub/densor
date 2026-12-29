@@ -117,6 +117,23 @@ switches something on that you may count on and that Densor does not have: `acti
 **Processes.** Snapshots and rewrites run in threads. There is no child process that a tool could look for, no second set of
 memory pages, and `oom-score-adj` sets the value of the one process.
 
+### ACL passwords
+
+`CONFIG SET acl-password-hash argon2id` selects Argon2id for new `>password` rules. Clients still use
+`AUTH` or `HELLO`. Existing SHA-256 records keep working. To rotate a password, use
+`ACL SETUSER reader resetpass >new-password` and persist the rules with `ACL SAVE` or `CONFIG REWRITE`.
+The separate `requirepass` setting keeps its plaintext configuration. Use an ACL for the default user to avoid it.
+
+An ACL file can mix `#` followed by 64 lowercase hex digits with `#$argon2id$v=19$m=19456,t=2,p=1$…`
+(16-byte salt, 32-byte result). Redis and Valkey cannot read the latter. Before moving back, switch to the
+default `sha256`, reissue those passwords with `resetpass` and save the file again.
+
+Two background threads each use 19 MiB per Argon2id check. A successful login stores a keyed tag in memory
+until that user's passwords change or the server restarts. Many wrong passwords can delay first logins.
+The queue accepts up to 2,048 jobs and 32 MiB of copied arguments. A full queue or a change of access
+rules during a check can return `TRYAGAIN` (HTTP 503). Send operations that require background checks
+outside `MULTI` and scripts.
+
 ## Memcached
 
 `memcached-port` opens a port for clients of Memcached. It speaks the text commands, the meta commands and the binary

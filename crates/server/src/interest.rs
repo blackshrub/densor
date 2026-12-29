@@ -304,6 +304,10 @@ pub fn wait(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args, b: 
 pub fn settle(me: &mut Client, w: Arc<Waiter>) {
     if me.flags & state::STAND_IN == 0 {
         srv().interest.blocked.fetch_add(1, Relaxed);
+        // An in-progress password check cannot be completed by CLIENT UNBLOCK.
+        if w.why == Why::Password {
+            w.take();
+        }
         *me.info.waiter.lock().unwrap() = Some(w.clone());
         match w.why {
             Why::Copies(..) => crate::repl::waits(&w),

@@ -44,7 +44,9 @@ pub const LIST: List = &[
                 .into());
         }
         let (user, pass) = if a.len() == 2 { (&b"default"[..], a[1]) } else { (a[1], a[2]) };
-        login(c, a[0], user, pass)?;
+        if !login(c, a[0], user, pass)? {
+            return Ok(());
+        }
         c.out.ok();
         Ok(())
     }),
@@ -327,15 +329,16 @@ fn set_name(c: &mut Ctx, b: &[u8]) -> Res {
     c.me.info.names.lock().unwrap().name = b.to_vec();
     Ok(())
 }
-fn login(c: &mut Ctx, word: &[u8], user: &[u8], pass: &[u8]) -> Res {
-    match c.sv.acl.login(user, pass) {
+fn login(c: &mut Ctx, word: &[u8], user: &[u8], pass: &[u8]) -> Res<bool> {
+    match crate::acl::password::login(c, user, pass)? {
+        None if c.block.is_some() => Ok(false),
         Some(u) => {
             if !crate::audit::login((&u.name[..], &c.me.info.addr[..], c.me.id)) {
                 return Err(crate::audit::NO_LINE.into());
             }
             c.me.out.v3 = c.out.v3;
             c.me.login(u);
-            Ok(())
+            Ok(true)
         }
         None => {
             crate::acl::refused(c.t.now, c.me, word, user);
@@ -366,8 +369,10 @@ fn hello(c: &mut Ctx, a: Args) -> Res {
             return Err(format!("ERR Syntax error in HELLO option '{}'", text::lossy(a[i])).into());
         }
     }
-    if let Some((u, p)) = user {
-        login(c, a[0], u, p)?;
+    if let Some((u, p)) = user
+        && !login(c, a[0], u, p)?
+    {
+        return Ok(());
     }
     if !c.me.authed {
         return Err("NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO <proto> \

@@ -332,6 +332,9 @@ fn last(b: &[u8]) -> Option<(usize, u64, String)> {
 pub fn on() -> bool {
     ON.load(Relaxed)
 }
+pub fn commands() -> bool {
+    wants(COMMAND)
+}
 fn wants(event: u32) -> bool {
     on() && WHAT.load(Relaxed) & event != 0
 }
@@ -365,7 +368,7 @@ pub fn denied(who: Who, reason: &str, object: &[u8]) {
 }
 /// `secret` tells which words nobody else may see. False: see `login`.
 pub fn command(who: Who, a: &[&[u8]], secret: impl Fn(usize) -> bool) -> bool {
-    if !wants(COMMAND) {
+    if !commands() {
         return true;
     }
     let word = |(i, w): (usize, &&[u8])| if secret(i) { "\"(redacted)\"".into() } else { short(w) };

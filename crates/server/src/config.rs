@@ -38,6 +38,7 @@ macro_rules! fast {
     };
 }
 fast! {
+    PASSWORD_HASH "acl-password-hash"
     NOTIFY "notify-keyspace-events"
     HASH_ENTRIES "hash-max-listpack-entries"
     HASH_VALUE "hash-max-listpack-value"

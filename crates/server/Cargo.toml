@@ -9,6 +9,7 @@ publish.workspace = true
 steps = ["densor-store/steps"]
 
 [dependencies]
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 densor-group = { path = "../group" }
 densor-store = { path = "../store" }

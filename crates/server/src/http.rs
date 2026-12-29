@@ -97,7 +97,7 @@ fn login(r: &Request, right: &str) -> Result<Arc<User>, Reply> {
         return Some(sv.acl.default_user()).filter(|u| u.logs_in_alone() && may(u)).ok_or_else(ask);
     };
     let (name, pass) = basic(v).unwrap_or_default();
-    let Some(u) = sv.acl.login(&name, &pass) else {
+    let Some(u) = crate::acl::password::http(&name, pass).map_err(|_| Reply::error(503))? else {
         sv.denied[0].fetch_add(1, Relaxed);
         crate::audit::denied((&name, r.from, 0), "auth", b"http");
         return Err(ask());

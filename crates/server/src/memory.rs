@@ -222,7 +222,7 @@ pub fn report() -> Report {
     let backlog = sv.feed.bytes().saturating_sub(log);
     let scripts = script::memory().iter().sum::<u64>();
     let index = sv.store.sum(|d| index(d) as u64);
-    let overhead = start + clients + replicas + backlog + log + scripts + index;
+    let overhead = start + clients + replicas + backlog + log + scripts + index + crate::acl::password::overhead();
     Report {
         used,
         work,

@@ -1166,6 +1166,18 @@ impl Worker {
             Mail::Run(f) => f(self),
         }
     }
+    /// Retry the same bytes on the owning worker so HELLO and both Memcached protocols
+    /// keep their own reply formats, connection state and pipeline order.
+    pub fn password_ready(&mut self, id: u64, result: Box<crate::acl::password::Answer>) {
+        self.client(id, |w, s, c| {
+            if c.waiter.as_ref().is_some_and(|p| p.why == exec::Why::Password) {
+                w.wake(c);
+                let previous = w.t.password.replace(result);
+                w.go_on(s, c);
+                w.t.password = previous;
+            }
+        });
+    }
     /// A client that waited tries its request again.
     fn again(&mut self, id: u64) {
         self.client(id, |w, s, c| {
@@ -2196,6 +2208,11 @@ impl Worker {
     }
     /// The client goes on when a pause is over, or the request in the middle of which its own came.
     fn put_aside(&mut self, c: &mut Client) {
+        if c.flags & state::BLOCKED != 0 {
+            // The password helper will wake this connection. A normal RESUME must leave it alone.
+            c.flags &= !state::PAUSED;
+            return;
+        }
         if c.flags & state::LATER != 0 {
             return self.conns().parked.push_back(c.id);
         }

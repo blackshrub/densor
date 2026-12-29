@@ -288,6 +288,7 @@ pub fn pass(t: &mut Thread, me: &mut Client, cmd: &'static Command, a: Args) -> 
     if (any & flag::ADMIN != 0 && crate::audit::on() || gates & gate::AUDIT != 0)
         && !obeyed
         && me.id != 0
+        && !t.password.as_ref().is_some_and(|result| result.recorded(me))
         && !record(me, cmd, a)
     {
         reject(t, me, Some(cmd), crate::audit::NO_LINE);
