@@ -209,6 +209,9 @@ fn ready(id: Use) -> Option<Ready> {
     {
         return Some(d);
     }
+    // Before it takes it, as for a packer below.
+    let mut work = Work::new();
+    work.set(if id.1 { 640 << 10 } else { 1280 << 10 });
     let before = taken();
     let raw = dict(id.0)?.raw();
     let new = match id.1 {
