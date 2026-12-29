@@ -397,3 +397,50 @@ fn waitaof_needs_a_published_base() {
         assert_eq!(after.ask(&["get", "waiting"]), "1");
     }
 }
+
+/// A command can still parse after a bit changes in its value. Never repair such a log by truncation.
+#[test]
+fn a_checksum_catches_a_changed_value_in_the_log() {
+    let mut s = Server::start(&["--appendonly", "yes", "--aof-timestamp-enabled", "yes"]);
+    let file = s.dir.join("appendonlydir/appendonly.aof.1.incr.aof");
+    let value = "7".repeat(70_000);
+    assert_eq!(s.client().ask(&["set", "number", &value]), "OK");
+    s.p.kill().unwrap();
+    s.p.wait().unwrap();
+    let mut data = std::fs::read(&file).unwrap();
+    let start = data.windows(6).position(|x| x == b"777777").unwrap();
+    data[start] ^= 1;
+    std::fs::write(&file, &data).unwrap();
+    s.p = Server::run(&s.dir, &s.args);
+    until("the checksum stops the server", || s.p.try_wait().unwrap().is_some());
+    assert_eq!(s.p.wait().unwrap().code(), Some(1));
+    assert!(std::fs::read_to_string(s.dir.join("log")).unwrap().contains("AOF checksum mismatch"));
+    assert_eq!(std::fs::read(file).unwrap(), data);
+}
+
+/// The unsealed tail of an old file counts towards the next checksum, but a torn annotation or transaction does not.
+#[test]
+fn the_log_continues_the_checksum_of_a_recovered_tail() {
+    for tail in ["#SUM:1234".to_string(), wire(&["multi"]) + &wire(&["incr", "first"])] {
+        let mut s = Server::start(&["--appendonly", "yes", "--appendfsync", "always"]);
+        let file = s.dir.join("appendonlydir/appendonly.aof.1.incr.aof");
+        s.p.kill().unwrap();
+        s.p.wait().unwrap();
+        let old = wire(&["incr", "first"]);
+        std::fs::write(&file, old.clone() + &tail).unwrap();
+        s.p = Server::run(&s.dir, &s.args);
+        assert!(s.answers());
+        assert_eq!(s.client().ask(&["get", "first"]), "1");
+        let value = "x#SUM:1234567890abcdef\r\n".repeat(3500);
+        assert_eq!(s.client().ask(&["set", "second", &value]), "OK");
+        let data = std::fs::read_to_string(&file).unwrap();
+        let (first, _) = data.split_once("\r\n#SUM:").unwrap();
+        let prefix = format!("{first}\r\n");
+        assert!(prefix.starts_with(&old));
+        let sum = densor_crc64::crc64(0, prefix.as_bytes());
+        assert!(data.starts_with(&format!("{prefix}#SUM:{sum:016x}\r\n")));
+        s.crash();
+        assert_eq!(s.client().ask(&["get", "first"]), "1");
+        assert_eq!(s.client().ask(&["get", "second"]), value);
+    }
+}

@@ -15,6 +15,19 @@ use std::sync::atomic::Ordering::*;
 const TURN: usize = 256;
 const CHUNK: usize = 4 << 20;
 
+/// Bytes of one increment since its last checksum, including any notes and database changes.
+#[derive(Clone, Copy, Default)]
+pub struct Checksum {
+    pub bytes: u64,
+    pub crc: u64,
+}
+impl Checksum {
+    pub fn add(&mut self, data: &[u8]) {
+        self.bytes += data.len() as u64;
+        self.crc = densor_crc64::crc64(self.crc, data);
+    }
+}
+
 pub struct Runner<'a> {
     pub t: &'a mut Thread,
     pub me: Client,
@@ -162,7 +175,7 @@ impl<'a> Runner<'a> {
 
     /// Reads a file of the log. It may start with data in the form of an RDB file. Returns the place up to which it
     /// makes sense.
-    pub fn file(&mut self, name: &str, path: &Path) -> Result<(u64, End), String> {
+    pub fn file(&mut self, name: &str, path: &Path) -> Result<(u64, End, Checksum), String> {
         let open = |e: std::io::Error| match e.kind() {
             std::io::ErrorKind::NotFound => format!("The append log file {name} doesn't exist: {}", text::os(&e)),
             _ => format!("Fatal error: can't open the append log file {name} for reading: {}", text::os(&e)),
@@ -202,14 +215,14 @@ impl<'a> Runner<'a> {
                 log::note("Reading the remaining AOF tail...");
             }
         }
-        let (good, end) = self.commands(&mut input, name, at)?;
+        let (good, end, sum) = self.commands(&mut input, name, at)?;
         if end == End::Multi {
             log::warn(&format!("Revert incomplete MULTI/EXEC transaction in AOF file {name}"));
         }
         self.cut();
-        Ok((good, end))
+        Ok((good, end, sum))
     }
-    fn commands(&mut self, input: &mut impl Read, name: &str, start: u64) -> Result<(u64, End), String> {
+    fn commands(&mut self, input: &mut impl Read, name: &str, start: u64) -> Result<(u64, End, Checksum), String> {
         let io =
             |e: std::io::Error| format!("Unrecoverable error reading the append only file {name}: {}", text::os(&e));
         let format = || {
@@ -222,6 +235,7 @@ impl<'a> Runner<'a> {
         let mut places = vec![];
         // `b` holds the file from `base` on. Everything before `at` ran, and everything before `good` makes sense.
         let (mut b, mut base, mut at, mut need) = (Vec::with_capacity(CHUNK), start, 0, 1);
+        let (mut sum, mut before_multi) = (Checksum::default(), Checksum::default());
         let mut good = start;
         let mut empty = false;
         loop {
@@ -234,6 +248,7 @@ impl<'a> Runner<'a> {
                     break;
                 }
             }
+            let mut checked = at;
             need = self.turn(|r| {
                 // Commands from here on ran and are not in our stream yet.
                 let mut from = at;
@@ -266,6 +281,10 @@ impl<'a> Runner<'a> {
                                         return Err(format!("The append only file {name} needs more databases"));
                                     }
                                     if r.begins(&b[from..at]) {
+                                        // A torn transaction goes away as a whole, including its checksum contribution.
+                                        sum.add(&b[checked..at]);
+                                        before_multi = sum;
+                                        checked = at;
                                         from = at;
                                     }
                                     at = end;
@@ -280,7 +299,22 @@ impl<'a> Runner<'a> {
                         // A note, such as the time.
                         b'#' => match b[at..].iter().position(|c| *c == b'\n') {
                             Some(n) => {
-                                let note = Past::of_line(&b[at..at + n]).filter(|_| r.turns);
+                                let line = &b[at..at + n];
+                                if let Some(value) = line.strip_prefix(b"#SUM:") {
+                                    sum.add(&b[checked..at]);
+                                    let expected = value.strip_suffix(b"\r").filter(|v| v.len() == 16)
+                                        .and_then(|v| std::str::from_utf8(v).ok())
+                                        .and_then(|v| u64::from_str_radix(v, 16).ok());
+                                    if expected != Some(sum.crc) {
+                                        return Err(format!(
+                                            "AOF checksum mismatch in {name} at byte {}. Restore this file from a trusted copy.",
+                                            base + at as u64
+                                        ));
+                                    }
+                                    sum = Checksum::default();
+                                    checked = at + n + 1;
+                                }
+                                let note = Past::of_line(line).filter(|_| r.turns);
                                 // A file may say first which database its changes are for. The stream did not.
                                 if !note.iter().zip(&r.past).any(|(n, p)| n.at == p.at) {
                                     r.pass_on(&b[from..at]);
@@ -314,6 +348,7 @@ impl<'a> Runner<'a> {
                 r.pass_on(&b[from..at]);
                 Ok(need)
             })?;
+            sum.add(&b[checked..at]);
             if empty {
                 break;
             }
@@ -341,6 +376,7 @@ impl<'a> Runner<'a> {
                 _ if self.me.multi.is_some() => End::Multi,
                 _ => End::Whole,
             },
+            if self.me.multi.is_some() { before_multi } else { sum },
         ))
     }
 }

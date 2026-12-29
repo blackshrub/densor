@@ -78,6 +78,8 @@ log from now on". On the same connection as the write, `WAITAOF 1 0 5000` waits 
 Check that the first number is 1. Once the log is ready, with `appendfsync everysec` it is written before the
 replies go out, so a killed process loses no acknowledged write. A power cut can still cost the last second.
 If a write fails, Densor holds its reply until the retry succeeds. Other writes get `MISCONF` in the meantime.
+Densor checks the CRC64 records in its log increments on restart. Redis and Valkey read them as comments.
+A bit change after the last checksum, usually in the last second before a crash, can go undetected.
 
 After a start with its own `dump.rdb` Densor serves clients at once and loads beside that, where others answer `LOADING`.
 What needs all keys waits until they are there, scripts included. `instant-start no` loads everything first

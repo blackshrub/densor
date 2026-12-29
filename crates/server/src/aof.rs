@@ -6,7 +6,7 @@
 use crate::exec::{Ctx, Res, Thread};
 use crate::feed::{self, Alone, Bell, Reader};
 use crate::manifest::{Manifest, Place};
-use crate::replay::{self, End, Runner};
+use crate::replay::{self, Checksum, End, Runner};
 use crate::save::STOPPED;
 use crate::server::{Server, gate, helper, srv};
 use crate::{clock, config, files, latency, log, memory, repl, rewrite, save, script, text};
@@ -37,6 +37,9 @@ struct Out {
     size: u64,
     /// The database that the first changes are for. They do not say it when they come from another server.
     db: Option<usize>,
+    sum: Checksum,
+    /// A short checksum write has to finish before any more data can go here.
+    retry_sum: bool,
 }
 /// The files that get changes.
 #[derive(Default)]
@@ -170,7 +173,7 @@ impl Files {
 fn create(p: &Place, name: &str) -> Result<Out, String> {
     let file =
         File::create(p.file(name)).map_err(|e| format!("Can't open the append-only file {name}: {}", text::os(&e)))?;
-    Ok(Out { file: Arc::new(file), size: 0, db: None })
+    Ok(Out { file: Arc::new(file), size: 0, db: None, sum: Checksum::default(), retry_sum: false })
 }
 /// What the file says about the changes behind this place: the name of their history, when others may ask for it, the
 /// leaders of a group that wrote it, and who has the data now if it went back.
@@ -308,13 +311,20 @@ impl Log {
     }
     /// Writes the changes before `at`, and those after it that are there.
     fn write(&self, f: &mut Files, at: u64) {
+        self.write_to(f, at, false);
+    }
+    fn write_to(&self, f: &mut Files, at: u64, seal: bool) {
         if f.out.is_none() {
             return;
         }
         let to = srv().feed.wait_for(at);
-        if to > self.written.0.load(Relaxed) || f.notes.front().is_some_and(|n| n.0 <= to) {
+        if to > self.written.0.load(Relaxed)
+            || f.notes.front().is_some_and(|n| n.0 <= to)
+            || f.next.front().is_some_and(|n| n.0 <= to)
+            || f.out.as_ref().is_some_and(|o| o.retry_sum || seal && o.sum.bytes != 0)
+        {
             let start = clock::ticks();
-            match self.put(f, to) {
+            match self.put(f, to, seal) {
                 Ok(()) if self.failing.load(Relaxed) && !self.broken.load(Relaxed) => {
                     log::warn("AOF write error looks solved. The server can write again.");
                     self.solved();
@@ -325,13 +335,25 @@ impl Log {
             latency::since("aof-write", start);
         }
         let written = self.written.0.load(Relaxed);
-        f.turn(written);
         // After a short write, replies for the missing bytes wait for the retry.
         if !self.always.load(SeqCst) {
             self.safe.0.store(written, SeqCst);
         }
     }
-    fn put(&self, f: &mut Files, to: u64) -> Result<(), Error> {
+    /// An annotation in the file only. No byte of it counts towards the replication offset.
+    fn seal(&self, f: &mut Files, at: u64) -> Result<(), Error> {
+        debug_assert_eq!(at, self.written.0.load(Relaxed));
+        let Some(out) = f.out.as_mut().filter(|o| o.sum.bytes != 0) else { return Ok(()) };
+        let note = format!("#SUM:{:016x}\r\n", out.sum.crc);
+        out.retry_sum = true;
+        out.file.write_all_at(note.as_bytes(), out.size)?;
+        out.retry_sum = false;
+        out.size += note.len() as u64;
+        self.size.fetch_add(note.len() as u64, Relaxed);
+        out.sum = Checksum::default();
+        Ok(())
+    }
+    fn put(&self, f: &mut Files, to: u64, seal: bool) -> Result<(), Error> {
         let sv = srv();
         let sleep = FLUSH_SLEEP.load(Relaxed);
         if sleep != 0 {
@@ -340,28 +362,37 @@ impl Log {
         let first = self.written.0.load(Relaxed);
         let mut from = first;
         loop {
-            f.turn(from);
+            if f.next.front().is_some_and(|n| n.0 <= from) || f.out.as_ref().is_some_and(|o| o.retry_sum) {
+                self.seal(f, from)?;
+                f.turn(from);
+            }
             self.head(f, from)?;
             if from >= to {
+                if seal || f.out.as_ref().is_some_and(|o| o.sum.bytes >= 64 << 10) {
+                    self.seal(f, from)?;
+                }
                 break;
             }
             let end = f.next.front().map_or(to, |n| n.0.min(to));
             let end = f.notes.front().map_or(end, |n| n.0.min(end));
             let Some(out) = &mut f.out else { break };
-            let (mut size, now) = (out.size, clock::now_ms() / 1000);
+            let (mut size, mut sum, now) = (out.size, out.sum, clock::now_ms() / 1000);
             if f.second != now && sv.config.on("aof-timestamp-enabled") {
                 let note = format!("#TS:{now}\r\n");
                 out.file.write_all_at(note.as_bytes(), size)?;
+                sum.add(note.as_bytes());
                 size += note.len() as u64;
             }
             for p in sv.feed.pieces(from, end) {
                 out.file.write_all_at(p, size)?;
+                sum.add(p);
                 size += p.len() as u64;
             }
             // Only now, because a part that failed is written again as a whole.
             f.second = now;
             self.size.fetch_add(size - out.size, Relaxed);
             out.size = size;
+            out.sum = sum;
             self.written.0.store(end, SeqCst);
             if let Some(r) = &f.reader {
                 r.go_to(end);
@@ -384,6 +415,7 @@ impl Log {
         }
         out.file.write_all_at(&b, out.size)?;
         out.size += b.len() as u64;
+        out.sum.add(&b);
         self.size.fetch_add(b.len() as u64, Relaxed);
         out.db = None;
         f.notes.drain(..due);
@@ -410,10 +442,10 @@ impl Log {
         srv().look_at_disk();
     }
     /// Writes what is there, and waits until the disk has it.
-    fn flush(&self) {
+    fn flush(&self, periodic: bool) {
         let (files, to) = {
             let mut f = self.hold();
-            self.write(&mut f, srv().feed.position());
+            self.write_to(&mut f, srv().feed.position(), periodic);
             let mut l = std::mem::take(&mut f.old);
             l.extend(f.out.as_ref().map(|o| o.file.clone()));
             (l, self.written.0.load(SeqCst))
@@ -466,11 +498,12 @@ impl Log {
             }
             let now = clock::mono_ms();
             if waits() || now >= next {
-                if now >= next {
+                let periodic = now >= next;
+                if periodic {
                     next = now + 1000;
                 }
                 let before = self.flushed();
-                self.flush();
+                self.flush(periodic);
                 if waits() && self.flushed() == before {
                     // The disk takes nothing right now.
                     std::thread::sleep(Duration::from_millis(10));
@@ -493,7 +526,7 @@ impl Log {
         log::note("Calling fsync() on the AOF file.");
         let mut f = self.hold();
         let end = srv().feed.position();
-        self.write(&mut f, end);
+        self.write_to(&mut f, end, true);
         let mut fine = true;
         for x in f.old.iter().chain(f.out.as_ref().map(|o| &o.file)) {
             if let Err(e) = x.sync_all() {
@@ -891,7 +924,7 @@ impl Log {
         let files = {
             let _alone = (!t.alone()).then(|| srv().store.epochs.stop_world(t.id));
             let mut f = self.hold();
-            self.write(&mut f, srv().feed.position());
+            self.write_to(&mut f, srv().feed.position(), true);
             let mut l = std::mem::take(&mut f.old);
             l.extend(f.out.as_ref().map(|o| o.file.clone()));
             self.state.store(OFF, SeqCst);
@@ -946,8 +979,8 @@ impl Log {
         list.take_old(&place)?;
         // Keys that have to go do so when this log can tell it.
         crate::evict::keep_all(true);
-        let (size, past) = if list.is_empty() {
-            (0, self.first_base(&mut t, &place, &mut list)?)
+        let (size, past, sum) = if list.is_empty() {
+            (0, self.first_base(&mut t, &place, &mut list)?, Checksum::default())
         } else {
             let from = clock::mono_ms();
             let r = load(&mut t, true, &place, &list)?;
@@ -982,7 +1015,7 @@ impl Log {
             *self.list.lock().unwrap() = (place, list);
             let mut f = self.hold();
             f.reader = sv.feed.reader(Some(at));
-            f.out = Some(Out { file: Arc::new(file), size, db: None });
+            f.out = Some(Out { file: Arc::new(file), size, db: None, sum, retry_sum: false });
             f.notes.extend(history(at));
             [&self.written.0, &self.synced, &self.safe.0].iter().for_each(|x| x.store(at, SeqCst));
             self.state.store(ON, SeqCst);
@@ -1086,7 +1119,12 @@ impl Log {
 }
 /// Runs all files. Returns up to where the last one makes sense, and whose history they hold. `turns`: at the start of
 /// the server, when nobody else works.
-fn load(t: &mut Thread, turns: bool, p: &Place, list: &Manifest) -> Result<(u64, Option<repl::Past>), String> {
+fn load(
+    t: &mut Thread,
+    turns: bool,
+    p: &Place,
+    list: &Manifest,
+) -> Result<(u64, Option<repl::Past>, Checksum), String> {
     let sv: &Server = srv();
     let parts: Vec<_> = list.parts().collect();
     let mut sizes = vec![];
@@ -1097,15 +1135,15 @@ fn load(t: &mut Thread, turns: bool, p: &Place, list: &Manifest) -> Result<(u64,
     }
     sv.save.load.begin(sizes.iter().sum());
     let mut r = Runner::new(t, turns, ("server", "AOF-loading-client"));
-    let mut good = 0;
+    let (mut good, mut sum) = (0, Checksum::default());
     for (i, x) in parts.iter().enumerate() {
         let (name, path, from) = (&x.name, p.file(&x.name), clock::mono_ms());
-        good = 0;
+        (good, sum) = (0, Checksum::default());
         if sizes[i] == 0 && !name.ends_with(".base.rdb") {
             continue;
         }
         let end;
-        (good, end) = r.file(name, &path)?;
+        (good, end, sum) = r.file(name, &path)?;
         if end != End::Whole {
             if !sv.config.on("aof-load-truncated") {
                 return Err(format!(
@@ -1129,5 +1167,8 @@ fn load(t: &mut Thread, turns: bool, p: &Place, list: &Manifest) -> Result<(u64,
             (clock::mono_ms() - from) as f64 / 1000.0
         ));
     }
-    Ok((if list.incr.is_empty() { 0 } else { good }, r.past))
+    if list.incr.is_empty() {
+        (good, sum) = (0, Checksum::default());
+    }
+    Ok((good, r.past, sum))
 }
