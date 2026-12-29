@@ -210,7 +210,7 @@ fn look_for(t: &mut Thread, limits: Option<Limits>, me: Option<&Client>) -> (boo
         return (true, 0);
     }
     if used + want > limit && sv.store.is_freeing() {
-        used = memory::apart(|| help(t, limit - want));
+        used = memory::apart(|| help(t, limit.saturating_sub(want)));
         if used + want > limit && sv.store.is_freeing() {
             // The rest will be free soon. No key has to go for it.
             t.room_comes = true;
@@ -242,7 +242,7 @@ fn look_for(t: &mut Thread, limits: Option<Limits>, me: Option<&Client>) -> (boo
         if all || sv.store.may_pack(&t.l, t.now) {
             // It was written faster than it is packed. No key has to go for that.
             let more;
-            (used, more) = memory::apart(|| pack(t, limit - want, early, all));
+            (used, more) = memory::apart(|| pack(t, limit.saturating_sub(want), early, all));
             if used + want > limit && more {
                 t.room_comes = true;
                 return (true, 0);
@@ -276,7 +276,7 @@ fn look_for(t: &mut Thread, limits: Option<Limits>, me: Option<&Client>) -> (boo
         };
         // Now and then it looks again whether that much has to go, if it is a lot.
         let looks = if need > 4 * step { need / 4 } else { need };
-        let freed = memory::apart(|| free(t, rule, (need, looks), (used, limit - want)));
+        let freed = memory::apart(|| free(t, rule, (need, looks), (used, limit.saturating_sub(want))));
         GOING.fetch_sub(need.saturating_sub(freed) as i64, Relaxed);
         ok |= freed > 0;
         t.room_comes = freed > 0;
