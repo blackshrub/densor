@@ -53,6 +53,7 @@ A test runs every command that writes, reads the stream and builds a second serv
 - In a group of servers an entry is shown when most of them have it, so no failover takes it back. With `appendfsync always` it is on disk before.
 - An entry that a consumer has not confirmed with `XACK` stays with it, also after a restart or a failover.
 - Who asks for changes that are gone gets an error with the first ID that is there, not an answer with a gap. Then read all data once and go on from that ID.
+- A replica that had to take a whole copy has the changes from then on. The older ones are still at the others.
 
 ## How long changes stay
 

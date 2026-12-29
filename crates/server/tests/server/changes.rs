@@ -495,15 +495,29 @@ fn a_group_shows_only_what_stays() {
         assert!(!shows(&g.0[l]).contains("alone"), "a change that nobody confirmed");
     }
     others.iter().for_each(|i| signal(*i, "-CONT"));
-    let l = g.leader(|_| true);
-    assert_eq!(g.0[l].client().ask(&["set", "after", "1"]), "OK");
-    g.agree("after");
-    let there = g.0[l].client().ask(&["get", "alone"]) == "1";
+    // They choose one leader after the other now, and who stops leading ends its connections.
+    let write = |key: &str| {
+        let ok = || g.0[g.leader(|_| true)].client().try_ask(&["set", key, "1"]).as_deref() == Some("OK");
+        until("a leader takes it", ok);
+        g.agree(key);
+    };
+    write("after");
+    // Who was ahead alone may have to take a whole copy, and its stream begins there. From then on all have the same.
+    write("last");
+    let there = g.0[0].client().ask(&["get", "alone"]) == "1";
     until("all show the same", || {
-        g.0.iter().all(|s| shows(s) == shows(&g.0[l])) && shows(&g.0[l]).contains("key after")
+        let place = |s: &Server| {
+            let id = first(s);
+            id.split_once('-').map(|(ms, at)| (ms.parse::<u64>().unwrap(), at.parse::<u64>().unwrap()))
+        };
+        let Some((ms, at)) = g.0.iter().map(place).collect::<Option<Vec<_>>>().and_then(|l| l.into_iter().max()) else {
+            return false;
+        };
+        let now: Vec<String> = g.0.iter().map(|s| all(s, &format!("{ms}-{at}"))).collect();
+        now[0].contains("key last") && now.iter().all(|n| *n == now[0])
     });
-    let now = shows(&g.0[l]);
-    assert!(now.starts_with(&was) && now.contains("alone") == there, "{now}");
+    let whole = g.0.iter().map(shows).find(|n| n.starts_with(&was)).expect("one that has everything");
+    assert_eq!(whole.contains("alone"), there, "{whole}");
 }
 /// A group for which nothing comes stays where the stream is, also when all that was there before is gone.
 #[test]
