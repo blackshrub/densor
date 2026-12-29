@@ -38,9 +38,21 @@ impl Kind {
         ["string", "list", "set", "zset", "hash", "stream"][self as usize]
     }
 }
-/// Expiries count milliseconds from here, in 5 bytes. With the top bit set they count seconds, for those after 2037.
+/// Five bytes of milliseconds through September 2054. A fifth byte of 255 means four more
+/// bytes follow it, so the two halves of the absolute timestamp sit on either side of the tag.
 pub const EPOCH_MS: u64 = 1_577_836_800_000;
-const SECONDS: u64 = 1 << 39;
+const LONG: u64 = 255 << 32;
+
+#[inline(always)]
+fn exp_size(exp: u64) -> usize {
+    if exp == 0 {
+        0
+    } else if exp.wrapping_sub(EPOCH_MS) < LONG {
+        5
+    } else {
+        9
+    }
+}
 
 // Key head: prefix flag, encoding (2 bits), stored length (5 bits, 31 = a number follows).
 const PREFIXED: u8 = 128;
@@ -320,10 +332,10 @@ pub struct Head {
 }
 impl Head {
     #[inline]
-    pub fn new(flags: u8, code: &KeyCode, exp: bool, vlen: usize) -> Head {
+    pub fn new(flags: u8, code: &KeyCode, exp: u64, vlen: usize) -> Head {
         let more = if code.digits != 0 { UUID } else { 0 };
         let head = if code.prefix != 0 { PREFIXED } else { 0 } | code.enc << 5 | code.stored.min(31) as u8 | more;
-        let flags = flags & !(SEEN | EXP) | exp as u8;
+        let flags = flags & !(SEEN | EXP) | (exp != 0) as u8;
         let word = u32::from_le_bytes([flags, head, code.digits, code.prefix]) as u64 | (vlen as u64) << 32;
         let long = code.stored >= 31 || vlen > u32::MAX as usize;
         let known = SHAPE_COUNT[0].load(Relaxed) + SHAPE_COUNT[1].load(Relaxed) != 0;
@@ -336,7 +348,7 @@ impl Head {
             1..8 => 1,
             _ => 2,
         };
-        Head { word, shape, long, size: first + exp as usize * 5 + code.stored + vlen }
+        Head { word, shape, long, size: first + exp_size(exp) + code.stored + vlen }
     }
     /// Bytes that the record takes.
     #[inline(always)]
@@ -366,10 +378,18 @@ pub struct Rec {
     pub vlen: usize,
 }
 
-fn exp_bytes(exp: u64) -> [u8; 8] {
-    let v = exp.saturating_sub(EPOCH_MS).max(1);
-    let v = if v < SECONDS { v } else { SECONDS | ((v + 500) / 1000).min(SECONDS - 1) };
-    v.to_le_bytes()
+#[inline]
+fn exp_bytes(exp: u64) -> [u8; 9] {
+    let mut bytes = [0; 9];
+    let offset = exp.wrapping_sub(EPOCH_MS);
+    if offset < LONG {
+        bytes[..5].copy_from_slice(&offset.to_le_bytes()[..5]);
+    } else {
+        bytes[..4].copy_from_slice(&exp.to_le_bytes()[..4]);
+        bytes[4] = 255;
+        bytes[5..].copy_from_slice(&exp.to_le_bytes()[4..]);
+    }
+    bytes
 }
 /// Writes a record and returns its size.
 /// # Safety
@@ -412,8 +432,9 @@ pub unsafe fn write(p: *mut u8, h: &Head, flags: u8, code: &KeyCode, key: &[u8],
             var(vlen);
         }
         if exp != 0 {
-            std::ptr::copy_nonoverlapping(exp_bytes(exp).as_ptr(), q, 5);
-            q = q.add(5);
+            let n = exp_size(exp);
+            std::ptr::copy_nonoverlapping(exp_bytes(exp).as_ptr(), q, n);
+            q = q.add(n);
         }
         let s = &key[code.from..];
         match code.enc {
@@ -496,9 +517,14 @@ impl Rec {
             let mut exp = 0;
             if flags & EXP != 0 {
                 let low = (q as *const u32).read_unaligned() as u64;
-                exp = low | (*q.add(4) as u64) << 32;
-                exp = if exp < SECONDS { exp } else { (exp - SECONDS) * 1000 } + EPOCH_MS;
+                let high = *q.add(4);
                 q = q.add(5);
+                if high != 255 {
+                    exp = (low | (high as u64) << 32) + EPOCH_MS;
+                } else {
+                    exp = low | ((q as *const u32).read_unaligned() as u64) << 32;
+                    q = q.add(4);
+                }
             }
             Rec { p, flags, first, head, digits, prefix, stored, exp, key: q, val: q.add(stored), vlen }
         }
@@ -640,10 +666,18 @@ impl Rec {
     pub fn less(&self) {
         self.set_reads(self.reads().saturating_sub(1));
     }
-    /// Changes the expiry in place. Needs the lock of the key, and a record that has one.
+    /// Readers find the key by skipping the expiry, even during a concurrent update.
+    #[inline(always)]
+    pub fn fits_exp(&self, exp: u64) -> bool {
+        exp_size(self.exp) == exp_size(exp)
+    }
+    /// Changes an expiry of the same width in place. Needs the lock of the key.
+    #[inline]
     pub fn write_exp(&self, exp: u64) {
-        // SAFETY: the 5 bytes in front of the key belong to the expiry.
-        unsafe { racy_copy(exp_bytes(exp).as_ptr(), (self.key as *mut u8).sub(5), 5) }
+        debug_assert!(self.fits_exp(exp));
+        let n = exp_size(self.exp);
+        // SAFETY: the n bytes in front of the key belong to the expiry.
+        unsafe { racy_copy(exp_bytes(exp).as_ptr(), (self.key as *mut u8).sub(n), n) }
     }
 }
 pub fn flags(kind: Kind, heap: bool, packed: bool) -> u8 {
@@ -691,6 +725,32 @@ pub unsafe fn racy_copy(from: *const u8, to: *mut u8, n: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn expiry_width_changes_only_for_distant_dates() {
+        let key = b"expiry";
+        let code = KeyCode::new(key);
+        let first = EPOCH_MS + LONG;
+        let short = Head::new(0, &code, first - 1, 1);
+        for (end, width, next) in
+            [(EPOCH_MS, 5, first - 1), (first - 1, 5, EPOCH_MS + 1), (first, 9, u64::MAX), (u64::MAX, 9, first)]
+        {
+            let h = Head::new(0, &code, end, 1);
+            assert_eq!(exp_size(end), width);
+            assert_eq!(h.room(), short.room() + width - 5);
+            let mut bytes = vec![0; h.room()];
+            // SAFETY: the buffer has room for exactly this record.
+            unsafe {
+                assert_eq!(write(bytes.as_mut_ptr(), &h, 0, &code, key, end, &[b"v"]), h.room());
+                let r = Rec::read(bytes.as_ptr());
+                assert_eq!(r.exp, end);
+                assert!(r.fits_exp(next) && !r.fits_exp(0));
+                assert_ne!(r.fits_exp(first), r.fits_exp(first - 1));
+                r.write_exp(next);
+                let r = Rec::read(bytes.as_ptr());
+                assert!(r.exp == next && r.is(key) && r.val() == b"v");
+            }
+        }
+    }
     #[test]
     fn keys_come_back() {
         let long = "x".repeat(300);
@@ -742,7 +802,7 @@ mod tests {
                 let k = k.as_bytes();
                 for (exp, v) in [(0, &b"value"[..]), (EPOCH_MS + 77_777, &[7u8; 200][..])] {
                     let (c, f) = (KeyCode::new(k), flags(Kind::Hash, false, true) | SEEN_ONE);
-                    let h = Head::new(f, &c, exp != 0, v.len());
+                    let h = Head::new(f, &c, exp, v.len());
                     let n = unsafe { write(b.as_mut_ptr(), &h, f, &c, k, exp, &[&v[..2], &v[2..]]) };
                     assert_eq!(n, h.room());
                     let r = unsafe { Rec::read(b.as_ptr()) };
@@ -770,7 +830,7 @@ mod tests {
                 }
             }
         };
-        let room = |k: &[u8]| Head::new(0, &KeyCode::new(k), false, 64).room();
+        let room = |k: &[u8]| Head::new(0, &KeyCode::new(k), 0, 64).room();
         check(false);
         assert!(add_prefix(b"user:") && add_prefix(b"session:") && add_prefix(b"a:b:c:") && !add_prefix(b"user:"));
         check(true);
@@ -783,7 +843,7 @@ mod tests {
         STARTED.store(true, Relaxed);
         for i in 0..20_000 {
             let k = format!("user:{:012}", 70_000 + i % 1000);
-            s.look(&Head::new(0, &KeyCode::new(k.as_bytes()), false, 64), 1000);
+            s.look(&Head::new(0, &KeyCode::new(k.as_bytes()), 0, 64), 1000);
         }
         assert_eq!(room(b"user:000000071234"), 2 + 3 + 64 + 1);
     }

@@ -683,7 +683,7 @@ impl Looking {
             let better = new && better(&r, &self.buf, d, &mut self.tmp, &mut self.out);
             x.was += r.size();
             let (flags, vlen) = if better { (r.flags | PACKED, self.out.len()) } else { (r.flags, r.vlen) };
-            x.could += Head::new(flags, code, r.exp != 0, vlen).room();
+            x.could += Head::new(flags, code, r.exp, vlen).room();
             self.done += 1;
             if is_over(since) {
                 break;

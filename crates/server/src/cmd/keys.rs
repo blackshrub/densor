@@ -283,8 +283,8 @@ fn left(c: &mut Ctx, a: Args, unit: i64, from_now: bool) -> Res {
         None => -2,
         Some(0) => -1,
         Some(e) => {
-            let v = if from_now { (e as i64 - c.now as i64).max(0) } else { e as i64 };
-            if unit == 1 { v } else { (v + 500) / 1000 }
+            let v = if from_now { e.saturating_sub(c.now) } else { e };
+            if unit == 1 { v as i64 } else { (v.saturating_add(500) / 1000) as i64 }
         }
     };
     c.out.int(v);

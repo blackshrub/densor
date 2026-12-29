@@ -458,3 +458,48 @@ fn the_log_continues_the_checksum_of_a_recovered_tail() {
         assert_eq!(s.client().ask(&["get", "second"]), value);
     }
 }
+
+/// Milliseconds matter for a conditional update, even when the key lasts for decades.
+#[test]
+fn exact_expiries_survive_updates_and_restart() {
+    for log in ["no", "yes"] {
+        let mut s = Server::start(&["--threads", "2", "--appendonly", log]);
+        let mut c = s.client();
+        let (short, long) = ("2673053460479", "2673053460480");
+        assert_eq!(c.ask(&["set", "k", "a", "pxat", short]), "OK");
+        assert_eq!(c.ask(&["pexpiretime", "k"]), short);
+        assert_eq!(c.ask(&["pexpireat", "k", short, "gt"]), "0");
+        assert_eq!(c.ask(&["pexpireat", "k", long, "nx"]), "0");
+        assert_eq!(c.ask(&["pexpireat", "k", long, "xx", "gt"]), "1");
+        assert_eq!(c.ask(&["pexpiretime", "k"]), long);
+        assert_eq!(c.ask(&["pexpireat", "k", short, "lt"]), "1");
+        assert_eq!(c.ask(&["getex", "k", "pxat", long]), "a");
+        assert_eq!(c.ask(&["copy", "k", "copy"]), "1");
+        assert_eq!(c.ask(&["persist", "copy"]), "1");
+        assert_eq!(c.ask(&["pexpiretime", "copy"]), "-1");
+        assert_eq!(c.ask(&["set", "k", "b", "pxat", short]), "OK");
+        assert_eq!(c.ask(&["set", "k", "c", "pxat", long]), "OK");
+        let restore = "return redis.call('restore',KEYS[2],ARGV[1],redis.call('dump',KEYS[1]),'absttl')";
+        assert_eq!(c.ask(&["eval", restore, "2", "k", "restored", short]), "OK");
+        assert_eq!(c.ask(&["hset", "h", "a", "one", "b", "two"]), "2");
+        for (f, end) in [("a", short), ("b", long)] {
+            assert_eq!(c.ask(&["hpexpireat", "h", end, "fields", "1", f]), "1");
+        }
+        assert_eq!(c.ask(&["set", "last", "z", "pxat", &i64::MAX.to_string()]), "OK");
+        let check = |c: &mut Client| {
+            assert_eq!(c.ask(&["mget", "k", "copy", "restored"]), "c a c");
+            assert_eq!(c.ask(&["pexpiretime", "k"]), long);
+            assert_eq!(c.ask(&["pexpiretime", "restored"]), short);
+            assert_eq!(c.ask(&["hpexpiretime", "h", "fields", "2", "a", "b"]), format!("{short} {long}"));
+            assert_eq!(c.ask(&["pexpiretime", "last"]), i64::MAX.to_string());
+            assert_eq!(c.ask(&["expiretime", "last"]), "9223372036854776");
+        };
+        check(&mut c);
+        if log == "no" {
+            assert_eq!(c.ask(&["save"]), "OK");
+        }
+        drop(c);
+        s.crash();
+        check(&mut s.client());
+    }
+}

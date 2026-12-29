@@ -1014,7 +1014,7 @@ mod tests {
                 let write = |at: &mut [usize; 2]| {
                     let p = base(high) + at[high as usize];
                     let code = KeyCode::new(key.as_bytes());
-                    let head = Head::new(0, &code, false, val.len());
+                    let head = Head::new(0, &code, 0, val.len());
                     // SAFETY: nobody else writes here.
                     at[high as usize] += unsafe { write(a.at(p), &head, 0, &code, key.as_bytes(), 0, &[&val]) };
                     p as u64 / 2

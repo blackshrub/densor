@@ -477,7 +477,7 @@ impl Store {
         val: &[&[u8]],
         due: u64,
     ) -> u64 {
-        let head = Head::new(flag, code, exp != 0, val.iter().map(|v| v.len()).sum());
+        let head = Head::new(flag, code, exp, val.iter().map(|v| v.len()).sum());
         let n = head.room();
         if !head.is_shaped() {
             l.shapes.look(&head, self.arena.top());
@@ -871,7 +871,7 @@ impl Db {
             && h.rec.kind() == Kind::Str
             && h.rec.edited() == edited
             && !h.rec.has(HEAP | PACKED)
-            && (h.rec.exp != 0) == (exp != 0)
+            && h.rec.fits_exp(exp)
             && !s.snaps.active()
         {
             // Same shape: write over it. Readers without a lock check the version of the segment.
@@ -1033,7 +1033,7 @@ impl Db {
         if exp == r.exp {
             return true;
         }
-        if exp != 0 && r.exp != 0 && !s.snaps.active() {
+        if exp != 0 && r.fits_exp(exp) && !s.snaps.active() {
             h.overwrite(|| r.write_exp(exp));
             self.due(s, &r, exp);
             return true;
