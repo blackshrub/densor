@@ -167,7 +167,7 @@ Names as in the suite, with what the test expected to see.
 | `integration/replication` | diskless fast replicas drop during rdb pipe, diskless timeout replicas drop during rdb pipe, diskless replication child being killed is collected, diskless replication read pipe cleanup | log lines and a child process of the original |
 | | replica can handle EINTR if use diskless load | the software watchdog |
 | | diskless loading short read | passes on most runs |
-| | BLMOVE (right, right) replication, when blocking against empty list, and the same with a list that exists | a counter that the replica raises a moment after the change. Passes on most runs |
+| | BLMOVE replication, when blocking against empty list, and the same with a list that exists (all four directions) | a counter that the replica raises a moment after the change. Passes on most runs |
 | | Diskless load swapdb (async_loading), and the end of the file after it | a replica that `EXEC` disconnects comes back only when `EXEC` is over. Here it can be back sooner, and then gets only what it missed. Passes on most runs |
 | `integration/corrupt-dump` | valid zipped hash header, dup records; hash empty zipmap; string length overflows the allocation size; LZF string length overflows the allocation size | other words in the log. The damaged data is refused |
 | | Can't start src/valkey-server | a start with a damaged file, which Densor refuses |
@@ -195,6 +195,7 @@ Names as in the suite, with what the test expected to see.
 | `unit/other` | Don't rehash if redis has child process | the hash tables of the original |
 | | Process title set as expected | a title for the process, not built yet |
 | `unit/pause` | CLIENT UNBLOCK is not allow to unblock client blocked by CLIENT PAUSE | a client that is blocked before `CLIENT UNBLOCK` comes. Passes on most runs |
+| `unit/pubsub` | PUBLISH/SUBSCRIBE after UNSUBSCRIBE without arguments; PUBLISH/PSUBSCRIBE after PUNSUBSCRIBE without arguments | the same as in `unit/pubsubshard`. Passes on most runs |
 | `unit/pubsubshard` | SPUBLISH/SSUBSCRIBE after UNSUBSCRIBE without arguments | an order between two connections: the test does not wait for the answer of the first. Passes on most runs |
 | `unit/querybuf` | query buffer resized correctly; the same when not idle; the same with fat argv | the input buffer of the original |
 | `unit/replybufsize` | verify reply buffer limits | the reply buffer of the original |
