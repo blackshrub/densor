@@ -396,6 +396,25 @@ fn groups_go_on_after_a_takeover() {
     let number = |id: &String| id.split_once('-').map(|(a, b)| (a.parse::<u64>().unwrap(), b.parse::<u64>().unwrap()));
     assert!(ids.windows(2).all(|w| number(w[0]) < number(w[1])), "{ids:?}");
 }
+/// Waits until a server shows exactly this, and says where it differs when that does not happen.
+fn comes_to_show(s: &Server, was: &str) {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let now = all(s, "-");
+        if now == was {
+            return;
+        }
+        if Instant::now() > end {
+            let at = now.bytes().zip(was.bytes()).take_while(|(a, b)| a == b).count();
+            let part = |t: &str| {
+                let l = t.as_bytes();
+                String::from_utf8_lossy(&l[at.saturating_sub(80).min(l.len())..(at + 80).min(l.len())]).into_owned()
+            };
+            panic!("{} bytes, not {}, other from {at}: {:?}, not {:?}", now.len(), was.len(), part(&now), part(was));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
 /// A primary of another kind writes no marks with the time. Its changes can be read here all the same, and they keep
 /// their IDs.
 #[test]
@@ -414,7 +433,7 @@ fn changes_of_a_primary_without_marks() {
     let (id, last) = (id(1300).unwrap(), id(1499).unwrap());
     assert_eq!(r.client().ask(&["xrange", "changes", id, "+"]).matches("command set").count(), 200);
     r.crash();
-    until("the older files are known", || all(&r, "-") == was);
+    comes_to_show(&r, &was);
     follows(&r, &s);
     let mut c = r.client();
     assert_eq!(c.ask(&["xrange", "changes", id, "+"]).matches("command set").count(), 200);
