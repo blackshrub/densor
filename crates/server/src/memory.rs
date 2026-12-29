@@ -377,8 +377,13 @@ pub fn loosen() {
     unsafe { je::mallctl(b"thread.tcache.flush\0".as_ptr() as *const _, null_mut(), null_mut(), null_mut(), 0) };
     LOOSE.lock().unwrap().push(ask(b"thread.arena\0", 4096));
 }
+/// For the main thread. It takes the connections, so its own arena holds what every new client needed for a moment.
 pub fn purge_loose() {
-    for i in std::mem::take(&mut *LOOSE.lock().unwrap()) {
+    let mut l = std::mem::take(&mut *LOOSE.lock().unwrap());
+    if !l.is_empty() {
+        l.push(ask(b"thread.arena\0", 4096));
+    }
+    for i in l {
         let name = format!("arena.{i}.purge\0");
         // SAFETY: as above, and the name ends with a zero.
         unsafe { je::mallctl(name.as_ptr() as *const _, null_mut(), null_mut(), null_mut(), 0) };
