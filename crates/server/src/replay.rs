@@ -149,7 +149,7 @@ impl<'a> Runner<'a> {
     fn go_on_with(&mut self, new: Past) {
         let feed = &srv().feed;
         if self.past.as_ref().is_none_or(|p| p.at != new.at) {
-            feed.keep(crate::repl::backlog());
+            feed.keep(crate::repl::past_kept());
             feed.restart(new.at);
         }
         self.past = Some(new);
@@ -210,6 +210,7 @@ impl<'a> Runner<'a> {
                     self.go_on_with(p);
                 }
                 aux.iter().for_each(|(k, v)| crate::mirror::read_head(k, v));
+                aux.iter().for_each(|(k, v)| crate::changes::read_head(k, v));
             }
             if old {
                 log::note("Reading the remaining AOF tail...");
@@ -276,6 +277,9 @@ impl<'a> Runner<'a> {
                                     if let Some(n) = crate::mirror::note_of(&b, &places).filter(|_| r.turns) {
                                         let begun = r.past.as_ref().map_or(0, |p| p.at);
                                         crate::mirror::turns(n, begun + (end - from) as u64);
+                                    }
+                                    if let Some(ms) = crate::feed::time_of(&b, &places) {
+                                        srv().feed.times.heard(ms);
                                     }
                                     if r.run_at(&b, &places) && word.eq_ignore_ascii_case(b"select") {
                                         return Err(format!("The append only file {name} needs more databases"));

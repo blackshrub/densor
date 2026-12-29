@@ -338,22 +338,33 @@ pub fn count() -> usize {
 /// not counted, so the history gets a new name.
 pub fn want(who: u8) {
     let sv = srv();
-    if !sv.feed.wanted(feed::LOG | feed::COPY | feed::MIRROR) {
+    if !sv.feed.wanted(feed::ANY) {
         *sv.repl.names.lock().unwrap() = Names::new();
     }
-    let new = who == feed::COPY && !sv.feed.wanted(feed::COPY);
-    if who == feed::COPY {
-        sv.feed.keep(backlog());
-    }
+    let new = who & feed::NAMED != 0 && !sv.feed.wanted(feed::NAMED);
     sv.feed.want(who, true);
+    keep();
     if new {
         note();
     }
 }
+/// Whether somebody needs to know whose history the changes belong to, also after a restart.
+pub fn is_named() -> bool {
+    srv().feed.wanted(feed::NAMED) || crate::changes::size() > 0
+}
+/// Sets how much of the stream stays in memory behind those who read it all the time.
+pub fn keep() {
+    let f = &srv().feed;
+    f.keep(if f.wanted(feed::COPY) { past_kept() } else { crate::changes::memory() });
+}
+/// The same while the data is loaded, when it is not known yet who wants it.
+pub fn past_kept() -> u64 {
+    backlog().max(crate::changes::memory())
+}
 /// The log remembers whose history follows from here on. All other threads are stopped.
 fn note() {
     let sv = srv();
-    if sv.feed.wanted(feed::COPY) {
+    if sv.feed.wanted(feed::NAMED) {
         sv.log.note(sv.feed.position());
     }
 }
@@ -378,14 +389,14 @@ pub fn move_to(p: &Past) {
     let sv = srv();
     *sv.repl.names.lock().unwrap() = Names::of(p.id.clone());
     sv.feed.restart(p.at);
-    sv.feed.keep(backlog());
     sv.feed.want(feed::COPY | feed::RAW, true);
+    keep();
     sv.repl.asked.store(0, SeqCst);
     sv.repl.asked_disk.store(0, SeqCst);
 }
 /// The server has its data from the disk now. `past`: whose history that is, and our stream goes on there already. The
-/// log is not on yet.
-pub fn begin(t: &mut Thread, past: Option<&Past>) {
+/// log is not on yet. False: the stream has nothing to do with what the files say about changes before.
+pub fn begin(t: &mut Thread, past: Option<&Past>) -> bool {
     let sv = srv();
     let _alone = sv.store.epochs.stop_world(t.id);
     let follows = sv.has(gate::REPLICA);
@@ -401,8 +412,8 @@ pub fn begin(t: &mut Thread, past: Option<&Past>) {
             n.go_on_as(random_name(40), p.at);
         }
         *sv.repl.names.lock().unwrap() = n;
-        sv.feed.keep(backlog());
         sv.feed.want(feed::COPY, true);
+        keep();
         sv.repl.lonely.store(clock::now_ms(), SeqCst);
     } else {
         // What was told while the data was loaded is of no use to anybody.
@@ -415,28 +426,25 @@ pub fn begin(t: &mut Thread, past: Option<&Past>) {
     if follows {
         link::resume(past);
     }
+    past.is_some()
 }
 /// Nobody names the history while nobody counts the changes.
 fn forget_past() {
-    if !srv().feed.wanted(feed::LOG | feed::COPY | feed::MIRROR) {
+    if !srv().feed.wanted(feed::ANY) {
         *srv().repl.names.lock().unwrap() = Names::new();
     }
 }
 /// The other way. The world is stopped here too.
 pub fn no_more(who: u8) {
     let f = &srv().feed;
-    if who == feed::COPY {
-        f.keep(0);
-    }
     f.want(who, false);
+    keep();
     f.trim();
 }
 /// Settings changed.
 pub fn adjust() {
     let sv = srv();
-    if sv.feed.wanted(feed::COPY) {
-        sv.feed.keep(backlog());
-    }
+    keep();
     let needs = config::MIN_REPLICAS.get() > 0 && config::MIN_LAG.get() > 0 && !sv.has(gate::REPLICA);
     sv.gate(gate::MIN_REPLICAS, needs);
 }
@@ -493,6 +501,7 @@ pub fn wake() {
     let sv = srv();
     fence(SeqCst);
     crate::mirror::wake();
+    crate::changes::wake();
     if sv.repl.hungry.load(Relaxed) {
         sv.mail[sv.workers + helper::COPY].nudge();
     }
@@ -907,7 +916,7 @@ fn start(asked: bool) {
 fn copy(list: &[Arc<Copy>], direct: bool) -> Result<(), String> {
     let (sv, me) = (srv(), srv().workers + helper::SAVE);
     let begin = || {
-        let new = !sv.feed.wanted(feed::LOG | feed::COPY | feed::MIRROR);
+        let new = !sv.feed.wanted(feed::ANY);
         want(feed::COPY);
         let (at, n) = (sv.feed.position(), sv.repl.names.lock().unwrap().clone());
         for r in list.iter().filter(|r| !r.copy_only && r.there()) {
@@ -1002,7 +1011,7 @@ pub fn stop() {
 /// What a file says about the place of its data in the stream of changes. All other threads are stopped.
 pub fn file_head(at: u64) -> save::Head {
     let sv = srv();
-    if !sv.feed.wanted(feed::COPY | feed::RAW) {
+    if !is_named() {
         return vec![];
     }
     let id = sv.repl.names.lock().unwrap().id.clone();
@@ -1011,6 +1020,7 @@ pub fn file_head(at: u64) -> save::Head {
     let mut l = vec![("repl-stream-db", db.to_string()), ("repl-id", id), ("repl-offset", at.to_string())];
     l.extend(sv.group.head());
     l.extend(crate::mirror::head());
+    l.extend(crate::changes::head());
     l
 }
 /// A save in the background ended.
@@ -1139,7 +1149,7 @@ pub fn cron() {
     let me = sv.workers + helper::MAIN;
     start(false);
     serve_waiters();
-    if sv.feed.wanted(feed::COPY) {
+    if sv.feed.wanted(feed::NAMED) {
         sv.feed.trim();
     }
     if sv.repl.second.swap(now / 1000, SeqCst) == now / 1000 {

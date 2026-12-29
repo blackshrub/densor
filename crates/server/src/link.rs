@@ -177,7 +177,7 @@ pub fn follow(t: &mut Thread, host: &str, port: u16) {
     {
         let _alone = (!t.alone()).then(|| sv.store.epochs.stop_world(t.id));
         if !sv.has(gate::REPLICA) {
-            let known = sv.feed.wanted(feed::LOG | feed::COPY | feed::MIRROR);
+            let known = sv.feed.wanted(feed::ANY);
             if known {
                 log::note(
                     "Before turning into a replica, using my own master parameters to synthesize a cached master: I may \
@@ -1360,6 +1360,7 @@ impl Wire {
         let keys = l.keys;
         let terms = l.aux.iter().find_map(|(k, v)| crate::group::of_head(k, v)).unwrap_or_default();
         let away = l.aux.iter().find_map(|(k, v)| crate::mirror::of_head(k, v));
+        l.aux.iter().for_each(|(k, v)| crate::changes::read_head(k, v));
         if file.is_none() {
             match mark {
                 None if end != size => return Err(format!("the copy has {end} bytes instead of {size}")),

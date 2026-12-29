@@ -971,13 +971,14 @@ impl rdb::Sink for Loader<'_> {
         if self.begins && self.past.is_none() {
             self.past = repl::Past::of_head(&self.aux);
             if let Some(p) = &self.past {
-                srv().feed.keep(crate::repl::backlog());
+                srv().feed.keep(crate::repl::past_kept());
                 srv().feed.restart(p.at);
                 self.tells = true;
             }
         }
         if self.begins {
             crate::mirror::read_head(k, v);
+            crate::changes::read_head(k, v);
         }
         Ok(())
     }

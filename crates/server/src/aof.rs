@@ -5,11 +5,12 @@
 //! a list of both. Who has replies that wait writes for everybody. One thread makes sure that the disk keeps it.
 use crate::exec::{Ctx, Res, Thread};
 use crate::feed::{self, Alone, Bell, Reader};
+use crate::history::{self, Pieces};
 use crate::manifest::{Manifest, Place};
 use crate::replay::{self, Checksum, End, Runner};
 use crate::save::STOPPED;
 use crate::server::{Server, gate, helper, srv};
-use crate::{clock, config, files, latency, log, memory, repl, rewrite, save, script, text};
+use crate::{changes, clock, config, files, latency, log, memory, repl, rewrite, save, script, text};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Error, Read};
@@ -33,6 +34,7 @@ pub static SYNC_SLEEP: AtomicU64 = AtomicU64::new(0);
 
 /// A file that gets changes.
 struct Out {
+    name: String,
     file: Arc<File>,
     size: u64,
     /// The database that the first changes are for. They do not say it when they come from another server.
@@ -51,6 +53,8 @@ struct Files {
     notes: VecDeque<(u64, String)>,
     /// Files that are full and may not be on disk yet.
     old: Vec<Arc<File>>,
+    /// Which file has which part of the stream.
+    pieces: Pieces,
     reader: Option<Arc<Reader>>,
     /// The time of the last note about it.
     second: u64,
@@ -156,13 +160,20 @@ impl Files {
     /// Files take over whose place has come.
     fn turn(&mut self, written: u64) {
         while self.next.front().is_some_and(|n| n.0 <= written) {
-            let new = self.next.pop_front().unwrap().1;
-            self.old.extend(self.out.replace(new).map(|o| o.file));
-            self.second = 0;
+            let (at, new) = self.next.pop_front().unwrap();
+            let old = self.begin(at, new);
+            self.old.extend(old);
         }
+    }
+    /// This file gets the changes from here on. Returns the one before.
+    fn begin(&mut self, at: u64, new: Out) -> Option<Arc<File>> {
+        self.pieces.begin(&new.name, &new.file, at, new.size);
+        self.second = 0;
+        self.out.replace(new).map(|o| o.file)
     }
     fn close(&mut self) {
         (self.out, self.old) = (None, vec![]);
+        self.pieces.clear();
         self.next.clear();
         self.notes.clear();
         if let Some(r) = self.reader.take() {
@@ -171,16 +182,15 @@ impl Files {
     }
 }
 fn create(p: &Place, name: &str) -> Result<Out, String> {
-    let file =
-        File::create(p.file(name)).map_err(|e| format!("Can't open the append-only file {name}: {}", text::os(&e)))?;
-    Ok(Out { file: Arc::new(file), size: 0, db: None, sum: Checksum::default(), retry_sum: false })
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(p.file(name));
+    let file = file.map_err(|e| format!("Can't open the append-only file {name}: {}", text::os(&e)))?;
+    Ok(Out { name: name.into(), file: Arc::new(file), size: 0, db: None, sum: Checksum::default(), retry_sum: false })
 }
 /// What the file says about the changes behind this place: the name of their history, when others may ask for it, the
 /// leaders of a group that wrote it, and who has the data now if it went back.
 fn history(at: u64) -> Option<(u64, String)> {
     let sv = srv();
-    let named = sv.feed.wanted(feed::COPY | feed::RAW);
-    let id = if named { repl::Past::line(&sv.repl.names.lock().unwrap().id, at) } else { String::new() };
+    let id = if repl::is_named() { repl::Past::line(&sv.repl.names.lock().unwrap().id, at) } else { String::new() };
     Some((at, id + &sv.group.line() + &crate::mirror::line())).filter(|n| !n.1.is_empty())
 }
 
@@ -270,7 +280,7 @@ impl Log {
     pub fn note(&self, at: u64) {
         if self.on() {
             let mut f = self.hold();
-            if f.out.is_some() {
+            if f.out.is_some() && f.notes.back().is_none_or(|n| n.0 != at) {
                 f.notes.extend(history(at));
             }
         }
@@ -355,6 +365,8 @@ impl Log {
         out.size += note.len() as u64;
         self.size.fetch_add(note.len() as u64, Relaxed);
         out.sum = Checksum::default();
+        // Readers of the file step over the line.
+        f.pieces.seam(at, out.size);
         Ok(())
     }
     fn put(&self, f: &mut Files, to: u64, seal: bool) -> Result<(), Error> {
@@ -381,12 +393,14 @@ impl Log {
             let end = f.notes.front().map_or(end, |n| n.0.min(end));
             let Some(out) = &mut f.out else { break };
             let (mut size, mut sum, now) = (out.size, out.sum, clock::now_ms() / 1000);
-            if f.second != now && sv.config.on("aof-timestamp-enabled") {
+            let timed = f.second != now && sv.config.on("aof-timestamp-enabled");
+            if timed {
                 let note = format!("#TS:{now}\r\n");
                 out.file.write_all_at(note.as_bytes(), size)?;
                 sum.add(note.as_bytes());
                 size += note.len() as u64;
             }
+            let start = size;
             for p in sv.feed.pieces(from, end) {
                 out.file.write_all_at(p, size)?;
                 sum.add(p);
@@ -397,6 +411,9 @@ impl Log {
             self.size.fetch_add(size - out.size, Relaxed);
             out.size = size;
             out.sum = sum;
+            if timed {
+                f.pieces.seam(from, start);
+            }
             self.written.0.store(end, SeqCst);
             if let Some(r) = &f.reader {
                 r.go_to(end);
@@ -422,6 +439,7 @@ impl Log {
         out.sum.add(&b);
         self.size.fetch_add(b.len() as u64, Relaxed);
         out.db = None;
+        f.pieces.seam(from, out.size);
         f.notes.drain(..due);
         Ok(())
     }
@@ -634,14 +652,15 @@ impl Log {
                     // The changes from here on are in the log. All others are in the base.
                     sv.feed.name_db();
                     f.reader = sv.feed.reader(Some(at));
-                    f.out = Some(new);
-                    f.second = 0;
+                    f.begin(at, new);
                     [&self.written.0, &self.synced, &self.safe.0].iter().for_each(|x| x.store(at, SeqCst));
                 } else {
                     sv.feed.name_db();
                     f.next.push_back((at, new));
                 }
             }
+            // Clients that read the changes can begin with this file when the ones before it are gone.
+            changes::mark(me);
             let mut head = repl::file_head(at);
             head.push(("aof-base", "1".into()));
             (at, script::libraries(), head)
@@ -734,6 +753,7 @@ impl Log {
             if state == WAIT {
                 let incr = l.new_incr(p);
                 name(p.file(&p.temp_incr()), &incr, "incr")?;
+                self.hold().pieces.rename(&incr);
             }
             l.retire(on);
             l.save(p)
@@ -796,14 +816,19 @@ impl Log {
         self.safe.0.store(u64::MAX, SeqCst);
         self.size.store(0, SeqCst);
     }
-    /// Removes files that a newer base replaced.
+    /// Removes files that a newer base replaced, unless clients may read the changes in them.
     pub fn clean(&self) {
+        self.clean_but(changes::size());
+    }
+    fn clean_but(&self, keep: u64) {
         if srv().config.on("aof-disable-auto-gc") {
             return;
         }
         let (p, old) = {
             let (p, l) = &*self.list.lock().unwrap();
-            (p.clone(), l.history.clone())
+            let mut f = self.hold();
+            f.pieces.trim(self.written.0.load(SeqCst), keep);
+            (p.clone(), l.history.iter().filter(|h| !f.pieces.has(&h.name)).cloned().collect::<Vec<_>>())
         };
         if old.is_empty() {
             return;
@@ -815,6 +840,52 @@ impl Log {
         let l = &mut self.list.lock().unwrap().1;
         l.history.retain(|h| !old.contains(h));
         let _ = l.save(&p);
+    }
+    /// Looks at the files from before the start, newest first, for clients that read older changes. A thread of its own.
+    pub fn look_back(&self) {
+        loop {
+            let (place, (name, size)) = {
+                let place = self.list.lock().unwrap().0.clone();
+                let Some(next) = self.hold().pieces.before.last().cloned() else { break };
+                (place, next)
+            };
+            let seen = history::look(&place.file(&name), &name, size).unwrap_or_else(|e| {
+                log::warn(&format!("Older changes in {name} can't be read: {}", text::os(&e)));
+                None
+            });
+            // Who starts the stream at another place empties one after the other.
+            let mut points = srv().feed.times.points();
+            let mut f = self.hold();
+            if f.pieces.before.pop().is_none() {
+                break;
+            }
+            let more = seen.is_some_and(|mut s| {
+                let fits = f.pieces.join(s.piece, s.end);
+                if fits {
+                    s.points.append(&mut points);
+                    *points = s.points;
+                }
+                fits && s.whole
+            });
+            if !more {
+                f.pieces.before.clear();
+            }
+            drop((f, points));
+            changes::wake();
+        }
+        self.clean();
+    }
+    /// Whether files from before the start may still turn out to have older changes.
+    pub fn looks_back(&self) -> bool {
+        !self.hold().pieces.before.is_empty()
+    }
+    /// The oldest change that a file has, and that the files have without a gap from there on.
+    pub fn oldest(&self) -> Option<u64> {
+        self.hold().pieces.from()
+    }
+    /// The file that has what follows a place, where in the file, and up to which place it goes on like that.
+    pub fn find(&self, at: u64) -> Option<(Arc<File>, u64, u64)> {
+        self.hold().pieces.find(at)
     }
     /// After several failures the next tries come later and later.
     fn limited(&self) -> bool {
@@ -842,6 +913,10 @@ impl Log {
     /// Starts rewrites when they are due. Called ten times in a second.
     pub fn cron(&'static self) {
         let sv = srv();
+        if self.failing.load(Relaxed) {
+            // The disk may be full. New changes need the room more than old ones.
+            self.clean_but(0);
+        }
         if sv.save.busy() || sv.has(gate::LOADING | gate::ASIDE) {
             return;
         }
@@ -936,6 +1011,9 @@ impl Log {
             l
         };
         srv().group.log_is_off();
+        repl::keep();
+        // What clients may still read is in memory.
+        self.clean();
         t.feeding = !t.quiet && srv().feed.on();
         for x in files {
             if let Err(e) = x.sync_data() {
@@ -993,13 +1071,25 @@ impl Log {
             replay::quiet(&t);
             r
         };
-        repl::begin(&mut t, past.as_ref());
+        let goes_on = repl::begin(&mut t, past.as_ref());
+        let len = |p: &crate::manifest::Part| fs::metadata(place.file(&p.name)).map_or(0, |m| m.len());
+        let mut old = vec![];
+        if goes_on && changes::size() > 0 {
+            old.extend(list.history.iter().rev().filter(|p| p.name.ends_with(".incr.aof")).map(|p| (p, len(p))));
+            old.sort_by_key(|p| p.0.seq);
+            old.extend(list.incr.iter().map(|p| (p, len(p))));
+            if let Some(l) = old.last_mut().filter(|_| !list.incr.is_empty()) {
+                l.1 = size;
+            }
+        }
+        let older = old.into_iter().map(|p| (p.0.name.clone(), p.1)).collect();
         let (word, name) = match list.incr.last() {
             Some(p) => ("Opening", p.name.clone()),
             None => ("Creating", list.new_incr(&place)),
         };
         let open = || {
-            let file = OpenOptions::new().write(true).create(true).truncate(false).open(place.file(&name))?;
+            let file =
+                OpenOptions::new().read(true).write(true).create(true).truncate(false).open(place.file(&name))?;
             // What a server without a proper end left behind the last change.
             file.set_len(size)?;
             Ok(file)
@@ -1009,7 +1099,6 @@ impl Log {
         if list != before {
             list.save(&place)?;
         }
-        let len = |p: &crate::manifest::Part| fs::metadata(place.file(&p.name)).map_or(0, |m| m.len());
         self.size.store(list.parts().map(len).sum(), SeqCst);
         self.base_size.store(list.base.as_ref().map_or(0, len), SeqCst);
         {
@@ -1019,7 +1108,8 @@ impl Log {
             *self.list.lock().unwrap() = (place, list);
             let mut f = self.hold();
             f.reader = sv.feed.reader(Some(at));
-            f.out = Some(Out { file: Arc::new(file), size, db: None, sum, retry_sum: false });
+            f.begin(at, Out { name, file: Arc::new(file), size, db: None, sum, retry_sum: false });
+            f.pieces.before = older;
             f.notes.extend(history(at));
             [&self.written.0, &self.synced, &self.safe.0].iter().for_each(|x| x.store(at, SeqCst));
             self.state.store(ON, SeqCst);

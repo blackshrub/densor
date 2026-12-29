@@ -3,6 +3,7 @@ mod acl;
 mod aof;
 mod audit;
 mod certs;
+mod changes;
 mod check;
 mod client;
 mod clock;
@@ -24,6 +25,7 @@ mod frames;
 mod garnet;
 mod gate;
 mod group;
+mod history;
 mod homes;
 mod http;
 mod idle;
@@ -386,6 +388,7 @@ fn run(c: config::Config) {
         if let Err(e) = mirror::start() {
             stop(&format!("mirror: {e}"));
         }
+        changes::start();
         sv.store.epochs.watch();
         sv.gate(server::gate::LOADING, false);
         if sv.has(server::gate::REPLICA) {

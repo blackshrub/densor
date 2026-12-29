@@ -52,6 +52,7 @@ fast! {
     STREAM_ENTRIES "stream-node-max-entries"
     HLL_SPARSE "hll-sparse-max-bytes"
     MAX_BULK "proto-max-bulk-len"
+    CHANGES_SIZE "change-stream-size"
     QUERY_LIMIT "client-query-buffer-limit"
     MAX_CLIENTS "maxclients"
     AUDIT_SIZE "audit-file-size"

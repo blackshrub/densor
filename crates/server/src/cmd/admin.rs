@@ -246,6 +246,10 @@ fn apply(c: &mut Ctx, name: &str) -> Result<(), String> {
             Ok(())
         }
         "mirror" => crate::mirror::adjust(),
+        "change-stream" | "change-stream-size" => {
+            crate::changes::adjust(c.t);
+            Ok(())
+        }
         n if n.starts_with("tls-") => {
             if !crate::tls::configure() {
                 return Err("Unable to update TLS configuration. Check server logs.".into());

@@ -30,6 +30,10 @@ pub const MIRROR: u8 = 4;
 pub const STREAM: u8 = 8;
 /// The stream comes from another server as it is, so changes of this one do not belong in it.
 pub const RAW: u8 = 16;
+/// While one of these wants the stream, places are counted.
+pub const ANY: u8 = LOG | COPY | MIRROR | STREAM;
+/// Those who need to know whose history it is.
+pub const NAMED: u8 = COPY | STREAM | RAW;
 
 /// A value that shares its cache line with nothing.
 #[repr(align(128))]
@@ -70,6 +74,14 @@ fn mark(ms: u64) -> [u8; MARK] {
     }
     b
 }
+/// The time that a command of the stream says, if it is a mark.
+#[inline]
+pub fn time_of(b: &[u8], places: &[(u32, u32)]) -> Option<u64> {
+    let &[(from, to), (start, end)] = places else { return None };
+    let ms = b[start as usize..end as usize].strip_prefix(TIME)?;
+    let ms = b[from as usize..to as usize].eq_ignore_ascii_case(b"ping").then_some(ms)?;
+    std::str::from_utf8(ms).ok()?.parse().ok()
+}
 /// The marks so far. Their times never go back, because whoever adds one holds the list.
 #[derive(Default)]
 pub struct Times {
@@ -82,6 +94,10 @@ pub struct Times {
 impl Times {
     pub fn last(&self) -> u64 {
         self.ms.load(SeqCst)
+    }
+    /// A mark in what this server read has this time. Later ones are not earlier.
+    pub fn heard(&self, ms: u64) {
+        self.ms.fetch_max(ms, SeqCst);
     }
     /// For so much history the list has about 16,000 points.
     pub fn space(&self, history: u64) {

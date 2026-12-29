@@ -416,7 +416,9 @@ pub mod helper {
     pub const GROUP: usize = 12;
     /// Passes changes on to the servers this one came from.
     pub const MIRROR: usize = 13;
-    pub const ALL: usize = 14;
+    /// Finds older changes for clients that read them.
+    pub const CHANGES: usize = 14;
+    pub const ALL: usize = 15;
 }
 impl Server {
     /// Makes the one server of this process.
