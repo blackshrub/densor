@@ -244,7 +244,8 @@ impl Log {
             }
             return;
         }
-        if self.safe() >= at {
+        // The disk thread retries a failed write. Workers keep serving other clients.
+        if self.safe() >= at || self.failing.load(Relaxed) {
             return;
         }
         let far = self.bytes() > FAR;
@@ -319,10 +320,11 @@ impl Log {
             }
             latency::since("aof-write", start);
         }
-        f.turn(self.written.0.load(Relaxed));
-        // After an error clients still get their replies, and an error for each further change.
+        let written = self.written.0.load(Relaxed);
+        f.turn(written);
+        // After a short write, replies for the missing bytes wait for the retry.
         if !self.always.load(SeqCst) {
-            self.safe.0.store(to, SeqCst);
+            self.safe.0.store(written, SeqCst);
         }
     }
     fn put(&self, f: &mut Files, to: u64) -> Result<(), Error> {
@@ -665,9 +667,8 @@ impl Log {
             if f.out.is_some() {
                 self.write(&mut f, at);
                 if self.written.0.load(SeqCst) < at {
-                    // These could not be written, and need not be any more.
-                    self.written.0.store(at, SeqCst);
-                    f.turn(at);
+                    // Until the new base is published the old log still needs these bytes.
+                    return Err("Could not finish writing the previous AOF file".into());
                 }
             }
             f.out.is_some()

@@ -280,3 +280,51 @@ fn an_empty_snapshot_cannot_stand_in_for_a_log_base() {
         assert_eq!(std::fs::read(&base).unwrap(), bad);
     }
 }
+
+/// A short write leaves the client waiting for the retry. Other writers hear why the log stopped.
+#[test]
+fn a_failed_log_write_gets_no_early_reply() {
+    let mut s = Server::start(&["--appendonly", "yes", "--appendfsync", "everysec"]);
+    let mut c = s.client();
+    assert_eq!(c.ask(&["set", "before", "one"]), "OK");
+    let file = s.dir.join("appendonlydir/appendonly.aof.1.incr.aof");
+    let stop = std::fs::metadata(&file).unwrap().len() + 5;
+    let limit = |n: &str| {
+        Command::new("prlimit").args(["--pid", &s.p.id().to_string(), &format!("--fsize={n}:unlimited")]).status()
+    };
+    if !limit(&stop.to_string()).is_ok_and(|r| r.success()) {
+        return;
+    }
+    let mut blocked = s.client();
+    assert!(blocked.send(&["blpop", "queue", "0"]));
+    until("the reader waits", || s.info("blocked_clients") == "1");
+    assert_eq!(c.ask(&["multi"]), "OK");
+    assert_eq!(c.ask(&["incr", "during"]), "QUEUED");
+    assert_eq!(c.ask(&["eval", "return redis.call('incr', KEYS[1])", "1", "during"]), "QUEUED");
+    assert_eq!(c.ask(&["rpush", "queue", "value"]), "QUEUED");
+    assert!(c.send(&["exec"]) && c.send(&["get", "during"]));
+    until("the log cannot grow", || s.info("aof_last_write_status") == "err");
+    assert_eq!(std::fs::metadata(&file).unwrap().len(), stop);
+    assert_eq!(s.client().ask(&["get", "before"]), "one");
+    assert!(s.client().ask(&["set", "refused", "three"]).starts_with("MISCONF"));
+    for client in [&mut c, &mut blocked] {
+        client.0.get_mut().set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        assert_eq!(client.answer(), None);
+        client.0.get_mut().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    }
+    assert!(limit("unlimited").unwrap().success());
+    assert_eq!(c.answer().as_deref(), Some("1 2 1"));
+    assert_eq!(c.answer().as_deref(), Some("2"));
+    assert_eq!(blocked.answer().as_deref(), Some("queue value"));
+
+    // The write also survives if the connection is gone when the retry succeeds.
+    assert!(limit(&stop.to_string()).unwrap().success());
+    assert!(c.send(&["incr", "left"]));
+    until("a second short write", || s.info("aof_last_write_status") == "err");
+    drop(c);
+    assert!(limit("unlimited").unwrap().success());
+    until("the disk takes writes", || s.info("aof_last_write_status") == "ok");
+    s.crash();
+    assert_eq!(s.client().ask(&["mget", "before", "during", "refused", "left"]), "one 2 (nil) 1");
+    assert_eq!(s.client().ask(&["exists", "queue"]), "0");
+}

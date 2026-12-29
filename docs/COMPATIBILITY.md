@@ -74,6 +74,7 @@ that, and for hash fields always, every millisecond counts.
 **Files.** The log of changes keeps the layout of Redis 7, with a base and parts. When it is switched on and only a `dump.rdb`
 exists, the server loads that file, where Redis starts empty. With `appendfsync everysec` the log is written before the
 replies go out, so a killed process loses no acknowledged write. A power cut can still cost the last second.
+If a write fails, Densor holds its reply until the retry succeeds. Other writes get `MISCONF` in the meantime.
 
 After a start with its own `dump.rdb` Densor serves clients at once and loads beside that, where others answer `LOADING`.
 What needs all keys waits until they are there, scripts included. `instant-start no` loads everything first
