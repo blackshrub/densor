@@ -145,10 +145,21 @@ impl Window {
                 .chunks_exact(2)
                 .enumerate()
                 .for_each(|(n, x)| f(&entry(id(n), "set", vec![x[0]], vec![x[1]]))),
+            // The condition was true, and it is no part of what changed.
+            _ if is("msetex") => {
+                let end = crate::text::int(words[1]).map_or(2, |n| 2 + 2 * n as usize).min(words.len());
+                let mut more = words[end..].to_vec();
+                more.retain(|w| !w.eq_ignore_ascii_case(b"nx") && !w.eq_ignore_ascii_case(b"xx"));
+                let pairs = words[2..end].chunks_exact(2).enumerate();
+                pairs.for_each(|(n, x)| f(&entry(id(n), "set", vec![x[0]], [&[x[1]], &more[..]].concat())))
+            }
             _ => {
                 let mut places = vec![];
-                let name = srv().table.find(words[0]).map_or("", |cmd| {
-                    let _ = cmd.keys(&words, &mut places);
+                let table = &srv().table;
+                let name = table.find(words[0]).map_or("", |cmd| {
+                    // Where the keys of XGROUP are is said by its parts.
+                    let part = words.get(1).and_then(|w| table.sub(cmd, w)).unwrap_or(cmd);
+                    let _ = part.keys(&words, &mut places);
                     cmd.real()
                 });
                 f(&whole(id(0), &c, name, &words, places.iter().map(|p| p.at)))
@@ -181,13 +192,27 @@ pub struct Entry<'a> {
     pub reason: &'static str,
 }
 impl Entry<'_> {
+    /// Whether it belongs to the changes of this database. A few commands reach into another one than theirs.
+    pub fn is_in(&self, db: u32) -> bool {
+        let is = |n: &&[u8]| crate::text::int(n) == Some(db as i64);
+        match self.name {
+            _ if self.db == feed::UNKNOWN => true,
+            "flushall" => true,
+            "swapdb" => self.args.iter().any(is),
+            "move" if self.args.iter().any(is) => true,
+            "copy" if self.args[1..].windows(2).any(|w| w[0].eq_ignore_ascii_case(b"db") && is(&w[1])) => true,
+            _ => self.db == db,
+        }
+    }
     /// Whether somebody who asks for the keys that fit a pattern gets it. What is about the whole database is for everybody.
     pub fn fits(&self, pattern: &[u8]) -> bool {
         self.keys.is_empty() || self.keys.iter().any(|k| crate::text::glob(pattern, k, false))
     }
-    /// Writes it like an entry of any stream.
-    pub fn write(&self, o: &mut Vec<u8>) {
-        let n = 1 + !self.keys.is_empty() as usize + self.args.len() + !self.reason.is_empty() as usize;
+    /// Writes it like an entry of any stream, for a reader of the changes of one database. A command that ran in another
+    /// one says so, or nobody would know where a key came from.
+    pub fn write(&self, o: &mut Vec<u8>, db: u32) {
+        let far = self.db != db && self.db != feed::UNKNOWN;
+        let n = 1 + !self.keys.is_empty() as usize + self.args.len() + far as usize + !self.reason.is_empty() as usize;
         head(o, b'*', 2);
         bulk(o, format!("{}-{}", self.id.ms, self.id.seq).as_bytes());
         head(o, b'*', n * 2);
@@ -200,6 +225,9 @@ impl Entry<'_> {
             pair("key", k);
         }
         self.args.iter().enumerate().for_each(|(i, a)| pair(&format!("arg{}", i + 1), a));
+        if far {
+            pair("database", self.db.to_string().as_bytes());
+        }
         if !self.reason.is_empty() {
             pair("reason", self.reason.as_bytes());
         }

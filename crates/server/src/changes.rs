@@ -215,6 +215,7 @@ pub fn count(t: &mut Thread, now: u64) {
             continue;
         };
         let from = all.len();
+        let _turn = sv.store.epochs.turn(t.l.id);
         let there = sv.store.db_if(db as usize).is_some()
             && exec::locked(t, db as usize, &k, |_, d| {
                 d.read(&sv.store, &k, now, true, |v| match v {
@@ -282,7 +283,7 @@ pub enum Part {
 }
 impl Ask {
     fn takes(&self, e: &Entry) -> bool {
-        (e.db == self.db || e.db == feed::UNKNOWN) && self.pattern.as_ref().is_none_or(|p| e.fits(p))
+        e.is_in(self.db) && self.pattern.as_ref().is_none_or(|p| e.fits(p))
     }
     /// Whether the answer to this one is good for `new`. Which entries somebody wants to have can depend on the time. A
     /// command looks at those that were searched for then.
@@ -671,10 +672,10 @@ impl Search {
                 }
                 if back {
                     let mut b = vec![];
-                    e.write(&mut b);
+                    e.write(&mut b, ask.db);
                     self.part.push((e.id, b));
                 } else {
-                    e.write(&mut self.found.b);
+                    e.write(&mut self.found.b, ask.db);
                     self.found.ids.push(e.id);
                     self.found.ends.push(self.found.b.len());
                     full = self.found.ids.len() >= ask.most || !ask.all && self.found.b.len() >= ROOM;
@@ -723,7 +724,7 @@ impl Search {
             if let Some(w) = w.as_ref().filter(|w| w.len() > 0) {
                 w.entries(w.after(*id), |e| {
                     if e.id == *id && ask.takes(e) {
-                        e.write(&mut self.found.b);
+                        e.write(&mut self.found.b, ask.db);
                     }
                 });
             }

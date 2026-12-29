@@ -596,3 +596,207 @@ fn older_changes_come_from_the_file_that_is_written() {
     assert_eq!(all.len(), should.len());
     assert!(all.iter().zip(&should).all(|(a, b)| a == b), "an entry says something else");
 }
+
+/// An answer with all of its bytes.
+enum Reply {
+    Text(Vec<u8>),
+    List(Vec<Reply>),
+}
+impl Reply {
+    fn list(self) -> Vec<Reply> {
+        if let Reply::List(l) = self { l } else { vec![] }
+    }
+    fn text(self) -> Vec<u8> {
+        if let Reply::Text(b) = self { b } else { vec![] }
+    }
+}
+/// Reads an answer with any bytes in it.
+fn reply(c: &mut Client) -> Reply {
+    let mut l = String::new();
+    c.0.read_line(&mut l).unwrap();
+    let n = l[1..].trim_end().parse::<i64>().unwrap_or(0).max(0) as usize;
+    match l.as_bytes()[0] {
+        b'$' if !l.starts_with("$-1") => {
+            let mut b = vec![0; n + 2];
+            c.0.read_exact(&mut b).unwrap();
+            b.truncate(n);
+            Reply::Text(b)
+        }
+        b'*' => Reply::List((0..n).map(|_| reply(c)).collect()),
+        _ => Reply::Text(l.trim_end().into()),
+    }
+}
+/// A request with any bytes in it, behind others.
+fn add(b: &mut Vec<u8>, words: &[impl AsRef<[u8]>]) {
+    b.extend(format!("*{}\r\n", words.len()).as_bytes());
+    for w in words.iter().map(|w| w.as_ref()) {
+        b.extend([format!("${}\r\n", w.len()).as_bytes(), w, b"\r\n"].concat());
+    }
+}
+fn bytes(c: &mut Client, words: &[impl AsRef<[u8]>]) -> Reply {
+    let mut b = vec![];
+    add(&mut b, words);
+    c.0.get_mut().write_all(&b).unwrap();
+    reply(c)
+}
+fn right(said: &Reply, words: &str) {
+    if let Reply::Text(b) = said {
+        assert!(!b.starts_with(b"-"), "{words}: {}", String::from_utf8_lossy(b));
+    }
+}
+/// Every command that writes, in the words of a client. A line that begins with `1:` is for database 1.
+const WRITES: &str = "
+set s v | set s:nx v nx | set s:ex v ex 5000 | setnx s:2 v | setex s:3 5000 v | psetex s:4 5000000 v | getset s w
+append s more | setrange s 10 far | incr n | incrby n 5 | decr n | decrby n 2 | incrbyfloat f 1.5 | getex s ex 4000
+getex s persist | mset m1 a m2 b | msetnx m3 a m4 b | msetex 2 mx1 a mx2 b ex 5000 | msetex 1 mx1 c xx keepttl
+increx ix ex 5000 byint 3 | set d1 v | delifeq d1 v | set d2 v | delex d2 ifeq v | set d3 v | getdel d3 | set lock me
+setbit bits 100 1 | bitfield bits set u8 0 200 incrby i5 8 3 | bitop or bits2 bits s | bitop not bits3 bits
+pfadd h1 a b c | pfadd h2 c d | pfmerge h3 h1 h2
+hset h a 1 b 2 c 3 | hsetnx h d 4 | hmset h e 5 f 6 | hincrby h a 4 | hincrbyfloat h b 0.5 | hdel h c
+hexpire h 5000 fields 1 a | hpexpire h 5000000 fields 1 b | hexpireat h 4000000000 fields 1 d
+hpexpireat h 4000000000000 fields 1 e | hpersist h fields 1 e | hsetex h ex 5000 fields 2 g 7 i 8
+hgetex h ex 6000 fields 1 g | hgetdel h fields 1 i
+rpush l a b c d e f g h | lpush l z | rpushx l y | lpushx l x | linsert l before c b2 | lset l 0 first | lrem l 1 d
+ltrim l 0 8 | lpop l | rpop l 2 | rpush l2 1 2 3 4 5 6 7 8 9 | lmove l l2 left right | rpoplpush l2 l
+lmpop 2 none l2 left count 2 | blpop l2 0 | brpop l2 0 | blmove l2 l right left 0 | brpoplpush l2 l 0
+blmpop 0 1 l2 left count 1 | sort l alpha store sorted
+sadd a 1 2 3 4 5 6 | sadd b 4 5 6 7 | sadd words x y z u v w | srem a 1 | spop words 2 | smove words a none
+smove b a 7 | sinterstore si a b | sunionstore su a b | sdiffstore sd a b | sadd one x | spop one
+zadd z 1 a 2 b 3 c 4 d 5 e 6 f 7 g 8 h 9 i | zadd z xx ch incr 2 a | zincrby z 1.5 b | zrem z c | zpopmin z | zpopmax z 1
+zmpop 1 z min count 1 | bzpopmin z 0 | bzpopmax z 0 | bzmpop 0 1 z max count 1 | zadd y 1 a 2 b 3 c 4 d 5 e 6 f
+zremrangebyscore y 1 1 | zremrangebyrank y 0 0 | zadd lex 0 a 0 b 0 c 0 d | zremrangebylex lex [a [b
+zunionstore zu 2 y z weights 2 1 | zinterstore zi 2 y y aggregate max | zdiffstore zd 2 y lex
+zrangestore zr y 0 1 | geoadd g 13.361389 38.115556 Palermo 15.087269 37.502669 Catania
+geosearchstore g2 g fromlonlat 15 37 byradius 200 km storedist | georadius g 15 37 200 km store g3
+georadiusbymember g Palermo 200 km store g4
+xadd x 1-1 f v | xadd x 1-2 f v2 g w | xadd x * f any | xadd x maxlen 4 5000000000000-0 f v | xgroup create x gr 0
+xgroup createconsumer x gr idle | xgroup delconsumer x gr idle | xreadgroup group gr me count 3 streams x >
+xack x gr 1-1 | xclaim x gr you 0 1-2 | xautoclaim x gr me 0 1-2 count 1 | xgroup create x gone $ | xgroup destroy x gone
+xgroup create new gr $ mkstream | xgroup setid x gr 1-2 | xdel x 1-1 | xackdel x gr ids 1 1-2 | xadd x 5000000000001-0 a b
+xadd x 5000000000002-0 a b | xdelex x delref ids 1 5000000000001-0 | xsetid x 5000000000009-0 | xtrim x maxlen 2
+expire s 5000 | pexpire f 5000000 | expireat n 4000000000 | pexpireat l 4000000000000 | persist l
+copy s s:copy | copy z1:none none | rename s:2 s:renamed | renamenx s:3 s:first | unlink s:4 | del m1 m2 nothing
+set away 1 | move away 1 | copy l l:other db 1 | 1: rpush l:other more | 1: set only1 v | 1: move only1 0
+eval #big 1 big | eval #big 1 big:gone | del big:gone | set soon v px 1 | hset soon:h a 1 b 2 | hpexpire soon:h 1 fields 1 a
+1: hset one f v | swapdb 0 1 | set after swap | 1: append s back | swapdb 0 1 | 1: flushdb | 1: set last v
+";
+/// The same for clients of Memcached.
+const MEMCACHED: &str = "set mc 5 0 5|value|append mc 0 0 4|more|touch mc 5000|gat 6000 mc|ms mc2 2|10|incr mc2 5|ma mc2 D7\
+    |mg mc2 v T900|ms mc3 1|x|md mc3|set mc4 0 0 1|x|delete mc4|";
+/// A copy of a server can be made from its changes alone, with every command that writes.
+#[test]
+fn a_copy_can_be_made_from_the_changes() {
+    let [port] = &super::http::free_ports::<1>();
+    let s = Server::start(&["--change-stream", "changes", "--databases", "2", "--memcached-port", port]);
+    let to = Server::start(&["--databases", "2"]);
+    let away = Server::start(&[]);
+    let mut c = s.client();
+    let big = "for i = 1, 3000 do local v = i .. string.rep('v', i % 90) for _, x in ipairs({{'hset', ':h', i}, \
+        {'sadd', ':s'}, {'zadd', ':z', i / 7}, {'rpush', ':l'}, {'xadd', ':x', '1-' .. i, 'f'}}) do redis.call(x[1], \
+        KEYS[1] .. x[2], unpack({x[3] or v, x[3] and v, x[4] and v}, 1, x[4] and 3 or x[3] and 2 or 1)) end end";
+    fn run(c: &mut Client, words: &[&[u8]]) {
+        right(&bytes(c, words), &String::from_utf8_lossy(&words.join(&b' ')));
+    }
+    // Twice, so that the second time most keys are there. The first time each line of it is a transaction.
+    for round in 0..2 {
+        c.ask(&["flushall"]);
+        for line in WRITES.lines() {
+            let blocks = line.contains("0 | b") || line.contains("swapdb") || line.contains("soon");
+            if round == 0 && !blocks {
+                c.ask(&["multi"]);
+            }
+            for l in line.split('|').map(str::trim).filter(|l| !l.is_empty()) {
+                let (db, l) = l.strip_prefix("1: ").map_or(("0", l), |l| ("1", l));
+                c.ask(&["select", db]);
+                run(&mut c, &l.split(' ').map(|w| if w == "#big" { big } else { w }.as_bytes()).collect::<Vec<_>>());
+                c.ask(&["select", "0"]);
+            }
+            if round == 0 && !blocks {
+                let said = c.ask(&["exec"]);
+                assert!(!said.contains("ERR") && !said.contains("WRONGTYPE"), "{line}: {said}");
+            }
+        }
+    }
+    let said = super::memcached::talk(port, &[&MEMCACHED.replace('|', "\r\n")]);
+    assert!(!said.contains("ERR"), "{said}");
+    for (name, key) in [("restore", "l:again"), ("restore-asking", "h:again")] {
+        let was = bytes(&mut c, &["dump", &key[..1]]).text();
+        run(&mut c, &[name.as_bytes(), key.as_bytes(), b"0", &was]);
+    }
+    run(&mut c, &["migrate", "127.0.0.1", &away.port.to_string(), "lock", "0", "5000"].map(str::as_bytes));
+    let mut waits = s.client();
+    waits.send(&["blpop", "later", "0"]);
+    until("it waits", || s.info("blocked_clients") == "1");
+    c.ask(&["rpush", "later", "1", "2"]);
+    assert_eq!(waits.answer().unwrap(), "later 1");
+    until("what is over is gone", || c.ask(&["exists", "soon"]) == "0" && c.ask(&["hexists", "soon:h", "a"]) == "0");
+
+    // Not tried: they need a cluster, are for tests, or change no key.
+    let but =
+        ["cluster|flushslot", "pfdebug", "function|delete", "function|flush", "function|load", "function|restore"];
+    let (all, done) = (c.ask(&["command", "list", "filterby", "aclcat", "write"]), c.ask(&["info", "commandstats"]));
+    let tried = |w: &str| done.contains(&format!("cmdstat_{w}:"));
+    let missing: Vec<&str> = all.split(' ').filter(|w| !tried(w) && !but.contains(w)).collect();
+    assert!(missing.is_empty(), "nobody tries {missing:?}");
+
+    // The IDs give one order for the changes of both databases. What is about both comes in both, with the same ID.
+    let mut changes = BTreeMap::new();
+    for db in ["0", "1"] {
+        c.ask(&["select", db]);
+        let mut from = b"0".to_vec();
+        loop {
+            let words = [&b"xread"[..], b"count", b"1000", b"streams", b"changes", &from];
+            let Some(Reply::List(mut stream)) = bytes(&mut c, &words).list().pop() else { break };
+            for e in stream.pop().unwrap().list() {
+                let mut e = e.list();
+                let (fields, id) = (e.pop().unwrap().list(), e.pop().unwrap().text());
+                let text = String::from_utf8(id.clone()).unwrap();
+                let (ms, place) = text.split_once('-').unwrap();
+                let place = (ms.parse::<u64>().unwrap(), place.parse::<u64>().unwrap());
+                let fields: Vec<Vec<u8>> = fields.into_iter().map(Reply::text).collect();
+                changes.entry(place).or_insert((db, fields));
+                from = id;
+            }
+        }
+    }
+    let mut c2 = to.client();
+    let mut orders: Vec<Vec<Vec<u8>>> = vec![];
+    for (db, f) in changes.into_values() {
+        let (mut words, mut key, mut db) = (vec![], None, db.as_bytes().to_vec());
+        for p in f.chunks_exact(2) {
+            match &p[0][..] {
+                b"key" => key = Some(p[1].clone()),
+                b"reason" => {}
+                b"database" => db = p[1].clone(),
+                _ => words.push(p[1].clone()),
+            }
+        }
+        // The key is the first word behind the command, but for two of them.
+        if let Some(k) = key {
+            words.insert(if [&b"xgroup"[..], b"bitop"].contains(&&words[0][..]) { 2 } else { 1 }, k);
+        }
+        orders.extend([vec![b"select".to_vec(), db], words]);
+    }
+    // Many at once, so that it takes a moment only.
+    for l in orders.chunks(200) {
+        let mut b = vec![];
+        l.iter().for_each(|w| add(&mut b, w));
+        c2.0.get_mut().write_all(&b).unwrap();
+        l.iter().for_each(|w| right(&reply(&mut c2), &String::from_utf8_lossy(&w.join(&b' '))));
+    }
+    for db in ["0", "1"] {
+        (c.ask(&["select", db]), c2.ask(&["select", db]));
+        let keys = c.ask(&["keys", "*"]);
+        for k in keys.split(' ').filter(|k| !k.is_empty()) {
+            let mut look = |words: &[&str]| assert_eq!(c2.ask(words), c.ask(words), "{words:?} in database {db}");
+            look(&["type", k]);
+            look(&["debug", "digest-value", k]);
+            look(&["pexpiretime", k]);
+        }
+        let hash = ["hpexpiretime", "h", "fields", "6", "a", "b", "d", "e", "f", "g"];
+        for words in [&["dbsize"][..], &hash, &["xpending", "x", "gr"], &["xinfo", "groups", "x"]] {
+            assert_eq!(c2.ask(words), c.ask(words), "{words:?} in database {db}");
+        }
+    }
+    assert!(to.client().ask(&["debug", "digest"]) == s.client().ask(&["debug", "digest"]));
+}
