@@ -307,7 +307,8 @@ impl<'a> Runner<'a> {
                                         .and_then(|v| u64::from_str_radix(v, 16).ok());
                                     if expected != Some(sum.crc) {
                                         return Err(format!(
-                                            "AOF checksum mismatch in {name} at byte {}. Restore this file from a trusted copy.",
+                                            "AOF checksum mismatch in {name} at byte {}. Restore this file from a trusted copy. \
+                                             If you changed this file yourself, remove its #SUM records.",
                                             base + at as u64
                                         ));
                                     }

@@ -414,8 +414,17 @@ fn a_checksum_catches_a_changed_value_in_the_log() {
     s.p = Server::run(&s.dir, &s.args);
     until("the checksum stops the server", || s.p.try_wait().unwrap().is_some());
     assert_eq!(s.p.wait().unwrap().code(), Some(1));
-    assert!(std::fs::read_to_string(s.dir.join("log")).unwrap().contains("AOF checksum mismatch"));
-    assert_eq!(std::fs::read(file).unwrap(), data);
+    let log = std::fs::read_to_string(s.dir.join("log")).unwrap();
+    assert!(log.contains("AOF checksum mismatch") && log.contains("remove its #SUM records"));
+    assert_eq!(std::fs::read(&file).unwrap(), data);
+
+    // After an intentional edit, remove the stale checksum at the record boundary.
+    let end = start + value.len() + 2;
+    assert!(data[end..].starts_with(b"#SUM:"));
+    std::fs::write(file, &data[..end]).unwrap();
+    s.p = Server::run(&s.dir, &s.args);
+    assert!(s.answers());
+    assert_eq!(s.client().ask(&["getrange", "number", "0", "1"]), "67");
 }
 
 /// The unsealed tail of an old file counts towards the next checksum, but a torn annotation or transaction does not.

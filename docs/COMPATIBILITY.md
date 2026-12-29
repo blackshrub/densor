@@ -80,6 +80,8 @@ replies go out, so a killed process loses no acknowledged write. A power cut can
 If a write fails, Densor holds its reply until the retry succeeds. Other writes get `MISCONF` in the meantime.
 Densor checks the CRC64 records in its log increments on restart. Redis and Valkey read them as comments.
 A bit change after the last checksum, usually in the last second before a crash, can go undetected.
+If you deliberately edit a copy of an increment, remove its `#SUM:` records at command boundaries only.
+The same bytes inside a value are part of your data.
 
 After a start with its own `dump.rdb` Densor serves clients at once and loads beside that, where others answer `LOADING`.
 What needs all keys waits until they are there, scripts included. `instant-start no` loads everything first
