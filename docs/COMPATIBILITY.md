@@ -130,9 +130,10 @@ default `sha256`, reissue those passwords with `resetpass` and save the file aga
 
 Two background threads each use 19 MiB per Argon2id check. A successful login stores a keyed tag in memory
 until that user's passwords change or the server restarts. Many wrong passwords can delay first logins.
-The queue accepts up to 2,048 jobs and 32 MiB of copied arguments. A full queue or a change of access
-rules during a check can return `TRYAGAIN` (HTTP 503). Send operations that require background checks
-outside `MULTI` and scripts.
+The queue accepts up to 2,048 jobs and 32 MiB of copied arguments. If access rules change while a login
+waits, Densor looks up the current user again, with at most three background checks. A full queue, repeated
+changes or a conflicting ACL edit can return `TRYAGAIN` (HTTP 503). Send operations that require
+background checks outside `MULTI` and scripts.
 
 ## Memcached
 

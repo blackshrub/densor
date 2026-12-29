@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::sync::{Arc, LazyLock, Mutex, mpsc};
 
 const MIB: usize = 19;
+const ATTEMPTS: u8 = 3;
 const PREFIX: &str = "$argon2id$v=19$m=19456,t=2,p=1$";
+const CHANGED: &str = "TRYAGAIN Password rules changed. Retry the command.";
 const BUSY: &str = "TRYAGAIN The password queue is full. Try again later.";
 pub(super) const OUTSIDE: &str = "Run this password operation outside a transaction";
 static PENDING: AtomicUsize = AtomicUsize::new(0);
@@ -185,7 +187,8 @@ static QUEUE: LazyLock<mpsc::SyncSender<Job>> = LazyLock::new(|| {
 });
 
 enum Done {
-    Login(Option<Arc<User>>),
+    Login(Option<Arc<User>>, u8),
+    Retry(u8),
     Edit(Result<Arc<User>, String>),
     Load(Result<All, String>),
 }
@@ -212,7 +215,11 @@ fn answer(c: &mut Ctx) -> Res<Option<Done>> {
     // A command refused at the gate can be followed by another login in the same pipeline.
     let Some(a) = c.t.password.take_if(|a| a.belongs_to(c.me)) else { return Ok(None) };
     if a.version != c.sv.acl.version.load(SeqCst) || a.argon != config::PASSWORD_HASH.on() {
-        return Err("TRYAGAIN Password rules changed. Retry the command.".into());
+        // An unrelated edit must not break a login. Recheck the current user, never replay an edit.
+        if let Done::Login(_, tries) = a.done {
+            return Ok(Some(Done::Retry(tries)));
+        }
+        return Err(CHANGED.into());
     }
     Ok(Some(a.done))
 }
@@ -243,41 +250,52 @@ fn later(c: &mut Ctx, work: impl FnOnce() -> Done + Send + 'static) -> Res {
 }
 
 pub fn login(c: &mut Ctx, name: &[u8], p: &[u8]) -> Res<Option<Arc<User>>> {
-    if let Some(Done::Login(user)) = answer(c)? {
-        return Ok(user);
-    }
+    let tries = match answer(c)? {
+        Some(Done::Login(user, _)) => return Ok(user),
+        Some(Done::Retry(tries)) => tries,
+        _ => 0,
+    };
     match lookup(name, p) {
         Login::Ready(u) => Ok(u),
+        Login::Check(_) if tries >= ATTEMPTS => Err(CHANGED.into()),
         Login::Check(u) => {
             let pending = Pending::new(p.len())?;
             let p = p.to_vec();
             later(c, move || {
                 let _pending = pending;
-                Done::Login(check(u, &p))
+                Done::Login(check(u, &p), tries + 1)
             })?;
             Ok(None)
         }
     }
 }
 
-pub fn http(name: &[u8], p: Vec<u8>) -> Result<Option<Arc<User>>, ()> {
+pub fn http(name: &[u8], mut p: Vec<u8>) -> Result<Option<Arc<User>>, ()> {
     let sv = srv();
-    let version = sv.acl.version.load(SeqCst);
-    let user = match lookup(name, &p) {
-        Login::Ready(u) => u,
-        Login::Check(u) => {
-            let pending = Pending::new(p.len()).map_err(|_| ())?;
-            let (tx, rx) = mpsc::sync_channel(1);
-            QUEUE
-                .try_send(Box::new(move || {
-                    let _pending = pending;
-                    let _ = tx.send(check(u, &p));
-                }))
-                .map_err(|_| ())?;
-            rx.recv().map_err(|_| ())?
+    for tries in 0..=ATTEMPTS {
+        let version = sv.acl.version.load(SeqCst);
+        let user = match lookup(name, &p) {
+            Login::Ready(u) => u,
+            Login::Check(_) if tries == ATTEMPTS => break,
+            Login::Check(u) => {
+                let pending = Pending::new(p.len()).map_err(|_| ())?;
+                let (tx, rx) = mpsc::sync_channel(1);
+                QUEUE
+                    .try_send(Box::new(move || {
+                        let _pending = pending;
+                        let _ = tx.send((check(u, &p), p));
+                    }))
+                    .map_err(|_| ())?;
+                let (user, password) = rx.recv().map_err(|_| ())?;
+                p = password;
+                user
+            }
+        };
+        if version == sv.acl.version.load(SeqCst) {
+            return Ok(user);
         }
-    };
-    if version != sv.acl.version.load(SeqCst) { Err(()) } else { Ok(user) }
+    }
+    Err(())
 }
 
 pub(super) fn slow_edit<'a>(old: Option<&User>, ops: impl Iterator<Item = &'a [u8]> + Clone) -> bool {

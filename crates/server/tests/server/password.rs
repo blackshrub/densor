@@ -121,3 +121,24 @@ fn a_deferred_edit_has_one_redacted_audit_record() {
     assert!(!lines.contains("testword"));
     assert_eq!(lines.matches(r#"["acl","setuser","reader","on","(redacted)"]"#).count(), 1);
 }
+
+#[test]
+fn editing_another_account_does_not_interrupt_a_login() {
+    let s = Server::start(&["--acl-password-hash", "argon2id"]);
+    assert_eq!(s.client().ask(&["acl", "setuser", "reader", "on", ">word", "+ping"]), "OK");
+    let mut client = s.client();
+    let mut admin = s.client();
+    let stop = AtomicBool::new(false);
+    scope(|t| {
+        let edit = t.spawn(|| {
+            while !stop.load(Relaxed) {
+                assert_eq!(admin.ask(&["acl", "setuser", "other", "on"]), "OK");
+            }
+        });
+        let reply = client.try_ask(&["auth", "reader", "word"]);
+        stop.store(true, Relaxed);
+        edit.join().unwrap();
+        assert_eq!(reply.as_deref(), Some("OK"));
+    });
+    assert_eq!(client.ask(&["ping"]), "PONG");
+}
