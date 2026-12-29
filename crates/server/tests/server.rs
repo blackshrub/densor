@@ -211,6 +211,28 @@ fn under_load<R>(s: &Server, f: impl FnOnce() -> R) -> R {
     meanwhile(s, again, f)
 }
 
+#[test]
+fn exec_conditions_do_not_count_as_reads() {
+    let s = Server::start(&["--notify-keyspace-events", "Em"]);
+    let (mut c, mut events) = (s.client(), s.client());
+    let channel = "__keyevent@0__:keymiss";
+    assert_eq!(events.ask(&["subscribe", channel]), format!("subscribe {channel} 1"));
+    assert_eq!(c.ask(&["set", "present", "v"]), "OK");
+    let counts = || (s.info("keyspace_hits"), s.info("keyspace_misses"));
+    let before = counts();
+    for (condition, reply) in [
+        (&["exec", "ifeq", "present", "v", "ifne", "missing", "v"][..], "PONG"),
+        (&["exec", "ifeq", "absent", "v"], "(nil)"),
+    ] {
+        assert_eq!(c.ask(&["multi"]), "OK");
+        assert_eq!(c.ask(&["ping"]), "QUEUED");
+        assert_eq!(c.ask(condition), reply);
+    }
+    assert_eq!(counts(), before);
+    assert_eq!(c.ask(&["get", "other"]), "(nil)");
+    assert_eq!(events.answer().unwrap(), format!("message {channel} other"));
+}
+
 /// Every change is in the first snapshot of the log or in the changes after it, also one that waited for a lock while
 /// the snapshot was taken.
 #[test]

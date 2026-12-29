@@ -60,15 +60,18 @@ fn as_wanted(c: &mut Ctx, a: Args) -> Res<bool> {
     let keys = conditions(a).ok_or("ERR invalid check condition syntax")?;
     for i in keys {
         let (how, key) = (a[i - 1], a[i]);
-        let ok = if is(how, "ifeq") || is(how, "ifne") {
-            c.text(key, |_, v| (v == Some(a[i + 1])) == is(how, "ifeq"))?
+        let (there, ok) = if is(how, "ifeq") || is(how, "ifne") {
+            c.text_until(key, false, |_, v| {
+                let equal = v.is_some_and(|(value, _)| value == a[i + 1]);
+                (v.is_some(), equal == is(how, "ifeq"))
+            })?
         } else {
             let there = c.exists(key);
-            if !there {
-                c.over(key);
-            }
-            there == is(how, "xx")
+            (there, there == is(how, "xx"))
         };
+        if !there && c.db.timed_ever() {
+            c.over(key);
+        }
         if !ok {
             return Ok(false);
         }
