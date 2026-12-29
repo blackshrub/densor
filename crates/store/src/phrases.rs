@@ -28,6 +28,22 @@ pub(crate) const SPARE: usize = 5 * LONGEST;
 pub(crate) fn is_list(raw: &[u8]) -> bool {
     raw.starts_with(MARK)
 }
+/// The lengths of the pieces of a packed value, in order. Only the page of the project shows them.
+#[allow(dead_code)]
+pub(crate) fn lengths(raw: &[u8], b: &[u8]) -> Vec<usize> {
+    let (mut i, mut l) = (0, vec![]);
+    while i < b.len() {
+        let x = b[i] as usize | (*b.get(i + 1).unwrap_or(&0) as usize) << 8;
+        let two = x & 0x80 != 0;
+        i += 1 + two as usize;
+        l.push(match x {
+            _ if !two => raw[6 + (x & 0x7f)] as usize,
+            _ if x < BACK => raw[6 + FEW + (x & 0x7f | x >> 8 << 7)] as usize,
+            _ => (x >> 10 & 31) + LEAST,
+        });
+    }
+    l
+}
 /// The number for a phrase: two bytes, or one if it is below `FEW`.
 fn number(id: usize) -> usize {
     if id < FEW { id } else { (id - FEW) & 0x7f | 0x80 | (id - FEW) >> 7 << 8 }
@@ -117,7 +133,8 @@ impl<'a> Phrases<'a> {
         // was written or not: the first `len` bytes were. Both copies end before `o + 2 * STEP`, and no length is larger.
         unsafe {
             let to = out.add(o);
-            let s = if back { to.sub(far) as *const _ } else { self.text.as_ptr().add(a >> 8) as *const MaybeUninit<u8> };
+            let s =
+                if back { to.sub(far) as *const _ } else { self.text.as_ptr().add(a >> 8) as *const MaybeUninit<u8> };
             (to as *mut Piece).write_unaligned((s as *const Piece).read_unaligned());
             if len > STEP {
                 (to.add(STEP) as *mut Piece).write_unaligned((s.add(STEP) as *const Piece).read_unaligned());
@@ -140,7 +157,11 @@ fn head(b: &[u8]) -> u64 {
             u32::from_le_bytes(*a) as u64 | (u32::from_le_bytes(*z) as u64) << (8 * (b.len() - 4))
         }
         None if b.is_empty() => 0,
-        None => b[0] as u64 | (b[b.len() / 2] as u64) << (8 * (b.len() / 2)) | (b[b.len() - 1] as u64) << (8 * (b.len() - 1)),
+        None => {
+            b[0] as u64
+                | (b[b.len() / 2] as u64) << (8 * (b.len() / 2))
+                | (b[b.len() - 1] as u64) << (8 * (b.len() - 1))
+        }
     }
 }
 /// Where a search in `three` and `four` begins.
@@ -152,7 +173,8 @@ fn same(a: &[u8], b: &[u8]) -> usize {
     let most = a.len().min(b.len());
     let mut n = 0;
     while n + 8 <= most {
-        let x = u64::from_le_bytes(a[n..n + 8].try_into().unwrap()) ^ u64::from_le_bytes(b[n..n + 8].try_into().unwrap());
+        let x =
+            u64::from_le_bytes(a[n..n + 8].try_into().unwrap()) ^ u64::from_le_bytes(b[n..n + 8].try_into().unwrap());
         if x != 0 {
             return n + x.trailing_zeros() as usize / 8;
         }
@@ -279,7 +301,8 @@ impl<'a> Finder<'a> {
             } else if p.len() > 3 {
                 let short = &p[..p.len().min(8)];
                 let fits = [4, 5, 6, 7, 8].map(fits);
-                let same = f.heads.last() == Some(&order(short)) && f.tails.last().is_some_and(|x| x.len as usize == short.len());
+                let same = f.heads.last() == Some(&order(short))
+                    && f.tails.last().is_some_and(|x| x.len as usize == short.len());
                 if !same {
                     let x = head(&p[..4]) as u32;
                     if let Some(slot) = f.four[place(x)].iter_mut().find(|s| s.2 == 0 || s.0 == x) {
@@ -354,7 +377,8 @@ impl<'a> Finder<'a> {
         let long = &self.long[from as usize..][..many as usize];
         let rest = &b[8..];
         let key = order(rest);
-        let phrase = |id: u16| &self.text[self.all[id as usize].0 as usize + 8..][..self.all[id as usize].1 as usize - 8];
+        let phrase =
+            |id: u16| &self.text[self.all[id as usize].0 as usize + 8..][..self.all[id as usize].1 as usize - 8];
         // The last one that is not behind the key. The processor cannot guess the way there, so it has none to guess.
         let (mut i, mut n) = (0, long.len());
         while n > 1 {
@@ -381,7 +405,13 @@ impl<'a> Finder<'a> {
             return k;
         }
         let (len, id) = self.longest(&v[at..]);
-        let mut k = Place { len: len as u8, back: 0, id: id as u16, far: 0, gain: len as i16 - WORTH * (1 + (id >= FEW as u32) as i16) };
+        let mut k = Place {
+            len: len as u8,
+            back: 0,
+            id: id as u16,
+            far: 0,
+            gain: len as i16 - WORTH * (1 + (id >= FEW as u32) as i16),
+        };
         let from = *before.get(at).unwrap_or(&0) as usize;
         if from != 0 && at + 1 - from <= FAR {
             let far = at + 1 - from;
@@ -418,10 +448,15 @@ impl<'a> Finder<'a> {
             let mut best = (i16::MIN, 0, Part::Phrase(0));
             if k.back != 0 {
                 let len = k.back as usize;
-                best = (len as i16 - 2 * WORTH + self.at(v, at + len, &c.before, &mut c.known).gain, len, piece(k.far as usize, len));
+                best = (
+                    len as i16 - 2 * WORTH + self.at(v, at + len, &c.before, &mut c.known).gain,
+                    len,
+                    piece(k.far as usize, len),
+                );
             }
             for _ in 0..tries {
-                let gain = len as i16 - WORTH * (1 + (id >= FEW as u32) as i16) + self.at(v, at + len, &c.before, &mut c.known).gain;
+                let gain = len as i16 - WORTH * (1 + (id >= FEW as u32) as i16)
+                    + self.at(v, at + len, &c.before, &mut c.known).gain;
                 if gain > best.0 {
                     best = (gain, len, Part::Phrase(id));
                 }
@@ -479,7 +514,8 @@ pub(crate) fn learn(all: &[u8], sizes: &[usize], enough: usize, most: usize) -> 
     const LAST: usize = 2;
     let most = most.clamp(512, MOST);
     let mut at = 0;
-    let mut l: Vec<&[u8]> = sizes.iter().map(|n| (&all[at..at + n], at += n).0).filter(|v| v.len() <= crate::pack::SMALL).collect();
+    let mut l: Vec<&[u8]> =
+        sizes.iter().map(|n| (&all[at..at + n], at += n).0).filter(|v| v.len() <= crate::pack::SMALL).collect();
     let sum: usize = l.iter().map(|v| v.len()).sum();
     if sum < all.len() / 2 || sum == 0 {
         return None;
@@ -595,7 +631,8 @@ mod tests {
                 b.extend(r.word(letters, 70));
                 b.truncate(if i % 3 == 0 { 1 + i / 3 % 12 } else { 99 });
                 let (len, id) = f.longest(&b);
-                let right = (1..=b.len().min(LONGEST)).rev().find(|n| l.binary_search(&b[..*n].to_vec()).is_ok()).unwrap();
+                let right =
+                    (1..=b.len().min(LONGEST)).rev().find(|n| l.binary_search(&b[..*n].to_vec()).is_ok()).unwrap();
                 assert!(b.starts_with(&l[id as usize]) && l[id as usize].len() == len as usize, "{b:?}");
                 missed += (len as usize != right) as usize;
             }

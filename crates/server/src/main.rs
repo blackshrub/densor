@@ -353,7 +353,9 @@ fn run(c: config::Config) {
         crash::enter();
         loop {
             // When the workers need all cores, this thread gives each of them back after a moment.
-            let pause = if load.is_high(sv) && !sv.store.tidy.hurries(clock::now_ms()) { 50 } else { 0 };
+            let busy = load.is_high(sv) && !sv.store.tidy.hurries(clock::now_ms());
+            let pause = if busy { 50 } else { 0 };
+            densor_store::pack::HURRY.store(busy, std::sync::atomic::Ordering::Relaxed);
             sv.store.tidy.pause.store(pause, std::sync::atomic::Ordering::Relaxed);
             let mut more = evict::behind(&mut t) | sv.store.tidy(&mut t.l, clock::now_ms());
             more |= !more && gather.work(&sv.store, &mut t.l, clock::mono_ms().max(1));

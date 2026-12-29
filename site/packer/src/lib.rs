@@ -5,6 +5,9 @@ mod learn;
 #[path = "../../../crates/store/src/pack.rs"]
 #[allow(dead_code)]
 mod pack;
+#[path = "../../../crates/store/src/phrases.rs"]
+#[allow(dead_code)]
+mod phrases;
 
 /// Numbers as `bytes.rs` of the server writes them, which needs the system for other things.
 mod bytes {
@@ -29,7 +32,7 @@ mod bytes {
     }
 }
 
-use learn::{LARGEST, Samples};
+use learn::{ROOM, Samples};
 use std::cell::RefCell;
 use zstd_safe::zstd_sys as sys;
 
@@ -118,7 +121,7 @@ impl State {
     }
     /// A dictionary from every second record.
     fn learn(&self, rest: usize) -> usize {
-        let mut x = Samples { all: vec![], sizes: vec![], volume: u64::MAX, out: Vec::with_capacity(LARGEST) };
+        let mut x = Samples { all: vec![], sizes: vec![], volume: u64::MAX, out: Vec::with_capacity(ROOM) };
         for &(from, to) in self.lines.iter().skip(rest).step_by(2) {
             x.all.extend_from_slice(&self.text[from..to]);
             x.sizes.push(to - from);
@@ -135,6 +138,25 @@ fn split(id: usize, v: &[u8]) -> Vec<u32> {
         return vec![v.len() as u32];
     }
     let d = pack::raw(id);
+    if phrases::is_list(d) {
+        let mut b = vec![];
+        if !pack::pack(id, v, &mut b) {
+            return vec![v.len() as u32];
+        }
+        // Behind the numbers of the list and of the bytes. A short phrase saves nothing.
+        let mut at = 0;
+        bytes::get_var(&b, &mut at);
+        bytes::get_var(&b, &mut at);
+        let mut l = vec![0];
+        for n in phrases::lengths(d, &b[at..]) {
+            // Bytes of its own stand at even places, bytes that it knows at odd ones.
+            if (n >= 4) == (l.len() % 2 == 1) {
+                l.push(0);
+            }
+            *l.last_mut().unwrap() += n as u32;
+        }
+        return l;
+    }
     let mut all = vec![sys::ZSTD_Sequence { offset: 0, litLength: 0, matchLength: 0, rep: 0 }; v.len() + 16];
     // SAFETY: there is room for as many as there are bytes, and the context ends here.
     let n = unsafe {

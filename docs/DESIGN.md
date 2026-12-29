@@ -140,10 +140,15 @@ waits, in steps of at most 0.1 ms; and when they have nothing else to do.
 - Expiry: each block knows the earliest expiry in it. Only blocks where something is due are read. Those in which nothing
   counts any more go first, as a whole, then the one that waits longest.
 - Cleaning: when more than a tenth of all bytes in blocks is dead, the live records of the worst blocks move elsewhere.
-- Packing: keys with one prefix and values of one type form a class. After 2 MB of values the class gets a zstd
-  dictionary, learned from the values themselves, and a better one each time 8 times as much was written. A tenth of the
-  samples is held back and decides whether a dictionary is used at all. Blocks that would get a tenth smaller are
-  rewritten. New data is packed 0.3 s after its block is full.
+- Packing: keys with one prefix and values of one type form a class. After 2 MB of values the class gets a list of
+  phrases, learned from the values themselves, and a better one each time 8 times as much was written. A phrase has up
+  to 64 bytes, a list up to 16,512 of them. A tenth of the samples is held back and decides whether a list is used at
+  all, with its own memory counted. Blocks that would get a tenth smaller are rewritten. New data is packed 0.3 s after
+  its block is full.
+- A packed value of up to 1 KB is a row of numbers with one or two bytes: each stands for a phrase of the list, or for a
+  piece from up to 511 bytes earlier in the same value. Reading one is a short copy for each number, about a third of the
+  work of a zstd frame. Longer values, and data where phrases save clearly less, are zstd frames with a dictionary. While
+  clients need most of the processors, the search for the shortest row looks less far ahead.
 - The busiest records stay unpacked as long as they are less than a tenth of their block. A value that is changed is
   written unpacked and packed again later.
 - Large values are visited one second after a change. A piece that was not changed between two visits is packed.

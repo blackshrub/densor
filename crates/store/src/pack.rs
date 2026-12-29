@@ -435,3 +435,42 @@ pub fn unpack(b: &[u8], out: &mut Vec<u8>) {
         unsafe { out.set_len(from + n) };
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn short_and_long_values_share_a_list() {
+        let record = |i: usize, n: usize| {
+            let mut v =
+                format!(r#"{{"id":{},"name":"user {}","city":"{}"}}"#, i * 7919, i % 97, ["Oslo", "Lima"][i % 2]);
+            while v.len() < n {
+                v += &format!(r#","{}":true"#, v.len() * i % 1009);
+            }
+            v.truncate(n.max(20));
+            v.into_bytes()
+        };
+        let l: Vec<_> = (0..3000).map(|i| record(i, i % 400)).collect();
+        let sizes: Vec<_> = l.iter().map(|v| v.len()).collect();
+        let id = add_dict(phrases::learn(&l.concat(), &sizes, 1 << 20, phrases::MOST).unwrap()).unwrap();
+        assert!(raw(id).starts_with(b"phr1") && weight(id) > raw(id).len());
+        // Phrases up to `SMALL`, frames above it, and several threads that share what is ready.
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                s.spawn(move || {
+                    let (mut b, mut out) = (vec![], vec![]);
+                    for i in 0..600 {
+                        let v = record(i + t * 1000, if i % 3 == 0 { 20 + i } else { SMALL - 300 + i });
+                        (b, out) = (vec![], b"before".to_vec());
+                        assert!(pack(id, &v, &mut b) && b.len() < v.len(), "{} bytes", v.len());
+                        assert_eq!(dict_of(&b), id);
+                        unpack(&b, &mut out);
+                        assert_eq!(out.strip_prefix(b"before"), Some(&v[..]));
+                    }
+                    (b, out)
+                });
+            }
+        });
+        drop_dict(id);
+    }
+}
