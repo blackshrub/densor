@@ -507,6 +507,29 @@ fn a_cluster_gets_every_change() {
 
 // ---- after a move
 
+/// A one-key move can finish before the mirror thread starts reading the changes.
+#[test]
+fn a_small_move_keeps_its_source_only_for_the_first_reader() {
+    let old = Server::start(&["--threads", "2"]);
+    let mut c = old.client();
+    let at = place(&old);
+    for startup in [true, false] {
+        assert_eq!(c.ask(&["set", "counter", "1"]), "OK");
+        let options = ["--mirror", at.as_str()];
+        let new = takes(&old, if startup { &options } else { &[] });
+        ended(&new);
+        assert_eq!(new.client().ask(&["incr", "counter"]), "2");
+        if startup {
+            until("the source sees the increment", || c.ask(&["get", "counter"]) == "2");
+            assert!(!log(&new).contains("All data goes"), "{}", log(&new));
+        } else {
+            assert_eq!(c.ask(&["set", "counter", "3"]), "OK");
+            assert_eq!(new.client().ask(&["config", "set", "mirror", &at]), "OK");
+            until("a later mirror cannot assume the source is unchanged", || new.info("mirror_state") == "refused");
+            assert_eq!(c.ask(&["get", "counter"]), "3");
+        }
+    }
+}
 /// The old server has everything that was changed since, and nothing goes there that came from there.
 #[test]
 fn the_old_server_stays_up_to_date() {

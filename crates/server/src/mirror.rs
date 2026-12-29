@@ -1429,7 +1429,10 @@ impl<'a> Mirror<'a> {
         (stays, era): (u64, u64),
     ) -> Mirror<'a> {
         let sv = srv();
-        let (moves, name) = (sv.has(gate::TAKEOVER) && is_source(&to), short(&to));
+        // A small move can finish while this thread still waits for loading to end. Only the
+        // startup reader has every change since then. A mirror added later needs a fresh check.
+        let moves = (sv.has(gate::TAKEOVER) || from.is_some() && takeover::complete()) && is_source(&to);
+        let name = short(&to);
         let heir = WORD.lock().unwrap().filter(|w| w.to == name && sv.group.on());
         let left = LEFT.lock().unwrap().take();
         let left = left.filter(|n| n.to == to && from.is_some() && !moves && heir.is_none());
