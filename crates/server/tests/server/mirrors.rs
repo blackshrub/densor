@@ -1,5 +1,5 @@
 //! A group that keeps another server up to date, also when its leader changes.
-use super::group::Three;
+use super::group::{Three, group};
 use super::http::free_ports;
 use super::mirror::{
     AWAY, again, arrived, base, doors, equal, equal_to_all, give_back, is_back, log, place, slots_move, work,
@@ -136,8 +136,21 @@ fn a_planned_change_of_the_leader_needs_no_copy_there() {
             sleep(Duration::from_millis(100));
             until("all follow", || (0..3).all(|i| i == l || g.0[i].info("master_link_status") == "up"));
             // Who does not lead any more ends its connections, on a busy machine also before this answer went out.
-            assert!(g.0[l].client().try_ask(&["failover"]).is_none_or(|a| a == "OK"));
-            l = g.leader(|i| i != l);
+            // While the disk keeps the votes waiting, the group may take the same one again. Then it is asked once more.
+            let mut term = None;
+            until("another one leads", || {
+                let all = g.0[l].client().try_ask(&["group", "info"]).unwrap_or_default();
+                let now = all.lines().find(|x| x.starts_with("group_term:")).map(String::from);
+                if all.contains("group_role:leader") && now != term {
+                    term = now;
+                    assert!(g.0[l].client().try_ask(&["failover"]).is_none_or(|a| a == "OK"));
+                }
+                match (0..3).find(|i| *i != l && group(&g.0[*i], "role") == "leader") {
+                    Some(i) => l = i,
+                    None => return false,
+                }
+                true
+            });
         }
     });
     equal(&g.0[l], &there);
@@ -349,7 +362,7 @@ fn a_group_gives_its_data_back() {
                 break (g, there, l, last);
             }
             // On a busy machine the group may have taken another leader in this moment.
-            assert!(log(&g.0[l]).contains("does not lead the group any more"));
+            until("it says so", || log(&g.0[l]).contains("does not lead the group any more"));
         };
         for (i, n) in last.iter().enumerate() {
             assert_eq!(counted(&there, i), *n);
