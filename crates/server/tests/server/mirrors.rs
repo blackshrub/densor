@@ -473,6 +473,7 @@ fn a_server_with_a_mirror_becomes_a_group() {
     let args = ["--group", &list, "--group-patience", "300"];
     s.args.extend(args.map(String::from));
     s.p = Server::run(&s.dir, &s.args);
+    assert!(s.answers());
     let new = |p: &String| Server::at(p.parse().ok(), &[&args[..], &["--threads", "2", "--mirror", &to]].concat());
     let mut g = Three([s].into_iter().chain(ports[1..].iter().map(new)).collect());
     let mut l = g.leader(|_| true);
