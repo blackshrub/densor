@@ -396,23 +396,15 @@ fn groups_go_on_after_a_takeover() {
     let number = |id: &String| id.split_once('-').map(|(a, b)| (a.parse::<u64>().unwrap(), b.parse::<u64>().unwrap()));
     assert!(ids.windows(2).all(|w| number(w[0]) < number(w[1])), "{ids:?}");
 }
-/// Waits until a server shows exactly this, and says where it differs when that does not happen.
-fn comes_to_show(s: &Server, was: &str) {
-    let end = Instant::now() + Duration::from_secs(30);
-    loop {
-        let now = all(s, "-");
-        if now == was {
-            return;
-        }
-        if Instant::now() > end {
-            let at = now.bytes().zip(was.bytes()).take_while(|(a, b)| a == b).count();
-            let part = |t: &str| {
-                let l = t.as_bytes();
-                String::from_utf8_lossy(&l[at.saturating_sub(80).min(l.len())..(at + 80).min(l.len())]).into_owned()
-            };
-            panic!("{} bytes, not {}, other from {at}: {:?}, not {:?}", now.len(), was.len(), part(&now), part(was));
-        }
-        std::thread::sleep(Duration::from_millis(50));
+/// Says where two streams differ.
+fn same(now: &str, was: &str) {
+    if now != was {
+        let at = now.bytes().zip(was.bytes()).take_while(|(a, b)| a == b).count();
+        let part = |t: &str| {
+            let l = t.as_bytes();
+            String::from_utf8_lossy(&l[at.saturating_sub(80).min(l.len())..(at + 80).min(l.len())]).into_owned()
+        };
+        panic!("{} bytes, not {}, other from {at}: {:?}, not {:?}", now.len(), was.len(), part(now), part(was));
     }
 }
 /// A primary of another kind writes no marks with the time. Its changes can be read here all the same, and they keep
@@ -432,8 +424,12 @@ fn changes_of_a_primary_without_marks() {
     let id = |n: usize| was.match_indices(" command set").nth(n).map(|x| was[..x.0].rsplit(['K', ' ']).next().unwrap());
     let (id, last) = (id(1300).unwrap(), id(1499).unwrap());
     assert_eq!(r.client().ask(&["xrange", "changes", id, "+"]).matches("command set").count(), 200);
+    // Who asks at once waits for the older files, in both directions.
     r.crash();
-    comes_to_show(&r, &was);
+    same(&all(&r, "-"), &was);
+    r.crash();
+    let back = r.client().ask(&["xrevrange", "changes", "+", "-"]);
+    assert_eq!(back.matches("command set key k").count(), 1500);
     follows(&r, &s);
     let mut c = r.client();
     assert_eq!(c.ask(&["xrange", "changes", id, "+"]).matches("command set").count(), 200);
@@ -441,6 +437,27 @@ fn changes_of_a_primary_without_marks() {
     assert_eq!(c.ask(&["replicaof", "no", "one"]), "OK");
     c.ask(&["set", "new", "1"]);
     assert_eq!(read(&mut c, &["xread", "streams", "changes", last]), ["set key new arg1 1"]);
+}
+/// The stream of another primary has other changes in the same places.
+#[test]
+fn a_replica_changes_its_primary() {
+    let both = ["a", "b"].map(|_| Server::start(&["--repl-diskless-sync-delay", "0"]));
+    let r = Server::start(&["--change-stream", "changes"]);
+    // Somebody waits all the time, so what was read last stays at hand.
+    let mut waits = r.client();
+    waits.send(&["xread", "block", "0", "streams", "changes:none", "$"]);
+    for (s, v) in both.iter().zip(["a", "b"]) {
+        assert_eq!(r.client().ask(&["replicaof", "127.0.0.1", &s.port.to_string()]), "OK");
+        until("it follows", || r.info("master_link_status") == "up" && s.info("connected_slaves") == "1");
+        let mut c = s.client();
+        (0..700).for_each(|i| assert_eq!(c.ask(&["set", &format!("k{i}"), &v.repeat(2000)]), "OK"));
+        follows(&r, s);
+        for _ in 0..2 {
+            let now = all(&r, "-");
+            assert_eq!(now.matches(&format!(" arg1 {v}")).count(), 700, "from {v}: {}", &now[..200.min(now.len())]);
+            assert_eq!(now.matches("command set").count(), 700);
+        }
+    }
 }
 /// In a group nobody sees a change that can still be taken back.
 #[test]

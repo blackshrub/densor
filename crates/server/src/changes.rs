@@ -73,8 +73,10 @@ pub fn moved(ms: Option<u64>, p: &repl::Past) {
     if let Some(ms) = ms {
         srv().feed.times.follow(ms);
     }
-    LOOKED.lock().unwrap().clear();
     point(p.at, p.db);
+    // A place that somebody holds is one of the stream before.
+    look_again();
+    LOOKED.lock().unwrap().clear();
 }
 pub fn head() -> Option<(&'static str, String)> {
     Some(srv().feed.times.last()).filter(|ms| *ms > 0).map(|ms| (HEAD, ms.to_string()))
@@ -105,8 +107,9 @@ pub fn wake() {
 /// Forgets the points before the oldest change that can still be read. Comes once in a second.
 pub fn forget() {
     if on() {
-        let oldest = oldest();
+        // `look_back` puts points in front, so nobody may do that in between.
         let mut l = srv().feed.times.points();
+        let oldest = oldest();
         while l.len() > 1 && l[1].at <= oldest {
             l.pop_front();
         }
@@ -142,8 +145,8 @@ pub fn adjust(t: &Thread) {
         sv.log.clean();
     }
     // Whoever waits may have asked for a name that is gone.
-    LOOKED.lock().unwrap().clear();
     look_again();
+    LOOKED.lock().unwrap().clear();
 }
 
 // ---- how far the groups are
@@ -454,11 +457,15 @@ fn limit() -> u64 {
 }
 fn work() {
     let mut t = Thread::new(srv().workers + helper::CHANGES);
-    let (mut jobs, mut near) = (Vec::<Job>::new(), Near::default());
+    let (mut jobs, mut near, mut heard) = (Vec::<Job>::new(), Near::default(), 0);
     crate::crash::enter();
     loop {
         jobs.extend(NEW.lock().unwrap().drain(..).map(Job::new));
         let news = NEWS.load(SeqCst);
+        if std::mem::replace(&mut heard, news) != news {
+            // The stream can be another one, with other changes in the same places.
+            near.0.clear();
+        }
         jobs.iter_mut().for_each(|j| j.hear(news));
         let (limit_now, mut more) = (limit(), false);
         jobs.retain_mut(|j| match j.go(&mut t, &mut near, limit_now) {
@@ -538,9 +545,14 @@ impl Job {
                 continue;
             };
             let s = self.search.get_or_insert_with(|| Search::new(ask));
-            let r = match s.step(ask, near, limit) {
+            let r = s.step(ask, near, limit);
+            if NEWS.load(SeqCst) != self.news {
+                // The stream may have changed under it. It begins anew.
+                return Go::More;
+            }
+            let r = match r {
                 Ok(Next::More) => continue,
-                Ok(Next::End) if s.found.ids.is_empty() && s.looked(ask, &mut self.told) => {
+                Ok(Next::End) if s.found.ids.is_empty() && s.looked(ask, &mut self.told, self.news) => {
                     Ok(Arc::new(std::mem::take(&mut s.found)))
                 }
                 Ok(Next::End) if s.found.ids.is_empty() && ask.wait.is_some() => {
@@ -599,7 +611,7 @@ impl Search {
         Search { at: None, before, part: vec![], found: Found::default() }
     }
     /// Writes down that there is nothing up to here. True: a group shall move on to this place.
-    fn looked(&mut self, ask: &Ask, told: &mut (u64, u64)) -> bool {
+    fn looked(&mut self, ask: &Ask, told: &mut (u64, u64), news: u64) -> bool {
         let (Part::On(from, Id::MAX), Some(p)) = (&ask.part, self.at) else { return false };
         let now = clock::mono_ms();
         if p.at != told.0 && now >= told.1 + 50 {
@@ -608,7 +620,10 @@ impl Search {
             if l.len() >= MOST {
                 l.clear();
             }
-            l.insert((ask.db, ask.pattern.clone(), *from), p);
+            // Whoever empties the list says before that there are news.
+            if NEWS.load(SeqCst) == news {
+                l.insert((ask.db, ask.pattern.clone(), *from), p);
+            }
         }
         let far = p.at.saturating_sub(from.seq) > (size().max(memory()) / 16).min(AWAY);
         let far = ask.moves && far && behind(&p) > *from;
@@ -626,11 +641,12 @@ impl Search {
             Some(p) => p,
             None => {
                 let start = if back { self.before.prev().unwrap_or_default() } else { from };
+                let looking = srv().log.looks_back();
                 match begin_where_it_ended(ask)
                     .map_or_else(|| begin_at(start, back || from == Id::ZERO), |p| Ok(Some(p)))?
                 {
                     Some(p) => p,
-                    None if srv().log.looks_back() => {
+                    None if looking => {
                         // Files from before the start are still being looked at.
                         std::thread::sleep(Duration::from_millis(1));
                         return Ok(Next::More);
@@ -731,7 +747,9 @@ impl Search {
         let start = begin_at(self.before.prev().unwrap_or_default(), true)?;
         let Some(p) = start.filter(|_| !done) else { return Ok(Next::Done) };
         self.before = Id { ms: p.ms, seq: p.at };
-        let first = oldest() >= p.at;
+        // Older files can still come to it, see `begin_at`.
+        let looking = srv().log.looks_back();
+        let first = oldest() >= p.at && !looking;
         Ok(if first || self.before <= from { Next::Done } else { Next::More })
     }
 }
@@ -751,14 +769,18 @@ fn behind(p: &Point) -> Id {
     Id { ms: p.ms, seq: p.at.saturating_sub(1) }
 }
 /// The last point that everything behind an ID follows. `any`: when the stream begins later, its beginning is meant.
+/// The place where the search for what comes behind an ID begins. `any`: or the first one there is. None: that is not known
+/// yet, because files from before the start are still being looked at.
 fn begin_at(id: Id, any: bool) -> Res<Option<Point>> {
-    let oldest = oldest();
+    // First this question: when the last file is through, everything that it has is in the list.
+    let looking = srv().log.looks_back();
     let l = srv().feed.times.points();
+    let oldest = oldest();
     let old = l.partition_point(|p| p.at < oldest);
     match l.partition_point(|p| (p.ms, p.at) <= (id.ms, id.seq)) {
         n if n > old => Ok(Some(l[n - 1])),
+        _ if looking => Ok(None),
         _ if any => Ok(l.get(old).copied()),
-        _ if srv().log.looks_back() => Ok(None),
         _ => {
             drop(l);
             Err(gone())
