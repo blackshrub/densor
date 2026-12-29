@@ -32,7 +32,7 @@ pub fn equal(s: &Server, there: &Server) {
 }
 pub fn log(s: &Server) -> String {
     let l = std::fs::read_to_string(s.dir.join("log")).unwrap();
-    let ours = ["irror", "data", "left it", "has everything"];
+    let ours = ["irror", "data", "left it", "has everything", "does not lead the group any more"];
     l.lines().filter(|l| ours.iter().any(|w| l.contains(w))).collect::<Vec<_>>().join("\n")
 }
 /// The first keys that are not the same, with what each side has.
