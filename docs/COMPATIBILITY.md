@@ -184,7 +184,8 @@ Names as in the suite, with what the test expected to see.
 | | SMOVE: 6 tests after it | another value of a setting that the test before leaves behind when it stops |
 | `integration/replication` | diskless fast replicas drop during rdb pipe, diskless timeout replicas drop during rdb pipe, diskless replication child being killed is collected, diskless replication read pipe cleanup | log lines and a child process of the original |
 | | replica can handle EINTR if use diskless load | the software watchdog |
-| | diskless loading short read | passes on most runs |
+| | diskless slow replicas drop during rdb pipe | the same log lines. Passes on some runs |
+| | diskless loading short read | a new copy that begins within 2 seconds, a hundred times in a row. On a busy server one of them comes later |
 | | BLMOVE replication, when blocking against empty list, and the same with a list that exists (all four directions) | a counter that the replica raises a moment after the change. Passes on most runs |
 | | Diskless load swapdb (async_loading), and the end of the file after it | a replica that `EXEC` disconnects comes back only when `EXEC` is over. Here it can be back sooner, and then gets only what it missed. Passes on most runs |
 | `integration/corrupt-dump` | valid zipped hash header, dup records; hash empty zipmap; string length overflows the allocation size; LZF string length overflows the allocation size | other words in the log. The damaged data is refused |
@@ -199,6 +200,7 @@ Names as in the suite, with what the test expected to see.
 | | avoid client eviction when client is freed by output buffer limit | a client that is gone before the next command runs |
 | | BLMPOP + maxmemory-clients: eviction during ready-key reexec does not free the executing client | a client that is closed for its memory. None was |
 | `unit/dump` | RESTORE can set LRU; RESTORE can set LFU | see "Eviction" |
+| | MIGRATE timeout actually works | the other server asleep before `MIGRATE` comes, which the test does not wait for. Passes on most runs |
 | `unit/geo` | GEOSEARCH BYRADIUS and BYBOX one must exist | the text of 7.2, ours names `BYPOLYGON` too, as 9.2 does |
 | `unit/hyperloglog` | PFADD propagates elements applied before a corrupted sparse HLL error | half a command in the stream of changes. Here a command that fails changes nothing |
 | `unit/introspection` | CLIENT LIST; CLIENT INFO | the fields of 7.2. The field `watch` came later |
