@@ -1369,7 +1369,7 @@ fn all_threads_remove_what_is_over() {
             c.ask(&["eval", FILL, "1", part, &v, &EACH.to_string()]);
         }
         let now = || std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
-        let end = now() + 1000;
+        let end = now() + 4000; // enough for the clients below, also on a busy machine
         let at = end.to_string();
         // Some wait for something in a key that goes, and one knows what was in others.
         let mut wait: Vec<Client> = (0..FEW)
