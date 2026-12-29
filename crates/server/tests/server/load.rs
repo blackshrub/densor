@@ -280,14 +280,38 @@ fn an_empty_snapshot_cannot_stand_in_for_a_log_base() {
     s.p.wait().unwrap();
     let base = s.dir.join("appendonlydir/appendonly.aof.1.base.rdb");
     let good = std::fs::read(&base).unwrap();
-    let mut extra = good.clone();
-    extra.push(b'#');
-    for bad in [&b""[..], &b"#"[..], &good[..good.len() - 1], &extra] {
+    let mut old = good.clone();
+    old[5..9].copy_from_slice(b"0001");
+    for bad in [&b""[..], &b"#"[..], &good[..good.len() - 1], &old] {
         std::fs::write(&base, bad).unwrap();
         s.p = Server::run(&s.dir, &s.args);
         until("the server ends", || s.p.try_wait().unwrap().is_some());
         assert_eq!(s.p.wait().unwrap().code(), Some(1));
         assert_eq!(std::fs::read(&base).unwrap(), bad);
+    }
+    let mut tail = good;
+    tail.extend(wire(&["incr", "after"]).as_bytes());
+    std::fs::write(&base, tail).unwrap();
+    s.p = Server::run(&s.dir, &s.args);
+    assert!(s.answers());
+    assert_eq!(s.client().ask(&["get", "after"]), "1");
+}
+
+/// Only a log can have commands after its snapshot, including when a save becomes the first base.
+#[test]
+fn a_snapshot_does_not_turn_trailing_bytes_into_commands() {
+    let mut s = Server::start(&["--instant-start", "no"]);
+    assert_eq!(s.client().ask(&["set", "before", "yes"]), "OK");
+    assert_eq!(s.client().ask(&["save"]), "OK");
+    let path = s.dir.join("dump.rdb");
+    let mut dump = std::fs::read(&path).unwrap();
+    dump.extend(wire(&["incr", "after"]).as_bytes());
+    std::fs::write(&path, &dump).unwrap();
+    s.args.extend(["--appendonly".to_owned(), "yes".to_owned()]);
+    for _ in 0..2 {
+        s.crash();
+        assert_eq!(s.client().ask(&["mget", "before", "after"]), "yes (nil)");
+        assert_eq!(std::fs::read(&path).unwrap(), dump);
     }
 }
 

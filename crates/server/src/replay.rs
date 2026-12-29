@@ -186,7 +186,7 @@ impl<'a> Runner<'a> {
                 Error::Sink(e) => e,
                 e => format!("Error reading the RDB base file {name}, AOF loading aborted: {e}"),
             })?;
-            if name.ends_with(".base.rdb") && !input.fill_buf().map_err(open)?.is_empty() {
+            if name.ends_with(".base.rdb") && l.version < 5 && !input.fill_buf().map_err(open)?.is_empty() {
                 return Err(format!("Trailing data after the RDB base file {name}"));
             }
             let aux = std::mem::take(&mut l.aux);

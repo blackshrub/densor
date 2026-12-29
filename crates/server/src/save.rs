@@ -821,6 +821,7 @@ impl<R: Read> Read for Counting<R> {
 }
 /// Puts what a file holds into the store.
 pub struct Loader<'a> {
+    pub version: u32,
     pub t: &'a mut Thread,
     pub db: usize,
     /// Keys that end before this moment are left out. 0: none are.
@@ -853,6 +854,7 @@ pub struct Loader<'a> {
 impl<'a> Loader<'a> {
     pub fn new(t: &'a mut Thread, turns: bool) -> Loader<'a> {
         Loader {
+            version: 0,
             t,
             turns,
             aside: false,
@@ -896,6 +898,7 @@ impl<'a> Loader<'a> {
 }
 impl rdb::Sink for Loader<'_> {
     fn version(&mut self, v: u32) -> Result<(), Error> {
+        self.version = v;
         readable(v)
     }
     fn left_out(&mut self, module: &str) {
@@ -996,15 +999,20 @@ pub fn readable(version: u32) -> Result<(), Error> {
     Err(Error::Sink(format!("Can't handle RDB format version {version}")))
 }
 /// Reads a file into the store. The numbers of the load are ready for INFO meanwhile.
-pub fn load_file(l: &mut Loader, path: &std::path::Path) -> Result<(), Error> {
+/// Returns the end of the snapshot if the file has extra bytes.
+pub fn load_file(l: &mut Loader, path: &std::path::Path) -> Result<Option<u64>, Error> {
     let f = std::fs::File::open(path)?;
     srv().save.load.begin(f.metadata()?.len());
     let mut input = std::io::BufReader::with_capacity(1 << 20, Counting(f));
-    load_from(l, &mut input)?;
-    if !input.fill_buf()?.is_empty() {
-        return Err(Error::Corrupt("Trailing data after the RDB file"));
+    let end = load_from(l, &mut input)?;
+    if input.fill_buf()?.is_empty() {
+        return Ok(None);
     }
-    Ok(())
+    if l.version < 5 {
+        return Err(Error::Corrupt("Trailing data after the RDB file without a checksum"));
+    }
+    log::warn(&format!("Ignoring data after the RDB snapshot in {}", path.display()));
+    Ok(Some(end))
 }
 /// Reads data in the form of a file. More may follow behind it. Returns the bytes it used.
 pub fn load_from(l: &mut Loader, input: &mut dyn BufRead) -> Result<u64, Error> {
@@ -1029,13 +1037,15 @@ pub fn load_from(l: &mut Loader, input: &mut dyn BufRead) -> Result<u64, Error> 
 }
 /// What the last save told.
 pub struct Last {
+    /// A standalone snapshot may have more bytes. They must never become commands in a log.
+    pub trim: Option<u64>,
     /// The history that its data comes from.
     pub past: Option<repl::Past>,
 }
 /// Loads the last save, if there is one. It is the start of the server.
 pub fn load_last(t: &mut Thread) -> Result<Option<Last>, String> {
     if let Some(r) = frames::begin(t) {
-        return r.map(|past| Some(Last { past }));
+        return r.map(|past| Some(Last { past, trim: None }));
     }
     let (from, path) = (clock::mono_ms(), paths().0);
     let mut l = Loader::new(t, true);
@@ -1046,10 +1056,10 @@ pub fn load_last(t: &mut Thread) -> Result<Option<Last>, String> {
         l.now = 0;
     }
     match load_file(&mut l, &path) {
-        Ok(()) => {
+        Ok(trim) => {
             log::note(&format!("Done loading RDB, keys loaded: {}, keys expired: {}.", l.keys, l.expired));
             log::note(&format!("DB loaded from disk: {:.3} seconds", (clock::mono_ms() - from) as f64 / 1000.0));
-            Ok(Some(Last { past: l.past.take() }))
+            Ok(Some(Last { past: l.past.take(), trim }))
         }
         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             // Whoever brings a file from another server sees here that it lies in another place.

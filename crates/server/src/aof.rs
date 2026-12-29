@@ -12,7 +12,7 @@ use crate::server::{Server, gate, helper, srv};
 use crate::{clock, config, files, latency, log, memory, repl, rewrite, save, script, text};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::Error;
+use std::io::{Error, Read};
 use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
@@ -978,13 +978,19 @@ impl Log {
             // Later saves get a new file, so this one can have two names.
             let to = p.file(&name);
             let _ = files::remove(&to);
-            return fs::hard_link(&dump, &to)
-                .or_else(|_| {
-                    fs::copy(&dump, &to)?;
-                    File::open(&to)?.sync_all()
-                })
-                .map(|()| last.past)
-                .map_err(|e| format!("Can't make the AOF base file {name}: {}", why(e)));
+            let copy = || {
+                if last.trim.is_none() && fs::hard_link(&dump, &to).is_ok() {
+                    return Ok(());
+                }
+                let mut input = File::open(&dump)?.take(last.trim.unwrap_or(u64::MAX));
+                let mut file = File::create_new(&to)?;
+                let copied = std::io::copy(&mut input, &mut file)?;
+                if last.trim.is_some_and(|end| copied != end) {
+                    return Err(Error::other("The snapshot changed while it was copied"));
+                }
+                file.sync_all()
+            };
+            return copy().map(|()| last.past).map_err(|e| format!("Can't make the AOF base file {name}: {}", why(e)));
         }
         let rdb = srv().config.on("aof-use-rdb-preamble");
         let name = list.new_base(p, rdb);
