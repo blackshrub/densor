@@ -90,6 +90,8 @@ pub(crate) struct Wire {
     pub db: Option<i64>,
     /// It watches keys of one slot only, see `pieces`.
     pub alone: bool,
+    /// Whether this server can tell the exact time a key ends.
+    absolute: Option<bool>,
     b: Vec<u8>,
     at: usize,
     used: u64,
@@ -114,7 +116,20 @@ impl Wire {
         Ok(Wire::over(Stream::new(s, tls.then(|| host.to_string()).as_ref())?))
     }
     pub(crate) fn over(s: Stream) -> Wire {
-        Wire { s, db: None, alone: false, b: vec![], at: 0, used: 0 }
+        Wire { s, db: None, alone: false, absolute: None, b: vec![], at: 0, used: 0 }
+    }
+    /// The command for a key's end and the time to add to its answer. PTTL shortens the life of a key
+    /// by the time the request spends on the way, so use it only where PEXPIRETIME is unavailable.
+    pub(crate) fn expiry(&mut self, wait: Duration) -> Result<(&'static [u8], u64), Error> {
+        if self.absolute.is_none() {
+            let known = match self.ask(&[b"PEXPIRETIME", b"densor"], wait)? {
+                Answer::Int(_) => true,
+                Answer::Error(e) => e.starts_with("MOVED ") || e.starts_with("ASK "),
+                _ => false,
+            };
+            self.absolute = Some(known);
+        }
+        Ok(if self.absolute == Some(true) { (b"PEXPIRETIME", 0) } else { (b"PTTL", clock::now_ms()) })
     }
     /// Sends commands. Their answers are read one by one.
     pub(crate) fn send(&mut self, b: &[u8], wait: Duration) -> Result<(), Error> {

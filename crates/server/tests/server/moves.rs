@@ -85,6 +85,40 @@ fn count(s: &Server, field: &str) -> usize {
     s.info(field).parse().unwrap()
 }
 
+#[test]
+fn the_time_a_request_takes_does_not_shorten_the_life_of_a_key() {
+    let old = Server::start(&["--threads", "2"]);
+    let mut c = old.client();
+    let end = "4102444800123";
+    assert_eq!(c.ask(&["set", "key", "v", "pxat", end]), "OK");
+    assert_eq!(c.ask(&["rpush", "list", "v"]), "1");
+    assert_eq!(c.ask(&["pexpireat", "list", end]), "1");
+    let from = disguise(&old, |w, _| match w {
+        ["DUMP", "list"] => Some("$-1\r\n".into()),
+        ["PTTL" | "PEXPIRETIME", "key" | "list"] => {
+            sleep(Duration::from_millis(25));
+            None
+        }
+        _ => None,
+    });
+    let new = moves(&from, &[]);
+    ended(&new);
+    for k in ["key", "list"] {
+        assert_eq!(new.client().ask(&["pexpiretime", k]), end, "{k}");
+    }
+    // An older server only tells how long a key has left.
+    let from = disguise(&old, |w, _| match w {
+        ["PEXPIRETIME", _] => Some(unknown(w)),
+        ["DUMP", "list"] => Some("$-1\r\n".into()),
+        _ => None,
+    });
+    let new = moves(&from, &[]);
+    ended(&new);
+    for k in ["key", "list"] {
+        let got = new.client().ask(&["pexpiretime", k]).parse::<i64>().unwrap();
+        assert!(got.abs_diff(end.parse().unwrap()) < 5000, "{k} {got}");
+    }
+}
 /// Every type is read with the commands for it when DUMP is not allowed, while clients work here already.
 #[test]
 fn every_type_comes_without_dump() {
@@ -136,9 +170,7 @@ fn every_type_comes_without_dump() {
         [&["hpexpiretime", "ends", "fields", "3", "a", "b", "c"][..], &["pexpiretime", "k:5"]].map(|w| c.ask(w))
     };
     assert_eq!(ends(&new)[0], "4102444800000 4102444800000 -1");
-    // The other one is counted from the time that is left.
-    let time = |s| ends(s)[1].parse::<i64>().unwrap();
-    assert!(time(&new).abs_diff(time(&old)) < 5000);
+    assert_eq!(ends(&new)[1], ends(&old)[1]);
 
     let new = moves(&from, &user);
     let early = super::takeover::compare(&new, &whole, "3", 3000, || ());

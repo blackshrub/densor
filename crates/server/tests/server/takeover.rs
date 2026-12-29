@@ -445,7 +445,7 @@ impl Doors {
     fn answer(&self, me: usize, asking: bool, w: &[&str], l: &[u8], back: &mut Client) -> Option<Vec<u8>> {
         let bulk = |s: &str| format!("${}\r\n{s}\r\n", s.len());
         let keys = match w[0] {
-            "PTTL" | "DUMP" | "MEMORY" => w[w.len() - 1].to_string(),
+            "PTTL" | "PEXPIRETIME" | "DUMP" | "MEMORY" => w[w.len() - 1].to_string(),
             "ASKING" | "SELECT" | "CLUSTER" | "SCAN" | "INFO" | "CLIENT" | "TIME" | "PING" => String::new(),
             _ => back.try_ask(&[&["command", "getkeys"], w].concat())?,
         };

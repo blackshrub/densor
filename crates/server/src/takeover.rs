@@ -589,23 +589,24 @@ fn bring(t: &mut Thread, w: &mut Link, l: &[Name], ends: &[Option<u64>], done: D
     }
 }
 /// Asks one server for the keys at these places of the list. `asking`: they are on their way to it, and it answers only
-/// to those who know that. Returns when that was.
+/// to those who know that. Returns the time to add to the ends it gives.
 fn request(w: &mut Wire, l: &[Name], which: &[usize], asking: bool) -> Result<u64, Error> {
-    let (mut b, mut at, sent) = (vec![], w.db, clock::now_ms());
+    let (mut b, mut at) = (vec![], w.db);
+    let (expiry, base) = w.expiry(wait())?;
     let what = if BY_TYPE.load(Relaxed) { &b"TYPE"[..] } else { b"DUMP" };
     for (db, k) in which.iter().map(|i| &l[*i]) {
         if at != Some(*db as i64) {
             encode(&mut b, &[b"SELECT", db.to_string().as_bytes()]);
             at = Some(*db as i64);
         }
-        for command in [b"PTTL", what] {
+        for command in [expiry, what] {
             if asking {
                 encode(&mut b, &[b"ASKING"]);
             }
             encode(&mut b, &[command, k]);
         }
     }
-    w.send(&b, wait()).map(|()| sent)
+    w.send(&b, wait()).map(|()| base)
 }
 /// Puts what it answers into its place. Returns the keys that went to another server meanwhile, with what it said.
 fn receive(
@@ -613,7 +614,7 @@ fn receive(
     w: &mut Wire,
     l: &[Name],
     which: &[usize],
-    (sent, asking): (u64, bool),
+    (base, asking): (u64, bool),
     done: Done,
 ) -> Result<Vec<(usize, String)>, Error> {
     let (mut gone, mut parts) = (vec![], vec![]);
@@ -653,7 +654,7 @@ fn receive(
             (Answer::Error(e), _) | (_, Answer::Error(e)) => return Err(refused(e)),
             (_, Answer::Nil | Answer::Line(_)) => restore(t, x, None),
             (Answer::Int(n), Answer::Bulk(v)) => {
-                restore(t, x, Some((v, if n < 0 { 0 } else { sent + n.max(1) as u64 })))
+                restore(t, x, Some((v, if n < 0 { 0 } else { base + n.max(1) as u64 })))
             }
             _ => return Err(ErrorKind::InvalidData.into()),
         };

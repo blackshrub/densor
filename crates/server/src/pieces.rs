@@ -125,13 +125,15 @@ fn attempt(
     keys: &[&[u8]],
     Way { asking, still, ends: may_end, members, wait }: Way,
 ) -> Result<Option<Vec<Got>>, Error> {
-    let (mut q, now) = (Batch { asking, ..Default::default() }, clock::now_ms());
+    let mut q = Batch { asking, ..Default::default() };
+    let (expiry, base) = w.expiry(wait)?;
+    let now = clock::now_ms();
     for k in keys {
         if !still {
             q.add(&[b"WATCH", k]);
         }
         q.add(&[b"TYPE", k]);
-        q.add(&[b"PTTL", k]);
+        q.add(&[expiry, k]);
     }
     let mut l = q.run(w, wait)?;
     let mut all = vec![];
@@ -143,8 +145,10 @@ fn attempt(
             _ => return Err(ErrorKind::InvalidData.into()),
         };
         let end = match l.next() {
-            Some(Answer::Int(n)) if n >= 0 => now + n.max(1) as u64,
-            _ => 0,
+            Some(Answer::Int(n)) if n >= 0 => base + n.max(1) as u64,
+            Some(Answer::Int(_)) => 0,
+            Some(Answer::Error(e)) => return Err(Error::other(e)),
+            _ => return Err(ErrorKind::InvalidData.into()),
         };
         let parts: &[&[&[u8]]] = match &kind[..] {
             // Kvrocks has names of its own for a string whose bits were set, and for a set of numbers.
