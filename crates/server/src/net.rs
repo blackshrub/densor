@@ -366,7 +366,8 @@ struct Helpers {
 const LEVELS: usize = 3;
 /// Microseconds that a long request works before others get as many, also when nothing tells that somebody waits.
 const SHARE: f64 = 250.0;
-/// Without io_uring only a call can tell that. It also gets that much time between two turns of others.
+/// Without io_uring only a call can tell that, and with it for a client that is not listened to yet. It also gets that
+/// much time between two turns of others.
 const LOOKS: f64 = 50.0;
 /// Microseconds from one look to the next.
 const OFTEN: f64 = 10.0;
@@ -394,8 +395,9 @@ fn has_news(since: u64) -> bool {
         let Some((l, id)) = m else { return false };
         let Ok(mut l) = l.try_borrow_mut() else { return false };
         steps::looks_free();
-        let came = l.ring.as_mut().map(|r| r.news());
-        came.unwrap_or_else(|| since > (clock::rate() * LOOKS) as u64)
+        // Only a call brings what the system does not tell by itself.
+        let calls = since > (clock::rate() * LOOKS) as u64;
+        l.ring.as_mut().map_or(calls, |r| r.news() || calls && r.owes())
             || !l.flows.is_empty()
             || srv().mail[*id].full.load(Relaxed)
     })
@@ -1230,7 +1232,32 @@ impl Worker {
         if c.flags & state::REPLICA != 0 && !self.copies {
             return self.hand_over(s, c);
         }
+        // It may send faster than its turns come. Such a turn needs nothing of the client, so this ends by itself.
+        let full = c.net.rest.len() > READ && c.flow.as_ref().is_some_and(|f| f.is_empty());
+        if full != c.net.full {
+            c.net.full = full;
+            self.hear(s, &c);
+        }
         self.conns().put_back(s, c);
+    }
+    /// Reads no more from a client that is full, and from others again.
+    fn hear(&mut self, s: u32, c: &Client) {
+        if !self.rings {
+            return self.poll(s, c);
+        }
+        let mut l = self.conns();
+        let l = &mut *l;
+        let (x, r) = (&mut l.slots[s as usize], l.ring.as_mut().unwrap());
+        if x.leaves {
+            // Its next worker asks for its bytes.
+        } else if c.net.full {
+            if x.hears {
+                r.deaf(s, x.age);
+            }
+        } else if !x.hears && x.late.is_none() && !c.flow.as_ref().is_some_and(|f| f.last) {
+            x.hears = true;
+            r.listen(c.net.fd, s, x.age);
+        }
     }
     /// A client became a replica: from now on the worker of the replicas serves it.
     fn hand_over(&mut self, s: u32, mut c: Box<Client>) {
@@ -1253,7 +1280,10 @@ impl Worker {
         let mail = l.slots[s as usize].mail.take();
         l.vacate(c.id, s);
         drop(l);
-        (c.net.polls_write, c.net.queued) = (false, false);
+        (c.net.polls_write, c.net.queued, c.net.full) = (false, false, false);
+        if let Some(f) = &mut c.flow {
+            f.queued = false;
+        }
         c.net.hold = Default::default();
         sv.clients[to].lock().unwrap().awake.insert(c.id, c.info.clone());
         c.info.count(0);
@@ -1472,6 +1502,9 @@ impl Worker {
             if over {
                 hung_up(c);
             } else if !x.leaves {
+                if c.net.full {
+                    return;
+                }
                 x.hears = true;
                 let fed = std::mem::take(&mut x.fed);
                 return if none_left { r.listen_again(c.net.fd, s, age, fed) } else { r.listen(c.net.fd, s, age) };
@@ -1498,9 +1531,9 @@ impl Worker {
         if leaves {
             // Its next worker reads this.
             match &mut c.net.tls {
-                None => c.net.rest.extend_from_slice(b),
+                None => c.net.rest.add(b),
                 Some(t) => {
-                    if t.open(b, &mut c.net.rest).is_err() || t.over {
+                    if t.open(b, c.net.rest.room()).is_err() || t.over {
                         c.flags |= state::CLOSING;
                     }
                 }
@@ -1622,8 +1655,9 @@ impl Worker {
         let direct = c.net.need > rest + self.buf.len() && c.net.tls.is_none();
         let mut buf = std::mem::take(&mut self.buf);
         let (p, room) = if direct {
-            c.net.rest.reserve(c.net.need - rest);
-            let v = c.net.rest.spare_capacity_mut();
+            let r = c.net.rest.room();
+            r.reserve(c.net.need - rest);
+            let v = r.spare_capacity_mut();
             (v.as_mut_ptr() as *mut u8, v.len())
         } else {
             (buf.as_mut_ptr(), buf.len())
@@ -1636,7 +1670,7 @@ impl Worker {
             let n = n as usize;
             if direct {
                 // SAFETY: the system filled this many bytes.
-                unsafe { c.net.rest.set_len(rest + n) };
+                unsafe { c.net.rest.room().set_len(rest + n) };
             }
             waits = match c.net.tls {
                 None => self.arrived(s, c, n, if direct { None } else { Some(&buf[..n]) }),
@@ -1735,11 +1769,11 @@ impl Worker {
     }
     /// Keeps bytes of a request that is not complete, or cannot run yet.
     fn save(&mut self, c: &mut Client, b: &[u8]) {
-        let r = &mut c.net.rest;
-        if c.net.need > r.len() + b.len() && c.net.need > r.capacity() {
+        if c.net.need > c.net.rest.len() + b.len() {
+            let r = c.net.rest.room();
             r.reserve_exact(c.net.need - r.len());
         }
-        r.extend_from_slice(b);
+        c.net.rest.add(b);
     }
     /// Runs what was read before and could not run yet.
     fn rest(&mut self, c: &mut Client) {
@@ -1750,10 +1784,7 @@ impl Worker {
         c.net.fresh = b.len();
         let done = self.requests(c, &b);
         c.net.fresh = 0;
-        b.drain(..done);
-        if b.capacity() > 4 * b.len() + 4096 {
-            b.shrink_to(b.len());
-        }
+        b.done(done);
         c.net.rest = b;
     }
     /// The client may go on: runs what waits, then writes.
@@ -2385,7 +2416,7 @@ impl Worker {
     }
     /// Tells epoll what this client waits for. One that said that nothing more comes is not asked again.
     fn poll(&mut self, s: u32, c: &Client) {
-        let last = c.flags & state::CLOSING != 0 || c.flow.as_ref().is_some_and(|f| f.last);
+        let last = c.flags & state::CLOSING != 0 || c.net.full || c.flow.as_ref().is_some_and(|f| f.last);
         let what = if last { 0 } else { IN } | if c.net.polls_write { OUT } else { 0 };
         let data = (self.conns().slots[s as usize].age as u64) << 32 | s as u64;
         ctl(self.poll, libc::EPOLL_CTL_MOD, c.net.fd, what, data);

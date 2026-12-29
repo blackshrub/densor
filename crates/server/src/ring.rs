@@ -252,6 +252,10 @@ impl Ring {
         self.came += (self.todo.len() - before) as u64;
         self.queued = self.io.submission().len();
     }
+    /// Whether the system waits for a call: some client may not be listened to before that, or its reply waits here.
+    pub fn owes(&self) -> bool {
+        self.queued > 0 || !self.greedy.is_empty()
+    }
     /// Whether something happened since the last call, without a call.
     pub fn news(&mut self) -> bool {
         !self.todo.is_empty() || self.io.submission().taskrun() || !self.io.completion().is_empty()
@@ -323,6 +327,11 @@ impl Ring {
     }
     /// Ends that. The last report about it follows.
     pub fn deaf(&mut self, slot: u32, age: u32) {
+        if let Some(i) = self.greedy.iter().position(|g| (g.1, g.2) == (slot, age)) {
+            // There is no last report without a first one.
+            let (fd, ..) = self.greedy.swap_remove(i);
+            self.listen(fd, slot, age);
+        }
         self.push(opcode::AsyncCancel::new(tag(HEARD, age, slot)).build().user_data(tag(NOTHING, 0, 0)));
     }
     /// Hands over the bytes of `b` from `at` on. Their client may be gone when they are reported.

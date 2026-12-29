@@ -254,9 +254,9 @@ fn who_leaves_during_a_long_reply() {
 }
 
 /// Sends a small request half a million times at once. Gives how many of them ran between two replies to another client,
-/// which asks for the number all the time: ten times it was less than that. On a busy machine it is often more, because
-/// the other client waits for a processor.
-fn between<S: Sync>(s: &Server, to: S, one: &str, silent: bool) -> i64
+/// which asks for the number all the time: ten times it was less than that, and at most. On a busy machine it is often
+/// more, because the other client waits for a processor.
+fn between<S: Sync>(s: &Server, to: S, one: &str, silent: bool) -> [i64; 2]
 where
     for<'a> &'a S: Read + Write,
 {
@@ -287,7 +287,7 @@ where
     let mut d: Vec<i64> = seen.windows(2).map(|w| w[1] - w[0]).filter(|d| *d > 0).collect();
     assert!(d.len() > 20, "only {} requests of another client got a reply meanwhile", d.len());
     d.sort();
-    d[10]
+    [d[10], d[d.len() - 1]]
 }
 #[test]
 fn a_long_pipeline_delays_only_its_sender() {
@@ -302,10 +302,39 @@ fn a_long_pipeline_delays_only_its_sender() {
                     between(&s, one(), "INCR n\r\n", true),
                     between(&s, TcpStream::connect(format!("127.0.0.1:{mc}")).unwrap(), "incr n 1\r\n", false),
                 ];
-                assert!(n.iter().all(|n| *n < 2500), "{how}: so many requests of one client ran at once: {n:?}");
+                assert!(n.iter().all(|n| n[0] < 2500), "{how}: so many requests of one client ran at once: {n:?}");
+                // Nobody waits for all that a client has sent, also not once.
+                let few = |n: i64| n < 60_000;
+                let again = || few(between(&s, one(), "INCR n\r\n", true)[1]);
+                assert!(n.iter().all(|n| few(n[1])) || (0..5).any(|_| again()), "{how}: {n:?}");
             });
         }
     });
+}
+/// Who sends faster than the server works has to wait: what it sent does not pile up there.
+#[test]
+fn a_fast_sender_waits() {
+    for how in ["io_uring", "epoll"] {
+        let s = Server::start(&["--threads", "1", "--event-loop", how]);
+        let (mut c, to) = (s.client(), UnixStream::connect(s.socket()).unwrap());
+        let (one, many) = ("*2\r\n$4\r\nINCR\r\n$1\r\nn\r\n".repeat(1000), 1000);
+        let mut most = 0;
+        scope(|x| {
+            x.spawn(|| {
+                let send = |b: &str| (&to).write_all(b.as_bytes()).unwrap();
+                send("CLIENT SETNAME fast\r\nCLIENT REPLY OFF\r\n");
+                (0..many).for_each(|_| send(&one));
+            });
+            until("all of them ran", || {
+                let list = c.ask(&["client", "list"]);
+                let line = list.lines().find(|l| l.contains("name=fast")).unwrap_or("").to_string();
+                let unread = line.split(' ').find_map(|w| w.strip_prefix("qbuf="));
+                most = most.max(unread.map_or(0, |n| n.parse::<usize>().unwrap()));
+                c.ask(&["get", "n"]) == (1000 * many).to_string()
+            });
+        });
+        assert!((1000..3 << 20).contains(&most), "{how}: {most} of {} bytes waited in the server", one.len() * many);
+    }
 }
 /// A limit for the output of clients counts a reply as a whole. Whoever asks for a longer one loses the connection.
 #[test]

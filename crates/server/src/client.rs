@@ -226,7 +226,9 @@ pub struct Client {
 pub struct Net {
     pub fd: i32,
     /// Bytes that are not a whole request yet, or that wait because the client is blocked.
-    pub rest: Vec<u8>,
+    pub rest: Rest,
+    /// So many of them wait for its next turn that no more are read before that.
+    pub full: bool,
     /// Size of what was read last, while its requests run.
     pub fresh: usize,
     /// Bytes `rest` needs before it is worth another look.
@@ -257,6 +259,45 @@ impl Net {
     /// Bytes that wait because the client does not take them, when there is output up to `end`.
     pub fn waits(&self, end: usize) -> usize {
         end - self.written + if self.polls_write { self.flies } else { 0 }
+    }
+}
+/// Unread bytes. Those in front go without a move of the others each time.
+#[derive(Default)]
+pub struct Rest {
+    b: Vec<u8>,
+    at: usize,
+}
+impl std::ops::Deref for Rest {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.b[self.at..]
+    }
+}
+impl Rest {
+    /// The bytes with room for more behind them.
+    pub fn room(&mut self) -> &mut Vec<u8> {
+        self.b.drain(..std::mem::take(&mut self.at));
+        &mut self.b
+    }
+    pub fn add(&mut self, b: &[u8]) {
+        if self.b.len() + b.len() > self.b.capacity() {
+            self.room();
+        }
+        self.b.extend_from_slice(b);
+    }
+    /// The first `n` are done with. The others move when that costs no more than what is done.
+    pub fn done(&mut self, n: usize) {
+        self.at += n;
+        if 2 * self.at >= self.b.len() {
+            let b = self.room();
+            if b.capacity() > 4 * b.len() + 4096 {
+                b.shrink_to(b.len());
+            }
+        }
+    }
+    /// Memory that no unread byte needs.
+    pub fn spare(&self) -> usize {
+        self.b.capacity() - self.len()
     }
 }
 /// Output that waits until the log has the changes it tells about.
@@ -488,7 +529,7 @@ impl Client {
         let (all, head) = (self.net.rest.len() + self.net.fresh, self.net.head);
         i.unread.store(all.saturating_sub(head) as u64, Relaxed);
         i.args.store(all.min(head) as u64, Relaxed);
-        i.unread_room.store((self.net.rest.capacity() - self.net.rest.len()) as u64, Relaxed);
+        i.unread_room.store(self.net.rest.spare() as u64, Relaxed);
         let queued =
             |m: &Multi| m.queue.iter().map(|q| q.args.iter().map(|a| a.len() + 24).sum::<usize>()).sum::<usize>();
         i.multi_bytes.store(self.multi.as_ref().map_or(0, |m| queued(m)) as u64, Relaxed);
