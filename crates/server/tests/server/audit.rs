@@ -129,7 +129,10 @@ fn audit_puts_long_files_aside_and_counts_a_flood_of_refusals() {
     let o = c.arg("--check-audit").arg(&old).arg(s.dir.join("audit.log")).output().unwrap();
     let t = String::from_utf8(o.stdout).unwrap();
     assert!(o.status.success() && t.starts_with("whole: line 1 to "), "{t}");
-    assert!(std::fs::read_to_string(&old).unwrap().contains(&format!(r#""event":"left-out","denied":{left},"#)));
+    // A flood that takes longer than a second has a line for each second, and the last one can be in the next file.
+    let all = std::fs::read_to_string(&old).unwrap() + &std::fs::read_to_string(s.dir.join("audit.log")).unwrap();
+    let said = all.split(r#""event":"left-out","denied":"#).skip(1).map(|l| l.split(',').next().unwrap());
+    assert_eq!(said.map(|n| n.parse::<u64>().unwrap()).sum::<u64>(), left);
 }
 #[test]
 fn audit_strict_refuses_what_would_be_missing() {

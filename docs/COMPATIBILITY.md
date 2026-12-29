@@ -196,6 +196,7 @@ Names as in the suite, with what the test expected to see.
 | `unit/client-eviction` | client evicted due to tracking redirection | a client that is gone before the next command runs. Passes on most runs |
 | | avoid client eviction when client is freed by output buffer limit | a client that is gone before the next command runs |
 | | BLMPOP + maxmemory-clients: eviction during ready-key reexec does not free the executing client | a client that is closed for its memory. None was |
+| `unit/expire` | All time-to-live(TTL) in commands are propagated as absolute timestamp in milliseconds in AOF | a log without lines that begin with `#`. About once a second there is a checksum in one. Passes on most runs |
 | `unit/dump` | RESTORE can set LRU; RESTORE can set LFU | see "Eviction" |
 | | MIGRATE timeout actually works | the other server asleep before `MIGRATE` comes, which the test does not wait for. Passes on most runs |
 | `unit/geo` | GEOSEARCH BYRADIUS and BYBOX one must exist | the text of 7.2, ours names `BYPOLYGON` too, as 9.2 does |
