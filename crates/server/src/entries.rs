@@ -42,12 +42,12 @@ pub struct Window {
 impl Window {
     /// Reads what follows a point, up to `end`, a place where a command ends. None: nothing is there yet.
     pub fn load(from: Point, end: u64) -> Result<Option<Window>, Lost> {
-        let mut size = SIZE;
+        let (mut size, name) = (SIZE, srv().config.text("change-stream"));
         while from.at < end {
             let n = (end - from.at).min(size as u64) as usize;
             let mut b = Vec::with_capacity(n);
             bytes(from.at, from.at + n as u64, &mut b)?;
-            let (w, need) = Window::cut(from, b);
+            let (w, need) = Window::cut(from, b, name.as_bytes());
             if !w.list.is_empty() || w.to.at > from.at {
                 return Ok(Some(w));
             }
@@ -60,8 +60,9 @@ impl Window {
         Ok(None)
     }
     /// Cuts bytes into commands. Those that are not whole stay outside, and the second number tells how many bytes the
-    /// first of them needs at least.
-    fn cut(from: Point, b: Vec<u8>) -> (Window, usize) {
+    /// first of them needs at least. `name` is that of the stream itself: what its groups do is no change of data, and
+    /// their readers would get news for ever.
+    fn cut(from: Point, b: Vec<u8>, name: &[u8]) -> (Window, usize) {
         const LIMITS: Limits = Limits { bulk: u32::MAX as usize, line: 64 << 10, trusted: true };
         let mut w = Window { from, to: from, b, words: vec![], list: vec![] };
         let (mut i, mut need, mut places, mut reason) = (0, 0, vec![], "");
@@ -94,6 +95,7 @@ impl Window {
                 _ if word(0).eq_ignore_ascii_case(b"multi") => open = true,
                 _ if word(0).eq_ignore_ascii_case(b"exec") => open = false,
                 _ if is_hidden(word(0)) => {}
+                _ if of_groups(word(0), word(1), word(2), name) => {}
                 _ => {
                     let first = w.words.len() as u32;
                     w.words.extend_from_slice(&places);
@@ -217,6 +219,12 @@ fn bulk(o: &mut Vec<u8>, b: &[u8]) {
 fn is_hidden(name: &[u8]) -> bool {
     ["publish", "spublish", "replconf", "script", "function"].iter().any(|n| name.eq_ignore_ascii_case(n.as_bytes()))
 }
+/// Whether a command is about groups of the change stream.
+fn of_groups(command: &[u8], a: &[u8], b: &[u8], name: &[u8]) -> bool {
+    let is = |n: &[&str]| n.iter().any(|n| command.eq_ignore_ascii_case(n.as_bytes()));
+    let key = if is(&["xgroup"]) { b } else { a };
+    is(&["xgroup", "xclaim", "xack"]) && crate::changes::pattern_of(name, key).is_some()
+}
 /// Bytes of the stream, from memory or from the files.
 fn bytes(from: u64, to: u64, b: &mut Vec<u8>) -> Result<(), Lost> {
     let sv = srv();
@@ -274,8 +282,10 @@ mod tests {
             + &command(&["SELECT", "5"])
             + &mset
             + &command(&["EXEC"])
+            + &command(&["XACK", "news", "g", "1-1"])
+            + &command(&["XGROUP", "SETID", "news:a*", "g", "1-1"])
             + &gone;
-        let (w, _) = Window::cut(from, s.clone().into_bytes());
+        let (w, _) = Window::cut(from, s.clone().into_bytes(), b"news");
         let at = |part: &str| 100 + s.find(part).unwrap() as u64;
         let (m, u) = (at(&mset), at("*2\r\n$6\r\nUNLINK"));
         let should = [
@@ -290,13 +300,13 @@ mod tests {
 
         // Wherever the bytes end, what is whole can be read, and the rest follows without a gap.
         for end in 0..s.len() {
-            let (a, need) = Window::cut(from, s.as_bytes()[..end].to_vec());
+            let (a, need) = Window::cut(from, s.as_bytes()[..end].to_vec(), b"news");
             let rest = (a.to.at - 100) as usize;
             let multi = s.find("*1\r\n$5\r\nMULTI").unwrap();
             let exec = s.find("EXEC").unwrap() + 6;
             assert!(rest <= end && !(multi + 1..exec).contains(&rest), "a part of a transaction at {end}");
             assert!(rest == end || need > 0 || rest == multi || s[rest..].starts_with(&gone));
-            let (b, _) = Window::cut(a.to, s.as_bytes()[rest..].to_vec());
+            let (b, _) = Window::cut(a.to, s.as_bytes()[rest..].to_vec(), b"news");
             let both: Vec<String> = all(&a).into_iter().chain(all(&b)).collect();
             assert_eq!(both, should, "cut at {end}");
         }
@@ -304,5 +314,6 @@ mod tests {
         assert_eq!(w.after(Id { ms: 0, seq: 0 }), 0);
         assert_eq!(w.after(Id { ms: 7, seq: m }), 1);
         assert_eq!(w.after(Id { ms: 7, seq: u }), 2);
+        assert!(!of_groups(b"XACK", b"newsletter", b"g", b"news") && !of_groups(b"SET", b"news", b"1", b"news"));
     }
 }

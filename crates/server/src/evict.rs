@@ -389,9 +389,13 @@ fn free(t: &mut Thread, (rule, timed): (Rule, bool), (want, looks): (u64, u64), 
         if !s.pick(&mut t.l, rule, timed, some, &mut p) {
             break false;
         }
-        let before = freed;
+        let (before, mut stay) = (freed, 0);
         for i in 0..p.len() {
             let (db, k) = p.key(i);
+            if !crate::changes::may_go(k.b) {
+                stay += 1;
+                continue;
+            }
             let Some(number) = s.owner(db).map(|d| d.number.load(Relaxed) as usize) else { continue };
             // A key that somebody is busy with stays.
             let gone = exec::try_locked(t, number, &k, |t, db| {
@@ -404,6 +408,10 @@ fn free(t: &mut Thread, (rule, timed): (Rule, bool), (want, looks): (u64, u64), 
             freed += gone.unwrap_or(0);
         }
         GOING.fetch_sub(left(before) - left(freed), Relaxed);
+        if stay > 0 && stay == p.len() {
+            // Perhaps nothing else is left.
+            break false;
+        }
         if p.is_empty() {
             if t.open {
                 break false;

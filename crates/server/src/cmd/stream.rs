@@ -1,7 +1,7 @@
 //! Streams and their consumer groups.
 use super::admin::{help_lines, no_sub};
 use super::{List, is};
-use crate::changes::{self, Ask, Part};
+use crate::changes::{self, Ask, Found, Part};
 use crate::client::state;
 use crate::config;
 use crate::exec::{Args, Ctx, Fail, NO_KEY, NOT_INT, Nil, Res, SYNTAX, Why, wrong_arity};
@@ -16,7 +16,14 @@ use std::sync::Arc;
 pub const LIST: List = &[
     ("xadd", xadd),
     ("xtrim", xtrim),
-    ("xlen", |c, a| c.stream(a[1], |o, s| o.count(s.map_or(0, |s| s.len())))),
+    ("xlen", |c, a| {
+        if changes::of(c, a[1]).is_some() {
+            return Err(
+                "ERR the length of the change stream is not known, XINFO STREAM tells its first and last ID".into()
+            );
+        }
+        c.stream(a[1], |o, s| o.count(s.map_or(0, |s| s.len())))
+    }),
     ("xrange", |c, a| xrange(c, a, false)),
     ("xrevrange", |c, a| xrange(c, a, true)),
     ("xread", xread),
@@ -81,6 +88,7 @@ pub const LIST: List = &[
     ("xinfo", |c, _| Err(no_sub(c.cmd))),
     ("xinfo|stream", info_stream),
     ("xinfo|groups", |c, a| {
+        let counted = changes::of(c, a[2]).is_none();
         info(c, a[2], |o, s| {
             let f = Facts::of(s);
             o.array(s.groups.len());
@@ -90,7 +98,7 @@ pub const LIST: List = &[
                 o.bulk(name);
                 named(o, "consumers", g.consumers.len());
                 named(o, "pending", g.pending.len());
-                progress(o, &f, g);
+                progress(o, &f, g, counted);
             }
             Ok(())
         })
@@ -410,6 +418,7 @@ fn options(c: &Ctx, a: Args, add: bool) -> Res<Options> {
     Ok(x)
 }
 fn xadd(c: &mut Ctx, a: Args) -> Res {
+    changes::only_read(c, a[1])?;
     let x = options(c, a, true)?;
     let f = &a[a.len().min(x.at + 1)..];
     if f.len() < 2 || f.len() % 2 == 1 {
@@ -474,6 +483,7 @@ fn send_exact(c: &mut Ctx, a: Args, trim: Option<(&Trim, Vec<u8>)>, id: Option<(
     c.send(&v);
 }
 fn xtrim(c: &mut Ctx, a: Args) -> Res {
+    changes::only_read(c, a[1])?;
     let t = options(c, a, false)?.trim.unwrap();
     let (gone, exact) = c.edit::<Arc<Stream>, _>(a[1], |_, s, e| {
         e.same = true;
@@ -512,7 +522,7 @@ fn xrange(c: &mut Ctx, a: Args, back: bool) -> Res {
         i += 2;
     }
     if let Some(pattern) = changes::of(c, a[1]).filter(|_| most != 0) {
-        changes::allowed(c, a, &pattern)?;
+        changes::allowed(c, a, a[1], &pattern)?;
         let part = if back { Part::Back(lo, hi) } else { Part::On(lo.prev().unwrap_or(lo), hi) };
         let ask = Ask { db: c.me.db as u32, pattern, part, most, all: true, wait: None };
         if let Some(f) = changes::find(c, ask)? {
@@ -551,6 +561,22 @@ struct Read<'a> {
     at: usize,
     group: Option<(&'a [u8], &'a [u8])>,
     noack: bool,
+}
+impl<'a> Read<'a> {
+    /// The only key: the change stream has a thread of its own that reads it, and other keys have none.
+    fn alone(&self) -> Res<&'a [u8]> {
+        match self.keys {
+            [k] => Ok(k),
+            _ => Err("ERR the change stream is read by itself, without other keys".into()),
+        }
+    }
+    fn most(&self) -> usize {
+        if self.count == 0 { usize::MAX } else { self.count }
+    }
+    /// So long the change stream may wait, see `Ask`.
+    fn wait(&self, c: &Ctx) -> Option<u64> {
+        self.until.map(|u| if u == 0 { 0 } else { u.saturating_sub(c.now).max(1) })
+    }
 }
 fn read_options<'a>(c: &Ctx, a: Args<'a>, grouped: bool) -> Res<Read<'a>> {
     let mut r = Read { until: None, count: 0, keys: &[], ids: &[], at: 0, group: None, noack: false };
@@ -619,12 +645,8 @@ fn close_sections(o: &mut Out, at: usize, n: usize) {
 }
 /// XREAD of the change stream, which another thread reads.
 fn xread_changes(c: &mut Ctx, a: Args, r: &Read, pattern: Option<Vec<u8>>) -> Res {
-    if r.keys.len() > 1 {
-        return Err("ERR a change stream is read by itself, without other keys".into());
-    }
-    changes::allowed(c, a, &pattern)?;
-    let most = if r.count == 0 { usize::MAX } else { r.count };
-    let wait = r.until.map(|u| if u == 0 { 0 } else { (u - c.now).max(1) });
+    changes::allowed(c, a, r.alone()?, &pattern)?;
+    let (most, wait) = (r.most(), r.wait(c));
     let db = c.me.db as u32;
     let ask = |pattern, part, most, wait| Ask { db, pattern, part, most, all: false, wait };
     let (now, last) = (changes::end(), ask(pattern.clone(), Part::Back(Id::ZERO, Id::MAX), 1, None));
@@ -645,19 +667,10 @@ fn xread_changes(c: &mut Ctx, a: Args, r: &Read, pattern: Option<Vec<u8>>) -> Re
             None => return Ok(()),
         },
         b">" => return Err(ONLY_GROUPS),
-        b => (ask(id(b)?), None),
+        b => (ask(changes::place(id(b)?)?), None),
     };
     if let Some(f) = changes::find(c, ask)? {
-        if f.ids.is_empty() {
-            c.out.nil_array();
-            return Ok(());
-        }
-        let at = c.out.at();
-        section(&mut c.out, r.keys[0], |o| {
-            o.raw(&f.b);
-            Some(f.ids.len())
-        });
-        close_sections(&mut c.out, at, 1);
+        found_section(&mut c.out, r.keys[0], &f);
     } else if let (Some(from), Some(b)) = (from, &mut c.block) {
         // Changes from now on count, however late the command runs again.
         let mut v: Vec<Vec<u8>> = a.iter().map(|b| b.to_vec()).collect();
@@ -665,6 +678,173 @@ fn xread_changes(c: &mut Ctx, a: Args, r: &Read, pattern: Option<Vec<u8>>) -> Re
         b.args = Some(v);
     }
     Ok(())
+}
+/// Entries of the change stream as the only section of a reply.
+fn found_section(o: &mut Out, key: &[u8], f: &Found) {
+    if f.ids.is_empty() {
+        return o.nil_array();
+    }
+    let at = o.at();
+    section(o, key, |o| {
+        o.raw(&f.b);
+        Some(f.ids.len())
+    });
+    close_sections(o, at, 1);
+}
+/// XREADGROUP of the change stream. Its groups are kept in a stream without entries that has the same name.
+fn read_group_changes(c: &mut Ctx, a: Args, r: &Read, pattern: Option<Vec<u8>>) -> Res {
+    let (k, (group, name)) = (r.alone()?, r.group.unwrap());
+    changes::allowed(c, a, k, &pattern)?;
+    let from = group_place(r.ids[0])?;
+    c.send_nothing();
+    let (now, most) = (c.now, r.most());
+    // The consumer is there from now on, also when nothing is there for it. The lock stays until the end, so the group
+    // does not move meanwhile.
+    let (new, part) = c.edit::<Arc<Stream>, _>(k, |_, s, e| {
+        if !s.groups.contains_key(group) {
+            e.same = true;
+            return Err(neither(k, "consumer group", group, IN_READ));
+        }
+        let g = Arc::make_mut(s).group(group).unwrap();
+        let last = g.last;
+        let (x, new) = consumer(g, name, now);
+        x.seen = now;
+        let part = match from {
+            Some(from) => {
+                Part::These(from.next().map_or(vec![], |f| x.pending.range(f..).take(most).copied().collect()))
+            }
+            None => Part::On(last, Id::MAX),
+        };
+        Ok((new.is_some(), part))
+    })??;
+    let wait = if from.is_none() { r.wait(c) } else { None };
+    let ask = Ask { db: c.me.db as u32, pattern, part, most, all: false, wait };
+    let mut read = Delivered { new, ..Delivered::default() };
+    let found = changes::find(c, ask);
+    if let Ok(Some(f)) = &found {
+        c.edit::<Arc<Stream>, _>(k, |o, s, _| {
+            let g = Arc::make_mut(s).group(group).unwrap();
+            if from.is_none() {
+                found_section(o, k, f);
+                read.take(g, None, name, &f.ids, (false, r.noack), now);
+                return;
+            }
+            let (at, mut there) = (o.at(), vec![]);
+            section(o, k, |o| {
+                // Those that nobody looked for come with the next request.
+                let mine = &g.consumers[name].pending;
+                let mut n = 0;
+                for id in f.ids.iter().filter(|id| mine.contains(id)) {
+                    let b = f.get(*id).unwrap_or_default();
+                    if b.is_empty() {
+                        no_entry(o, *id);
+                    } else {
+                        o.raw(b);
+                        there.push(*id);
+                    }
+                    n += 1;
+                }
+                Some(n)
+            });
+            close_sections(o, at, 1);
+            read.take(g, None, name, &there, (true, r.noack), now);
+        })?;
+    }
+    read.send(c, k, group, name, r.noack);
+    found.map(|_| ())
+}
+const IN_READ: &str = " in XREADGROUP with GROUP option";
+fn no_entry(o: &mut Out, id: Id) {
+    o.array(2);
+    put_id(o, id);
+    o.nil_array();
+}
+/// What XREADGROUP reads: None for new entries, else those behind this ID that the consumer has not confirmed.
+fn group_place(b: &[u8]) -> Res<Option<Id>> {
+    if matches!(b, b"$" | b"+") {
+        let what = text::lossy(b);
+        return Err(format!(
+            "ERR The {what} ID is meaningless in the context of XREADGROUP: you want to read the history of this \
+             consumer by specifying a proper ID, or use the > ID to get new messages. The {what} ID would just \
+             return an empty result set."
+        )
+        .into());
+    }
+    if b == b">" { Ok(None) } else { id(b).map(Some) }
+}
+/// What a consumer got from one stream.
+#[derive(Default)]
+struct Delivered {
+    /// The consumer is new.
+    new: bool,
+    /// Entries went to it for the first time.
+    news: bool,
+    claims: Vec<Claim>,
+    set: Option<(Id, Option<u64>)>,
+}
+impl Delivered {
+    /// Notes in the group what the consumer got: entries that it had before (`old`), or new ones.
+    fn take(
+        &mut self,
+        g: &mut Group,
+        facts: Option<&Facts>,
+        name: &[u8],
+        read: &[Id],
+        (old, noack): (bool, bool),
+        now: u64,
+    ) {
+        if old {
+            for id in read {
+                let p = g.pending.get_mut(id).unwrap();
+                (p.time, p.count) = (now, p.count + 1);
+            }
+            return;
+        }
+        let Some(last) = read.last() else { return };
+        self.news = true;
+        for id in read {
+            if let Some(facts) = facts {
+                g.read = match g.read {
+                    Some(n) if g.last >= facts.first && !facts.gaps(g.last) => Some(n + 1),
+                    old if facts.added == 0 => old,
+                    _ => facts.count_to(*id),
+                };
+            }
+            g.last = *id;
+        }
+        if noack {
+            self.set = Some((*last, g.read));
+            return;
+        }
+        let name = g.consumers.get_key_value(name).unwrap().0.clone();
+        for id in read {
+            give(g, *id, &name, now, 1);
+            self.claims.push(Claim { id: *id, p: g.pending[id].clone(), last: g.last });
+        }
+        g.consumers.get_mut(&name).unwrap().active = now;
+    }
+    /// Tells the log, the replicas and whoever listens.
+    fn send(self, c: &mut Ctx, k: &[u8], group: &[u8], name: &[u8], noack: bool) {
+        if self.new {
+            c.dirty += 1;
+            c.event(STREAM, "xgroup-createconsumer", k);
+            if noack {
+                c.send(&[b"XGROUP", b"CREATECONSUMER", k, group, name]);
+            }
+        }
+        if !self.claims.is_empty() {
+            send_claims(c, k, group, &self.claims);
+        }
+        if let Some((last, read)) = self.set {
+            send_group_id(c, k, group, last, read);
+        }
+        if self.news {
+            c.dirty += 1;
+        }
+        if self.new || self.news {
+            c.touched(c.me.db, k);
+        }
+    }
 }
 const ONLY_GROUPS: Fail = Fail(Cow::Borrowed(
     "ERR The > ID can be specified only when calling XREADGROUP using the GROUP <group> <consumer> option.",
@@ -735,38 +915,28 @@ fn xreadgroup(c: &mut Ctx, a: Args) -> Res {
     let Some((group, name)) = r.group else {
         return Err("ERR Missing GROUP option for XREADGROUP".into());
     };
+    if let Some(pattern) = r.keys.iter().find_map(|k| changes::of(c, k)) {
+        return read_group_changes(c, a, &r, pattern);
+    }
     let mut from = vec![];
     for (k, b) in r.keys.iter().zip(r.ids) {
         if !c.stream(k, |_, s| s.is_some_and(|s| s.groups.contains_key(group)))? {
-            return Err(neither(k, "consumer group", group, " in XREADGROUP with GROUP option"));
+            return Err(neither(k, "consumer group", group, IN_READ));
         }
-        let meaningless = |what: &str| -> Fail {
-            format!(
-                "ERR The {what} ID is meaningless in the context of XREADGROUP: you want to read the history of this \
-                 consumer by specifying a proper ID, or use the > ID to get new messages. The {what} ID would just \
-                 return an empty result set."
-            )
-            .into()
-        };
-        from.push(match *b {
-            b"$" => return Err(meaningless("$")),
-            b"+" => return Err(meaningless("+")),
-            b">" => None,
-            b => Some(id(b)?),
-        });
+        from.push(group_place(b)?);
     }
     c.send_nothing();
     let (at, mut n, now) = (c.out.at(), 0, c.now);
     for (k, from) in r.keys.iter().zip(&from) {
-        let mut claims = vec![];
-        let (hit, new, set, news) = c.edit::<Arc<Stream>, _>(k, |o, s, _| {
+        let mut got = Delivered::default();
+        n += c.edit::<Arc<Stream>, _>(k, |o, s, _| {
             let s = Arc::make_mut(s);
             let facts = Facts::of(s);
             let mut g = s.groups.remove(group).unwrap();
             let g_ = Arc::make_mut(&mut g);
             let last = g_.last;
             let (x, new) = consumer(g_, name, now);
-            x.seen = now;
+            (x.seen, got.new) = (now, new.is_some());
             let mut read = vec![];
             let hit = section(o, k, |o| match from {
                 // What this consumer has not confirmed yet.
@@ -778,9 +948,7 @@ fn xreadgroup(c: &mut Ctx, a: Args) -> Res {
                         if one(o, s, *id) {
                             read.push(*id);
                         } else {
-                            o.array(2);
-                            put_id(o, *id);
-                            o.nil_array();
+                            no_entry(o, *id);
                         }
                     }
                     Some(mine.len())
@@ -797,55 +965,11 @@ fn xreadgroup(c: &mut Ctx, a: Args) -> Res {
                     (!read.is_empty()).then_some(read.len())
                 }
             });
-            let mut set = None;
-            if from.is_some() {
-                for id in &read {
-                    let p = g_.pending.get_mut(id).unwrap();
-                    (p.time, p.count) = (now, p.count + 1);
-                }
-            } else if !read.is_empty() {
-                for id in &read {
-                    g_.read = match g_.read {
-                        Some(n) if g_.last >= facts.first && !facts.gaps(g_.last) => Some(n + 1),
-                        old if facts.added == 0 => old,
-                        _ => facts.count_to(*id),
-                    };
-                    g_.last = *id;
-                }
-                if r.noack {
-                    set = Some((g_.last, g_.read));
-                } else {
-                    let name = g_.consumers.get_key_value(name).unwrap().0.clone();
-                    for id in &read {
-                        give(g_, *id, &name, now, 1);
-                        claims.push(Claim { id: *id, p: g_.pending[id].clone(), last: g_.last });
-                    }
-                    g_.consumers.get_mut(&name).unwrap().active = now;
-                }
-            }
+            got.take(g_, Some(&facts), name, &read, (from.is_some(), r.noack), now);
             s.groups.insert(group.to_vec(), g);
-            (hit, new.is_some(), set, !read.is_empty())
+            hit as usize
         })?;
-        n += hit as usize;
-        if new {
-            c.dirty += 1;
-            c.event(STREAM, "xgroup-createconsumer", k);
-            if r.noack {
-                c.send(&[b"XGROUP", b"CREATECONSUMER", k, group, name]);
-            }
-        }
-        if !claims.is_empty() {
-            send_claims(c, k, group, &claims);
-        }
-        if let Some((last, read)) = set {
-            send_group_id(c, k, group, last, read);
-        }
-        if news {
-            c.dirty += 1;
-        }
-        if new || news {
-            c.touched(c.me.db, k);
-        }
+        got.send(c, k, group, name, r.noack);
     }
     if n > 0 {
         close_sections(&mut c.out, at, n);
@@ -858,6 +982,7 @@ fn xreadgroup(c: &mut Ctx, a: Args) -> Res {
 }
 
 fn xdel(c: &mut Ctx, a: Args) -> Res {
+    changes::only_read(c, a[1])?;
     let n = c.edit::<Arc<Stream>, _>(a[1], |_, s, e| -> Res<usize> {
         e.same = true;
         if !e.found {
@@ -878,6 +1003,7 @@ fn xdel(c: &mut Ctx, a: Args) -> Res {
 }
 /// XDELEX and XACKDEL: delete entries and decide what happens to those that groups still have.
 fn delete_with_groups(c: &mut Ctx, a: Args, group: Option<&[u8]>) -> Res {
+    changes::only_read(c, a[1])?;
     #[derive(PartialEq)]
     enum Refs {
         Keep,
@@ -978,6 +1104,7 @@ fn delete_with_groups(c: &mut Ctx, a: Args, group: Option<&[u8]>) -> Res {
     Ok(())
 }
 fn xsetid(c: &mut Ctx, a: Args) -> Res {
+    changes::only_read(c, a[1])?;
     let new = id(a[2])?;
     let (mut added, mut deleted, mut i) = (None, Id::ZERO, 3);
     while i < a.len() {
@@ -1070,12 +1197,21 @@ fn group_create(c: &mut Ctx, a: Args) -> Res {
     if a.len() > 8 {
         return Err(bad_sub(c, a[1]));
     }
+    let of_changes = match changes::of(c, a[2]) {
+        Some(_) => Some(changes_place(a[4])?),
+        None => None,
+    };
+    let make = make || of_changes.is_some();
     c.edit::<Arc<Stream>, _>(a[2], |_, s, e| -> Res {
         e.same = true;
         if !e.found && !make {
             return Err(NO_STREAM);
         }
-        let last = if a[4] == b"$" { s.last } else { id(a[4])? };
+        let last = match (of_changes, a[4]) {
+            (Some(id), _) => id,
+            (_, b"$") => s.last,
+            (_, b) => id(b)?,
+        };
         // A stream made for the group stays, also when there is an error later.
         if s.groups.contains_key(a[3]) {
             return Err("BUSYGROUP Consumer Group name already exists".into());
@@ -1085,24 +1221,45 @@ fn group_create(c: &mut Ctx, a: Args) -> Res {
         Ok(())
     })??;
     c.changed(STREAM, "xgroup-create", a[2]);
+    if let Some(last) = of_changes {
+        let n = read.map_or(-1, |n| n as i64).to_string();
+        c.send(&[b"XGROUP", b"CREATE", a[2], a[3], &id_text(last), b"MKSTREAM", b"ENTRIESREAD", n.as_bytes()]);
+    }
     c.out.ok();
     Ok(())
 }
+/// The place in the change stream from which a group reads.
+fn changes_place(b: &[u8]) -> Res<Id> {
+    match b {
+        b"$" | b"+" => Ok(changes::end()),
+        b"-" => Ok(Id::ZERO),
+        b => changes::place(id(b)?),
+    }
+}
 fn group_setid(c: &mut Ctx, a: Args) -> Res {
     let (_, read) = group_options(c, a, false)?;
+    let of_changes = match changes::of(c, a[2]) {
+        Some(_) => Some(changes_place(a[4])?),
+        None => None,
+    };
     edit_group(c, a[2], a[3], None, |_, f, g, e| -> Res {
         e.same = true;
-        g.last = match a[4] {
-            b"$" => f.last,
-            b"-" => Id::ZERO,
-            b"+" => Id::MAX,
-            b => id(b)?,
+        g.last = match (of_changes, a[4]) {
+            (Some(id), _) => id,
+            (_, b"$") => f.last,
+            (_, b"-") => Id::ZERO,
+            (_, b"+") => Id::MAX,
+            (_, b) => id(b)?,
         };
         g.read = read;
         e.same = false;
         Ok(())
     })??;
     c.changed(STREAM, "xgroup-setid", a[2]);
+    if let Some(last) = of_changes {
+        send_group_id(c, a[2], a[3], last, read);
+        changes::look_again();
+    }
     c.out.ok();
     Ok(())
 }
@@ -1116,6 +1273,9 @@ fn group_destroy(c: &mut Ctx, a: Args) -> Res {
     })??;
     if hit {
         c.changed(STREAM, "xgroup-destroy", a[2]);
+        if changes::of(c, a[2]).is_some() {
+            changes::look_again();
+        }
     }
     c.out.int(hit as i64);
     Ok(())
@@ -1235,7 +1395,20 @@ fn xclaim(c: &mut Ctx, a: Args) -> Res {
     }
     let time = time.filter(|t| (0..=now).contains(t)).unwrap_or(now) as u64;
     let (now, obeyed) = (now as u64, obeyed(c));
-    let mut claims = vec![];
+    let (mut claims, mut lost) = (vec![], vec![]);
+    let found = match changes::of(c, a[1]) {
+        None => None,
+        Some(pattern) => {
+            let may = |p: Option<&Pending>| p.map_or(force, |p| now.saturating_sub(p.time) >= idle);
+            let mut l: Vec<Id> = c.stream(a[1], |_, s| {
+                s.map_or(vec![], |s| ids.iter().filter(|i| may(s.groups[a[2]].pending.get(i))).copied().collect())
+            })?;
+            l.sort_unstable();
+            l.dedup();
+            let Some(f) = claimed(c, a, pattern, l)? else { return Ok(()) };
+            Some(f)
+        }
+    };
     let (new, moved) = c.edit::<Arc<Stream>, _>(a[1], |o, s, _| {
         let s = Arc::make_mut(s);
         let mut g = s.groups.remove(a[2]).unwrap();
@@ -1248,9 +1421,21 @@ fn xclaim(c: &mut Ctx, a: Args) -> Res {
         let (at, mut n) = (o.at(), 0);
         for id in ids {
             let old = g_.pending.get(&id).cloned();
-            if !s.has(id) {
+            let there = match &found {
+                // Nobody looked for one that somebody else had until now.
+                Some(f) => match f.get(id) {
+                    Some(b) => !b.is_empty(),
+                    None => continue,
+                },
+                // Groups of the change stream have no entries beside them.
+                None => s.has(id) || obeyed && s.added == 0 && old.is_some(),
+            };
+            if !there {
                 if let Some(p) = old {
-                    claims.push(Claim { id, p, last: g_.last });
+                    match found {
+                        Some(_) => lost.push(id),
+                        None => claims.push(Claim { id, p, last: g_.last }),
+                    }
                     ack(g_, id);
                     continue;
                 }
@@ -1267,10 +1452,10 @@ fn xclaim(c: &mut Ctx, a: Args) -> Res {
             let count = tries.filter(|n| *n >= 0).map_or(count + !only_id as u64, |n| n as u64);
             give(g_, id, &me, time, count);
             g_.consumers.get_mut(&me).unwrap().active = now;
-            if only_id {
-                put_id(o, id);
-            } else {
-                one(o, s, id);
+            match &found {
+                _ if only_id => put_id(o, id),
+                Some(f) => o.raw(f.get(id).unwrap_or_default()),
+                None => drop(one(o, s, id)),
             }
             n += 1;
             claims.push(Claim { id, p: g_.pending[&id].clone(), last: g_.last });
@@ -1279,7 +1464,7 @@ fn xclaim(c: &mut Ctx, a: Args) -> Res {
         s.groups.insert(a[2].to_vec(), g);
         (new.is_some(), moved)
     })?;
-    after_claims(c, a, new, &claims);
+    after_claims(c, a, new, &claims, &lost);
     if moved && claims.is_empty() {
         let (last, read) = c.stream(a[1], |_, s| s.map(|s| (s.groups[a[2]].last, s.groups[a[2]].read)))?.unwrap();
         send_group_id(c, a[1], a[2], last, read);
@@ -1288,13 +1473,26 @@ fn xclaim(c: &mut Ctx, a: Args) -> Res {
     }
     Ok(())
 }
-fn after_claims(c: &mut Ctx, a: Args, new: bool, claims: &[Claim]) {
+/// Finds entries of the change stream that a consumer wants to have. None: the client waits for them.
+fn claimed(c: &mut Ctx, a: Args, pattern: Option<Vec<u8>>, l: Vec<Id>) -> Res<Option<Arc<Found>>> {
+    changes::allowed(c, a, a[1], &pattern)?;
+    let ask = Ask { db: c.me.db as u32, pattern, part: Part::These(l), most: usize::MAX, all: false, wait: None };
+    changes::find(c, ask)
+}
+/// `lost`: entries of the change stream that are gone. A replica cannot see that by itself.
+fn after_claims(c: &mut Ctx, a: Args, new: bool, claims: &[Claim], lost: &[Id]) {
     send_claims(c, a[1], a[2], claims);
-    c.dirty += new as u64 + claims.len() as u64;
+    if !lost.is_empty() {
+        let l: Vec<Vec<u8>> = lost.iter().map(|i| id_text(*i)).collect();
+        let mut v: Vec<&[u8]> = vec![b"XACK", a[1], a[2]];
+        v.extend(l.iter().map(|i| &i[..]));
+        c.send(&v);
+    }
+    c.dirty += new as u64 + claims.len() as u64 + lost.len() as u64;
     if new {
         c.event(STREAM, "xgroup-createconsumer", a[1]);
     }
-    if new || !claims.is_empty() {
+    if new || !claims.is_empty() || !lost.is_empty() {
         c.touched(c.me.db, a[1]);
     }
 }
@@ -1318,7 +1516,20 @@ fn xautoclaim(c: &mut Ctx, a: Args) -> Res {
         return Err(neither(a[1], "consumer group", a[2], ""));
     }
     let now = c.now;
-    let mut claims = vec![];
+    let (mut claims, mut lost) = (vec![], vec![]);
+    // It looks at ten times as many entries as it may claim, so that it always ends soon.
+    let looks = count.saturating_mul(10);
+    let found = match changes::of(c, a[1]) {
+        None => None,
+        Some(pattern) => {
+            let l = c.stream(a[1], |_, s| {
+                let old = s.unwrap().groups[a[2]].pending.range(from..).take(looks);
+                old.filter(|(_, p)| now.saturating_sub(p.time) >= idle).take(count).map(|x| *x.0).collect()
+            })?;
+            let Some(f) = claimed(c, a, pattern, l)? else { return Ok(()) };
+            Some(f)
+        }
+    };
     let new = c.edit::<Arc<Stream>, _>(a[1], |o, s, _| {
         let s = Arc::make_mut(s);
         let mut g = s.groups.remove(a[2]).unwrap();
@@ -1328,31 +1539,47 @@ fn xautoclaim(c: &mut Ctx, a: Args) -> Res {
         let me = g_.consumers.get_key_value(a[3]).unwrap().0.clone();
         o.array(3);
         let (at, mut n, mut left) = (o.at(), 0, count);
-        // It looks at ten times as many entries as it may claim, so that it always ends soon.
-        let seen: Vec<Id> = g_.pending.range(from..).take(count.saturating_mul(10)).map(|x| *x.0).collect();
+        let seen: Vec<Id> = g_.pending.range(from..).take(looks).map(|x| *x.0).collect();
         let (mut end, mut deleted) = (from, vec![]);
         for id in seen {
             if left == 0 {
                 break;
             }
-            end = id.next().unwrap_or(Id::MAX);
             let p = g_.pending[&id].clone();
-            if !s.has(id) {
-                claims.push(Claim { id, p, last: g_.last });
+            let early = now.saturating_sub(p.time) < idle;
+            let there = match &found {
+                None => s.has(id),
+                Some(_) if early => true,
+                Some(f) => match f.get(id) {
+                    Some(b) => !b.is_empty(),
+                    // Nobody looked for what comes now: there was no room, or its time was not over yet.
+                    None if f.ids.last() < Some(&id) => break,
+                    None => {
+                        end = id.next().unwrap_or(Id::MAX);
+                        continue;
+                    }
+                },
+            };
+            end = id.next().unwrap_or(Id::MAX);
+            if !there {
+                match found {
+                    Some(_) => lost.push(id),
+                    None => claims.push(Claim { id, p, last: g_.last }),
+                }
                 ack(g_, id);
                 deleted.push(id);
                 left -= 1;
                 continue;
             }
-            if now.saturating_sub(p.time) < idle {
+            if early {
                 continue;
             }
             give(g_, id, &me, now, p.count + !only_id as u64);
             g_.consumers.get_mut(&me).unwrap().active = now;
-            if only_id {
-                put_id(o, id);
-            } else {
-                one(o, s, id);
+            match &found {
+                _ if only_id => put_id(o, id),
+                Some(f) => o.raw(f.get(id).unwrap_or_default()),
+                None => drop(one(o, s, id)),
             }
             n += 1;
             left -= 1;
@@ -1366,12 +1593,14 @@ fn xautoclaim(c: &mut Ctx, a: Args) -> Res {
         s.groups.insert(a[2].to_vec(), g);
         new.is_some()
     })?;
-    after_claims(c, a, new, &claims);
+    after_claims(c, a, new, &claims, &lost);
     Ok(())
 }
 
 fn info(c: &mut Ctx, key: &[u8], f: impl FnOnce(&mut Out, &Stream) -> Res) -> Res {
-    c.stream(key, |o, s| f(o, s.ok_or(NO_KEY)?))?
+    // The change stream is there also when it has no groups.
+    let none = changes::of(c, key).map(|_| Stream::default());
+    c.stream(key, |o, s| f(o, s.or(none.as_ref()).ok_or(NO_KEY)?))?
 }
 fn named(o: &mut Out, name: &str, n: usize) {
     o.text(name);
@@ -1384,13 +1613,13 @@ fn or_nil(o: &mut Out, n: Option<i64>) {
     }
 }
 /// How far a group is.
-fn progress(o: &mut Out, f: &Facts, g: &Group) {
+fn progress(o: &mut Out, f: &Facts, g: &Group, counted: bool) {
     o.text("last-delivered-id");
     put_id(o, g.last);
     o.text("entries-read");
     or_nil(o, g.read.map(|n| n as i64));
     o.text("lag");
-    or_nil(o, f.lag(g));
+    or_nil(o, f.lag(g).filter(|_| counted));
 }
 fn info_stream(c: &mut Ctx, a: Args) -> Res {
     let (full, mut most) = (a.len() > 3, 10);
@@ -1404,8 +1633,44 @@ fn info_stream(c: &mut Ctx, a: Args) -> Res {
         }
     }
     let most = if most == 0 { usize::MAX } else { most };
+    let mut ends = None;
+    if let Some(pattern) = changes::of(c, a[2]) {
+        changes::allowed(c, a, a[2], &pattern)?;
+        let ask = |part, most| Ask { db: c.me.db as u32, pattern: pattern.clone(), part, most, all: false, wait: None };
+        let first = ask(Part::On(Id::ZERO, Id::MAX), if full { most } else { 1 });
+        let last = ask(Part::Back(Id::ZERO, Id::MAX), 1);
+        let Some(first) = changes::find(c, first)? else { return Ok(()) };
+        let Some(last) = changes::find(c, last)? else { return Ok(()) };
+        ends = Some((first, last));
+    }
+    let counted = ends.is_none();
     info(c, a[2], |o, s| {
         let f = Facts::of(s);
+        if let Some((first, last)) = &ends {
+            // What nobody counts is left out. Many clients expect a number there, so nil would be an error for them.
+            o.map(if full { 5 } else { 6 });
+            for (name, id) in [
+                ("last-generated-id", changes::end()),
+                ("max-deleted-entry-id", Id::ZERO),
+                ("recorded-first-entry-id", first.ids.first().copied().unwrap_or_default()),
+            ] {
+                o.text(name);
+                put_id(o, id);
+            }
+            if !full {
+                named(o, "groups", s.groups.len());
+                for (name, f) in [("first-entry", first), ("last-entry", last)] {
+                    o.text(name);
+                    if f.ids.is_empty() { o.nil() } else { o.raw(&f.b) }
+                }
+                return Ok(());
+            }
+            o.text("entries");
+            o.array(first.ids.len());
+            o.raw(&first.b);
+            groups_in_full(o, s, &f, most, counted);
+            return Ok(());
+        }
         let pieces = s.pieces();
         o.map(if full { 9 } else { 10 });
         named(o, "length", s.len());
@@ -1446,47 +1711,51 @@ fn info_stream(c: &mut Ctx, a: Args) -> Res {
             n < most
         });
         o.close(at, |o| o.array(n));
-        o.text("groups");
-        o.array(s.groups.len());
-        for (name, g) in &s.groups {
-            o.map(7);
+        groups_in_full(o, s, &f, most, counted);
+        Ok(())
+    })
+}
+/// All groups with what waits in them, at most `most` entries each.
+fn groups_in_full(o: &mut Out, s: &Stream, f: &Facts, most: usize, counted: bool) {
+    o.text("groups");
+    o.array(s.groups.len());
+    for (name, g) in &s.groups {
+        o.map(7);
+        o.text("name");
+        o.bulk(name);
+        progress(o, f, g, counted);
+        named(o, "pel-count", g.pending.len());
+        o.text("pending");
+        o.array(g.pending.len().min(most));
+        for (id, p) in g.pending.iter().take(most) {
+            o.array(4);
+            put_id(o, *id);
+            o.bulk(&p.consumer);
+            o.int(p.time as i64);
+            o.int(p.count as i64);
+        }
+        o.text("consumers");
+        o.array(g.consumers.len());
+        for (name, x) in &g.consumers {
+            o.map(5);
             o.text("name");
             o.bulk(name);
-            progress(o, &f, g);
-            named(o, "pel-count", g.pending.len());
+            o.text("seen-time");
+            o.int(x.seen as i64);
+            o.text("active-time");
+            o.int(if x.active == 0 { -1 } else { x.active as i64 });
+            named(o, "pel-count", x.pending.len());
             o.text("pending");
-            o.array(g.pending.len().min(most));
-            for (id, p) in g.pending.iter().take(most) {
-                o.array(4);
+            o.array(x.pending.len().min(most));
+            for id in x.pending.iter().take(most) {
+                let p = &g.pending[id];
+                o.array(3);
                 put_id(o, *id);
-                o.bulk(&p.consumer);
                 o.int(p.time as i64);
                 o.int(p.count as i64);
             }
-            o.text("consumers");
-            o.array(g.consumers.len());
-            for (name, x) in &g.consumers {
-                o.map(5);
-                o.text("name");
-                o.bulk(name);
-                o.text("seen-time");
-                o.int(x.seen as i64);
-                o.text("active-time");
-                o.int(if x.active == 0 { -1 } else { x.active as i64 });
-                named(o, "pel-count", x.pending.len());
-                o.text("pending");
-                o.array(x.pending.len().min(most));
-                for id in x.pending.iter().take(most) {
-                    let p = &g.pending[id];
-                    o.array(3);
-                    put_id(o, *id);
-                    o.int(p.time as i64);
-                    o.int(p.count as i64);
-                }
-            }
         }
-        Ok(())
-    })
+    }
 }
 
 #[cfg(test)]

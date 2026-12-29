@@ -1,16 +1,17 @@
 //! Change Stream: what changes in a database, as a stream that clients read like any other. It is the stream that the log
 //! and the replicas get, so nothing is written twice: marks in it say the time, and files of the log that a newer base
 //! replaced stay for readers, see `history.rs`.
-use crate::entries::{Lost, Window};
+use crate::entries::{Entry, Lost, Window};
 use crate::exec::{self, Ctx, Fail, Nil, Res, Thread, Why};
 use crate::feed::{Bell, Point};
 use crate::interest::Waiter;
 use crate::server::{helper, srv};
 use crate::{clock, config, feed, memory, repl};
+use densor_store::record::Kind;
 use densor_store::stream::Id;
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
@@ -95,6 +96,8 @@ pub fn adjust(t: &Thread) {
     if !on {
         sv.log.clean();
     }
+    // Whoever waits may have asked for a name that is gone.
+    look_again();
 }
 
 // ---- readers
@@ -119,12 +122,24 @@ pub struct Ask {
     /// When there is nothing, so many milliseconds may pass until something comes. 0: any number.
     pub wait: Option<u64>,
 }
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Part {
     /// Behind the first ID, up to the second one.
     On(Id, Id),
     /// Back from the second ID to the first one.
     Back(Id, Id),
+    /// Those with these IDs, which are in order.
+    These(Vec<Id>),
+}
+impl Ask {
+    fn takes(&self, e: &Entry) -> bool {
+        (e.db == self.db || e.db == feed::UNKNOWN) && self.pattern.as_ref().is_none_or(|p| e.fits(p))
+    }
+    /// Whether the answer to this one is good for `new`. Which entries somebody wants to have can depend on the time. A
+    /// command looks at those that were searched for then.
+    fn answers(&self, new: &Ask) -> bool {
+        matches!((&self.part, &new.part), (Part::These(_), Part::These(_))) || self == new
+    }
 }
 /// Entries as clients get them, in the order that was asked for.
 #[derive(Default)]
@@ -134,12 +149,21 @@ pub struct Found {
     /// Where each of them ends.
     pub ends: Vec<usize>,
 }
+impl Found {
+    /// The entry with this ID, after a search for `These`. Empty: it is gone. None: nobody looked for it.
+    pub fn get(&self, id: Id) -> Option<&[u8]> {
+        let i = self.ids.binary_search(&id).ok()?;
+        Some(&self.b[if i == 0 { 0 } else { self.ends[i - 1] }..self.ends[i]])
+    }
+}
 type Answer = Res<Arc<Found>>;
 /// The questions of a command that runs on the thread for readers, with the answers so far.
 #[derive(Default)]
 struct Turn {
     asks: Vec<(Ask, Option<Answer>)>,
     next: usize,
+    /// The key does not stand for the stream any more.
+    off: bool,
 }
 thread_local! {
     static TURN: RefCell<Option<Turn>> = const { RefCell::new(None) };
@@ -148,21 +172,68 @@ thread_local! {
 /// those that fit the pattern.
 pub fn of(c: &Ctx, key: &[u8]) -> Option<Option<Vec<u8>>> {
     let sv = srv();
-    if !sv.feed.wanted(feed::STREAM) || c.me.flags & crate::client::state::PRIMARY != 0 || c.at == 0 {
-        return None;
-    }
-    let name = sv.config.text("change-stream");
-    match key.strip_prefix(name.as_bytes())? {
+    let is = if !sv.feed.wanted(feed::STREAM) || c.me.flags & crate::client::state::PRIMARY != 0 || c.at == 0 {
+        None
+    } else {
+        pattern_of(sv.config.text("change-stream").as_bytes(), key).map(|p| p.map(|p| p.to_vec()))
+    };
+    // Whoever waits for entries hears that they do not come any more.
+    is.or_else(|| TURN.with_borrow_mut(|t| t.as_mut().map(|t| t.off = true)).map(|_| None))
+}
+/// What a key says behind the name of the stream. None: it does not mean the stream.
+pub fn pattern_of<'a>(name: &[u8], key: &'a [u8]) -> Option<Option<&'a [u8]>> {
+    match key.strip_prefix(name).filter(|_| !name.is_empty())? {
         [] => Some(None),
-        [b':', pattern @ ..] => Some(Some(pattern.to_vec())),
+        [b':', pattern @ ..] => Some(Some(pattern)),
         _ => None,
     }
 }
-/// Who asks for some keys sees their names, so a user with a limit on keys may only ask for all that NAME stands for.
-pub fn allowed(c: &Ctx, a: exec::Args, pattern: &Option<Vec<u8>>) -> Res {
-    match pattern.is_none() || c.me.user.reads_all_keys(c.cmd, a, c.me.db) {
+/// Whether the server removes this key when memory is full. The groups of the stream stay: without them their consumers
+/// would begin anew and miss what came in between.
+pub fn may_go(key: &[u8]) -> bool {
+    let sv = srv();
+    !sv.feed.wanted(feed::STREAM) || pattern_of(sv.config.text("change-stream").as_bytes(), key).is_none()
+}
+/// Refuses commands that change entries.
+pub fn only_read(c: &Ctx, key: &[u8]) -> Res {
+    match of(c, key) {
+        None => Ok(()),
+        Some(_) => Err("ERR the change stream is written by the server itself, clients can only read it".into()),
+    }
+}
+/// The place that somebody wants to go on from. With a time that is far ahead nothing would come until then.
+pub fn place(id: Id) -> Res<Id> {
+    match id.ms > clock::now_ms().max(srv().feed.times.last()) + 60_000 {
+        true => Err("ERR this ID is more than a minute ahead of the time of the server".into()),
+        false => Ok(id),
+    }
+}
+/// The name that the setting gives must not be that of other data. The groups of the stream may be there already.
+pub fn is_free(t: &mut Thread) -> Result<(), String> {
+    let (sv, name) = (srv(), srv().config.text("change-stream"));
+    let k = sv.store.key(name.as_bytes());
+    for n in (0..sv.store.dbs()).filter(|n| !name.is_empty() && sv.store.db_if(*n).is_some()) {
+        let now = t.now;
+        let free = exec::locked(t, n, &k, |_, db| match db.head(&sv.store, &k, now, true).map(|r| r.kind()) {
+            None => true,
+            Some(Kind::Stream) => db.read(&sv.store, &k, now, true, |v| match v {
+                Some((densor_store::value::View::Stream(s), _)) => s.len() == 0,
+                _ => true,
+            }),
+            _ => false,
+        });
+        if !free {
+            return Err(format!("database {n} has other data in the key '{name}'"));
+        }
+    }
+    Ok(())
+}
+/// Whoever may read NAME sees all changes. Who asks for `NAME:PATTERN` needs a right for all that the pattern can mean:
+/// `~NAME:a?` allows to read the key `NAME:a*`, but not all keys that begin with an `a`.
+pub fn allowed(c: &Ctx, a: exec::Args, key: &[u8], pattern: &Option<Vec<u8>>) -> Res {
+    match pattern.is_none() || c.me.user.reads_all_like(c.cmd, a, c.me.db, key) {
         true => Ok(()),
-        false => Err("NOPERM a part of the change stream needs a user who may read all keys".into()),
+        false => Err("NOPERM this user may not read all keys that fit the pattern".into()),
     }
 }
 /// The ID that everything from now on comes behind.
@@ -173,12 +244,18 @@ pub fn end() -> Id {
 /// Finds entries for a command. None: the client has to wait, and the command runs again when they are there. It asks
 /// the same then.
 pub fn find(c: &mut Ctx, ask: Ask) -> Res<Option<Arc<Found>>> {
+    if matches!(&ask.part, Part::These(l) if l.is_empty()) {
+        return Ok(Some(Arc::default()));
+    }
     let known = TURN.with_borrow_mut(|t| {
         let t = t.as_mut()?;
+        if t.off {
+            return Some(Some(Err("ERR the change stream was turned off".into())));
+        }
         let i = t.next;
         t.next += 1;
         if let Some((a, Some(r))) = t.asks.get(i)
-            && *a == ask
+            && a.answers(&ask)
         {
             return Some(Some(r.clone()));
         }
@@ -199,6 +276,13 @@ static NEW: Mutex<Vec<Arc<Waiter>>> = Mutex::new(vec![]);
 static BELL: Bell = Bell::new();
 /// Somebody waits for what comes next.
 static WAITS: AtomicBool = AtomicBool::new(false);
+/// How often something else changed that those who wait have to know.
+static NEWS: AtomicU64 = AtomicU64::new(0);
+/// All who wait run their commands again.
+pub fn look_again() {
+    NEWS.fetch_add(1, SeqCst);
+    BELL.ring();
+}
 /// A client waits for its entries.
 pub fn begin(w: &Arc<Waiter>) {
     static ONE: Once = Once::new();
@@ -225,6 +309,8 @@ fn work() {
     crate::crash::enter();
     loop {
         jobs.extend(NEW.lock().unwrap().drain(..).map(Job::new));
+        let news = NEWS.load(SeqCst);
+        jobs.iter_mut().for_each(|j| j.hear(news));
         let (limit_now, mut more) = (limit(), false);
         jobs.retain_mut(|j| match j.go(&mut t, &mut near, limit_now) {
             Go::Done => false,
@@ -246,7 +332,9 @@ fn work() {
         WAITS.store(!idle, SeqCst);
         // A place that a group or the disk confirms rings no bell.
         let most = Duration::from_millis(if idle { 3_600_000 } else { left.clamp(1, 50) });
-        BELL.sleep(most, || !NEW.lock().unwrap().is_empty() || !idle && limit() > limit_now);
+        BELL.sleep(most, || {
+            !NEW.lock().unwrap().is_empty() || !idle && (limit() > limit_now || NEWS.load(SeqCst) != news)
+        });
     }
 }
 enum Go {
@@ -260,10 +348,17 @@ struct Job {
     since: u64,
     asks: Vec<(Ask, Option<Answer>)>,
     search: Option<Search>,
+    news: u64,
 }
 impl Job {
     fn new(w: Arc<Waiter>) -> Job {
-        Job { w, since: clock::mono_ms(), asks: vec![], search: None }
+        Job { w, since: clock::mono_ms(), asks: vec![], search: None, news: NEWS.load(SeqCst) }
+    }
+    fn hear(&mut self, news: u64) {
+        if std::mem::replace(&mut self.news, news) != news {
+            self.asks.clear();
+            self.search = None;
+        }
     }
     /// When it stops to wait.
     fn until(&self) -> Option<u64> {
@@ -282,7 +377,7 @@ impl Job {
                 if !self.w.take() {
                     return Go::Done;
                 }
-                TURN.set(Some(Turn { asks: std::mem::take(&mut self.asks), next: 0 }));
+                TURN.set(Some(Turn { asks: std::mem::take(&mut self.asks), next: 0, off: false }));
                 let done = exec::serve_here(t, &self.w);
                 self.asks = TURN.take().map_or(vec![], |t| t.asks);
                 if done {
@@ -319,10 +414,11 @@ impl Near {
             return Ok(Some(w));
         }
         let Some(w) = Window::load(from, limit)?.map(Arc::new) else { return Ok(None) };
-        if self.0.len() == WINDOWS {
+        self.0.push_back(w.clone());
+        // One command alone can be longer than all the room for them.
+        while self.0.len() > 1 && (self.0.len() > WINDOWS || self.0.iter().map(|w| w.bytes()).sum::<usize>() > HARD) {
             self.0.pop_front();
         }
-        self.0.push_back(w.clone());
         Ok(Some(w))
     }
 }
@@ -348,9 +444,10 @@ impl Search {
         Search { at: None, before, part: vec![], found: Found::default() }
     }
     fn step(&mut self, ask: &Ask, near: &mut Near, limit: u64) -> Res<Next> {
-        let (from, to, back) = match ask.part {
-            Part::On(from, to) => (from, to, false),
-            Part::Back(from, _) => (from.prev().unwrap_or(from), self.before, true),
+        let (from, to, back) = match &ask.part {
+            Part::On(from, to) => (*from, *to, false),
+            Part::Back(from, _) => (from.prev().unwrap_or(*from), self.before, true),
+            Part::These(ids) => return self.these(ask, ids, near, limit),
         };
         let place = |p: &Point| Id { ms: p.ms, seq: p.at };
         let at = match self.at {
@@ -379,8 +476,7 @@ impl Search {
         for i in w.after(from)..w.len() {
             w.entries(i, |e| {
                 past |= if back { e.id >= to } else { e.id > to };
-                let fits = (e.db == ask.db || e.db == feed::UNKNOWN) && ask.pattern.as_ref().is_none_or(|p| e.fits(p));
-                if past || full || e.id <= from || !fits {
+                if past || full || e.id <= from || !ask.takes(e) {
                     return;
                 }
                 if back {
@@ -408,6 +504,43 @@ impl Search {
             _ if past || full => Ok(Next::Done),
             _ => Ok(Next::More),
         }
+    }
+    /// Looks for the next ones of a list. Those that are gone get an entry without bytes.
+    fn these(&mut self, ask: &Ask, ids: &[Id], near: &mut Near, limit: u64) -> Res<Next> {
+        let left = &ids[self.found.ids.len()..];
+        let Some(first) = left.first() else { return Ok(Next::Done) };
+        let w = match self.at.map_or_else(|| begin_at(*first, false), |p| Ok(Some(p))) {
+            Ok(Some(p)) => match near.get(p, limit) {
+                Err(Lost::Failed(e)) => return Err(Fail(format!("ERR the change stream cannot be read: {e}").into())),
+                w => w.ok().flatten(),
+            },
+            Ok(None) => {
+                std::thread::sleep(Duration::from_millis(1));
+                return Ok(Next::More);
+            }
+            Err(_) => None,
+        };
+        let end = w.as_ref().map_or(Id::ZERO, |w| Id { ms: w.to.ms, seq: w.to.at });
+        // The next window can have it.
+        self.at = w.as_ref().filter(|_| *first >= end).map(|w| w.to);
+        if self.at.is_some() {
+            return Ok(Next::More);
+        }
+        for (n, id) in left.iter().enumerate().take_while(|(n, id)| *n == 0 || **id < end) {
+            if n > 0 && self.found.b.len() >= ROOM {
+                break;
+            }
+            if let Some(w) = w.as_ref().filter(|w| w.len() > 0) {
+                w.entries(w.after(*id), |e| {
+                    if e.id == *id && ask.takes(e) {
+                        e.write(&mut self.found.b);
+                    }
+                });
+            }
+            self.found.ids.push(*id);
+            self.found.ends.push(self.found.b.len());
+        }
+        Ok(if self.found.b.len() >= ROOM { Next::Done } else { Next::More })
     }
     /// Backwards: a section is read to its end. Its entries go out, the last one first, and the section before it is next.
     fn turn_round(&mut self, ask: &Ask, from: Id) -> Res<Next> {

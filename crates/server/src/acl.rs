@@ -104,6 +104,14 @@ impl Pattern {
             Shape::Any => text::glob(&self.text, name, false),
         }
     }
+    /// Whether it fits every name that another pattern fits. It may say no when that is hard to tell.
+    fn covers(&self, other: &[u8]) -> bool {
+        let word = other.iter().position(|c| b"*?[\\".contains(c)).unwrap_or(other.len());
+        match self.shape {
+            Shape::Start => other[..word].starts_with(&self.text[..self.text.len() - 1]),
+            _ => self.text == other || word == other.len() && self.fits(other),
+        }
+    }
     fn show(&self, o: &mut Vec<u8>) {
         o.extend_from_slice(match self.rights {
             READS => b"%R~",
@@ -662,7 +670,11 @@ impl User {
     }
     /// Whether a set of rules that allows this request may read every key as well.
     pub fn reads_all_keys(&self, cmd: &Command, a: Args, db: usize) -> bool {
-        let every = |r: &Rules| r.all_keys || r.keys.iter().any(|k| k.rights & READS != 0 && k.text == b"*");
+        self.reads_all_like(cmd, a, db, b"*")
+    }
+    /// The same for every key that fits a pattern.
+    pub fn reads_all_like(&self, cmd: &Command, a: Args, db: usize, pattern: &[u8]) -> bool {
+        let every = |r: &Rules| r.all_keys || r.keys.iter().any(|k| k.rights & READS != 0 && k.covers(pattern));
         self.may_all || self.rules().any(|r| every(r) && r.check(cmd, a, db, &mut None).is_ok())
     }
     /// The rules, in the words that make them.

@@ -74,7 +74,7 @@ fn read(c: &mut Client, words: &[&str]) -> Vec<String> {
 }
 #[test]
 fn changes_are_read_as_a_stream() {
-    let mut s = Server::start(&["--change-stream", "changes"]);
+    let s = Server::start(&["--change-stream", "changes"]);
     let mut c = s.client();
     assert_eq!(c.ask(&["set", "a:1", "x"]), "OK");
     assert_eq!(c.ask(&["mset", "a:2", "y", "b:1", "z"]), "OK");
@@ -133,4 +133,171 @@ fn readers_go_on_after_a_restart() {
     assert_eq!(c.ask(&["set", "new", "1"]), "OK");
     let after = read(&mut c, &["xread", "streams", "changes", &id]);
     assert_eq!((after.len(), after.last().unwrap().as_str()), (300, "set key new arg1 1"));
+}
+/// Entries that an answer has, as pairs of an ID and what it says.
+fn entries(text: &str) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = vec![];
+    for w in text.split(' ').filter(|w| !w.is_empty()) {
+        match w.split_once('-') {
+            Some((a, b)) if a.len() == 13 && !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit()) => {
+                v.push((w.into(), String::new()))
+            }
+            _ => {
+                if let Some((_, s)) = v.last_mut() {
+                    *s += if s.is_empty() { "" } else { " " };
+                    *s += w;
+                }
+            }
+        }
+    }
+    v
+}
+/// Consumers share the changes, confirm them, take over what another one left, and all of it survives a restart.
+#[test]
+fn groups_share_the_changes() {
+    let mut s = Server::start(&["--appendonly", "yes", "--appendfsync", "always", "--change-stream", "changes"]);
+    let mut c = s.client();
+    c.ask(&["set", "before", "1"]);
+    // Nobody has to make the stream first.
+    assert_eq!(c.ask(&["xinfo", "groups", "changes"]), "");
+    assert_eq!(c.ask(&["xgroup", "create", "changes", "g", "$"]), "OK");
+    assert_eq!(c.ask(&["xgroup", "create", "changes:b*", "only", "0"]), "OK");
+    assert!(c.ask(&["xgroup", "create", "changes", "g", "$"]).starts_with("BUSYGROUP"));
+    for i in 1..=6 {
+        c.ask(&["set", &format!("k{i}"), &i.to_string()]);
+    }
+    let read = |c: &mut Client, who: &str, n: &str, id: &str| {
+        entries(&c.ask(&["xreadgroup", "group", "g", who, "count", n, "streams", "changes", id]))
+    };
+    let (a, b) = (read(&mut c, "a", "2", ">"), read(&mut c, "b", "2", ">"));
+    let said = |l: &[(String, String)]| l.iter().map(|x| x.1.clone()).collect::<Vec<_>>();
+    assert_eq!(said(&a), ["command set key k1 arg1 1", "command set key k2 arg1 2"]);
+    assert_eq!(said(&b), ["command set key k3 arg1 3", "command set key k4 arg1 4"]);
+    // What a consumer has not confirmed it can read again.
+    assert_eq!(read(&mut c, "a", "10", "0"), a);
+    assert_eq!(c.ask(&["xack", "changes", "g", &a[0].0]), "1");
+    assert_eq!(read(&mut c, "a", "10", "0"), a[1..]);
+    assert!(c.ask(&["xpending", "changes", "g"]).starts_with(&format!("3 {} {}", a[1].0, b[1].0)));
+    // Another one takes it over, by name or because it waited for too long.
+    assert_eq!(entries(&c.ask(&["xclaim", "changes", "g", "b", "0", &a[1].0])), a[1..]);
+    assert_eq!(c.ask(&["xclaim", "changes", "g", "a", "3600000", &a[1].0]), "");
+    let all = c.ask(&["xautoclaim", "changes", "g", "d", "0", "-", "count", "2"]);
+    assert!(all.starts_with(&b[1].0), "the next one to look at comes first: {all}");
+    assert_eq!(said(&entries(&all))[1..], [a[1].1.clone(), b[0].1.clone()]);
+    assert_eq!(c.ask(&["xautoclaim", "changes", "g", "d", "0", &b[1].0, "justid"]).trim(), format!("0-0 {}", b[1].0));
+    // A part of the stream has groups of its own.
+    let only = ["xreadgroup", "group", "only", "x", "noack", "streams", "changes:b*", ">"];
+    assert_eq!(said(&entries(&c.ask(&only))), ["command set key before arg1 1"]);
+    assert_eq!(c.ask(&only), "(nil)");
+
+    // The groups come back with the log, and with a snapshot under it.
+    let pending = |c: &mut Client| {
+        let l = c.ask(&["xpending", "changes", "g", "-", "+", "10"]);
+        l.split(' ').enumerate().filter(|(i, _)| i % 4 != 2).map(|x| x.1.to_string()).collect::<Vec<_>>()
+    };
+    let was = pending(&mut c);
+    assert_eq!(was.len(), 9, "{was:?}");
+    for round in 0..2 {
+        s.crash();
+        c = s.client();
+        assert_eq!(pending(&mut c), was, "round {round}");
+        until("the older files are known", || c.ask(&["xrange", "changes", "-", "+", "count", "1"]).contains("before"));
+        rewrite(&s);
+    }
+    assert_eq!(said(&read(&mut c, "d", "10", "0")), ["command set key k2 arg1 2", &b[0].1, &b[1].1]);
+    assert_eq!(said(&read(&mut c, "a", "10", ">")), ["command set key k5 arg1 5", "command set key k6 arg1 6"]);
+    // What groups do is no change of data, or their readers would have work for ever.
+    assert_eq!(c.ask(&["xreadgroup", "group", "g", "a", "streams", "changes", ">"]), "(nil)");
+    assert!(!c.ask(&["xrange", "changes", "-", "+"]).contains("xgroup"));
+
+    // Those who wait get one change each, and hear when their group goes.
+    let mut waits: Vec<Client> = (0..3).map(|_| s.client()).collect();
+    for (i, w) in waits.iter_mut().enumerate() {
+        w.send(&["xreadgroup", "group", "g", &format!("w{i}"), "count", "1", "block", "0", "streams", "changes", ">"]);
+        until("it waits", || s.info("blocked_clients") == (i + 1).to_string());
+    }
+    c.ask(&["set", "one", "1"]);
+    assert!(waits[0].answer().unwrap().ends_with("command set key one arg1 1"));
+    c.ask(&["set", "two", "2"]);
+    assert!(waits[1].answer().unwrap().ends_with("command set key two arg1 2"));
+    assert_eq!(c.ask(&["xgroup", "destroy", "changes", "g"]), "1");
+    assert!(waits[2].answer().unwrap().starts_with("NOGROUP"));
+}
+/// Only the server writes to the stream, and what cannot be answered is an error that says why.
+#[test]
+fn the_stream_can_only_be_read() {
+    let s = Server::start(&["--change-stream", "changes"]);
+    let mut c = s.client();
+    c.ask(&["set", "k", "1"]);
+    for words in [
+        &["xadd", "changes", "*", "a", "b"][..],
+        &["xdel", "changes", "1-1"],
+        &["xtrim", "changes:k*", "maxlen", "0"],
+        &["xsetid", "changes", "1-1"],
+    ] {
+        assert!(c.ask(words).contains("written by the server itself"), "{words:?}");
+    }
+    assert!(c.ask(&["xlen", "changes"]).contains("XINFO STREAM"));
+    assert!(c.ask(&["xread", "streams", "changes", "k", "0", "0"]).contains("read by itself"));
+    let late = format!("{}-0", 4_000_000_000_000u64);
+    for words in [&["xread", "streams", "changes", &late][..], &["xgroup", "create", "changes", "g", &late]] {
+        assert!(c.ask(words).contains("ahead of the time"), "{words:?}");
+    }
+    c.ask(&["multi"]);
+    c.ask(&["xrange", "changes", "-", "+"]);
+    assert!(c.ask(&["exec"]).contains("cannot be read in a transaction"));
+    // First and last entry are known, and what nobody counts is not there.
+    let info = c.ask(&["xinfo", "stream", "changes"]);
+    assert!(info.contains("last-generated-id") && info.contains("groups 0 first-entry") && !info.contains("length"));
+    assert_eq!(info.matches("command set key k arg1 1").count(), 2, "{info}");
+    // The name must be free. Clients that wait hear that the stream is off.
+    c.ask(&["rpush", "list", "1"]);
+    assert!(c.ask(&["config", "set", "change-stream", "list"]).contains("has other data in the key 'list'"));
+    assert_eq!(c.ask(&["config", "get", "change-stream"]), "change-stream changes");
+    let mut w = s.client();
+    w.send(&["xread", "block", "0", "streams", "changes", "$"]);
+    until("it waits", || s.info("blocked_clients") == "1");
+    assert_eq!(c.ask(&["config", "set", "change-stream", ""]), "OK");
+    assert!(w.answer().unwrap().contains("turned off"));
+}
+/// Whoever may not read a key learns nothing about it here either.
+#[test]
+fn rights_count_for_the_stream() {
+    let s = Server::start(&["--change-stream", "changes"]);
+    let mut c = s.client();
+    c.ask(&["mset", "a1", "1", "b1", "2"]);
+    c.ask(&["acl", "setuser", "part", "on", "nopass", "+@all", "~changes:a*", "~changes:b?"]);
+    c.ask(&["acl", "setuser", "all", "on", "nopass", "+@all", "~changes"]);
+    let mut u = s.client();
+    u.ask(&["auth", "part", "x"]);
+    assert_eq!(read(&mut u, &["xread", "streams", "changes:a*", "0"]), ["set key a1 arg1 1"]);
+    assert_eq!(read(&mut u, &["xread", "streams", "changes:b1", "0"]), ["set key b1 arg1 2"]);
+    assert_eq!(read(&mut u, &["xread", "streams", "changes:b?", "0"]), ["set key b1 arg1 2"]);
+    for key in ["changes", "changes:*", "changes:b*"] {
+        assert!(u.ask(&["xread", "streams", key, "0"]).starts_with("NOPERM"), "{key}");
+    }
+    u.ask(&["auth", "all", "x"]);
+    assert_eq!(read(&mut u, &["xread", "streams", "changes", "0"]).len(), 2);
+}
+/// Removals that nobody asked for say why they happened.
+#[test]
+fn removals_have_a_reason() {
+    let s = Server::start(&["--change-stream", "changes"]);
+    let mut c = s.client();
+    c.ask(&["set", "short", "1", "px", "20"]);
+    c.ask(&["hset", "h", "a", "1", "b", "2"]);
+    c.ask(&["hpexpire", "h", "20", "fields", "1", "a"]);
+    c.ask(&["set", "gone", "1"]);
+    c.ask(&["del", "gone"]);
+    until("both are over", || c.ask(&["exists", "short"]) == "0" && c.ask(&["hlen", "h"]) == "1");
+    let all = read(&mut c, &["xrange", "changes", "-", "+"]);
+    let has = |s: &str| all.iter().any(|x| x == s);
+    assert!(has("del key short reason expired") && has("hdel key h arg1 a reason expired"), "{all:?}");
+    assert!(has("del key gone"), "{all:?}");
+    // The groups stay when memory is full, all else may go.
+    assert_eq!(c.ask(&["xgroup", "create", "changes", "g", "$"]), "OK");
+    c.ask(&["config", "set", "maxmemory-policy", "allkeys-random", "maxmemory", "1"]);
+    until("the rest is gone", || c.ask(&["dbsize"]) == "1");
+    assert_eq!(c.ask(&["type", "changes"]), "stream");
+    assert!(c.ask(&["xrange", "changes", "-", "+"]).contains("reason evicted"));
 }

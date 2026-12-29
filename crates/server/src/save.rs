@@ -890,6 +890,9 @@ impl<'a> Loader<'a> {
         if self.tells && !srv().has(gate::REPLICA) {
             // Other threads tell about other databases meanwhile.
             let mut b = feed::select(self.db as u32);
+            if srv().feed.wanted(feed::STREAM) {
+                crate::resp::encode(&mut b, &[b"PING", crate::entries::EXPIRED]);
+            }
             let word = if srv().config.on("lazyfree-lazy-expire") { "UNLINK" } else { "DEL" };
             crate::resp::encode(&mut b, &[word.as_bytes(), key]);
             srv().feed.push_raw(self.t.id, &b);

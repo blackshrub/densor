@@ -247,6 +247,9 @@ fn apply(c: &mut Ctx, name: &str) -> Result<(), String> {
         }
         "mirror" => crate::mirror::adjust(),
         "change-stream" | "change-stream-size" => {
+            if name == "change-stream" {
+                crate::changes::is_free(c.t)?;
+            }
             crate::changes::adjust(c.t);
             Ok(())
         }

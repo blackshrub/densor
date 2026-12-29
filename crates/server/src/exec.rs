@@ -9,7 +9,7 @@ use crate::command::{Command, Place, flag};
 use crate::interest::Waiter;
 use crate::resp::Out;
 use crate::server::{Server, Stats, gate, srv};
-use crate::{clock, config, notify};
+use crate::{clock, config, entries, notify};
 use densor_store::db::{Db, Edit, Key, Local, Store};
 use densor_store::epoch::{self, Stopped};
 use densor_store::list::ListRef;
@@ -61,6 +61,13 @@ impl Effects {
     pub fn add(&mut self, db: usize, args: &[&[u8]]) {
         crate::resp::encode(&mut self.buf, args);
         self.parts.push((db as u32, self.buf.len()));
+    }
+    /// The same for something that nobody asked for. Readers of the change stream see the reason.
+    pub fn add_for(&mut self, reason: &[u8], db: usize, args: &[&[u8]]) {
+        if srv().feed.wanted(crate::feed::STREAM) {
+            crate::resp::encode(&mut self.buf, &[b"PING", reason]);
+        }
+        self.add(db, args);
     }
     pub fn clear(&mut self) {
         self.buf.clear();
@@ -672,7 +679,8 @@ pub fn key_gone(t: &mut Thread, n: usize, key: &[u8], over: bool) {
     let sv = srv();
     if t.feeding {
         let lazy = if over { sv.lazy_expire() } else { sv.config.on("lazyfree-lazy-eviction") };
-        t.fx.add(n, &[if lazy { b"UNLINK" } else { b"DEL" }, key]);
+        let reason = if over { entries::EXPIRED } else { entries::EVICTED };
+        t.fx.add_for(reason, n, &[if lazy { b"UNLINK" } else { b"DEL" }, key]);
     }
     if sv.interest.active() {
         sv.interest.touch(n as u32, key, over, &mut t.ready);
@@ -753,7 +761,7 @@ pub fn fields_gone(t: &mut Thread, n: usize, key: &[u8], names: &[Vec<u8>], whol
     if t.feeding {
         let mut v: Vec<&[u8]> = vec![b"HDEL", key];
         v.extend(names.iter().map(|x| &x[..]));
-        t.fx.add(n, &v);
+        t.fx.add_for(entries::EXPIRED, n, &v);
     }
     touched(t, n, key, 0);
     notify::event(t, n, notify::HASH, "hexpired", key);
