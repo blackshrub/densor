@@ -78,6 +78,8 @@ group("Requests per second, values of 100 bytes", "more", "count", tests("race.t
 group("Requests per second, values are JSON records", "more", "count", tests("json.tsv", ops))
 group("Requests per second, measured with memtier_benchmark", "more", "count", tests("memtier.tsv", ops))
 group("Requests per second, all connections encrypted", "more", "count", tests("tls.tsv", ops))
+OPEN = {"shake": "a new connection for each request, no client shows a certificate"}
+group("Requests per second, all connections encrypted, same conditions", "more", "count", tests("tls-open.tsv", ops, OPEN))
 grown = rows("grow.tsv")
 group("Requests per second with more threads, 16 at once", "more", "count",
       [(f"{n} thread{'s' * (n != 1)}", medians([r for r in grown if r["threads"] == str(n) and r["test"] == "p16"], ops)) for n in sorted({int(r["threads"]) for r in grown})])
@@ -89,8 +91,8 @@ steady = rows("steady.tsv")
 group("Milliseconds for a request at an even rate", "less", "ms",
       [(f"{n:,} requests a second, {words}", medians([r for r in steady if r["test"] == t and (ops(r) or 0) > 0.98 * n], lambda r: number(r[column])))
        for t, n in rates.items() for column, words in (("p50", "median"), ("p99", "p99"), ("p999", "p99.9"))])
-group("Processor time for a request, microseconds", "less", "us",
-      [(what, got) for what, got in tests("race.tsv", lambda r: number(r["cpu_ms"]) * 1e6 / (ops(r) * number(r["wall_ms"])) if ops(r) else None)])
+each = lambda r: number(r["cpu_ms"]) * 1e6 / (ops(r) * number(r["wall_ms"])) if ops(r) else None
+group("Processor time for a request, microseconds", "less", "us", tests("race.tsv", each) + tests("tls-open.tsv", each, OPEN))
 killed = rows("kill.tsv")
 group("Acknowledged writes that are gone after `kill -9`, for each million, with a log written once a second", "less", "gone",
       [(f"{n} at once", {s: sum(number(r["gone"]) for r in mine) * 1e6 / sum(number(r["answered"]) for r in mine)

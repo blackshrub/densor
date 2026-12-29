@@ -81,7 +81,9 @@ grow() {
 tls() {
   [ -d "$DATA/certs" ] || "$HERE/certs.sh" "$DATA/certs" 2> /dev/null
   TLS=$DATA/certs TESTS="m1 m16 shake" near "$HERE/race.sh" $FEWER "$(of densor redis valkey redict dragonfly garnet memcached pogocache)" "$OUT/tls.tsv"
+  TLS=$DATA/certs ASKS=no TESTS=shake near "$HERE/race.sh" $FEWER "$(of densor redis valkey redict garnet memcached pogocache)" "$OUT/tls-open.tsv"
   table tls
+  table tls-open
 }
 disk() {
   PERSIST=always TESTS="p1w p16w" near "$HERE/race.sh" $FEWER "$(of densor redis valkey redict keydb garnet kvrocks)" "$OUT/disk-always.tsv"

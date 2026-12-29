@@ -13,8 +13,9 @@ LOAD_CORES=${LOAD_CORES:-8-23}
 THREADS=${THREADS:-8}
 NICE=${NICE:-0}
 DATA=${DATA:-$(mktemp -d)}
-# A folder made by certs.sh: then the port of each server understands TLS only.
-TLS=${TLS:-}
+# A folder made by certs.sh: then the port of each server understands TLS only. ASKS=no: servers that want a certificate from
+# their clients too, as Densor and Redis do, go without, like Garnet and Memcached. A client that signs has about twice the work.
+TLS=${TLS:-} ASKS=${ASKS:-yes}
 # Changes go to a log on disk: "everysec" about once a second, "always" before the client gets its reply. Empty: no log.
 PERSIST=${PERSIST:-}
 export LC_ALL=C.UTF-8
@@ -50,7 +51,7 @@ start() {
     local cert=$TLS/server.crt key=$TLS/server.key ca=$TLS/ca.crt
     case $n in
       densor|redis|valkey|redict)
-                 set -- --port 0 --tls-port $p --tls-cert-file $cert --tls-key-file $key --tls-ca-cert-file $ca "$@" ;;
+                 set -- --port 0 --tls-port $p --tls-cert-file $cert --tls-key-file $key --tls-ca-cert-file $ca --tls-auth-clients $ASKS "$@" ;;
       dragonfly) set -- --tls --tls_cert_file=$cert --tls_key_file=$key --tls_ca_cert_file=$ca "$@" ;;
       garnet)    set -- --tls --cert-file-name $cert --cert-password $key --client-certificate-required false "$@" ;;
       memcached) set -- -Z -o ssl_chain_cert=$cert,ssl_key=$key "$@" ;;
