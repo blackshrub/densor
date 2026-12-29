@@ -399,7 +399,12 @@ fn a_page_tells_who_leads() {
         has(format!("densor_group_leads {}", (i == l) as u8));
         has("densor_group_has_leader 1".into());
         has("densor_group_whole 1".into());
-        ports.iter().for_each(|p| has(format!("densor_group_member_up{{member=\"127.0.0.1:{p}\"}} 1")));
+        // On a busy server one of them can be silent for longer than the patience of this group.
+        let up = |p: &String| format!("densor_group_member_up{{member=\"127.0.0.1:{p}\"}} 1");
+        until("all are heard", || {
+            let all = page("/metrics").1;
+            ports.iter().all(|p| all.lines().any(|l| l == up(p)))
+        });
     }
 }
 /// After an orderly end two servers are enough to begin again: they know that nothing is missing.
