@@ -245,8 +245,12 @@ impl Log {
         if self.strict() {
             self.asked.fetch_max(at, SeqCst);
             self.bell.ring();
-            // A disk that cannot follow holds up everybody, before memory runs out.
-            while srv().feed.position().saturating_sub(self.flushed()) > 4 * FAR && self.strict() && self.on() {
+            // Throttle a slow disk. During activation a previous save can still hold up the first file.
+            // There is nothing to flush then, and a worker waiting here can keep the save from finishing.
+            while srv().feed.position().saturating_sub(self.flushed()) > 4 * FAR
+                && self.strict()
+                && self.safe() != u64::MAX
+            {
                 std::thread::sleep(Duration::from_millis(1));
             }
             return;
@@ -485,7 +489,7 @@ impl Log {
     }
     /// Somebody waits for the disk. What was asked for in an earlier history does not count.
     fn owes(&self) -> bool {
-        self.asked.load(SeqCst).min(srv().feed.position()) > self.flushed()
+        self.safe() != u64::MAX && self.asked.load(SeqCst).min(srv().feed.position()) > self.flushed()
     }
     /// The thread that cares for the disk.
     fn run(&self) {

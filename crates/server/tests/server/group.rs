@@ -33,6 +33,26 @@ pub fn group(s: &Server, field: &str) -> String {
     let line = all.lines().find_map(|l| l.strip_prefix("group_")?.strip_prefix(field)?.strip_prefix(':'));
     line.unwrap_or("").trim().into()
 }
+/// More than the strict log's backlog can arrive while a previous save delays the first increment.
+#[test]
+fn a_group_can_write_while_the_log_waits_for_a_save() {
+    let g = Three::start(&["--appendfsync", "always", "--group-patience", "1000"]);
+    let s = &g.0[g.leader(|_| true)];
+    let mut c = s.client();
+    assert_eq!(c.ask(&["mset", "one", "1", "two", "2", "three", "3"]), "OK");
+    assert_eq!(c.ask(&["config", "set", "rdb-key-save-delay", "20000000"]), "OK");
+    assert!(c.ask(&["bgsave"]).contains("started"));
+    assert_eq!(c.ask(&["config", "set", "appendonly", "yes"]), "OK");
+    c.0.get_mut().set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let request = wire(&["set", "large", &"x".repeat(4 << 20)]);
+    for i in 1..=65 {
+        c.0.get_mut().write_all(request.as_bytes()).unwrap();
+        assert_eq!(c.answer().as_deref(), Some("OK"), "write {i}");
+    }
+    assert_eq!(c.ask(&["waitaof", "1", "0", "25"]), "0 0");
+    assert_eq!(s.info("rdb_bgsave_in_progress"), "1");
+}
+
 /// Clients that count, each with a key of its own, until the server is gone. Returns the last number each was told.
 fn count(s: &Server, f: impl FnOnce()) -> Vec<i64> {
     scope(|t| {
