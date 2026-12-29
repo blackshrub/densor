@@ -218,6 +218,7 @@ Names as in the suite, with what the test expected to see.
 | `unit/lazyfree` | UNLINK can reclaim memory in background; FLUSHDB ASYNC can reclaim memory in background | more memory for the test data than Densor needs |
 | `unit/maxmemory` | slave buffer are counted correctly; replica buffer don't induce eviction | memory that stays the same. Here it went down in the meantime |
 | `unit/memefficiency` | DEBUG MALLCTL, and the end of the file after it (2 lines) | a command of the memory allocator |
+| `unit/multi` | MULTI propagation of XREADGROUP | one XCLAIM per entry. Densor groups claims and sends XGROUP SETID ENTRIESREAD so the replica keeps the read count. Both stay inside MULTI and EXEC |
 | `unit/obuf-limits` | No response for single command if client output buffer hard limit is enforced; No response for multi commands in pipeline if client output buffer limit is enforced | sizes of the original's buffers |
 | `unit/oom-score-adj` | CONFIG SET oom-score-adj works as expected; CONFIG SET oom score restored on disable | a child process with a value of its own, and the setting that the first test leaves behind |
 | `unit/other` | Don't rehash if redis has child process | the hash tables of the original |
