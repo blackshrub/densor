@@ -501,15 +501,10 @@ impl Start {
                 }
                 let db = me.multi.as_ref().and_then(|m| m.db).unwrap_or(me.db);
                 places.iter().for_each(|p| self.add(db, a[p.at], &mut l));
-                let to = match c.real() {
-                    "move" => a.get(2).map(|n| (1, *n)),
-                    "copy" => a.windows(2).skip(3).find(|w| is(w[0], "db")).map(|w| (2, w[1])),
-                    _ => None,
-                };
-                if let Some((at, n)) = to
-                    && let Some(n) = text::int(n)
+                if c.has(flag::OTHER_DB)
+                    && let Some((n, key)) = cmd::keys::other_db(c, a)
                 {
-                    self.add(n as usize, a[at], &mut l);
+                    self.add(n, key, &mut l);
                 }
             }
             Needs::All => l.push(ALL),

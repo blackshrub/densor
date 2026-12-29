@@ -68,6 +68,7 @@ fn data_that_is_on_its_way_is_there_for_clients() {
         both(&["select", db]);
         assert!(both(&["dbsize"]).parse::<usize>().unwrap() > 14_000);
     }
+    both(&["copy", "k10", "k11", "db", "3", "db", "9"]);
     for i in 1..400 {
         let k = format!("k{}", i * 53);
         both(&["pexpiretime", &k]);

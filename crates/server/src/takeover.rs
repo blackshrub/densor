@@ -261,15 +261,10 @@ fn needs(c: &Command, a: Args, db: usize, l: &mut Vec<Name>) -> Result<(), Strin
         return Err("ERR SORT with keys from a pattern is not allowed while data comes from another server".into());
     }
     l.extend(p.iter().map(|p| (db, a[p.at].to_vec())));
-    let to = match name {
-        "move" => a.get(2).map(|n| (1, *n)),
-        "copy" => a.windows(2).skip(3).find(|w| is(w[0], "db")).map(|w| (2, w[1])),
-        _ => None,
-    };
-    if let Some((at, n)) = to
-        && let Some(n) = text::int(n)
+    if c.has(flag::OTHER_DB)
+        && let Some((n, key)) = cmd::keys::other_db(c, a)
     {
-        l.push((n as usize, a[at].to_vec()));
+        l.push((n, key.to_vec()));
     }
     Ok(())
 }

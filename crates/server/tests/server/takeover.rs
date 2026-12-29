@@ -216,6 +216,7 @@ fn copy_and_move_know_the_other_database() {
     let l: &[&[&str]] = &[
         &["select", "5"],
         &["copy", "a", "new", "DB", "6"],
+        &["copy", "a", "b", "DB", "4", "DB", "6"],
         &["copy", "a", "b", "DB", "6"],
         &["copy", "a", "b", "DB", "6", "REPLACE"],
         &["move", "c", "6"],

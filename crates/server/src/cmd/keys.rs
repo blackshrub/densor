@@ -156,7 +156,7 @@ pub const LIST: List = &[
 /// The second key of MOVE and COPY, which may be in another database.
 pub fn other_db<'a>(cmd: &Command, a: Args<'a>) -> Option<(usize, &'a [u8])> {
     let n = |b: &[u8]| text::int(b).filter(|n| *n >= 0).map(|n| n as usize);
-    if cmd.name == "move" {
+    if cmd.real() == "move" {
         return Some((n(a.get(2)?)?, a[1]));
     }
     // The last one counts.
