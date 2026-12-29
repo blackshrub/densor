@@ -99,6 +99,9 @@ stays in the form of today.
 **Monitoring.** `http-port` opens a port that answers `/metrics`, `/health` and `/ready` over HTTP, and `http-tls` encrypts it.
 Others do not have these settings. [MONITORING.md](MONITORING.md) says more.
 
+**Change Stream.** With `change-stream NAME` the key `NAME` and all keys that begin with `NAME:` are the changes of the server.
+[CHANGES.md](CHANGES.md) says more. The setting is empty by default.
+
 **Audit.** `audit-file` and the other settings that begin with `audit-` are Densor's own. [AUDIT.md](AUDIT.md) says more.
 
 **Replication.** `redis.set_repl` cannot send a change only to the log or only to the replicas, because both read the same

@@ -55,6 +55,7 @@ export const draw = (shapes: Shape[]) =>
 const docs = '/docs'
 /** Smaller things with a name: what it is in a few words, and one sentence for those who ask. */
 export const more = [
+  { id: 'change-stream', name: 'Change Stream', what: 'every change, also those you missed', text: 'Clients read each change with XREAD or a consumer group. Who was away goes on where it stopped, also after a restart or a failover.', link: `${docs}/changes/` },
   { id: 'instant-start', name: 'Instant Start', what: 'serves while it still loads', text: 'A saved file has a map of itself. After a restart clients are served at once, and a key that is not there yet comes first.', link: `${docs}/design/` },
   { id: 'warm-takeover', name: 'Warm Takeover', what: 'no cold cache on moving day', text: 'Densor takes the address of Dragonfly, Kvrocks, Garnet or a whole Memcached pool, and fetches a key when somebody asks for it.', link: `${docs}/switching/` },
   { id: 'mirror-back', name: 'Mirror Back', what: 'the way back stays open', text: 'After a move your old servers get every change. One command gives them the data again, for a whole cluster too.', link: `${docs}/switching/` },

@@ -22,7 +22,7 @@
 
 <sub>8 cores for each server. Speed with 16 requests at once on each connection. [Raw results](bench/results)</sub>
 
-**[What each name means](docs/FEATURES.md)**, and eight more: Instant Start, Warm Takeover, Mirror Back, Preflight Check, Memory Guard, Signed Audit Log, Dual Protocol, Built-in Metrics.
+**[What each name means](docs/FEATURES.md)**, and nine more: Change Stream, Instant Start, Warm Takeover, Mirror Back, Preflight Check, Memory Guard, Signed Audit Log, Dual Protocol, Built-in Metrics.
 
 ## Switch
 

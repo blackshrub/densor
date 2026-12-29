@@ -220,6 +220,9 @@ append-only file and all replicas read the same bytes from it.
   as soon as it is free, and the list of the files has a lock of its own.
 - The files are those of Redis 7: a base in RDB format, then commands. A replica keeps the stream of its primary in its
   own log as it came. After a restart it says where it stopped and goes on from there, without a new copy of all data.
+- [Change Stream](CHANGES.md) reads the same bytes: from memory, or from files of the log that stay a while for it. A mark with
+  the time goes into the feed at most once in a millisecond. A place and the mark before it are the ID of an entry, so all
+  servers have the same IDs, and a change is stored once. One thread reads for all clients that wait.
 - One snapshot serves all replicas that wait for one, and goes from memory to the connection.
 - `FAILOVER` stops writers, waits until the replica has everything, and changes the roles. When the connection breaks
   at the wrong moment this server stays a replica, so there are never two primaries.

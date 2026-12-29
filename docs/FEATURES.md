@@ -109,6 +109,18 @@ One command moves you over while everything runs. The same one moves you back, b
 
 [SWITCHING.md](SWITCHING.md) has the steps for each product, and what stays behind.
 
+## Change Stream
+
+Every change is an entry that clients read with `XREAD` or a consumer group. Who was away goes on where it stopped, also after
+a restart or at the server that took over.
+
+| A client was away for a minute | What it gets |
+|---|---|
+| **Densor** | **every change since then, in order, with the values** |
+| Keyspace notifications of Redis and Valkey | "all the events delivered during the time the client was disconnected are lost" ([Redis](https://redis.io/docs/latest/develop/pubsub/keyspace-notifications/), [Valkey](https://valkey.io/topics/notifications/)) |
+
+Aerospike, Hazelcast and ScyllaDB can tell of changes as well. [CHANGES.md](CHANGES.md) is the guide.
+
 ## Quantum-Safe TLS
 
 Keys are agreed with X25519 and ML-KEM together, so what somebody records today is meant to stay closed later. Certificates

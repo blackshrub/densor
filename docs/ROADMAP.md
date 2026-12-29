@@ -11,7 +11,7 @@ decided yet.
 | **[Sealed Files](#sealed-files)** | encrypted files, and backups that the server itself cannot read | planned |
 | **[Company Login](#company-login)** | LDAP and OpenID Connect | planned |
 | **[NVMe Tier](#nvme-tier)** | more data than memory | planned |
-| **[Change Stream](#change-stream)** | every change, readable as a stream | planned |
+| **[Change Stream](CHANGES.md)** | every change, readable as a stream | works |
 | **[Zero-Drop Upgrade](#zero-drop-upgrade)** | a new version without closing a connection | works with a replica, planned for one server |
 | **[Live Console](#live-console)** | a screen inside the server | metrics work, the screen is planned |
 | **[Kubernetes Operator](#kubernetes-operator)** | size, upgrades, certificates | planned |
@@ -43,7 +43,7 @@ Read on 27 December 2026 on the pages of the makers. The names lead to the page 
 | Encrypted files | [Aerospike][a] | planned, [Sealed Files](#sealed-files) |
 | Users from the company directory, single sign-on | [Redis][rc], [Aerospike][a], [Hazelcast][h] | planned, [Company Login](#company-login) |
 | More data than memory | [Redis][rc], [AWS][wt] | planned, [NVMe Tier](#nvme-tier) |
-| Changes to and from other systems | [Redis][rc], [Aerospike][a], [Hazelcast][h], [GridGain][g] | planned, [Change Stream](#change-stream) |
+| Changes to and from other systems | [Redis][rc], [Aerospike][a], [Hazelcast][h], [GridGain][g] | changes to others **work**, [Change Stream](CHANGES.md) |
 | Operator for Kubernetes | [Redis][rq], [Aerospike][a], [Hazelcast][h], [GridGain][g] | planned, [Kubernetes Operator](#kubernetes-operator) |
 | Fixes between releases | [Aerospike][a], [Hazelcast][h] | everybody gets a fix on the same day |
 
@@ -86,11 +86,6 @@ roles, and a connection ends when its token does.
 
 Learned Compression comes first and often makes room for two to four times as much. After that, whole blocks that nobody
 reads move to NVMe as they are, and the index stays in memory. Only the client that asks for such a value waits for the disk.
-
-### Change Stream
-
-All changes are one ordered stream inside the server. It will be readable with `XREAD` and consumer groups, from any point
-that is still on disk, by any client that knows streams.
 
 ### Zero-Drop Upgrade
 
