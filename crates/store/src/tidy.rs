@@ -405,6 +405,7 @@ impl Walk {
             self.spots.clear();
             self.done = 0;
             let mut n = 0;
+            let mut far = false;
             while self.at < self.end && self.spots.len() < BATCH {
                 n += 1;
                 if n % 256 == 0 && is_over(since) {
@@ -418,10 +419,14 @@ impl Walk {
                     let from = self.keys.len();
                     r.put_key(&mut self.keys);
                     let h = s.key(&self.keys[from..]).h;
-                    db.seg(h).prefetch(h);
+                    far |= db.seg(h).prefetch(h);
                     self.spots.push(Spot { loc: ((start + self.at) / 2) as u64, h, key: (from, self.keys.len()) });
                 }
                 self.at += r.size();
+            }
+            if far {
+                self.spots.iter().for_each(|x| db.seg(x.h).prefetch_leaf(x.h));
+                self.spots.iter().for_each(|x| db.seg(x.h).prefetch_place(x.h));
             }
         }
         while let Some(x) = self.spots.get(self.done) {

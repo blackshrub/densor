@@ -2166,8 +2166,13 @@ impl Worker {
             }
         }
         if batch.len() > 1 {
-            for r in batch.iter_mut().filter(|r| r.hash != 0) {
-                db.seg(r.hash).prefetch(r.hash);
+            let mut far = false;
+            for r in batch.iter().filter(|r| r.hash != 0) {
+                far |= db.seg(r.hash).prefetch(r.hash);
+            }
+            if far {
+                batch.iter().filter(|r| r.hash != 0).for_each(|r| db.seg(r.hash).prefetch_leaf(r.hash));
+                batch.iter().filter(|r| r.hash != 0).for_each(|r| db.seg(r.hash).prefetch_place(r.hash));
             }
             for r in batch.iter().filter(|r| r.hash != 0) {
                 db.seg(r.hash).prefetch_record(&sv.store.arena, r.hash);

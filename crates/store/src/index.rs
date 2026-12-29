@@ -423,12 +423,38 @@ impl Segment {
         let t = self.table.load(Acquire);
         Leaf::from(if t & DIR != 0 { entries(t)[(h & TAG) as usize >> (TAG_BITS - depth(t))].load(Acquire) } else { t })
     }
-    /// Asks the processor to fetch the leaf of a key.
+    /// Asks the processor to fetch the leaf of a key, or what leads to it. True when `prefetch_leaf` and then
+    /// `prefetch_place` shall follow, each a moment later.
     #[inline(always)]
-    pub fn prefetch(&self, h: u64) {
+    pub fn prefetch(&self, h: u64) -> bool {
+        let t = self.table.load(Acquire);
+        if t & DIR != 0 {
+            prefetch(&entries(t)[(h & TAG) as usize >> (TAG_BITS - depth(t))] as *const _ as *const u8);
+            return true;
+        }
+        let l = Leaf::from(t);
+        prefetch(l.at(0));
+        prefetch(l.at(64));
+        l.shape.bytes > 128
+    }
+    #[inline(always)]
+    pub fn prefetch_leaf(&self, h: u64) {
         let l = self.leaf(h);
         prefetch(l.at(0));
         prefetch(l.at(64));
+    }
+    /// The part of a large leaf where the place of the record stands.
+    #[inline(always)]
+    pub fn prefetch_place(&self, h: u64) {
+        let l = self.leaf(h);
+        if l.shape.bytes > 128
+            && let Some(i) = l.with(tag(h)).next()
+        {
+            prefetch(l.at(l.shape.places + i as u32 * 4));
+            if l.wide() {
+                prefetch(l.at(l.shape.high + i as u32));
+            }
+        }
     }
     /// Asks the processor to fetch the record of a key.
     #[inline(always)]

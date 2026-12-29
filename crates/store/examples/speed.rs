@@ -70,7 +70,10 @@ fn main() {
                             prefetch(db.seg(k.h) as *const _ as *const u8);
                             k
                         });
-                        keys.iter().for_each(|k| db.seg(k.h).prefetch(k.h));
+                        if keys.iter().fold(false, |far, k| db.seg(k.h).prefetch(k.h) | far) {
+                            keys.iter().for_each(|k| db.seg(k.h).prefetch_leaf(k.h));
+                            keys.iter().for_each(|k| db.seg(k.h).prefetch_place(k.h));
+                        }
                         keys.iter().for_each(|k| db.seg(k.h).prefetch_record(&s.arena, k.h));
                         for k in &keys {
                             if end.is_some() || r.below(100) < sets {

@@ -56,7 +56,13 @@ fn a_silent_client_comes_back_as_it_was() {
         let ids = [a.ask(&["client", "id"]), b.ask(&["client", "id"])];
         // The list hears of a request a moment after the client has its answer.
         until("the list is up to date", || ids.iter().all(|id| about(&mut o, id).contains(" cmd=client|id ")));
-        let before = ids.each_ref().map(|id| about(&mut o, id));
+        // And of the bytes of the answer a moment after that.
+        let mut before = Default::default();
+        until("the list stays as it is", || {
+            std::thread::sleep(Duration::from_millis(20));
+            let now = ids.each_ref().map(|id| about(&mut o, id));
+            std::mem::replace(&mut before, now.clone()) == now
+        });
         assert!(before[0].contains("name=worker-1 ") && before[0].contains(" user=anna "), "{}", before[0]);
         wait_for(&mut o, 3);
         assert_eq!(ids.each_ref().map(|id| about(&mut o, id)), before, "{l}");
