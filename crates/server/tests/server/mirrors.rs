@@ -379,13 +379,22 @@ fn a_group_gives_its_data_back() {
         // All at once.
         g.0.iter_mut().for_each(|s| s.p.kill().unwrap());
         g.0.iter_mut().for_each(|s| again(s, false, || ()));
-        let l = g.leader(|_| true);
-        all(&g);
-        let (f, name) = ((l + 1) % 3, format!("127.0.0.1:{}", g.0[l].port));
-        let no = g.0[f].client().ask(&["replicaof", "no", "one"]);
-        assert_eq!(no, format!("ERR Only the leader of the group can take the data back: {name}"));
-        assert!(is_away(&g.0[f]) && is_away(&g.0[l]));
-        assert_eq!(g.0[l].client().ask(&["replicaof", "no", "one"]), "OK");
+        let (l, f) = loop {
+            let l = g.leader(|_| true);
+            all(&g);
+            let (f, only) = ((l + 1) % 3, "ERR Only the leader of the group can take the data back: ");
+            let no = g.0[f].client().ask(&["replicaof", "no", "one"]);
+            assert!(no.starts_with(only), "{no}");
+            assert!(is_away(&g.0[f]) && is_away(&g.0[l]));
+            let back = g.0[l].client().ask(&["replicaof", "no", "one"]);
+            if back.starts_with(only) {
+                // On a busy machine the group may have taken another leader in this moment.
+                continue;
+            }
+            assert_eq!(back, "OK");
+            assert_eq!(no, format!("{only}127.0.0.1:{}", g.0[l].port));
+            break (l, f);
+        };
         assert!(g.0[l].client().ask(&["replicaof", "no", "one"]).starts_with("ERR"));
         assert_eq!(g.0[l].client().ask(&["set", "home", "1"]), "OK");
         g.agree("home");

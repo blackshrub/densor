@@ -230,6 +230,7 @@ Names as in the suite, with what the test expected to see.
 | `unit/replybufsize` | verify reply buffer limits | the reply buffer of the original |
 | `unit/shutdown` | Temp rdb will be deleted if we use bg_unlink when shutdown; Temp rdb will be deleted in signal handle | a file with the name of a child process |
 | `unit/type/hash` | Hash ziplist of various encodings; the same with sanitize dump | the order of the fields inside a value |
+| `unit/type/list` | BRPOPLPUSH does not affect WATCH while still blocked | an order between two connections: the test does not wait for the answer of EXEC before it wakes the blocked client. Passes on most runs |
 | `unit/wait` | WAITAOF local wait and then stop aof | an order between two connections |
 | `unit/tls` | Verify tls-ciphers behaves as expected; Verify tls-prefer-server-ciphers behaves as expected | ciphers without forward secrecy |
 | | connTLSWritev stack overflow crash reproduction | replies that pile up in the original's buffers |
