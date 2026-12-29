@@ -276,6 +276,10 @@ fn ack(g: &mut Group, id: Id) -> bool {
     }
     true
 }
+/// XPENDING and XCLAIM RETRYCOUNT both use signed integers, also in the log.
+fn delivery_count(old: u64, only_id: bool) -> u64 {
+    old.saturating_add(!only_id as u64).min(i64::MAX as u64)
+}
 /// Gives an entry to a consumer, whoever had it before.
 fn give(g: &mut Group, id: Id, name: &Arc<[u8]>, time: u64, count: u64) {
     let old = g.pending.insert(id, Pending { consumer: name.clone(), time, count });
@@ -759,9 +763,9 @@ fn read_group_changes(c: &mut Ctx, a: Args, r: &Read, pattern: Option<Vec<u8>>) 
         })?;
     }
     if let Some(to) = moved {
-        send_group_id(c, k, group, to, None);
+        read.set.get_or_insert((to, None));
     }
-    read.send(c, k, group, name, r.noack);
+    read.send(c, k, group, name);
     found.map(|_| ())
 }
 const IN_READ: &str = " in XREADGROUP with GROUP option";
@@ -788,9 +792,8 @@ fn group_place(b: &[u8]) -> Res<Option<Id>> {
 struct Delivered {
     /// The consumer is new.
     new: bool,
-    /// Entries went to it for the first time.
-    news: bool,
-    claims: Vec<Claim>,
+    /// Deliveries in this read have the same consumer and time. Only the counts can differ.
+    claims: Vec<(u64, Id)>,
     set: Option<(Id, Option<u64>)>,
 }
 impl Delivered {
@@ -807,52 +810,65 @@ impl Delivered {
         if old {
             for id in read {
                 let p = g.pending.get_mut(id).unwrap();
-                (p.time, p.count) = (now, p.count + 1);
+                (p.time, p.count) = (now, delivery_count(p.count, false));
+                self.claims.push((p.count, *id));
             }
             return;
         }
         let Some(last) = read.last() else { return };
-        self.news = true;
         for id in read {
             if let Some(facts) = facts {
                 g.read = match g.read {
-                    Some(n) if g.last >= facts.first && !facts.gaps(g.last) => Some(n + 1),
+                    Some(n) if g.last >= facts.first && !facts.gaps(g.last) => (n < i64::MAX as u64).then(|| n + 1),
                     old if facts.added == 0 => old,
                     _ => facts.count_to(*id),
                 };
             }
             g.last = *id;
         }
+        // LASTID in XCLAIM alone would lose the number of entries that the group read.
+        self.set = Some((*last, g.read));
         if noack {
-            self.set = Some((*last, g.read));
             return;
         }
         let name = g.consumers.get_key_value(name).unwrap().0.clone();
         for id in read {
             give(g, *id, &name, now, 1);
-            self.claims.push(Claim { id: *id, p: g.pending[id].clone(), last: g.last });
+            self.claims.push((1, *id));
         }
         g.consumers.get_mut(&name).unwrap().active = now;
     }
     /// Tells the log, the replicas and whoever listens.
-    fn send(self, c: &mut Ctx, k: &[u8], group: &[u8], name: &[u8], noack: bool) {
+    fn send(mut self, c: &mut Ctx, k: &[u8], group: &[u8], name: &[u8]) {
         if self.new {
             c.dirty += 1;
             c.event(STREAM, "xgroup-createconsumer", k);
-            if noack {
+            // Otherwise the first XCLAIM creates the consumer.
+            if self.claims.is_empty() {
                 c.send(&[b"XGROUP", b"CREATECONSUMER", k, group, name]);
             }
         }
-        if !self.claims.is_empty() {
-            send_claims(c, k, group, &self.claims);
+        if c.t.feeding && !self.claims.is_empty() {
+            let time = c.now.to_string();
+            self.claims.sort_unstable();
+            for batch in self.claims.chunk_by(|a, b| a.0 == b.0) {
+                let count = batch[0].0.to_string();
+                let ids: Vec<_> = batch.iter().map(|&(_, id)| digits(id)).collect();
+                let mut v: Vec<&[u8]> = Vec::with_capacity(ids.len() + 11);
+                v.extend_from_slice(&[b"XCLAIM", k, group, name, b"0"]);
+                v.extend(ids.iter().map(|(b, at)| &b[*at..]));
+                v.extend_from_slice(&[b"TIME", time.as_bytes(), b"RETRYCOUNT", count.as_bytes(), b"FORCE", b"JUSTID"]);
+                c.send(&v);
+            }
         }
         if let Some((last, read)) = self.set {
             send_group_id(c, k, group, last, read);
         }
-        if self.news {
+        let delivered = !self.claims.is_empty() || self.set.is_some();
+        if delivered {
             c.dirty += 1;
         }
-        if self.new || self.news {
+        if self.new || delivered {
             c.touched(c.me.db, k);
         }
     }
@@ -980,7 +996,7 @@ fn xreadgroup(c: &mut Ctx, a: Args) -> Res {
             s.groups.insert(group.to_vec(), g);
             hit as usize
         })?;
-        got.send(c, k, group, name, r.noack);
+        got.send(c, k, group, name);
     }
     if n > 0 {
         close_sections(&mut c.out, at, n);
@@ -1461,7 +1477,7 @@ fn xclaim(c: &mut Ctx, a: Args) -> Res {
                 Some(p) if now.saturating_sub(p.time) < idle => continue,
                 Some(p) => p.count,
             };
-            let count = tries.filter(|n| *n >= 0).map_or(count + !only_id as u64, |n| n as u64);
+            let count = tries.filter(|n| *n >= 0).map_or(delivery_count(count, only_id), |n| n as u64);
             give(g_, id, &me, time, count);
             g_.consumers.get_mut(&me).unwrap().active = now;
             match &found {
@@ -1501,6 +1517,10 @@ fn claimed(c: &mut Ctx, a: Args, pattern: Option<Vec<u8>>, l: Vec<Id>) -> Res<Op
 }
 /// `lost`: entries of the change stream that are gone. A replica cannot see that by itself.
 fn after_claims(c: &mut Ctx, a: Args, new: bool, claims: &[Claim], lost: &[Id]) {
+    // An empty claim or the removal of old entries may send no XCLAIM for the new consumer.
+    if new && !claims.iter().any(|x| &*x.p.consumer == a[3]) {
+        c.send(&[b"XGROUP", b"CREATECONSUMER", a[1], a[2], a[3]]);
+    }
     send_claims(c, a[1], a[2], claims);
     if !lost.is_empty() {
         let l: Vec<Vec<u8>> = lost.iter().map(|i| id_text(*i)).collect();
@@ -1594,7 +1614,7 @@ fn xautoclaim(c: &mut Ctx, a: Args) -> Res {
             if early {
                 continue;
             }
-            give(g_, id, &me, now, p.count + !only_id as u64);
+            give(g_, id, &me, now, delivery_count(p.count, only_id));
             g_.consumers.get_mut(&me).unwrap().active = now;
             match &found {
                 _ if only_id => put_id(o, id),

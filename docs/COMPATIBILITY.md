@@ -54,6 +54,13 @@ an error, because the setting `group` says that.
 **Order between connections.** Several threads run commands at the same time. A connection gets its replies in order, as
 always. Between two connections there is an order only when one of them has its reply before the other one sends.
 
+**Hash fields.** `HEXPIRETIME` rounds to the nearest second as in Valkey 9.2. Redis 8.12 rounds up.
+Use `HPEXPIRETIME` for the exact time in milliseconds.
+
+**Stream consumers.** The log and replicas keep delivery counts even when a consumer reads its pending entries again.
+Consumer idle and inactive times can differ after replay. Delivery counts stop at the largest signed 64-bit integer.
+If the number of entries read grows past that limit, `XINFO GROUPS` reports it as unknown.
+
 **Long replies.** A reply of more than 64 KB is made while it is sent, so it needs little memory. If
 `client-output-buffer-limit` has a limit for normal clients, replies are made whole and that limit counts all of it.
 

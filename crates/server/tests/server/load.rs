@@ -526,3 +526,85 @@ fn a_failed_shutdown_cannot_refuse_the_next_request() {
     until("the server ends", || s.p.try_wait().unwrap().is_some());
     assert!(s.p.wait().unwrap().success());
 }
+
+/// A worker that gets the same job twice must see the same delivery count after a crash or a promotion.
+#[test]
+fn stream_deliveries_reach_both_the_log_and_the_replica() {
+    deliveries("q");
+}
+
+#[test]
+fn change_stream_deliveries_reach_both_the_log_and_the_replica() {
+    deliveries("changes");
+    deliveries("changes:job:*");
+}
+
+fn deliveries(k: &str) {
+    let mut s =
+        Server::start(&["--appendonly", "yes", "--repl-diskless-sync-delay", "0", "--change-stream", "changes"]);
+    let r = Server::start(&["--replicaof", "127.0.0.1", &s.port.to_string(), "--change-stream", "changes"]);
+    until("the replica is ready", || r.info("master_link_status") == "up");
+    let mut c = s.client();
+    if k == "q" {
+        assert_eq!(c.ask(&["xgroup", "create", k, "g", "0", "mkstream"]), "OK");
+        assert_eq!(c.ask(&["xadd", k, "1-0", "job", "a"]), "1-0");
+    } else {
+        assert_eq!(c.ask(&["xgroup", "create", k, "g", "$"]), "OK");
+        assert_eq!(c.ask(&["set", "job:1", "a"]), "OK");
+    }
+    let read = |c: &mut Client, name: &str, from: &str| c.ask(&["xreadgroup", "group", "g", name, "streams", k, from]);
+    let first = read(&mut c, "worker", ">");
+    assert!(first.ends_with(" a"), "{first}");
+    assert_eq!(read(&mut c, "worker", "0"), first);
+    read(&mut c, "idle", "0");
+    c.ask(&["xclaim", k, "g", "other", "3600000", first.split_whitespace().nth(1).unwrap()]);
+    c.ask(&["xautoclaim", k, "g", "last", "3600000", "0-0"]);
+    let group = c.ask(&["xinfo", "groups", k]);
+    assert!(group.contains("consumers 4 pending 1"), "{group}");
+    assert!(group.ends_with(if k == "q" { "entries-read 1 lag 0" } else { "entries-read (nil) lag (nil)" }), "{group}");
+    let check = |s: &Server| {
+        let mut c = s.client();
+        let p = c.ask(&["xpending", k, "g", "-", "+", "1"]);
+        assert!(p.contains(" worker ") && p.ends_with(" 2"), "{p}");
+        assert_eq!(c.ask(&["xinfo", "groups", k]), group);
+        let who = c.ask(&["xinfo", "consumers", k, "g"]);
+        for name in ["idle", "other", "last", "worker"] {
+            let n = (name == "worker") as u8;
+            assert!(who.contains(&format!("name {name} pending {n} ")), "{who}");
+        }
+    };
+    check(&s);
+    assert_eq!(c.ask(&["wait", "1", "10000"]), "1");
+    assert_eq!(c.ask(&["waitaof", "1", "0", "10000"]), "1 0");
+    check(&r);
+    drop(r);
+    s.crash();
+    check(&s);
+    assert!(s.client().ask(&["bgrewriteaof"]).starts_with("Background"));
+    until("log rewritten", || s.info("aof_rewrite_in_progress") == "0" && s.info("aof_rewrite_scheduled") == "0");
+    assert_eq!(s.info("aof_last_bgrewrite_status"), "ok");
+    s.crash();
+    check(&s);
+}
+
+/// A counter set by the client can already be at the largest value that fits in the log.
+#[test]
+fn stream_counts_at_the_limit_survive_a_restart() {
+    let mut s = Server::start(&["--appendonly", "yes"]);
+    let mut c = s.client();
+    for id in ["1-0", "2-0"] {
+        assert_eq!(c.ask(&["xadd", "q", id, "job", "a"]), id);
+    }
+    let limit = i64::MAX.to_string();
+    assert_eq!(c.ask(&["xgroup", "create", "q", "g", "1-0", "entriesread", &limit]), "OK");
+    assert_eq!(c.ask(&["xreadgroup", "group", "g", "w", "streams", "q", ">"]), "q 2-0 job a");
+    assert_eq!(c.ask(&["xclaim", "q", "g", "w", "0", "2-0", "retrycount", &limit]), "2-0 job a");
+    assert_eq!(c.ask(&["xreadgroup", "group", "g", "w", "streams", "q", "0"]), "q 2-0 job a");
+    let check = |c: &mut Client| {
+        assert!(c.ask(&["xpending", "q", "g", "-", "+", "1"]).ends_with(&format!(" {limit}")));
+        assert!(c.ask(&["xinfo", "groups", "q"]).ends_with("last-delivered-id 2-0 entries-read (nil) lag 0"));
+    };
+    check(&mut c);
+    s.crash();
+    check(&mut s.client());
+}
