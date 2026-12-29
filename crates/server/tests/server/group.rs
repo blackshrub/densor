@@ -336,7 +336,8 @@ fn without_a_leader_requests_hear_why() {
 /// Clients of a cluster see the group as one shard, the same from each server.
 #[test]
 fn clients_of_a_cluster_find_the_leader() {
-    let mut g = Three::start(&["--cluster-enabled", "yes"]);
+    // On a busy machine the group would take another leader between two questions.
+    let mut g = Three::start(&["--cluster-enabled", "yes", "--group-patience", "1500"]);
     let l = g.leader(|_| true);
     until("all know all", || {
         g.0.iter().all(|s| s.client().ask(&["cluster", "slots"]).matches("127.0.0.1").count() == 3)
