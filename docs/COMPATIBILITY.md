@@ -185,7 +185,7 @@ Names as in the suite, with what the test expected to see.
 | `integration/replication` | diskless fast replicas drop during rdb pipe, diskless timeout replicas drop during rdb pipe, diskless replication child being killed is collected, diskless replication read pipe cleanup | log lines and a child process of the original |
 | | replica can handle EINTR if use diskless load | the software watchdog |
 | | diskless slow replicas drop during rdb pipe | the same log lines. Passes on some runs |
-| | diskless loading short read | a new copy that begins within 2 seconds, a hundred times in a row. On a busy server one of them comes later |
+| | diskless loading short read | the test waits for a new full copy. When the missing changes are still available, the replica resumes from its last position instead |
 | | BLMOVE replication, when blocking against empty list, and the same with a list that exists (all four directions) | a counter that the replica raises a moment after the change. Passes on most runs |
 | | Diskless load swapdb (async_loading), and the end of the file after it | a replica that `EXEC` disconnects comes back only when `EXEC` is over. Here it can be back sooner, and then gets only what it missed. Passes on most runs |
 | `integration/corrupt-dump` | valid zipped hash header, dup records; hash empty zipmap; string length overflows the allocation size; LZF string length overflows the allocation size | other words in the log. The damaged data is refused |
