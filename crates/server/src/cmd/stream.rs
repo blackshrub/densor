@@ -524,7 +524,7 @@ fn xrange(c: &mut Ctx, a: Args, back: bool) -> Res {
     if let Some(pattern) = changes::of(c, a[1]).filter(|_| most != 0) {
         changes::allowed(c, a, a[1], &pattern)?;
         let part = if back { Part::Back(lo, hi) } else { Part::On(lo.prev().unwrap_or(lo), hi) };
-        let ask = Ask { db: c.me.db as u32, pattern, part, most, all: true, wait: None };
+        let ask = Ask { db: c.me.db as u32, pattern, part, most, all: true, wait: None, moves: false };
         if let Some(f) = changes::find(c, ask)? {
             c.out.array(f.ids.len());
             c.out.raw(&f.b);
@@ -648,7 +648,7 @@ fn xread_changes(c: &mut Ctx, a: Args, r: &Read, pattern: Option<Vec<u8>>) -> Re
     changes::allowed(c, a, r.alone()?, &pattern)?;
     let (most, wait) = (r.most(), r.wait(c));
     let db = c.me.db as u32;
-    let ask = |pattern, part, most, wait| Ask { db, pattern, part, most, all: false, wait };
+    let ask = |pattern, part, most, wait| Ask { db, pattern, part, most, all: false, wait, moves: false };
     let (now, last) = (changes::end(), ask(pattern.clone(), Part::Back(Id::ZERO, Id::MAX), 1, None));
     let ask = |from| ask(pattern, Part::On(from, Id::MAX), most, wait);
     let (ask, from) = match r.ids[0] {
@@ -700,7 +700,7 @@ fn read_group_changes(c: &mut Ctx, a: Args, r: &Read, pattern: Option<Vec<u8>>) 
     let (now, most) = (c.now, r.most());
     // The consumer is there from now on, also when nothing is there for it. The lock stays until the end, so the group
     // does not move meanwhile.
-    let (new, part) = c.edit::<Arc<Stream>, _>(k, |_, s, e| {
+    let (new, mut part) = c.edit::<Arc<Stream>, _>(k, |_, s, e| {
         if !s.groups.contains_key(group) {
             e.same = true;
             return Err(neither(k, "consumer group", group, IN_READ));
@@ -718,9 +718,17 @@ fn read_group_changes(c: &mut Ctx, a: Args, r: &Read, pattern: Option<Vec<u8>>) 
         Ok((new.is_some(), part))
     })??;
     let wait = if from.is_none() { r.wait(c) } else { None };
-    let ask = Ask { db: c.me.db as u32, pattern, part, most, all: false, wait };
+    changes::has_groups(c.me.db, k);
     let mut read = Delivered { new, ..Delivered::default() };
-    let found = changes::find(c, ask);
+    let (db, mut moved) = (c.me.db as u32, None);
+    let found = loop {
+        let ask = Ask { db, pattern: pattern.clone(), part, most, all: false, wait, moves: from.is_none() };
+        let found = changes::find(c, ask);
+        // Nothing is there for the group up to a place far from its own, so it goes on from there.
+        let Some(to) = found.as_ref().ok().and_then(|f| f.as_ref()?.to) else { break found };
+        c.edit::<Arc<Stream>, _>(k, |_, s, _| Arc::make_mut(s).group(group).unwrap().last = to)?;
+        (part, moved) = (Part::On(to, Id::MAX), Some(to));
+    };
     if let Ok(Some(f)) = &found {
         c.edit::<Arc<Stream>, _>(k, |o, s, _| {
             let g = Arc::make_mut(s).group(group).unwrap();
@@ -749,6 +757,9 @@ fn read_group_changes(c: &mut Ctx, a: Args, r: &Read, pattern: Option<Vec<u8>>) 
             close_sections(o, at, 1);
             read.take(g, None, name, &there, (true, r.noack), now);
         })?;
+    }
+    if let Some(to) = moved {
+        send_group_id(c, k, group, to, None);
     }
     read.send(c, k, group, name, r.noack);
     found.map(|_| ())
@@ -1221,6 +1232,7 @@ fn group_create(c: &mut Ctx, a: Args) -> Res {
         Ok(())
     })??;
     c.changed(STREAM, "xgroup-create", a[2]);
+    changes::has_groups(c.me.db, a[2]);
     if let Some(last) = of_changes {
         let n = read.map_or(-1, |n| n as i64).to_string();
         c.send(&[b"XGROUP", b"CREATE", a[2], a[3], &id_text(last), b"MKSTREAM", b"ENTRIESREAD", n.as_bytes()]);
@@ -1476,7 +1488,15 @@ fn xclaim(c: &mut Ctx, a: Args) -> Res {
 /// Finds entries of the change stream that a consumer wants to have. None: the client waits for them.
 fn claimed(c: &mut Ctx, a: Args, pattern: Option<Vec<u8>>, l: Vec<Id>) -> Res<Option<Arc<Found>>> {
     changes::allowed(c, a, a[1], &pattern)?;
-    let ask = Ask { db: c.me.db as u32, pattern, part: Part::These(l), most: usize::MAX, all: false, wait: None };
+    let ask = Ask {
+        db: c.me.db as u32,
+        pattern,
+        part: Part::These(l),
+        most: usize::MAX,
+        all: false,
+        wait: None,
+        moves: false,
+    };
     changes::find(c, ask)
 }
 /// `lost`: entries of the change stream that are gone. A replica cannot see that by itself.
@@ -1636,7 +1656,15 @@ fn info_stream(c: &mut Ctx, a: Args) -> Res {
     let mut ends = None;
     if let Some(pattern) = changes::of(c, a[2]) {
         changes::allowed(c, a, a[2], &pattern)?;
-        let ask = |part, most| Ask { db: c.me.db as u32, pattern: pattern.clone(), part, most, all: false, wait: None };
+        let ask = |part, most| Ask {
+            db: c.me.db as u32,
+            pattern: pattern.clone(),
+            part,
+            most,
+            all: false,
+            wait: None,
+            moves: false,
+        };
         let first = ask(Part::On(Id::ZERO, Id::MAX), if full { most } else { 1 });
         let last = ask(Part::Back(Id::ZERO, Id::MAX), 1);
         let Some(first) = changes::find(c, first)? else { return Ok(()) };

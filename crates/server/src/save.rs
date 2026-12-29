@@ -940,6 +940,9 @@ impl rdb::Sink for Loader<'_> {
         if there && self.merge {
             db.remove(s, &mut self.t.l, &k);
         }
+        if v.kind() == densor_store::record::Kind::Stream {
+            crate::changes::has_groups(self.db, &key);
+        }
         if !there || self.merge {
             db.put(s, &mut self.t.l, &k, v, exp.unwrap_or(0));
         }

@@ -57,11 +57,12 @@ fn samples(text: &str, open: bool) -> HashMap<String, f64> {
 #[test]
 fn both_formats_say_the_same() {
     let [port] = free_ports();
-    let s = Server::start(&["--http-port", &port]);
+    let s = Server::start(&["--http-port", &port, "--change-stream", "changes"]);
     let mut c = s.client();
-    for words in ["set a 1", "set b 1 ex 100", "get a", "get none", "lpush a x"] {
+    for words in ["set a 1", "set b 1 ex 100", "get a", "get none", "lpush a x", "xgroup create changes:x* g 0"] {
         c.ask(&words.split(' ').collect::<Vec<_>>());
     }
+    until("the group is counted", || s.info("change_stream_groups") == "1");
     let (code, head, old) = get(&port, "/metrics", "");
     assert_eq!(code, 200);
     assert!(head.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8"), "{head}");
@@ -86,12 +87,16 @@ fn both_formats_say_the_same() {
         ("redis_connected_slaves", 0.0),
         ("redis_rdb_last_bgsave_status", 1.0),
         ("densor_ready", 1.0),
+        ("densor_change_stream_group_consumers{db=\"db0\",stream=\"changes:x*\",group=\"g\"}", 0.0),
     ] {
         assert_eq!(new.get(k), Some(&v), "{k}");
     }
-    for k in
-        ["redis_memory_used_bytes", "redis_connected_clients", "redis_commands_duration_seconds_total{cmd=\"set\"}"]
-    {
+    for k in [
+        "redis_memory_used_bytes",
+        "redis_connected_clients",
+        "redis_commands_duration_seconds_total{cmd=\"set\"}",
+        "densor_change_stream_bytes",
+    ] {
         assert!(new[k] > 0.0, "{k}");
     }
     assert!(new.keys().any(|k| k.starts_with("redis_instance_info{role=\"master\",redis_version=")));

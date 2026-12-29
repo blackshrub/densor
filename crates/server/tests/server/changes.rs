@@ -448,3 +448,71 @@ fn a_group_shows_only_what_stays() {
     let now = shows(&g.0[l]);
     assert!(now.starts_with(&was) && now.contains("alone") == there, "{now}");
 }
+/// A group for which nothing comes stays where the stream is, also when all that was there before is gone.
+#[test]
+fn a_group_without_news_keeps_its_place() {
+    let on = ["--change-stream", "changes", "--change-stream-size", "4mb", "--appendonly", "yes"];
+    let mut s = Server::start(&on);
+    let mut c = s.client();
+    assert_eq!(c.ask(&["xgroup", "create", "changes:rare:*", "g", "$"]), "OK");
+    let read = ["xreadgroup", "group", "g", "w", "streams", "changes:rare:*", ">"];
+    let fill = |c: &mut Client| {
+        (0..100).for_each(|i| assert_eq!(c.ask(&["set", &format!("k{i}"), &"v".repeat(20_000)]), "OK"))
+    };
+    // One consumer asks again and again, then another one waits all the time.
+    for _ in 0..12 {
+        fill(&mut c);
+        rewrite(&s);
+        assert_eq!(c.ask(&read), "(nil)");
+    }
+    let mut waits = s.client();
+    waits.send(&["xreadgroup", "group", "g", "x", "block", "0", "streams", "changes:rare:*", ">"]);
+    until("it waits", || s.info("blocked_clients") == "1");
+    for _ in 0..12 {
+        fill(&mut c);
+        rewrite(&s);
+    }
+    until("the oldest changes are gone", || c.ask(&["xrange", "changes", "1-1", "+"]).contains("begins at"));
+    c.ask(&["set", "rare:1", "1"]);
+    assert!(waits.answer().unwrap().ends_with("command set key rare:1 arg1 1"));
+    // The place is in the log, so it stays after a restart.
+    s.crash();
+    let mut c = s.client();
+    c.ask(&["set", "rare:2", "1"]);
+    until("the older files are known", || !c.ask(&["xrange", "changes", "-", "+", "count", "1"]).is_empty());
+    let got = c.ask(&read);
+    assert!(got.ends_with("command set key rare:2 arg1 1"), "{got}");
+}
+/// INFO says how far each group is.
+#[test]
+fn info_about_the_stream_and_its_groups() {
+    let mut s = Server::start(&["--change-stream", "changes", "--appendonly", "yes"]);
+    let mut c = s.client();
+    assert_eq!(s.info("change_stream"), "changes");
+    assert_eq!(c.ask(&["xgroup", "create", "changes", "all", "$"]), "OK");
+    assert_eq!(c.ask(&["xgroup", "create", "changes:rare:*", "some", "$"]), "OK");
+    let line = |s: &Server, i: usize| s.info(&format!("change_stream_group{i}"));
+    let behind = |l: &str| l.rsplit_once("behind_ms=").map_or(-1, |x| x.1.parse::<i64>().unwrap());
+    until("both are there", || s.info("change_stream_groups") == "2");
+    c.ask(&["set", "a", "1"]);
+    sleep(Duration::from_millis(300));
+    c.ask(&["set", "a", "2"]);
+    until("it is behind", || behind(&line(&s, 0)) >= 300);
+    let one = line(&s, 0);
+    assert!(one.starts_with("db=0,stream=changes,group=all,consumers=0,pending=0,last_id="), "{one}");
+    assert!(line(&s, 1).contains("stream=changes:rare:*,group=some,"));
+    // Whoever has read everything is not behind, even if nothing was for it.
+    assert!(c.ask(&["xreadgroup", "group", "all", "w", "streams", "changes", ">"]).contains("arg1 2"));
+    assert_eq!(c.ask(&["xreadgroup", "group", "some", "w", "streams", "changes:rare:*", ">"]), "(nil)");
+    let mut waits = s.client();
+    waits.send(&["xreadgroup", "group", "some", "w", "block", "0", "streams", "changes:rare:*", ">"]);
+    c.ask(&["set", "a", "3"]);
+    until("only the first is behind", || behind(&line(&s, 1)) == 0 && line(&s, 0).contains("consumers=1,pending=2,"));
+    // They are known after a start too, before anybody reads.
+    s.crash();
+    until("both are there again", || s.info("change_stream_groups") == "2");
+    assert!(line(&s, 0).contains("group=all,consumers=1,pending=2,"));
+    let mut c = s.client();
+    assert_eq!(c.ask(&["config", "set", "change-stream", ""]), "OK");
+    assert_eq!(s.info("change_stream"), "");
+}

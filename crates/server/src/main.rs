@@ -357,6 +357,7 @@ fn run(c: config::Config) {
             sv.store.tidy.pause.store(pause, std::sync::atomic::Ordering::Relaxed);
             let mut more = evict::behind(&mut t) | sv.store.tidy(&mut t.l, clock::now_ms());
             more |= !more && gather.work(&sv.store, &mut t.l, clock::mono_ms().max(1));
+            changes::count(&mut t, clock::now_ms());
             sv.link.expire_own(&mut t);
             sv.failover.look(&mut t);
             exec::after_gone();

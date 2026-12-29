@@ -10,7 +10,7 @@ use crate::{clock, config, feed, memory, repl};
 use densor_store::record::Kind;
 use densor_store::stream::Id;
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
@@ -73,6 +73,7 @@ pub fn moved(ms: Option<u64>, p: &repl::Past) {
     if let Some(ms) = ms {
         srv().feed.times.follow(ms);
     }
+    LOOKED.lock().unwrap().clear();
     point(p.at, p.db);
 }
 pub fn head() -> Option<(&'static str, String)> {
@@ -141,7 +142,106 @@ pub fn adjust(t: &Thread) {
         sv.log.clean();
     }
     // Whoever waits may have asked for a name that is gone.
+    LOOKED.lock().unwrap().clear();
     look_again();
+}
+
+// ---- how far the groups are
+
+/// A group of consumers, as INFO and the metrics show it.
+#[derive(Clone)]
+pub struct State {
+    pub db: u32,
+    pub key: Vec<u8>,
+    pub group: Vec<u8>,
+    pub consumers: usize,
+    pub pending: usize,
+    pub last: Id,
+    /// Milliseconds between the last change that the group has looked at and the newest one.
+    pub behind: u64,
+}
+/// The keys that groups of the stream are in.
+static KEYS: Mutex<BTreeSet<(u32, Vec<u8>)>> = Mutex::new(BTreeSet::new());
+static STATES: Mutex<Vec<State>> = Mutex::new(vec![]);
+/// This key has a group, or may have one.
+pub fn has_groups(db: usize, key: &[u8]) {
+    let name = srv().config.text("change-stream");
+    if pattern_of(name.as_bytes(), key).is_some() && !KEYS.lock().unwrap().contains(&(db as u32, key.to_vec())) {
+        KEYS.lock().unwrap().insert((db as u32, key.to_vec()));
+    }
+}
+pub fn states() -> Vec<State> {
+    if on() { STATES.lock().unwrap().clone() } else { vec![] }
+}
+/// Bytes that can be read, and milliseconds between the oldest change and the newest one.
+pub fn span() -> (u64, u64) {
+    let (oldest, times) = (oldest(), &srv().feed.times);
+    let first = times.points().iter().find(|p| p.at >= oldest).copied();
+    first.map_or((0, 0), |p| (srv().feed.position().saturating_sub(p.at), times.last().saturating_sub(p.ms)))
+}
+pub fn info(f: &mut dyn FnMut(&str, String)) {
+    let ((bytes, ms), all) = (span(), states());
+    f("change_stream", srv().config.text("change-stream").to_string());
+    f("change_stream_bytes", bytes.to_string());
+    f("change_stream_seconds", (ms / 1000).to_string());
+    f("change_stream_groups", all.len().to_string());
+    let text = |b: &[u8]| crate::text::lossy(b).replace([',', '\r', '\n'], "_");
+    for (i, s) in all.iter().enumerate() {
+        let (key, group) = (text(&s.key), text(&s.group));
+        let v = format!(
+            "db={},stream={key},group={group},consumers={},pending={},last_id={}-{},behind_ms={}",
+            s.db, s.consumers, s.pending, s.last.ms, s.last.seq, s.behind
+        );
+        f(&format!("change_stream_group{i}"), v);
+    }
+}
+/// Looks how far each group is, once in a second.
+pub fn count(t: &mut Thread, now: u64) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if LAST.swap(now / 1000, Relaxed) == now / 1000 {
+        return;
+    }
+    let (sv, name) = (srv(), srv().config.text("change-stream"));
+    // Consumers read where the changes are made. A replica does not know how far they looked.
+    let replica = sv.has(crate::server::gate::REPLICA) && !sv.group.leads();
+    let keys: Vec<_> = KEYS.lock().unwrap().iter().filter(|_| !replica).cloned().collect();
+    let (mut all, mut gone) = (vec![], vec![]);
+    for (db, key) in keys {
+        let (Some(pattern), k) = (pattern_of(name.as_bytes(), &key), sv.store.key(&key)) else {
+            gone.push((db, key));
+            continue;
+        };
+        let from = all.len();
+        let there = sv.store.db_if(db as usize).is_some()
+            && exec::locked(t, db as usize, &k, |_, d| {
+                d.read(&sv.store, &k, now, true, |v| match v {
+                    Some((densor_store::value::View::Stream(s), _)) => {
+                        all.extend(s.groups.iter().map(|(name, g)| State {
+                            db,
+                            key: key.clone(),
+                            group: name.clone(),
+                            consumers: g.consumers.len(),
+                            pending: g.pending.len(),
+                            last: g.last,
+                            behind: 0,
+                        }));
+                        !s.groups.is_empty()
+                    }
+                    _ => false,
+                })
+            });
+        let (end, looked) = (end(), LOOKED.lock().unwrap());
+        for s in &mut all[from..] {
+            let p = looked.get(&(db, pattern.map(|p| p.to_vec()), s.last)).map_or(s.last, behind);
+            s.behind = if p.max(s.last).seq >= end.seq { 0 } else { end.ms.saturating_sub(p.max(s.last).ms) };
+        }
+        if !there {
+            gone.push((db, key));
+        }
+    }
+    *STATES.lock().unwrap() = all;
+    // A group that came meanwhile puts its key in again when somebody reads.
+    KEYS.lock().unwrap().retain(|k| !gone.contains(k));
 }
 
 // ---- readers
@@ -165,6 +265,8 @@ pub struct Ask {
     pub all: bool,
     /// When there is nothing, so many milliseconds may pass until something comes. 0: any number.
     pub wait: Option<u64>,
+    /// It is for a group, which goes on to the place where the search ended, see `Found::to`.
+    pub moves: bool,
 }
 #[derive(Clone, PartialEq)]
 pub enum Part {
@@ -192,6 +294,9 @@ pub struct Found {
     pub b: Vec<u8>,
     /// Where each of them ends.
     pub ends: Vec<usize>,
+    /// There is nothing up to here, and that is far. A group that stays where it was would lose its place once what is
+    /// there now is gone, although nothing in it was for the group.
+    pub to: Option<Id>,
 }
 impl Found {
     /// The entry with this ID, after a search for `These`. Empty: it is gone. None: nobody looked for it.
@@ -393,10 +498,13 @@ struct Job {
     asks: Vec<(Ask, Option<Answer>)>,
     search: Option<Search>,
     news: u64,
+    /// The place that it wrote down in `LOOKED` last, and when.
+    told: (u64, u64),
 }
 impl Job {
     fn new(w: Arc<Waiter>) -> Job {
-        Job { w, since: clock::mono_ms(), asks: vec![], search: None, news: NEWS.load(SeqCst) }
+        let news = NEWS.load(SeqCst);
+        Job { w, since: clock::mono_ms(), asks: vec![], search: None, news, told: (0, 0) }
     }
     fn hear(&mut self, news: u64) {
         if std::mem::replace(&mut self.news, news) != news {
@@ -432,6 +540,9 @@ impl Job {
             let s = self.search.get_or_insert_with(|| Search::new(ask));
             let r = match s.step(ask, near, limit) {
                 Ok(Next::More) => continue,
+                Ok(Next::End) if s.found.ids.is_empty() && s.looked(ask, &mut self.told) => {
+                    Ok(Arc::new(std::mem::take(&mut s.found)))
+                }
                 Ok(Next::End) if s.found.ids.is_empty() && ask.wait.is_some() => {
                     if until.is_none_or(|u| clock::mono_ms() < u) {
                         return Go::Waits;
@@ -487,6 +598,23 @@ impl Search {
         let before = if let Part::Back(_, to) = ask.part { to.next().unwrap_or(Id::MAX) } else { Id::MAX };
         Search { at: None, before, part: vec![], found: Found::default() }
     }
+    /// Writes down that there is nothing up to here. True: a group shall move on to this place.
+    fn looked(&mut self, ask: &Ask, told: &mut (u64, u64)) -> bool {
+        let (Part::On(from, Id::MAX), Some(p)) = (&ask.part, self.at) else { return false };
+        let now = clock::mono_ms();
+        if p.at != told.0 && now >= told.1 + 50 {
+            *told = (p.at, now);
+            let mut l = LOOKED.lock().unwrap();
+            if l.len() >= MOST {
+                l.clear();
+            }
+            l.insert((ask.db, ask.pattern.clone(), *from), p);
+        }
+        let far = p.at.saturating_sub(from.seq) > (size().max(memory()) / 16).min(AWAY);
+        let far = ask.moves && far && behind(&p) > *from;
+        self.found.to = far.then(|| behind(&p));
+        far
+    }
     fn step(&mut self, ask: &Ask, near: &mut Near, limit: u64) -> Res<Next> {
         let (from, to, back) = match &ask.part {
             Part::On(from, to) => (*from, *to, false),
@@ -498,7 +626,9 @@ impl Search {
             Some(p) => p,
             None => {
                 let start = if back { self.before.prev().unwrap_or_default() } else { from };
-                match begin_at(start, back || from == Id::ZERO)? {
+                match begin_where_it_ended(ask)
+                    .map_or_else(|| begin_at(start, back || from == Id::ZERO), |p| Ok(Some(p)))?
+                {
                     Some(p) => p,
                     None if srv().log.looks_back() => {
                         // Files from before the start are still being looked at.
@@ -604,6 +734,21 @@ impl Search {
         let first = oldest() >= p.at;
         Ok(if first || self.before <= from { Next::Done } else { Next::More })
     }
+}
+/// What was looked through for nothing: who asks for the changes of a database that fit a pattern and come behind an ID
+/// finds none before this place. The list begins anew when it is long.
+static LOOKED: Mutex<BTreeMap<(u32, Option<Vec<u8>>, Id), Point>> = Mutex::new(BTreeMap::new());
+const MOST: usize = 1024;
+/// A group goes on by itself after so many bytes without anything for it.
+const AWAY: u64 = 4 << 20;
+fn begin_where_it_ended(ask: &Ask) -> Option<Point> {
+    let Part::On(from, Id::MAX) = ask.part else { return None };
+    let p = LOOKED.lock().unwrap().get(&(ask.db, ask.pattern.clone(), from)).copied()?;
+    (p.at >= oldest()).then_some(p)
+}
+/// The ID that everything from this place on comes behind.
+fn behind(p: &Point) -> Id {
+    Id { ms: p.ms, seq: p.at.saturating_sub(1) }
 }
 /// The last point that everything behind an ID follows. `any`: when the stream begins later, its beginning is meant.
 fn begin_at(id: Id, any: bool) -> Res<Option<Point>> {

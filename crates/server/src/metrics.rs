@@ -3,7 +3,7 @@
 //! has begins with `densor_`.
 use crate::cmd::info;
 use crate::server::srv;
-use crate::{clock, http, repl};
+use crate::{clock, http, repl, text};
 use std::collections::HashMap;
 use std::fmt::{Display, Write};
 
@@ -232,6 +232,9 @@ pub fn page(open: bool) -> String {
     if sv.group.on() {
         group(&mut o, &get);
     }
+    if crate::changes::on() {
+        changes(&mut o);
+    }
     keys(&mut o);
     commands(&mut o);
     o.gauge("densor_build_info", "The version of Densor.", &[("version", get("densor_version"))], 1);
@@ -316,6 +319,30 @@ fn group<'a>(o: &mut Out, get: &dyn Fn(&str) -> &'a str) {
     o.metric("densor_group_member_up", false, "Whether the leader hears this server, as far as is known here.");
     for s in &seats {
         o.sample("densor_group_member_up", &[("member", &format!("{}:{}", s.host, s.port))], s.alive as u8);
+    }
+}
+/// The stream of changes, and how far its groups are.
+fn changes(o: &mut Out) {
+    let ((bytes, ms), all) = (crate::changes::span(), crate::changes::states());
+    o.gauge("densor_change_stream_bytes", "Bytes of changes that can still be read.", &[], bytes);
+    let help = "Time between the oldest change that can still be read and the newest one.";
+    o.gauge("densor_change_stream_span_seconds", help, &[], ms as f64 / 1000.0);
+    let names = ["behind_seconds", "pending", "consumers"];
+    for (i, help) in [
+        "Time between the last change that a group has looked at and the newest one.",
+        "Changes that consumers of a group have and did not confirm.",
+        "Consumers of a group.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("densor_change_stream_group_{}", names[i]);
+        o.metric(&name, false, help);
+        for s in &all {
+            let (db, key, group) = (format!("db{}", s.db), text::lossy(&s.key), text::lossy(&s.group));
+            let v = [s.behind as f64 / 1000.0, s.pending as f64, s.consumers as f64][i];
+            o.sample(&name, &[("db", &db), ("stream", &key), ("group", &group)], v);
+        }
     }
 }
 fn keys(o: &mut Out) {

@@ -201,7 +201,7 @@ impl Page<'_> {
         self.put(k, format_args!("{:.2}%", part as f64 * 100.0 / whole.max(1) as f64));
     }
 }
-const DEFAULT: [&str; 12] = [
+const DEFAULT: [&str; 13] = [
     "server",
     "clients",
     "memory",
@@ -209,13 +209,14 @@ const DEFAULT: [&str; 12] = [
     "stats",
     "replication",
     "group",
+    "changes",
     "cpu",
     "module_list",
     "errorstats",
     "cluster",
     "keyspace",
 ];
-const ALL: [&str; 15] = [
+const ALL: [&str; 16] = [
     "server",
     "tls",
     "clients",
@@ -224,6 +225,7 @@ const ALL: [&str; 15] = [
     "stats",
     "replication",
     "group",
+    "changes",
     "cpu",
     "module_list",
     "commandstats",
@@ -237,8 +239,9 @@ pub fn info(c: &Ctx, words: &[&[u8]]) -> String {
     let has = |w: &str| words.iter().any(|x| x == w);
     let everything = has("everything");
     let mut o = String::new();
-    // Only a server of a group has something to say about it.
-    for s in ALL.into_iter().chain(["debug"]).filter(|s| *s != "group" || c.sv.group.on()) {
+    // Not every server has something to say about these.
+    let there = |s: &&str| (*s != "group" || c.sv.group.on()) && (*s != "changes" || crate::changes::on());
+    for s in ALL.into_iter().chain(["debug"]).filter(there) {
         let usual = words.is_empty() || has("default");
         let on = has(s)
             || (usual && DEFAULT.contains(&s))
@@ -275,6 +278,7 @@ fn section(c: &Ctx, name: &str, o: &mut String) {
         "stats" => about_work(p),
         "replication" => crate::repl::info(&mut |k, v| p.put(k, v)),
         "group" => crate::group::info().into_iter().for_each(|(k, v)| p.put(&k, v)),
+        "changes" => crate::changes::info(&mut |k, v| p.put(k, v)),
         "cpu" => about_cpu(p),
         "debug" => {
             let most =
