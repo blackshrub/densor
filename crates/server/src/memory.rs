@@ -309,6 +309,10 @@ pub struct Gather {
     /// Room that the last pass could not free, as soon as it is known.
     left: u64,
     judge: bool,
+    /// After a pass that could not free much the next one waits: until much more room is there, or until this moment.
+    /// Pieces come and go meanwhile. The time doubles.
+    again: u64,
+    wait: u64,
     /// Pieces that were moved until the end of the last pass.
     moved: u64,
 }
@@ -325,7 +329,12 @@ impl Gather {
             // Only now is the room free that the last pass left: threads could still read it. While one moves much, new
             // data came meanwhile, or gaps that were small are large now: another pass follows.
             let moved = GATHERED.swap(0, Relaxed);
-            self.left = if moved * 16 > lost { 0 } else { self.left.max(self.judge as u64 * lost).min(lost) };
+            let much = moved * 16 > lost;
+            if self.judge {
+                self.wait = if much { 0 } else { (self.wait * 2).clamp(5_000, 600_000) };
+                self.again = now + self.wait;
+            }
+            self.left = if much || now >= self.again { 0 } else { self.left.max(self.judge as u64 * lost).min(lost) };
             self.judge = false;
             if lost < 4 << 20 || lost < given / 16 || lost < self.left + self.left / 4 + (1 << 20) {
                 return false;

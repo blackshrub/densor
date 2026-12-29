@@ -135,7 +135,8 @@ fn a_planned_change_of_the_leader_needs_no_copy_there() {
         for _ in 0..8 {
             sleep(Duration::from_millis(100));
             until("all follow", || (0..3).all(|i| i == l || g.0[i].info("master_link_status") == "up"));
-            assert_eq!(g.0[l].client().ask(&["failover"]), "OK");
+            // Who does not lead any more ends its connections, on a busy machine also before this answer went out.
+            assert!(g.0[l].client().try_ask(&["failover"]).is_none_or(|a| a == "OK"));
             l = g.leader(|i| i != l);
         }
     });
