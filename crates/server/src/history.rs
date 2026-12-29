@@ -2,6 +2,7 @@
 //! `changes.rs`. Files that a newer base replaced stay for them, up to `change-stream-size`.
 use crate::feed::{self, GAP, LONG, Point, UNKNOWN};
 use crate::repl::Past;
+use crate::replay::Checksum;
 use crate::resp::{Limits, Parsed, parse};
 use crate::text;
 use std::collections::VecDeque;
@@ -113,8 +114,11 @@ pub fn look(path: &Path, name: &str, size: u64) -> Result<Option<Seen>, Error> {
     // The time of the last mark, and whether what follows belongs to the command before it.
     let (mut ms, mut open, mut ping) = (None::<u64>, false, false);
     let mut places = vec![];
+    let (mut sum, mut checked) = (Checksum::default(), 0);
     loop {
         if b.len() - i < need {
+            sum.add(&b[checked..i]);
+            checked = 0;
             b.drain(..i);
             (base, i) = (base + i as u64, 0);
             let have = b.len();
@@ -161,7 +165,18 @@ pub fn look(path: &Path, name: &str, size: u64) -> Result<Option<Seen>, Error> {
             },
             b'#' => match b[i..].iter().position(|c| *c == b'\n') {
                 Some(n) => {
-                    if let Some(p) = Past::of_line(&b[i..i + n])
+                    let line = &b[i..i + n];
+                    if let Some(value) = line.strip_prefix(b"#SUM:") {
+                        if !sum.finish(&b[checked..i], value) {
+                            let at = base + i as u64;
+                            return Err(Error::new(
+                                ErrorKind::InvalidData,
+                                format!("AOF checksum mismatch at byte {at}"),
+                            ));
+                        }
+                        checked = i + n + 1;
+                    }
+                    if let Some(p) = Past::of_line(line)
                         && at != Some(p.at)
                     {
                         // What was before belongs to another history, or to none.
@@ -171,7 +186,7 @@ pub fn look(path: &Path, name: &str, size: u64) -> Result<Option<Seen>, Error> {
                         ms = None;
                         at = Some(p.at);
                     }
-                    ms = ms.max(crate::changes::of_line(&b[i..i + n]));
+                    ms = ms.max(crate::changes::of_line(line));
                     i += n + 1;
                     if let Some(at) = at {
                         piece.seam(at, base + i as u64);

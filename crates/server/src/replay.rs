@@ -26,6 +26,16 @@ impl Checksum {
         self.bytes += data.len() as u64;
         self.crc = densor_crc64::crc64(self.crc, data);
     }
+    /// Finishes the bytes before a #SUM line and starts the next part, also for archived changes.
+    pub fn finish(&mut self, data: &[u8], value: &[u8]) -> bool {
+        self.add(data);
+        let expected = value
+            .strip_suffix(b"\r")
+            .filter(|v| v.len() == 16)
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .and_then(|v| u64::from_str_radix(v, 16).ok());
+        expected == Some(std::mem::take(self).crc)
+    }
 }
 
 pub struct Runner<'a> {
@@ -305,18 +315,13 @@ impl<'a> Runner<'a> {
                             Some(n) => {
                                 let line = &b[at..at + n];
                                 if let Some(value) = line.strip_prefix(b"#SUM:") {
-                                    sum.add(&b[checked..at]);
-                                    let expected = value.strip_suffix(b"\r").filter(|v| v.len() == 16)
-                                        .and_then(|v| std::str::from_utf8(v).ok())
-                                        .and_then(|v| u64::from_str_radix(v, 16).ok());
-                                    if expected != Some(sum.crc) {
+                                    if !sum.finish(&b[checked..at], value) {
                                         return Err(format!(
                                             "AOF checksum mismatch in {name} at byte {}. Restore this file from a trusted copy. \
                                              If you changed this file yourself, remove its #SUM records.",
                                             base + at as u64
                                         ));
                                     }
-                                    sum = Checksum::default();
                                     checked = at + n + 1;
                                 }
                                 let note = Past::of_line(line).filter(|_| r.turns);

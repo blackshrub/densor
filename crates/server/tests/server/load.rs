@@ -432,6 +432,43 @@ fn a_checksum_catches_a_changed_value_in_the_log() {
     assert_eq!(s.client().ask(&["getrange", "number", "0", "1"]), "67");
 }
 
+/// An old increment is no longer needed to restore the data, but readers still get changes from it.
+#[test]
+fn a_damaged_file_cannot_rewrite_the_history_of_a_key() {
+    let mut s = Server::start(&["--appendonly", "yes", "--appendfsync", "always", "--change-stream", "changes"]);
+    let mut c = s.client();
+    assert_eq!(c.ask(&["set", "k", "original"]), "OK");
+    assert_eq!(c.ask(&["set", "large", &"x".repeat(1_050_000)]), "OK");
+    assert!(c.ask(&["bgrewriteaof"]).starts_with("Background"));
+    until("log rewritten", || s.info("aof_rewrite_in_progress") == "0" && s.info("aof_rewrite_scheduled") == "0");
+    assert_eq!(s.info("aof_last_bgrewrite_status"), "ok");
+    assert_eq!(c.ask(&["set", "tail", "new"]), "OK");
+    let first = ["xrange", "changes", "-", "+", "count", "1"];
+    let entry = c.ask(&first);
+    assert!(entry.contains("original"));
+    let id = entry.split_whitespace().next().unwrap();
+    s.crash();
+    assert_eq!(s.client().ask(&first), entry);
+    s.p.kill().unwrap();
+    s.p.wait().unwrap();
+    let file = s.dir.join("appendonlydir/appendonly.aof.1.incr.aof");
+    let mut data = std::fs::read(&file).unwrap();
+    let at = data.windows(8).position(|w| w == b"original").unwrap();
+    assert!(data[at..].windows(5).any(|w| w == b"#SUM:"));
+    data[at] ^= 1;
+    std::fs::write(&file, &data).unwrap();
+    s.p = Server::run(&s.dir, &s.args);
+    assert!(s.answers());
+    let mut c = s.client();
+    assert_eq!(c.ask(&["mget", "k", "tail"]), "original new");
+    let now = c.ask(&first);
+    assert!(now.contains("key tail"), "{now}");
+    assert!(c.ask(&["xread", "count", "1", "streams", "changes", id]).contains("begins at"));
+    let log = std::fs::read_to_string(s.dir.join("log")).unwrap();
+    assert!(log.contains("checksum mismatch"), "{log}");
+    assert_eq!(std::fs::read(file).unwrap(), data);
+}
+
 /// The unsealed tail of an old file counts towards the next checksum, but a torn annotation or transaction does not.
 #[test]
 fn the_log_continues_the_checksum_of_a_recovered_tail() {

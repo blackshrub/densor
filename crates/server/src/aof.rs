@@ -851,10 +851,16 @@ impl Log {
                 let Some(next) = self.hold().pieces.before.last().cloned() else { break };
                 (place, next)
             };
-            let seen = history::look(&place.file(&name), &name, size).unwrap_or_else(|e| {
-                log::warn(&format!("Older changes in {name} can't be read: {}", text::os(&e)));
-                None
-            });
+            let seen = match history::look(&place.file(&name), &name, size) {
+                Ok(seen) => seen,
+                Err(e) => {
+                    log::warn(&format!("Older changes in {name} can't be read: {}", text::os(&e)));
+                    // No gap for readers, and leave the files for recovery until the next cleanup.
+                    self.hold().pieces.before.clear();
+                    changes::wake();
+                    return;
+                }
+            };
             // Who starts the stream at another place empties one after the other.
             let mut points = srv().feed.times.points();
             let mut f = self.hold();
