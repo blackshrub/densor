@@ -121,6 +121,14 @@ fn audit_puts_long_files_aside_and_counts_a_flood_of_refusals() {
     let old = s.dir.join("audit.log.000001");
     until("the long file is put aside", || old.exists());
     c.ask(&["config", "set", "maxmemory-samples", "6"]);
+    // A flood that takes longer than a second has a line for each second, and the last one can be in the next file.
+    let said = |s: &Server| {
+        let all = std::fs::read_to_string(&old).unwrap() + &std::fs::read_to_string(s.dir.join("audit.log")).unwrap();
+        let l = all.split(r#""event":"left-out","denied":"#).skip(1).map(|l| l.split(',').next().unwrap());
+        l.map(|n| n.parse::<u64>().unwrap()).sum::<u64>()
+    };
+    // What a server counted in its last second goes with it when it is killed.
+    until("the last second has its line", || said(&s) == left);
     s.crash();
     let l = lines(&s);
     assert!(l[0].contains(r#""event":"begin""#) && l.last().unwrap().contains(r#""event":"start""#), "{l:#?}");
@@ -129,10 +137,7 @@ fn audit_puts_long_files_aside_and_counts_a_flood_of_refusals() {
     let o = c.arg("--check-audit").arg(&old).arg(s.dir.join("audit.log")).output().unwrap();
     let t = String::from_utf8(o.stdout).unwrap();
     assert!(o.status.success() && t.starts_with("whole: line 1 to "), "{t}");
-    // A flood that takes longer than a second has a line for each second, and the last one can be in the next file.
-    let all = std::fs::read_to_string(&old).unwrap() + &std::fs::read_to_string(s.dir.join("audit.log")).unwrap();
-    let said = all.split(r#""event":"left-out","denied":"#).skip(1).map(|l| l.split(',').next().unwrap());
-    assert_eq!(said.map(|n| n.parse::<u64>().unwrap()).sum::<u64>(), left);
+    assert_eq!(said(&s), left);
 }
 #[test]
 fn audit_strict_refuses_what_would_be_missing() {
