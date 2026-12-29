@@ -1071,7 +1071,7 @@ fn load(t: &mut Thread, turns: bool, p: &Place, list: &Manifest) -> Result<(u64,
     for (i, x) in parts.iter().enumerate() {
         let (name, path, from) = (&x.name, p.file(&x.name), clock::mono_ms());
         good = 0;
-        if sizes[i] == 0 {
+        if sizes[i] == 0 && !name.ends_with(".base.rdb") {
             continue;
         }
         let end;

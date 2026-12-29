@@ -115,6 +115,11 @@ fn a_damaged_file_gives_one_error() {
         let lines = log.lines().filter_map(|l| Some(l.split_once(" # ")?.1)).filter(|l| l.contains("rror"));
         (p.wait().unwrap().code(), lines.collect::<Vec<_>>().join("\n"))
     };
+    // With a damaged version number an old reader would skip the checksum entirely.
+    let mut bad = good.clone();
+    bad[5..9].copy_from_slice(b"0001");
+    std::fs::write(dir.join("dump.rdb"), bad).unwrap();
+    assert_eq!(error(&[]).0, Some(1));
     let mut different = std::collections::HashSet::new();
     for part in 1..16 {
         let (mut bad, at) = (good.clone(), good.len() / 16 * part);
@@ -255,4 +260,23 @@ fn an_incomplete_manifest_preserves_the_log() {
     s.p = Server::run(&s.dir, &s.args);
     assert!(s.answers());
     assert_eq!(s.client().ask(&["mget", "kept", "another"]), "yes key");
+}
+
+/// An empty increment is normal after rotation. An RDB base must hold at least the file header and end.
+#[test]
+fn an_empty_snapshot_cannot_stand_in_for_a_log_base() {
+    let mut s = Server::start(&["--appendonly", "yes"]);
+    s.p.kill().unwrap();
+    s.p.wait().unwrap();
+    let base = s.dir.join("appendonlydir/appendonly.aof.1.base.rdb");
+    let good = std::fs::read(&base).unwrap();
+    let mut extra = good.clone();
+    extra.push(b'#');
+    for bad in [&b""[..], &b"#"[..], &good[..good.len() - 1], &extra] {
+        std::fs::write(&base, bad).unwrap();
+        s.p = Server::run(&s.dir, &s.args);
+        until("the server ends", || s.p.try_wait().unwrap().is_some());
+        assert_eq!(s.p.wait().unwrap().code(), Some(1));
+        assert_eq!(std::fs::read(&base).unwrap(), bad);
+    }
 }

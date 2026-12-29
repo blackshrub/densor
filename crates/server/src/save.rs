@@ -999,7 +999,12 @@ pub fn readable(version: u32) -> Result<(), Error> {
 pub fn load_file(l: &mut Loader, path: &std::path::Path) -> Result<(), Error> {
     let f = std::fs::File::open(path)?;
     srv().save.load.begin(f.metadata()?.len());
-    load_from(l, &mut std::io::BufReader::with_capacity(1 << 20, Counting(f))).map(drop)
+    let mut input = std::io::BufReader::with_capacity(1 << 20, Counting(f));
+    load_from(l, &mut input)?;
+    if !input.fill_buf()?.is_empty() {
+        return Err(Error::Corrupt("Trailing data after the RDB file"));
+    }
+    Ok(())
 }
 /// Reads data in the form of a file. More may follow behind it. Returns the bytes it used.
 pub fn load_from(l: &mut Loader, input: &mut dyn BufRead) -> Result<u64, Error> {
