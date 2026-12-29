@@ -1252,7 +1252,7 @@ impl Wire {
         log::note("MASTER <-> REPLICA sync: Loading DB in memory");
         let begun = clock::mono_ms();
         let done = self.load(r, aside, file.as_deref(), mark, size);
-        let (keys, db, terms, away) = match done {
+        let (keys, db, terms, away, time) = match done {
             Ok(x) => x,
             Err(e) => {
                 let from = if file.is_some() { "disk" } else { "socket" };
@@ -1292,6 +1292,7 @@ impl Wire {
             link.forget_own();
             repl::move_to(&past);
             crate::mirror::moved(away, past.at);
+            crate::changes::moved(time, &past);
             if sv.group.on() {
                 sv.group.moved(terms);
             }
@@ -1328,7 +1329,7 @@ impl Wire {
         Ok(())
     }
     /// Reads the copy into the store. Returns the number of keys, the database that the stream goes on with, the leaders
-    /// of a group that wrote it, and who has the data now if it went back.
+    /// of a group that wrote it, who has the data now if it went back, and the time of the last mark.
     fn load(
         &mut self,
         r: &mut Runner,
@@ -1336,7 +1337,7 @@ impl Wire {
         file: Option<&std::path::Path>,
         mark: Option<&str>,
         size: u64,
-    ) -> Result<(u64, usize, densor_group::Past, Option<crate::mirror::Note>), String> {
+    ) -> Result<(u64, usize, densor_group::Past, Option<crate::mirror::Note>, Option<u64>), String> {
         let sv = srv();
         let mut l = save::Loader::new(r.t, true);
         l.aside = aside;
@@ -1360,7 +1361,7 @@ impl Wire {
         let keys = l.keys;
         let terms = l.aux.iter().find_map(|(k, v)| crate::group::of_head(k, v)).unwrap_or_default();
         let away = l.aux.iter().find_map(|(k, v)| crate::mirror::of_head(k, v));
-        l.aux.iter().for_each(|(k, v)| crate::changes::read_head(k, v));
+        let time = l.aux.iter().find_map(|(k, v)| crate::changes::of_head(k, v));
         if file.is_none() {
             match mark {
                 None if end != size => return Err(format!("the copy has {end} bytes instead of {size}")),
@@ -1377,7 +1378,7 @@ impl Wire {
         if aside {
             script::load_libraries(&l.libraries, script::Policy::Flush)?;
         }
-        Ok((keys, db, terms, away))
+        Ok((keys, db, terms, away, time))
     }
 
     // ---- the stream
@@ -1516,7 +1517,7 @@ impl Wire {
         let begun = r.past.as_ref().map_or(0, |p| p.at);
         // What lies before `start` is in our stream already.
         let (mut start, mut need, mut asked, mut bad) = (self.at, 0, None, None);
-        let first = start;
+        let (first, mut last) = (start, start);
         let mut places = std::mem::take(&mut self.places);
         for _ in 0..TURN {
             if self.at == self.b.len() {
@@ -1534,6 +1535,11 @@ impl Wire {
                         crate::mirror::begins(term);
                         start = end;
                     } else {
+                        if let Some(ms) = crate::feed::time_of(&self.b, &places).filter(|_| r.me.multi.is_none()) {
+                            r.pass_on(&self.b[start..self.at]);
+                            start = self.at;
+                            r.past.iter().for_each(|p| crate::changes::heard(ms, p));
+                        }
                         let at = begun + (end - first) as u64;
                         match crate::mirror::note_of(&self.b, &places) {
                             Some(n) => crate::mirror::turns(n, at),
@@ -1544,7 +1550,7 @@ impl Wire {
                             start = self.at;
                         }
                     }
-                    self.at = end;
+                    (last, self.at) = (self.at, end);
                 }
                 // An empty line.
                 Parsed::Done(end) => self.at = end,
@@ -1571,6 +1577,10 @@ impl Wire {
         r.pass_on(&self.b[start..self.at]);
         if let Some(p) = &r.past {
             link.db.store(p.db, SeqCst);
+            // Directly behind a PING there is no place to begin: it can say why a key goes away.
+            if !self.b[last..].starts_with(b"*2\r\n$4\r\nPING\r\n") {
+                crate::changes::came(p);
+            }
         }
         sv.store.epochs.leave(me);
         sv.store.collect(&mut r.t.l, r.t.now);

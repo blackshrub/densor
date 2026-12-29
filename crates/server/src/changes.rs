@@ -33,22 +33,66 @@ pub fn memory() -> u64 {
         (_, false) => 64 << 20,
     }
 }
+/// The same in a file of the log, before the changes that follow it.
+const LINE: &str = "#TIME:";
+
 /// Readers can begin at this place. All other threads are stopped.
 pub fn mark(me: usize) {
     let sv = srv();
-    if sv.feed.wanted(feed::STREAM) {
-        sv.feed.mark(me, clock::now_ms());
+    match sv.feed.wanted(feed::RAW) {
+        // The stream is that of another server, byte for byte. A mark of ours would move all that follows.
+        true => point(sv.feed.position(), sv.link.db()),
+        false if sv.feed.wanted(feed::STREAM) => sv.feed.mark(me, clock::now_ms()),
+        false => {}
     }
+}
+/// Readers can begin at this place of a stream that comes from another server. The time is that of its last mark, never
+/// ours: a change has the same ID everywhere.
+fn point(at: u64, db: usize) {
+    let feed = &srv().feed;
+    if feed.wanted(feed::STREAM) {
+        let mut l = feed.times.points();
+        feed.times.note(&mut l, Point { at, ms: feed.times.last(), db: db as u32 });
+    }
+}
+/// The stream of another server has a mark with this time here. Everything before it is in ours.
+pub fn heard(ms: u64, p: &repl::Past) {
+    srv().feed.times.heard(ms);
+    point(p.at, p.db);
+}
+/// The stream of another server is here up to this place.
+#[inline]
+pub fn came(p: &repl::Past) {
+    if srv().feed.times.far(p.at) {
+        point(p.at, p.db);
+    }
+}
+/// All data of another server is here, and its stream begins. `ms`: the time of its last mark, if it writes them. All
+/// other threads are stopped.
+pub fn moved(ms: Option<u64>, p: &repl::Past) {
+    if let Some(ms) = ms {
+        srv().feed.times.follow(ms);
+    }
+    point(p.at, p.db);
 }
 pub fn head() -> Option<(&'static str, String)> {
     Some(srv().feed.times.last()).filter(|ms| *ms > 0).map(|ms| (HEAD, ms.to_string()))
 }
+pub fn of_head(k: &[u8], v: &[u8]) -> Option<u64> {
+    std::str::from_utf8(v).ok().filter(|_| k == HEAD.as_bytes())?.parse().ok()
+}
 pub fn read_head(k: &[u8], v: &[u8]) {
-    if k == HEAD.as_bytes()
-        && let Some(ms) = std::str::from_utf8(v).ok().and_then(|v| v.parse().ok())
-    {
-        srv().feed.times.heard(ms);
-    }
+    of_head(k, v).into_iter().for_each(|ms| srv().feed.times.heard(ms));
+}
+/// What a file of the log says before the changes that follow here. 0: the server that they come from writes no marks.
+pub fn line() -> String {
+    if size() > 0 { format!("{LINE}{}\r\n", srv().feed.times.last()) } else { String::new() }
+}
+pub fn of_line(l: &[u8]) -> Option<u64> {
+    std::str::from_utf8(l).ok()?.trim_end().strip_prefix(LINE)?.parse().ok()
+}
+pub fn read_line(l: &[u8]) {
+    of_line(l).into_iter().for_each(|ms| srv().feed.times.heard(ms));
 }
 /// Something new is in the stream.
 #[inline]

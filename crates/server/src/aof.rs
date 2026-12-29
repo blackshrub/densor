@@ -191,7 +191,7 @@ fn create(p: &Place, name: &str) -> Result<Out, String> {
 fn history(at: u64) -> Option<(u64, String)> {
     let sv = srv();
     let id = if repl::is_named() { repl::Past::line(&sv.repl.names.lock().unwrap().id, at) } else { String::new() };
-    Some((at, id + &sv.group.line() + &crate::mirror::line())).filter(|n| !n.1.is_empty())
+    Some((at, id + &sv.group.line() + &crate::mirror::line() + &changes::line())).filter(|n| !n.1.is_empty())
 }
 
 impl Log {
@@ -659,6 +659,8 @@ impl Log {
                     f.next.push_back((at, new));
                 }
             }
+            // `look_back` holds the points first and then the files.
+            drop(f);
             // Clients that read the changes can begin with this file when the ones before it are gone.
             changes::mark(me);
             let mut head = repl::file_head(at);

@@ -330,6 +330,7 @@ impl<'a> Runner<'a> {
                                 if r.turns {
                                     crate::group::read_line(&b[at..at + n]);
                                     crate::mirror::read_line(&b[at..at + n]);
+                                    crate::changes::read_line(&b[at..at + n]);
                                 }
                                 at += n + 1;
                                 from = at;

@@ -301,3 +301,150 @@ fn removals_have_a_reason() {
     assert_eq!(c.ask(&["type", "changes"]), "stream");
     assert!(c.ask(&["xrange", "changes", "-", "+"]).contains("reason evicted"));
 }
+
+/// All that a server shows of the changes from an ID on, in every database, with the IDs.
+fn all(s: &Server, from: &str) -> String {
+    let mut c = s.client();
+    ["0", "1"].map(|db| c.ask(&["select", db]) + &c.ask(&["xrange", "changes", from, "+"])).join("|")
+}
+/// Waits until a replica has everything that its primary has.
+fn follows(replica: &Server, primary: &Server) {
+    until("the replica has everything", || {
+        replica.info("master_link_status") == "up"
+            && replica.info("slave_repl_offset") == primary.info("master_repl_offset")
+    });
+}
+fn first(s: &Server) -> String {
+    s.client().ask(&["xrange", "changes", "-", "+", "count", "1"]).split(' ').next().unwrap().into()
+}
+fn some_changes(i: usize, c: &mut Client) {
+    let key = format!("load:{i}");
+    c.ask(&["append", &key, "x"]);
+    c.ask(&["multi"]);
+    c.ask(&["set", &format!("{key}:big"), &"v".repeat(2000)]);
+    c.ask(&["select", "1"]);
+    c.ask(&["incr", &key]);
+    c.ask(&["select", "0"]);
+    c.ask(&["exec"]);
+    c.ask(&["del", &format!("{key}:big"), "nothing"]);
+}
+/// A change has the same ID on every server, also when a replica came late, was gone for a while, or began again.
+#[test]
+fn replicas_show_the_same_changes() {
+    let on = ["--appendonly", "yes", "--change-stream", "changes"];
+    let s = Server::start(&on);
+    let to = format!("127.0.0.1 {}", s.port);
+    let mut r = meanwhile(&s, some_changes, || {
+        let r = Server::start(&[&on[..], &["--replicaof", &to]].concat());
+        until("it follows", || r.info("master_link_status") == "up");
+        until("it has some changes", || all(&r, "-").len() > 1 << 20);
+        r
+    });
+    follows(&r, &s);
+    let from = first(&r);
+    let was = all(&s, &from);
+    assert!(was.len() > 1 << 20 && all(&r, "-") == was, "the copy shows something else");
+
+    // It goes on with a part of the stream, and what it has from before the crash is still there.
+    meanwhile(&s, some_changes, || r.crash());
+    follows(&r, &s);
+    let now = all(&s, &from);
+    assert!(now.len() > was.len());
+    until("the older files are known", || first(&r) == from);
+    assert!(all(&r, "-") == now, "after a crash the replica shows something else");
+    // A new base of the log is no change, and the places stay the same.
+    rewrite(&r);
+    s.client().ask(&["set", "last", "1"]);
+    follows(&r, &s);
+    assert!(all(&r, "-") == all(&s, &from));
+}
+/// Consumers go on at the server that takes over: nothing is missing, nothing comes twice.
+#[test]
+fn groups_go_on_after_a_takeover() {
+    let on = ["--change-stream", "changes"];
+    let s = Server::start(&on);
+    let r = Server::start(&[&on[..], &["--replicaof", &format!("127.0.0.1 {}", s.port)]].concat());
+    until("it follows", || r.info("master_link_status") == "up");
+    let mut c = s.client();
+    assert_eq!(c.ask(&["xgroup", "create", "changes:job:*", "g", "$"]), "OK");
+    let next = |c: &mut Client, id: &str, n: &str| {
+        let words = ["xreadgroup", "group", "g", "w", "count", n, "streams", "changes:job:*", id];
+        entries(&c.ask(&words))
+    };
+    (0..50).for_each(|i| assert_eq!(c.ask(&["set", &format!("job:{i}"), "1"]), "OK"));
+    let done = next(&mut c, ">", "20");
+    done.iter().for_each(|e| assert_eq!(c.ask(&["xack", "changes:job:*", "g", &e.0]), "1"));
+    let left = next(&mut c, ">", "5");
+    follows(&r, &s);
+    drop(s);
+    let mut c = r.client();
+    assert!(c.ask(&["xreadgroup", "group", "g", "w", "streams", "changes:job:*", ">"]).starts_with("READONLY"));
+    assert_eq!(c.ask(&["replicaof", "no", "one"]), "OK");
+    c.ask(&["set", "job:50", "1"]);
+    assert_eq!(next(&mut c, "0", "100"), left);
+    let rest = next(&mut c, ">", "100");
+    let all: Vec<_> = done.iter().chain(&left).chain(&rest).map(|e| e.1.clone()).collect();
+    assert_eq!(all, (0..=50).map(|i| format!("command set key job:{i} arg1 1")).collect::<Vec<_>>());
+    let ids: Vec<_> = done.iter().chain(&left).chain(&rest).map(|e| &e.0).collect();
+    let number = |id: &String| id.split_once('-').map(|(a, b)| (a.parse::<u64>().unwrap(), b.parse::<u64>().unwrap()));
+    assert!(ids.windows(2).all(|w| number(w[0]) < number(w[1])), "{ids:?}");
+}
+/// A primary of another kind writes no marks with the time. Its changes can be read here all the same, and they keep
+/// their IDs.
+#[test]
+fn changes_of_a_primary_without_marks() {
+    let s = Server::start(&[]);
+    let to = format!("127.0.0.1 {}", s.port);
+    let mut r = Server::start(&["--appendonly", "yes", "--change-stream", "changes", "--replicaof", &to]);
+    until("it follows", || r.info("master_link_status") == "up");
+    let mut c = s.client();
+    (0..1500).for_each(|i| assert_eq!(c.ask(&["set", &format!("k{i}"), &"v".repeat(2000)]), "OK"));
+    follows(&r, &s);
+    let was = all(&r, "-");
+    assert_eq!(was.matches("command set key k").count(), 1500);
+    let id = |n: usize| was.match_indices(" command set").nth(n).map(|x| was[..x.0].rsplit(['K', ' ']).next().unwrap());
+    let (id, last) = (id(1300).unwrap(), id(1499).unwrap());
+    assert_eq!(r.client().ask(&["xrange", "changes", id, "+"]).matches("command set").count(), 200);
+    r.crash();
+    until("the older files are known", || all(&r, "-") == was);
+    follows(&r, &s);
+    let mut c = r.client();
+    assert_eq!(c.ask(&["xrange", "changes", id, "+"]).matches("command set").count(), 200);
+    // Once it leads, its own changes come behind them.
+    assert_eq!(c.ask(&["replicaof", "no", "one"]), "OK");
+    c.ask(&["set", "new", "1"]);
+    assert_eq!(read(&mut c, &["xread", "streams", "changes", last]), ["set key new arg1 1"]);
+}
+/// In a group nobody sees a change that can still be taken back.
+#[test]
+fn a_group_shows_only_what_stays() {
+    let g = crate::group::Three::start(&["--change-stream", "changes", "--group-patience", "1000"]);
+    let l = g.leader(|_| true);
+    let mut c = g.0[l].client();
+    (0..20).for_each(|i| assert_eq!(c.ask(&["set", &format!("k{i}"), "1"]), "OK"));
+    let shows = |s: &Server| s.client().try_ask(&["xrange", "changes", "-", "+"]).unwrap_or_default();
+    let has = |s: &Server| read(&mut s.client(), &["xrange", "changes", "-", "+"]).len();
+    until("all show the same", || g.0.iter().all(|s| has(s) == 20 && shows(s) == shows(&g.0[l])));
+    let was = shows(&g.0[l]);
+
+    let signal = |i: usize, what: &str| {
+        assert!(Command::new("kill").args([what, &g.0[i].p.id().to_string()]).status().unwrap().success())
+    };
+    let others: Vec<usize> = (0..3).filter(|i| *i != l).collect();
+    others.iter().for_each(|i| signal(*i, "-STOP"));
+    c.send(&["set", "alone", "1"]);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1500) {
+        assert!(!shows(&g.0[l]).contains("alone"), "a change that nobody confirmed");
+    }
+    others.iter().for_each(|i| signal(*i, "-CONT"));
+    let l = g.leader(|_| true);
+    assert_eq!(g.0[l].client().ask(&["set", "after", "1"]), "OK");
+    g.agree("after");
+    let there = g.0[l].client().ask(&["get", "alone"]) == "1";
+    until("all show the same", || {
+        g.0.iter().all(|s| shows(s) == shows(&g.0[l])) && shows(&g.0[l]).contains("key after")
+    });
+    let now = shows(&g.0[l]);
+    assert!(now.starts_with(&was) && now.contains("alone") == there, "{now}");
+}

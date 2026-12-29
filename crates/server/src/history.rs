@@ -1,6 +1,6 @@
 //! What the files of the log hold of the stream of changes, for clients that read what is not in memory any more, see
 //! `changes.rs`. Files that a newer base replaced stay for them, up to `change-stream-size`.
-use crate::feed::{self, GAP, Point, UNKNOWN};
+use crate::feed::{self, GAP, LONG, Point, UNKNOWN};
 use crate::repl::Past;
 use crate::resp::{Limits, Parsed, parse};
 use crate::text;
@@ -110,6 +110,8 @@ pub fn look(path: &Path, name: &str, size: u64) -> Result<Option<Seen>, Error> {
     let (mut points, mut db, mut at, mut whole) = (VecDeque::<Point>::new(), UNKNOWN, None::<u64>, true);
     // `b` holds the file from `base` on. Everything before `i` was looked at.
     let (mut b, mut base, mut i, mut need) = (vec![], 0u64, 0usize, 1usize);
+    // The time of the last mark, and whether what follows belongs to the command before it.
+    let (mut ms, mut open, mut ping) = (None::<u64>, false, false);
     let mut places = vec![];
     loop {
         if b.len() - i < need {
@@ -139,13 +141,19 @@ pub fn look(path: &Path, name: &str, size: u64) -> Result<Option<Seen>, Error> {
                         _ => {}
                     }
                     if let Some(at) = &mut at {
-                        if let Some(ms) = feed::time_of(&b, &places)
-                            && points.back().is_none_or(|p| *at >= p.at + GAP)
+                        let mark = feed::time_of(&b, &places);
+                        ms = ms.max(mark);
+                        // See `changes::came`.
+                        let gap = if mark.is_some() { GAP } else { LONG };
+                        if let Some(ms) = ms.filter(|_| mark.is_some() || !open && !ping)
+                            && points.back().is_none_or(|p| *at >= p.at + gap)
                         {
                             points.push_back(Point { at: *at, ms, db });
                         }
                         *at += (end - i) as u64;
                     }
+                    ping = word(0).eq_ignore_ascii_case(b"ping");
+                    open = !word(0).eq_ignore_ascii_case(b"exec") && (open || word(0).eq_ignore_ascii_case(b"multi"));
                     i = end;
                 }
                 Parsed::More(n) => need = n,
@@ -160,8 +168,10 @@ pub fn look(path: &Path, name: &str, size: u64) -> Result<Option<Seen>, Error> {
                         whole &= at.is_none();
                         piece.seams.clear();
                         points.clear();
+                        ms = None;
                         at = Some(p.at);
                     }
+                    ms = ms.max(crate::changes::of_line(&b[i..i + n]));
                     i += n + 1;
                     if let Some(at) = at {
                         piece.seam(at, base + i as u64);
@@ -230,10 +240,21 @@ mod tests {
         assert_eq!(p.from(), Some(1000));
         p.trim(end, end - at);
         assert_eq!(p.from(), Some(at));
+        // Without marks the file says the time, and there are places to begin all the same, but not in a transaction and
+        // not behind what belongs to the next change.
+        let big = format!("*2\r\n$3\r\nDEL\r\n${LONG}\r\n{}\r\n", "x".repeat(LONG as usize));
+        let (multi, exec) = ("*1\r\n$5\r\nMULTI\r\n", "*1\r\n$4\r\nEXEC\r\n");
+        let gone = "*2\r\n$4\r\nPING\r\n$14\r\ndensor-expired\r\n";
+        let s = format!("{multi}{big}{del}{exec}{del}{big}{gone}{del}{del}");
+        let e = write("e", &format!("{select}#ID:{id}:50\r\n#TIME:9\r\n{s}")).unwrap();
+        let place = |n: usize| 50 + n as u64;
+        let (one, two) = (multi.len() + big.len() + del.len() + exec.len(), del.len() + big.len());
+        let two = one + two + gone.len() + del.len();
+        assert_eq!(e.points, [50, place(one), place(two)].map(|at| Point { at, ms: 9, db: 3 }));
         // A file with another place in the middle has only what follows.
         let broken = write("d", &format!("#ID:{id}:1\r\n{del}#ID:{id}:9\r\n{del}")).unwrap();
         assert!(!broken.whole && broken.piece.from() == 9);
-        ["a", "b", "c", "d"].iter().for_each(|n| std::fs::remove_file(dir.join(n)).unwrap());
+        ["a", "b", "c", "d", "e"].iter().for_each(|n| std::fs::remove_file(dir.join(n)).unwrap());
         std::fs::remove_dir(&dir).unwrap();
     }
 }

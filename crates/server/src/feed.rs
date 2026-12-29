@@ -62,6 +62,8 @@ pub struct Point {
 pub const UNKNOWN: u32 = NO_DB as u32;
 /// Bytes between two points at least.
 pub const GAP: u64 = 64 << 10;
+/// After so many bytes without a mark a point comes anyway: a server of another kind writes none.
+pub const LONG: u64 = 8 * GAP;
 /// A mark in the stream that says when the changes behind it were made. For all others it is a `PING`.
 pub const TIME: &[u8] = b"densor-time ";
 const MARK: usize = 46;
@@ -98,6 +100,14 @@ impl Times {
     /// A mark in what this server read has this time. Later ones are not earlier.
     pub fn heard(&self, ms: u64) {
         self.ms.fetch_max(ms, SeqCst);
+    }
+    /// The stream of another server begins here, and this was its last mark. All other threads are stopped.
+    pub fn follow(&self, ms: u64) {
+        self.ms.store(ms, SeqCst);
+    }
+    /// The last point is far before this place.
+    pub fn far(&self, at: u64) -> bool {
+        at.saturating_sub(self.at.load(Relaxed)) >= LONG
     }
     /// For so much history the list has about 16,000 points.
     pub fn space(&self, history: u64) {
