@@ -122,14 +122,23 @@ impl Manifest {
             let mut f = File::create(&tmp)?;
             f.write_all(self.text().as_bytes())?;
             f.sync_all()?;
-            fs::rename(&tmp, &to)?;
-            p.sync()
+            fs::rename(&tmp, &to)
         };
         write().map_err(|e: std::io::Error| {
             let e = format!("Fail to write the AOF manifest file {}: {}", to.display(), text::os(&e));
             log::warn(&e);
             e
-        })
+        })?;
+        // The new list is visible. Returning an error would let the caller delete the files it names.
+        if let Err(e) = p.sync() {
+            log::warn(&format!(
+                "Can't sync the directory after replacing the AOF manifest {}: {}. Stopping with both sets of files intact.",
+                to.display(),
+                text::os(&e)
+            ));
+            std::process::exit(1);
+        }
+        Ok(())
     }
     /// Reads the list. Without a file it is empty.
     pub fn load(p: &Place) -> Result<Manifest, String> {
